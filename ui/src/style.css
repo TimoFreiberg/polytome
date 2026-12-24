@@ -6166,6 +6166,98 @@ input.jj-rev-input,
   align-items: center;
   gap: 4px;
 }
+.diff-options-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.diff-options-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 30;
+  min-width: 230px;
+  padding: 6px;
+  background: var(--popup);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.diff-options-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 4px 4px;
+}
+.diff-options-label {
+  font-size: calc(11px * var(--pt-font-scale, 1));
+  color: var(--mut);
+  font-weight: 500;
+}
+.diff-options-sep {
+  height: 1px;
+  background: var(--line);
+  margin: 2px 0;
+}
+.diff-options-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--fg);
+  font-size: calc(12px * var(--pt-font-scale, 1));
+  text-align: left;
+  cursor: pointer;
+}
+.diff-options-item:hover {
+  background: var(--active);
+}
+.diff-options-item-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.diff-options-item svg.lucide {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+.diff-options-check {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--gold);
+  flex: none;
+}
+.diff-main-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+mark.diff-find-hit {
+  background: color-mix(in srgb, var(--gold) 28%, transparent);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0;
+}
+mark.diff-find-hit.diff-find-hit-current {
+  background: color-mix(in srgb, var(--gold) 62%, transparent);
+  outline: 1px solid color-mix(in srgb, var(--gold) 85%, transparent);
+}
 .diff-hunk-nav {
   display: inline-flex;
   align-items: center;
@@ -6269,8 +6361,10 @@ input.jj-rev-input,
   transition: background-color 120ms ease;
 }
 .diff-sidebar-resizer:hover,
+.diff-sidebar-resizer:focus-visible,
 .diff-viewer.is-resizing-sidebar .diff-sidebar-resizer {
   background: color-mix(in srgb, var(--accent) 45%, transparent);
+  outline: none;
 }
 .diff-main {
   flex: 1 1 auto;

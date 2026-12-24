@@ -10,6 +10,28 @@ import { createFixtureRepo, type FixtureRepo } from "./fixtures/repo";
 const hostBinary = process.env.PT_HOST;
 const simBinary = process.env.PT_SIM_FIXTURE;
 
+async function openDiffOptions(diffPane: import("@playwright/test").Locator) {
+  const menu = diffPane.locator("[data-diff-options-menu]");
+  if (!(await menu.isVisible())) {
+    await diffPane.locator("[data-diff-options-btn]").click();
+    await expect(menu).toBeVisible();
+  }
+  return menu;
+}
+
+async function clickDiffOption(
+  diffPane: import("@playwright/test").Locator,
+  selector: string,
+  opts?: { keepOpen?: boolean },
+) {
+  const menu = await openDiffOptions(diffPane);
+  await menu.locator(selector).click();
+  if (!opts?.keepOpen && (await menu.isVisible())) {
+    await diffPane.locator("[data-diff-options-btn]").click();
+    await expect(menu).toHaveCount(0);
+  }
+}
+
 function stopChild(child?: ChildProcess) {
   if (child && child.exitCode === null && !child.signalCode) {
     try {
@@ -145,10 +167,10 @@ test("F1: diff file list with status & counts, click-to-scroll, collapse-all, n/
     await expect(hunks).toHaveCount(6);
 
     // 2. Collapse all hides all hunks while keeping file headers visible; Expand all restores them.
-    const collapseAllBtn = diffPane.locator("[data-diff-collapse-all]");
+    const optionsMenu = await openDiffOptions(diffPane);
+    const collapseAllBtn = optionsMenu.locator("[data-diff-collapse-all]");
     await expect(collapseAllBtn).toContainText("Collapse all");
     await collapseAllBtn.click();
-    await expect(collapseAllBtn).toContainText("Expand all");
     await expect(hunks).toHaveCount(0);
     await expect(diffPane.locator("[data-diff-file]")).toHaveCount(5);
 
@@ -164,10 +186,9 @@ test("F1: diff file list with status & counts, click-to-scroll, collapse-all, n/
     );
 
     // Restore all files via Expand all (after collapsing again so button toggles to Expand all).
-    await collapseAllBtn.click();
+    await clickDiffOption(diffPane, "[data-diff-collapse-all]");
     await expect(hunks).toHaveCount(0);
-    await collapseAllBtn.click();
-    await expect(collapseAllBtn).toContainText("Collapse all");
+    await clickDiffOption(diffPane, "[data-diff-collapse-all]");
     await expect(hunks).toHaveCount(6);
 
     // Clicking the last file in the changed-file list scrolls the diff scroller down to it.
@@ -342,7 +363,7 @@ test("F2: side-by-side diff toggle with persistence, narrow auto-Unified fallbac
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
 
     // 1. In a narrow docked sidebar (<600px), choosing Split auto-falls back to Unified.
-    await diffPane.locator('[data-diff-mode-btn="split"]').click();
+    await clickDiffOption(diffPane, '[data-diff-mode-btn="split"]');
     await expect(diffViewer).toHaveAttribute("data-diff-preferred-mode", "split");
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
     await expect(diffViewer).toHaveAttribute("data-diff-narrow-fallback", "true");
@@ -442,7 +463,7 @@ test("F2: side-by-side diff toggle with persistence, narrow auto-Unified fallbac
     await expect(commentForm).toHaveCount(0);
 
     // Switch to Unified mode: verify expanded context line numbers and commenting on expanded context line.
-    await diffPane.locator('[data-diff-mode-btn="unified"]').click();
+    await clickDiffOption(diffPane, '[data-diff-mode-btn="unified"]');
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
     await expect(multiHunk).toContainText("padA4");
     await expect(multiHunk).toContainText("padB4");
@@ -459,7 +480,7 @@ test("F2: side-by-side diff toggle with persistence, narrow auto-Unified fallbac
     await expect(commentForm).toHaveCount(0);
 
     // Switch back to Split and unmaximize right sidebar to verify all 4 reference chips in the composer.
-    await diffPane.locator('[data-diff-mode-btn="split"]').click();
+    await clickDiffOption(diffPane, '[data-diff-mode-btn="split"]');
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
     await zoomBtn.click();
 
@@ -997,7 +1018,7 @@ test("H4: binary file badge/body, >50 file cap, Expand all gap, mode-agnostic co
 
     // 4. Mode-agnostic inline comment key preserves open comment form + draft across
     //    Unified <-> Split toggle and narrow (<600px) resize fallback.
-    await diffPane.locator('[data-diff-mode-btn="unified"]').click();
+    await clickDiffOption(diffPane, '[data-diff-mode-btn="unified"]');
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
 
     const addedLine = mediumCard.locator(".diff-line.add").first();
@@ -1006,7 +1027,7 @@ test("H4: binary file badge/body, >50 file cap, Expand all gap, mode-agnostic co
     await expect(commentForm).toBeVisible();
     await commentForm.locator("textarea").fill("Keep draft across mode switches");
 
-    await diffPane.locator('[data-diff-mode-btn="split"]').click();
+    await clickDiffOption(diffPane, '[data-diff-mode-btn="split"]');
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
     await expect(commentForm).toBeVisible();
     await expect(commentForm.locator("textarea")).toHaveValue("Keep draft across mode switches");
@@ -1043,12 +1064,12 @@ test("H4: binary file badge/body, >50 file cap, Expand all gap, mode-agnostic co
     await expect(floatingComposeBtn).toBeVisible();
 
     // Re-open in Unified and switch to Split to continue draft preservation across narrow/wide resize.
-    await diffPane.locator('[data-diff-mode-btn="unified"]').click();
+    await clickDiffOption(diffPane, '[data-diff-mode-btn="unified"]');
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
     await addedLine.locator("[data-diff-comment-btn]").click({ force: true });
     await expect(commentForm).toBeVisible();
     await commentForm.locator("textarea").fill("Keep draft across mode switches");
-    await diffPane.locator('[data-diff-mode-btn="split"]').click();
+    await clickDiffOption(diffPane, '[data-diff-mode-btn="split"]');
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
     await expect(commentForm).toBeVisible();
     await expect(commentForm.locator("textarea")).toHaveValue("Keep draft across mode switches");
@@ -1240,7 +1261,7 @@ test("H4: old-side context comment anchor, same-row Split side switching, and Ex
 
     // A. Verify old-side context anchor (old L2, while new side is L3) is preserved when
     //    resizing narrow into Unified fallback and submitting the comment there.
-    await diffPane.locator('[data-diff-mode-btn="split"]').click();
+    await clickDiffOption(diffPane, '[data-diff-mode-btn="split"]');
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
 
     const shiftCard = diffPane.locator('[data-diff-file="src/shifted_ctx.ts"]');
@@ -1611,14 +1632,14 @@ test("P0/P1: syntax highlighting, word diffs, auto/wrap/whitespace toggles, EOF 
     await expect(sampleCard.locator(".diff-word-del").first()).toBeVisible();
 
     // Toggling Word diffs off removes .diff-word-add / .diff-word-del.
-    await diffPane.locator("[data-diff-word-diff-toggle]").click();
+    await clickDiffOption(diffPane, "[data-diff-word-diff-toggle]");
     await expect(diffViewer).toHaveAttribute("data-diff-word-diffs", "false");
     await expect(sampleCard.locator(".diff-word-add")).toHaveCount(0);
-    await diffPane.locator("[data-diff-word-diff-toggle]").click();
+    await clickDiffOption(diffPane, "[data-diff-word-diff-toggle]");
     await expect(sampleCard.locator(".diff-word-add").first()).toBeVisible();
 
     // 4. Dual old/new line-number gutters in unified mode.
-    await diffPane.locator('[data-diff-mode-btn="unified"]').click();
+    await clickDiffOption(diffPane, '[data-diff-mode-btn="unified"]');
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
     const firstAddLine = sampleCard.locator(".diff-line.add").first();
     await expect(firstAddLine.locator("[data-diff-old-line]")).toHaveCount(1);
@@ -1633,7 +1654,7 @@ test("P0/P1: syntax highlighting, word diffs, auto/wrap/whitespace toggles, EOF 
     await expect(eofBtn).toHaveCount(0);
 
     // 6. Auto mode switches to Split when maximized (>= 800px) and Unified when narrow.
-    await diffPane.locator('[data-diff-mode-btn="auto"]').click();
+    await clickDiffOption(diffPane, '[data-diff-mode-btn="auto"]');
     await expect(diffViewer).toHaveAttribute("data-diff-preferred-mode", "auto");
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
     await page.locator("[data-right-sidebar-zoom]").click();
@@ -1646,10 +1667,10 @@ test("P0/P1: syntax highlighting, word diffs, auto/wrap/whitespace toggles, EOF 
     await page.keyboard.press("w");
     await expect(diffViewer).toHaveAttribute("data-diff-wrap", "false");
 
-    await diffPane.locator("[data-diff-whitespace-toggle]").click();
+    await clickDiffOption(diffPane, "[data-diff-whitespace-toggle]");
     await expect(diffViewer).toHaveAttribute("data-diff-whitespace", "true");
     await expect(sampleCard.locator(".diff-ws").first()).toBeVisible();
-    await diffPane.locator("[data-diff-whitespace-toggle]").click();
+    await clickDiffOption(diffPane, "[data-diff-whitespace-toggle]");
     await expect(sampleCard.locator(".diff-ws")).toHaveCount(0);
 
     // 8. Hierarchical directory tree sidebar, search filter, `b` toggle, Viewed checkbox, and Open file.

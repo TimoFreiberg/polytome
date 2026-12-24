@@ -27,6 +27,7 @@ import {
   PanelLeft,
   Pencil,
   Search,
+  SlidersHorizontal,
   Trash2,
   UnfoldVertical,
   WrapText,
@@ -39,6 +40,7 @@ import type {
 } from "./bridge-contract";
 import { RpcCallError } from "./transport";
 import { writeClipboard } from "./model";
+import { hasOpenModal } from "./Modal";
 import { isEditableTarget, isImeEvent, isRecordingShortcut } from "./keys";
 import {
   clearPaneScrollLock,
@@ -72,6 +74,25 @@ import {
 type DiffFileEntry = VcsDiffDocument["files"][number];
 type DiffHunkEntry = DiffFileEntry["hunks"][number];
 type DiffLineEntry = DiffHunkEntry["lines"][number];
+type DisplayDiffLine = DiffLineEntry & {
+  /** Present when a whitespace-only diff line is collapsed into context in ignore-whitespace mode. */
+  wsCollapsed?: "new" | "old";
+};
+type DisplayDiffHunk = {
+  header: string;
+  lines: DisplayDiffLine[];
+  origHunkIndex: number;
+};
+type DiffFindMatch = {
+  index: number;
+  fileIndex: number;
+  filePath: string;
+  hunkIndex: number;
+  blockId: string;
+  lineIdx: number;
+  start: number;
+  end: number;
+};
 type DiffViewMode = "auto" | "unified" | "split";
 type EffectiveDiffMode = "unified" | "split";
 type BuiltinDiffPresetId = "working_copy" | "parent_to_wc" | "trunk_to_wc";
@@ -441,6 +462,7 @@ type DiffTreeNode =
 const DIFF_MODE_STORAGE_KEY = "pt.diff.mode";
 const DIFF_WRAP_STORAGE_KEY = "pt.diff.wrap";
 const DIFF_WS_STORAGE_KEY = "pt.diff.whitespace";
+const DIFF_IGNORE_WS_STORAGE_KEY = "pt.diff.ignoreWhitespace";
 const DIFF_WORD_STORAGE_KEY = "pt.diff.wordDiff";
 const DIFF_SIDEBAR_OPEN_KEY = "pt.diff.sidebarOpen";
 const DIFF_SIDEBAR_WIDTH_KEY = "pt.diff.sidebarWidth";
@@ -536,7 +558,127 @@ function parseHunkBounds(hunk: DiffHunkEntry): {
   };
 }
 
-function buildSplitRows(lines: DiffLineEntry[]): SplitRow[] {
+function normalizeWhitespaceForIgnore(text: string): string {
+  return text.trim().replace(/[ \t\r]+/g, " ");
+}
+
+function transformHunkForIgnoreWhitespace(
+  hunk: DiffHunkEntry,
+  origHunkIndex: number,
+): {
+  hunk: DisplayDiffHunk;
+  hasNonWhitespaceChanges: boolean;
+  additions: number;
+  deletions: number;
+} {
+  const out: DisplayDiffLine[] = [];
+  const src = hunk.lines;
+  let i = 0;
+  let additions = 0;
+  let deletions = 0;
+
+  while (i < src.length) {
+    const line = src[i]!;
+    if (line.kind === "context") {
+      out.push(line);
+      i += 1;
+      continue;
+    }
+    const dels: DiffLineEntry[] = [];
+    const adds: DiffLineEntry[] = [];
+    while (i < src.length && src[i]!.kind === "del") {
+      dels.push(src[i]!);
+      i += 1;
+    }
+    while (i < src.length && src[i]!.kind === "add") {
+      adds.push(src[i]!);
+      i += 1;
+    }
+
+    const delNorms = dels.map((d) => normalizeWhitespaceForIgnore(d.text));
+    const addNorms = adds.map((a) => normalizeWhitespaceForIgnore(a.text));
+    const matchedAddForDel = new Array<number>(dels.length).fill(-1);
+    const matchedDelForAdd = new Array<number>(adds.length).fill(-1);
+
+    let nextAddCursor = 0;
+    for (let di = 0; di < dels.length; di += 1) {
+      const norm = delNorms[di]!;
+      for (let ai = nextAddCursor; ai < adds.length; ai += 1) {
+        if (matchedDelForAdd[ai] === -1 && addNorms[ai] === norm) {
+          matchedAddForDel[di] = ai;
+          matchedDelForAdd[ai] = di;
+          nextAddCursor = ai + 1;
+          break;
+        }
+      }
+    }
+
+    let di = 0;
+    let ai = 0;
+    while (di < dels.length || ai < adds.length) {
+      if (di < dels.length && matchedAddForDel[di] === -1) {
+        const d = dels[di]!;
+        if (delNorms[di] === "") {
+          out.push({
+            kind: "context",
+            old_line: d.old_line,
+            new_line: null,
+            text: d.text,
+            wsCollapsed: "old",
+          });
+        } else {
+          out.push(d);
+          deletions += 1;
+        }
+        di += 1;
+        continue;
+      }
+      if (ai < adds.length && matchedDelForAdd[ai] === -1) {
+        const a = adds[ai]!;
+        if (addNorms[ai] === "") {
+          out.push({
+            kind: "context",
+            old_line: null,
+            new_line: a.new_line,
+            text: a.text,
+            wsCollapsed: "new",
+          });
+        } else {
+          out.push(a);
+          additions += 1;
+        }
+        ai += 1;
+        continue;
+      }
+      if (di < dels.length && ai < adds.length) {
+        const d = dels[di]!;
+        const a = adds[ai]!;
+        out.push({
+          kind: "context",
+          old_line: d.old_line,
+          new_line: a.new_line,
+          text: a.text,
+          wsCollapsed: a.new_line != null ? "new" : "old",
+        });
+        di += 1;
+        ai += 1;
+      }
+    }
+  }
+
+  return {
+    hunk: {
+      header: hunk.header,
+      lines: out,
+      origHunkIndex,
+    },
+    hasNonWhitespaceChanges: additions > 0 || deletions > 0,
+    additions,
+    deletions,
+  };
+}
+
+function buildSplitRows(lines: DisplayDiffLine[]): SplitRow[] {
   const rows: SplitRow[] = [];
   let i = 0;
   while (i < lines.length) {
@@ -795,25 +937,107 @@ function renderHighlightedLine(
   spans: RenderedSpan[],
   fallbackText: string,
   showWhitespace: boolean,
+  lineMatches?: DiffFindMatch[],
+  currentMatchIdx = -1,
+  allowCurrentMark = true,
 ) {
-  if (spans.length === 0) {
-    return renderSpanTextWithWhitespace(fallbackText, showWhitespace);
+  if (!lineMatches || lineMatches.length === 0) {
+    if (spans.length === 0) {
+      return renderSpanTextWithWhitespace(fallbackText, showWhitespace);
+    }
+    return (
+      <For each={spans}>
+        {(sp) => {
+          const cls = sp.diff
+            ? sp.cls
+              ? `${sp.cls} diff-word-${sp.diff}`
+              : `diff-word-${sp.diff}`
+            : sp.cls;
+          if (!cls) {
+            return renderSpanTextWithWhitespace(sp.text, showWhitespace);
+          }
+          return (
+            <span class={cls}>
+              {renderSpanTextWithWhitespace(sp.text, showWhitespace)}
+            </span>
+          );
+        }}
+      </For>
+    );
   }
+
+  const baseSpans: RenderedSpan[] =
+    spans.length > 0 ? spans : [{ text: fallbackText, cls: "" }];
+  const pieces: Array<{
+    text: string;
+    cls: string;
+    hit: "none" | "match" | "current";
+  }> = [];
+
+  let offset = 0;
+  for (const sp of baseSpans) {
+    const segStart = offset;
+    const segEnd = offset + sp.text.length;
+    offset = segEnd;
+    const cls = sp.diff
+      ? sp.cls
+        ? `${sp.cls} diff-word-${sp.diff}`
+        : `diff-word-${sp.diff}`
+      : sp.cls;
+    let cursor = segStart;
+    for (const m of lineMatches) {
+      if (m.end <= cursor) continue;
+      if (m.start >= segEnd) break;
+      const hiStart = Math.max(cursor, m.start);
+      const hiEnd = Math.min(segEnd, m.end);
+      if (hiStart > cursor) {
+        pieces.push({
+          text: sp.text.slice(cursor - segStart, hiStart - segStart),
+          cls,
+          hit: "none",
+        });
+      }
+      if (hiEnd > hiStart) {
+        pieces.push({
+          text: sp.text.slice(hiStart - segStart, hiEnd - segStart),
+          cls,
+          hit:
+            allowCurrentMark && m.index === currentMatchIdx
+              ? "current"
+              : "match",
+        });
+      }
+      cursor = hiEnd;
+    }
+    if (cursor < segEnd) {
+      pieces.push({
+        text: sp.text.slice(cursor - segStart),
+        cls,
+        hit: "none",
+      });
+    }
+  }
+
   return (
-    <For each={spans}>
-      {(sp) => {
-        const cls = sp.diff
-          ? sp.cls
-            ? `${sp.cls} diff-word-${sp.diff}`
-            : `diff-word-${sp.diff}`
-          : sp.cls;
-        if (!cls) {
-          return renderSpanTextWithWhitespace(sp.text, showWhitespace);
-        }
+    <For each={pieces}>
+      {(piece) => {
+        const inner = renderSpanTextWithWhitespace(piece.text, showWhitespace);
+        const withCls = piece.cls ? <span class={piece.cls}>{inner}</span> : inner;
+        if (piece.hit === "none") return withCls;
         return (
-          <span class={cls}>
-            {renderSpanTextWithWhitespace(sp.text, showWhitespace)}
-          </span>
+          <mark
+            class={
+              piece.hit === "current"
+                ? "diff-find-hit diff-find-hit-current"
+                : "diff-find-hit"
+            }
+            data-diff-find-hit
+            data-diff-find-current={
+              piece.hit === "current" ? "true" : undefined
+            }
+          >
+            {withCls}
+          </mark>
         );
       }}
     </For>
@@ -826,6 +1050,10 @@ export function DiffViewer(p: DocumentProps) {
   let revInputEl: HTMLInputElement | undefined;
   let fromInputEl: HTMLInputElement | undefined;
   let commentFormEl: HTMLFormElement | undefined;
+  let commitTabsEl: HTMLDivElement | undefined;
+  let optionsWrapEl: HTMLDivElement | undefined;
+  let optionsBtnEl: HTMLButtonElement | undefined;
+  let findInputEl: HTMLInputElement | undefined;
   let commentScrollRaf = 0;
   let scrollRaf = 0;
 
@@ -910,9 +1138,19 @@ export function DiffViewer(p: DocumentProps) {
   const [showWhitespace, setShowWhitespace] = createSignal<boolean>(
     readStoredBool(DIFF_WS_STORAGE_KEY, false),
   );
+  const [ignoreWhitespace, setIgnoreWhitespace] = createSignal<boolean>(
+    readStoredBool(DIFF_IGNORE_WS_STORAGE_KEY, false),
+  );
   const [showWordDiffs, setShowWordDiffs] = createSignal<boolean>(
     readStoredBool(DIFF_WORD_STORAGE_KEY, true),
   );
+  const [optionsOpen, setOptionsOpen] = createSignal<boolean>(false);
+
+  // Pane-scoped content find state
+  const [findOpen, setFindOpen] = createSignal<boolean>(false);
+  const [findQuery, setFindQuery] = createSignal<string>("");
+  const [findCaseSensitive, setFindCaseSensitive] = createSignal<boolean>(false);
+  const [findIdx, setFindIdx] = createSignal<number>(-1);
 
   // Sidebar state
   const [sidebarOpen, setSidebarOpen] = createSignal<boolean>(
@@ -1346,6 +1584,12 @@ export function DiffViewer(p: DocumentProps) {
     writeStoredBool(DIFF_WS_STORAGE_KEY, next);
   }
 
+  function toggleIgnoreWhitespace() {
+    const next = !ignoreWhitespace();
+    setIgnoreWhitespace(next);
+    writeStoredBool(DIFF_IGNORE_WS_STORAGE_KEY, next);
+  }
+
   function toggleWordDiffs() {
     const next = !showWordDiffs();
     setShowWordDiffs(next);
@@ -1356,6 +1600,40 @@ export function DiffViewer(p: DocumentProps) {
     const next = !sidebarOpen();
     setSidebarOpen(next);
     writeStoredBool(DIFF_SIDEBAR_OPEN_KEY, next);
+  }
+
+  function resetSidebarWidth() {
+    setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+    writeStoredSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+  }
+
+  function onSidebarResizeKeyDown(ev: KeyboardEvent) {
+    if (
+      ev.key !== "ArrowLeft" &&
+      ev.key !== "ArrowRight" &&
+      ev.key !== "Home" &&
+      ev.key !== "End"
+    ) {
+      return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+    const cur = sidebarWidth();
+    const step = ev.shiftKey ? 48 : 20;
+    const next =
+      ev.key === "Home"
+        ? SIDEBAR_MIN_WIDTH
+        : ev.key === "End"
+          ? SIDEBAR_MAX_WIDTH
+          : Math.max(
+              SIDEBAR_MIN_WIDTH,
+              Math.min(
+                SIDEBAR_MAX_WIDTH,
+                cur + (ev.key === "ArrowRight" ? step : -step),
+              ),
+            );
+    setSidebarWidth(next);
+    writeStoredSidebarWidth(next);
   }
 
   function startSidebarResize(ev: PointerEvent) {
@@ -1710,11 +1988,70 @@ export function DiffViewer(p: DocumentProps) {
     return count;
   });
 
+  const displayFileMap = createMemo(() => {
+    const ignoreWs = ignoreWhitespace();
+    const map = new Map<
+      string,
+      {
+        hunks: DisplayDiffHunk[];
+        hiddenWhitespaceHunkCount: number;
+        additions: number;
+        deletions: number;
+      }
+    >();
+    for (const f of files()) {
+      if (!ignoreWs) {
+        const counts = fileCounts(f);
+        map.set(f.path, {
+          hunks: f.hunks.map((h, idx) => ({
+            header: h.header,
+            lines: h.lines,
+            origHunkIndex: idx,
+          })),
+          hiddenWhitespaceHunkCount: 0,
+          additions: counts.additions,
+          deletions: counts.deletions,
+        });
+      } else {
+        const visible: DisplayDiffHunk[] = [];
+        let hiddenWhitespaceHunkCount = 0;
+        let additions = 0;
+        let deletions = 0;
+        for (let hi = 0; hi < f.hunks.length; hi += 1) {
+          const transformed = transformHunkForIgnoreWhitespace(f.hunks[hi]!, hi);
+          if (transformed.hasNonWhitespaceChanges) {
+            visible.push(transformed.hunk);
+            additions += transformed.additions;
+            deletions += transformed.deletions;
+          } else {
+            hiddenWhitespaceHunkCount += 1;
+          }
+        }
+        map.set(f.path, {
+          hunks: visible,
+          hiddenWhitespaceHunkCount,
+          additions,
+          deletions,
+        });
+      }
+    }
+    return map;
+  });
+
+  function displayCountsForFile(file: DiffFileEntry): {
+    additions: number;
+    deletions: number;
+  } {
+    const info = displayFileMap().get(file.path);
+    if (info) return { additions: info.additions, deletions: info.deletions };
+    return fileCounts(file);
+  }
+
   const totals = createMemo(() => {
     let additions = 0;
     let deletions = 0;
     for (const f of files()) {
-      const counts = fileCounts(f);
+      const counts = displayCountsForFile(f);
       additions += counts.additions;
       deletions += counts.deletions;
     }
@@ -1724,19 +2061,244 @@ export function DiffViewer(p: DocumentProps) {
   const hunks = createMemo<HunkRef[]>(() => {
     const out: HunkRef[] = [];
     const list = files();
+    const map = displayFileMap();
     for (let fi = 0; fi < list.length; fi += 1) {
       const file = list[fi]!;
-      for (let hi = 0; hi < file.hunks.length; hi += 1) {
+      const displayHunks = map.get(file.path)?.hunks ?? [];
+      for (let hi = 0; hi < displayHunks.length; hi += 1) {
+        const h = displayHunks[hi]!;
         out.push({
-          id: `${fi}:${hi}`,
+          id: `${fi}:${h.origHunkIndex}`,
           filePath: file.path,
           fileIndex: fi,
-          hunkIndex: hi,
-          header: file.hunks[hi]!.header,
+          hunkIndex: h.origHunkIndex,
+          header: h.header,
         });
       }
     }
     return out;
+  });
+
+  const findMatches = createMemo<DiffFindMatch[]>(() => {
+    if (!findOpen()) return [];
+    const rawQ = findQuery().trim();
+    if (!rawQ) return [];
+    const caseSensitive = findCaseSensitive();
+    const needle = caseSensitive ? rawQ : rawQ.toLowerCase();
+    const needleLen = needle.length;
+    if (needleLen === 0) return [];
+
+    const out: DiffFindMatch[] = [];
+    const list = files();
+    const map = displayFileMap();
+    const gaps = expandedGaps();
+
+    const scanBlock = (
+      fileIndex: number,
+      filePath: string,
+      hunkIndex: number,
+      blockId: string,
+      blockLines: DisplayDiffLine[],
+    ) => {
+      for (let li = 0; li < blockLines.length; li += 1) {
+        const rawText = blockLines[li]!.text;
+        const haystack = caseSensitive ? rawText : rawText.toLowerCase();
+        let pos = 0;
+        while (pos <= haystack.length - needleLen) {
+          const hit = haystack.indexOf(needle, pos);
+          if (hit < 0) break;
+          out.push({
+            index: out.length,
+            fileIndex,
+            filePath,
+            hunkIndex,
+            blockId,
+            lineIdx: li,
+            start: hit,
+            end: hit + needleLen,
+          });
+          pos = hit + needleLen;
+        }
+      }
+    };
+
+    for (let fi = 0; fi < list.length; fi += 1) {
+      const file = list[fi]!;
+      if (file.is_binary) continue;
+      const displayHunks = map.get(file.path)?.hunks ?? [];
+      for (const h of displayHunks) {
+        const origHi = h.origHunkIndex;
+        const gapKey = `${file.path}:${origHi}`;
+        const gapLines = gaps[gapKey]?.lines;
+        if (gapLines && gapLines.length > 0) {
+          scanBlock(fi, file.path, origHi, `gap:${file.path}:${origHi}`, gapLines);
+        }
+        scanBlock(fi, file.path, origHi, `hunk:${file.path}:${origHi}`, h.lines);
+      }
+      const eofLines = gaps[`${file.path}:eof`]?.lines;
+      if (eofLines && eofLines.length > 0) {
+        scanBlock(fi, file.path, -1, `eof:${file.path}`, eofLines);
+      }
+    }
+    return out;
+  });
+
+  const findMatchesByBlockLine = createMemo(() => {
+    const map = new Map<string, DiffFindMatch[]>();
+    for (const m of findMatches()) {
+      const key = `${m.blockId}\0${m.lineIdx}`;
+      let arr = map.get(key);
+      if (!arr) {
+        arr = [];
+        map.set(key, arr);
+      }
+      arr.push(m);
+    }
+    return map;
+  });
+
+  const findTotal = createMemo(() => findMatches().length);
+
+  function revealFindMatch(matchIndex: number) {
+    const list = findMatches();
+    if (matchIndex < 0 || matchIndex >= list.length) return;
+    const match = list[matchIndex]!;
+    setFindIdx(matchIndex);
+    setActiveFilePath(match.filePath);
+
+    const neededExpand = match.fileIndex >= visibleFileLimit();
+    if (neededExpand) {
+      setVisibleFileLimit(match.fileIndex + 1);
+    }
+    const wasCollapsed = isFileCollapsed(match.filePath);
+    if (wasCollapsed) {
+      setFileCollapsed(match.filePath, false);
+    }
+
+    const scrollCurrentIntoView = () => {
+      const directMark = rootEl?.querySelector<HTMLElement>(
+        '[data-diff-find-current="true"]',
+      );
+      if (directMark) {
+        scrollTargetIntoView(directMark, "hunk");
+        return;
+      }
+      if (!scroller) return;
+      const blockEl = rootEl?.querySelector<HTMLElement>(
+        `[data-diff-block-id="${CSS.escape(match.blockId)}"]`,
+      );
+      if (!blockEl) {
+        const fileEl = fileEls.get(match.filePath);
+        if (fileEl) scrollTargetIntoView(fileEl, "file");
+        return;
+      }
+      let targetRowIdx = match.lineIdx;
+      if (effectiveMode() === "split") {
+        const file = files()[match.fileIndex];
+        let blockLines: DisplayDiffLine[] | undefined;
+        if (match.blockId.startsWith("hunk:") && file) {
+          blockLines = displayFileMap()
+            .get(file.path)
+            ?.hunks.find((h) => h.origHunkIndex === match.hunkIndex)?.lines;
+        } else if (match.blockId.startsWith("gap:")) {
+          blockLines = expandedGaps()[`${match.filePath}:${match.hunkIndex}`]?.lines;
+        } else if (match.blockId.startsWith("eof:")) {
+          blockLines = expandedGaps()[`${match.filePath}:eof`]?.lines;
+        }
+        if (blockLines) {
+          const rows = buildSplitRows(blockLines);
+          const foundRow = rows.findIndex(
+            (r) => r.leftIdx === match.lineIdx || r.rightIdx === match.lineIdx,
+          );
+          if (foundRow >= 0) targetRowIdx = foundRow;
+        }
+      }
+      clearPaneScrollLock(scrollKey());
+      const scrollerRect = scroller.getBoundingClientRect();
+      const blockRect = blockEl.getBoundingClientRect();
+      const blockTopInScroller =
+        scroller.scrollTop + (blockRect.top - scrollerRect.top);
+      const targetScrollTop = Math.max(
+        0,
+        blockTopInScroller +
+          targetRowIdx * ESTIMATED_ROW_HEIGHT_PX -
+          scroller.clientHeight / 3,
+      );
+      scroller.scrollTop = targetScrollTop;
+      setScrollTop(scroller.scrollTop);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const mark = rootEl?.querySelector<HTMLElement>(
+            '[data-diff-find-current="true"]',
+          );
+          if (mark) scrollTargetIntoView(mark, "hunk");
+        });
+      });
+    };
+
+    if (wasCollapsed || neededExpand) {
+      requestAnimationFrame(() => requestAnimationFrame(scrollCurrentIntoView));
+    } else {
+      requestAnimationFrame(scrollCurrentIntoView);
+    }
+  }
+
+  function openFindBar(initialQuery?: string) {
+    setOptionsOpen(false);
+    setFindOpen(true);
+    if (typeof initialQuery === "string") {
+      setFindQuery(initialQuery);
+    }
+    requestAnimationFrame(() => {
+      findInputEl?.focus();
+      findInputEl?.select();
+    });
+  }
+
+  function closeFindBar() {
+    const wasInFind =
+      findInputEl &&
+      (document.activeElement === findInputEl ||
+        rootEl?.querySelector("[data-diff-find-bar]")?.contains(document.activeElement));
+    setFindOpen(false);
+    setFindIdx(-1);
+    if (wasInFind) {
+      rootEl?.focus({ preventScroll: true });
+    }
+  }
+
+  function stepFind(delta: 1 | -1) {
+    const total = findTotal();
+    if (total === 0) return;
+    const cur = findIdx();
+    const next =
+      cur < 0
+        ? delta === 1
+          ? 0
+          : total - 1
+        : (cur + delta + total) % total;
+    revealFindMatch(next);
+  }
+
+  let lastFindCriteria = "";
+  createEffect(() => {
+    if (!findOpen()) {
+      lastFindCriteria = "";
+      setFindIdx(-1);
+      return;
+    }
+    const criteria = `${findCaseSensitive() ? "1" : "0"}:${findQuery().trim()}`;
+    const list = findMatches();
+    if (list.length === 0) {
+      lastFindCriteria = criteria;
+      setFindIdx(-1);
+      return;
+    }
+    const cur = untrack(() => findIdx());
+    if (criteria !== lastFindCriteria || cur < 0 || cur >= list.length) {
+      lastFindCriteria = criteria;
+      revealFindMatch(0);
+    }
   });
 
   const activeHunkId = createMemo(() => {
@@ -2031,8 +2593,9 @@ export function DiffViewer(p: DocumentProps) {
     if (targetLine == null) return null;
     const isSplit = effectiveMode() === "split";
     const wantSide = diff.side;
-    for (let hi = 0; hi < file.hunks.length; hi += 1) {
-      const hunk = file.hunks[hi]!;
+    const displayHunks = displayFileMap().get(file.path)?.hunks ?? [];
+    for (const hunk of displayHunks) {
+      const hi = hunk.origHunkIndex;
       if (isSplit) {
         const rows = buildSplitRows(hunk.lines);
         for (let ri = 0; ri < rows.length; ri += 1) {
@@ -2327,6 +2890,20 @@ export function DiffViewer(p: DocumentProps) {
     }
   });
 
+  createEffect(() => {
+    if (!optionsOpen()) return;
+    const onPointerDown = (ev: PointerEvent) => {
+      if (optionsWrapEl && ev.target instanceof Node && optionsWrapEl.contains(ev.target)) {
+        return;
+      }
+      setOptionsOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    onCleanup(() => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    });
+  });
+
   onMount(() => {
     const onResize = () => {
       setViewportWidth(window.innerWidth);
@@ -2379,6 +2956,89 @@ export function DiffViewer(p: DocumentProps) {
       onCleanup(() => ro.disconnect());
     }
 
+    const onCaptureKeyDown = (ev: KeyboardEvent) => {
+      if (ev.defaultPrevented || isImeEvent(ev) || hasOpenModal()) return;
+      if (isRecordingShortcut()) return;
+      if (!rootEl?.isConnected || rootEl.offsetParent === null) return;
+      const myPane = rootEl.closest("[data-pane]");
+      if (myPane?.hasAttribute("hidden")) return;
+
+      const active = document.activeElement;
+      const inRoot =
+        (active instanceof Node && rootEl.contains(active)) ||
+        (ev.target instanceof Node && rootEl.contains(ev.target));
+
+      if (
+        (ev.metaKey || ev.ctrlKey) &&
+        !ev.shiftKey &&
+        !ev.altKey &&
+        ev.code === "KeyF"
+      ) {
+        if (!inRoot && !isDiffNavScoped()) return;
+        if (active instanceof Element && active.closest(".modal, .foot-pop")) {
+          return;
+        }
+        ev.preventDefault();
+        ev.stopPropagation();
+        openFindBar();
+        return;
+      }
+
+      if (
+        findOpen() &&
+        (ev.metaKey || ev.ctrlKey) &&
+        !ev.altKey &&
+        ev.code === "KeyG"
+      ) {
+        if (!inRoot && !isDiffNavScoped()) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        stepFind(ev.shiftKey ? -1 : 1);
+        return;
+      }
+
+      if (ev.key === "Escape") {
+        if (optionsOpen() && (inRoot || isDiffNavScoped())) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          setOptionsOpen(false);
+          optionsBtnEl?.focus();
+          return;
+        }
+        if (findOpen() && (inRoot || isDiffNavScoped())) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeFindBar();
+          return;
+        }
+      }
+    };
+    window.addEventListener("keydown", onCaptureKeyDown, true);
+
+    const onPaneFind = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{
+          pane_id?: string;
+          session_key?: string;
+          query?: string;
+        }>
+      ).detail;
+      if (detail?.session_key && detail.session_key !== p.view.session_key) {
+        return;
+      }
+      if (detail?.pane_id) {
+        if (detail.pane_id !== p.pane.id) return;
+      } else if (!isDiffNavScoped()) {
+        return;
+      }
+      if (!rootEl?.isConnected || rootEl.offsetParent === null) return;
+      const myPane = rootEl.closest("[data-pane]");
+      if (myPane?.hasAttribute("hidden")) return;
+      if (ev.cancelable) ev.preventDefault();
+      openFindBar(detail?.query);
+    };
+    window.addEventListener("pt-pane-find", onPaneFind);
+
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.defaultPrevented || isImeEvent(ev)) return;
       if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
@@ -2428,6 +3088,8 @@ export function DiffViewer(p: DocumentProps) {
     window.addEventListener("pt-diff-jump-ref", onJumpDiffRef);
 
     onCleanup(() => {
+      window.removeEventListener("keydown", onCaptureKeyDown, true);
+      window.removeEventListener("pt-pane-find", onPaneFind);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pt-diff-jump-ref", onJumpDiffRef);
@@ -2806,13 +3468,14 @@ export function DiffViewer(p: DocumentProps) {
 
   function renderSplitCell(
     col: "left" | "right",
-    line: DiffLineEntry | null,
+    line: DisplayDiffLine | null,
     lineIdx: number,
-    allLines: DiffLineEntry[],
+    allLines: DisplayDiffLine[],
     spans: RenderedSpan[],
     filePath: string,
     blockId: string,
     revLabel: string,
+    allowCurrentMark: boolean,
   ) {
     const side: "old" | "new" = col === "left" ? "old" : "new";
     const lineNum =
@@ -2840,6 +3503,10 @@ export function DiffViewer(p: DocumentProps) {
       line != null &&
       lineIdx >= 0 &&
       isLineInActiveRange(filePath, blockId, lineIdx, lineNum, side, col);
+    const lineMatches = () =>
+      line != null && lineIdx >= 0
+        ? findMatchesByBlockLine().get(`${blockId}\0${lineIdx}`)
+        : undefined;
     return (
       <div
         class={`diff-split-cell ${col} ${cls}`}
@@ -2916,7 +3583,14 @@ export function DiffViewer(p: DocumentProps) {
               </span>
               <span class="sign">{sign}</span>
               <span class="diff-text">
-                {renderHighlightedLine(spans, ln().text, showWhitespace())}
+                {renderHighlightedLine(
+                  spans,
+                  ln().text,
+                  showWhitespace(),
+                  lineMatches(),
+                  findIdx(),
+                  allowCurrentMark,
+                )}
               </span>
             </>
           )}
@@ -2926,7 +3600,7 @@ export function DiffViewer(p: DocumentProps) {
   }
 
   function renderDiffLines(
-    lines: () => DiffLineEntry[],
+    lines: () => DisplayDiffLine[],
     filePath: string,
     blockId: string,
     revLabel: string,
@@ -3019,6 +3693,7 @@ export function DiffViewer(p: DocumentProps) {
       <div
         ref={blockEl}
         class="diff-lines-block"
+        data-diff-block-id={blockId}
         data-diff-virtualized={virtualWindow().virtualized ? "true" : undefined}
       >
         <Show when={virtualWindow().padTop > 0}>
@@ -3031,10 +3706,11 @@ export function DiffViewer(p: DocumentProps) {
               {(entry) => {
                 const l = entry.line;
                 const lineClass = l.kind === "context" ? "ctx" : l.kind;
-                const side =
-                  l.kind === "del" ? "old" : l.kind === "add" ? "new" : "ctx";
+                const side: "old" | "new" | "ctx" =
+                  l.wsCollapsed ??
+                  (l.kind === "del" ? "old" : l.kind === "add" ? "new" : "ctx");
                 const lineNum =
-                  l.kind === "del" ? l.old_line : (l.new_line ?? l.old_line);
+                  side === "old" ? l.old_line : (l.new_line ?? l.old_line);
                 const { origin, shortLabel } = lineMeta(
                   filePath,
                   revLabel,
@@ -3042,7 +3718,7 @@ export function DiffViewer(p: DocumentProps) {
                   lineNum,
                 );
                 const keySide: "old" | "new" =
-                  l.kind === "del" ? "old" : l.new_line != null ? "new" : "old";
+                  side === "old" ? "old" : l.new_line != null ? "new" : "old";
                 const lineKey = commentLineKey(filePath, keySide, lineNum);
                 const altOldKey =
                   l.kind === "context" && l.old_line != null
@@ -3069,6 +3745,8 @@ export function DiffViewer(p: DocumentProps) {
                 const selected = () =>
                   isLineInActiveRange(filePath, blockId, entry.idx, lineNum, side);
                 const spans = () => highlighted()[entry.idx] ?? [];
+                const lineMatches = () =>
+                  findMatchesByBlockLine().get(`${blockId}\0${entry.idx}`);
                 return (
                   <>
                     <div
@@ -3156,6 +3834,9 @@ export function DiffViewer(p: DocumentProps) {
                           spans(),
                           l.text,
                           showWhitespace(),
+                          lineMatches(),
+                          findIdx(),
+                          true,
                         )}
                       </span>
                     </div>
@@ -3211,6 +3892,7 @@ export function DiffViewer(p: DocumentProps) {
                         filePath,
                         blockId,
                         revLabel,
+                        row.right == null || row.rightIdx !== row.leftIdx,
                       )}
                       {renderSplitCell(
                         "right",
@@ -3221,6 +3903,7 @@ export function DiffViewer(p: DocumentProps) {
                         filePath,
                         blockId,
                         revLabel,
+                        true,
                       )}
                     </div>
                     <Show when={activeDraft()} keyed>
@@ -3286,7 +3969,7 @@ export function DiffViewer(p: DocumentProps) {
 
           const f = node.file;
           const meta = statusMeta(f.status);
-          const counts = fileCounts(f);
+          const counts = () => displayCountsForFile(f);
           const label = displayFilePath(f);
           const comments = () => commentCountsByFile()[f.path] ?? 0;
           const viewed = () => isFileViewed(f.path);
@@ -3332,8 +4015,8 @@ export function DiffViewer(p: DocumentProps) {
                   when={f.is_binary}
                   fallback={
                     <span class="diff-counts mono">
-                      <span class="diff-add">+{counts.additions}</span>{" "}
-                      <span class="diff-del">−{counts.deletions}</span>
+                      <span class="diff-add">+{counts().additions}</span>{" "}
+                      <span class="diff-del">−{counts().deletions}</span>
                     </span>
                   }
                 >
@@ -3458,6 +4141,7 @@ export function DiffViewer(p: DocumentProps) {
       data-diff-narrow-fallback={narrowFallback() ? "true" : "false"}
       data-diff-wrap={wrapLines() ? "true" : "false"}
       data-diff-whitespace={showWhitespace() ? "true" : "false"}
+      data-diff-ignore-whitespace={ignoreWhitespace() ? "true" : "false"}
       data-diff-word-diffs={showWordDiffs() ? "true" : "false"}
       data-diff-sidebar-open={sidebarOpen() ? "true" : "false"}
       data-diff-loading={isStale() ? "true" : "false"}
@@ -3587,60 +4271,116 @@ export function DiffViewer(p: DocumentProps) {
 
         <Show when={showCommitTabs()}>
           <div
+            ref={commitTabsEl}
             class="diff-commit-tabs"
             role="tablist"
             aria-label="Commits in range"
             data-diff-commit-tabs
           >
-            <button
-              type="button"
-              role="tab"
-              class="diff-commit-tab"
-              classList={{ active: selectedCommitId() === null }}
-              aria-selected={selectedCommitId() === null}
-              data-diff-commit-tab="all"
-              onClick={() => selectCommitTab(null)}
-            >
-              <GitCommitHorizontal />
-              <span>All ({rangeCommits().length})</span>
-            </button>
-            <For each={rangeCommits()}>
-              {(c) => {
-                const isActive = () => selectedCommitId() === c.commit_id;
-                const title = [
-                  c.change_id ? `${c.change_id} (${c.short_id})` : c.short_id,
-                  c.author ? `by ${c.author}` : "",
-                  c.subject || "(no description)",
-                  c.body ?? "",
-                ]
-                  .filter(Boolean)
-                  .join("\n");
-                return (
+            {(() => {
+              const handleCommitTabKeyDown = (
+                ev: KeyboardEvent,
+                curIdx: number,
+              ) => {
+                if (
+                  ev.key !== "ArrowLeft" &&
+                  ev.key !== "ArrowRight" &&
+                  ev.key !== "Home" &&
+                  ev.key !== "End"
+                ) {
+                  return;
+                }
+                const tabIds: Array<string | null> = [
+                  null,
+                  ...rangeCommits().map((c) => c.commit_id),
+                ];
+                if (tabIds.length === 0) return;
+                ev.preventDefault();
+                ev.stopPropagation();
+                const nextIdx =
+                  ev.key === "Home"
+                    ? 0
+                    : ev.key === "End"
+                      ? tabIds.length - 1
+                      : (curIdx +
+                          (ev.key === "ArrowRight" ? 1 : -1) +
+                          tabIds.length) %
+                        tabIds.length;
+                const nextId = tabIds[nextIdx] ?? null;
+                selectCommitTab(nextId);
+                requestAnimationFrame(() => {
+                  const attr = nextId ?? "all";
+                  commitTabsEl
+                    ?.querySelector<HTMLButtonElement>(
+                      `[data-diff-commit-tab="${CSS.escape(attr)}"]`,
+                    )
+                    ?.focus();
+                });
+              };
+              return (
+                <>
                   <button
                     type="button"
                     role="tab"
                     class="diff-commit-tab"
-                    classList={{ active: isActive() }}
-                    aria-selected={isActive()}
-                    data-diff-commit-tab={c.commit_id}
-                    title={title}
-                    onClick={() => selectCommitTab(c.commit_id)}
+                    classList={{ active: selectedCommitId() === null }}
+                    tabIndex={selectedCommitId() === null ? 0 : -1}
+                    aria-selected={selectedCommitId() === null}
+                    data-diff-commit-tab="all"
+                    onClick={() => selectCommitTab(null)}
+                    onKeyDown={(ev) => handleCommitTabKeyDown(ev, 0)}
                   >
-                    <Show when={c.change_id}>
-                      {(cid) => (
-                        <span class="diff-commit-change mono">{cid()}</span>
-                      )}
-                    </Show>
-                    <span class="diff-commit-hash mono muted">
-                      {c.short_id}
-                    </span>
-                    <span class="diff-commit-subject truncate">
-                      {c.subject || "(no description)"}
-                    </span>
+                    <GitCommitHorizontal />
+                    <span>All ({rangeCommits().length})</span>
                   </button>
-                );
-              }}
-            </For>
+                  <For each={rangeCommits()}>
+                    {(c, idx) => {
+                      const isActive = () => selectedCommitId() === c.commit_id;
+                      const title = [
+                        c.change_id
+                          ? `${c.change_id} (${c.short_id})`
+                          : c.short_id,
+                        c.author ? `by ${c.author}` : "",
+                        c.subject || "(no description)",
+                        c.body ?? "",
+                      ]
+                        .filter(Boolean)
+                        .join("\n");
+                      return (
+                        <button
+                          type="button"
+                          role="tab"
+                          class="diff-commit-tab"
+                          classList={{ active: isActive() }}
+                          tabIndex={isActive() ? 0 : -1}
+                          aria-selected={isActive()}
+                          data-diff-commit-tab={c.commit_id}
+                          title={title}
+                          onClick={() => selectCommitTab(c.commit_id)}
+                          onKeyDown={(ev) =>
+                            handleCommitTabKeyDown(ev, idx() + 1)
+                          }
+                        >
+                          <Show when={c.change_id}>
+                            {(cid) => (
+                              <span class="diff-commit-change mono">
+                                {cid()}
+                              </span>
+                            )}
+                          </Show>
+                          <span class="diff-commit-hash mono muted">
+                            {c.short_id}
+                          </span>
+                          <span class="diff-commit-subject truncate">
+                            {c.subject || "(no description)"}
+                          </span>
+                        </button>
+                      );
+                    }}
+                  </For>
+                </>
+              );
+            })()}
           </div>
         </Show>
 
@@ -3707,11 +4447,10 @@ export function DiffViewer(p: DocumentProps) {
                     data-diff-sidebar-toggle
                     aria-pressed={sidebarOpen()}
                     title="Toggle file tree sidebar (b)"
-                    aria-label="Toggle file tree sidebar (b)"
+                    aria-label="Toggle file tree sidebar"
                     onClick={toggleSidebar}
                   >
                     <PanelLeft />
-                    <kbd>b</kbd>
                   </button>
                 </Show>
                 <span class="diff-spec-label">{d().spec_label}</span>
@@ -3749,90 +4488,6 @@ export function DiffViewer(p: DocumentProps) {
               <Show when={files().length > 0}>
                 <div class="diff-toolbar-actions">
                   <div
-                    class="diff-mode-toggle"
-                    role="group"
-                    aria-label="Diff layout"
-                    data-diff-mode-toggle
-                  >
-                    <button
-                      type="button"
-                      class="diff-mode-btn"
-                      classList={{ active: preferredMode() === "auto" }}
-                      data-diff-mode-btn="auto"
-                      aria-pressed={preferredMode() === "auto"}
-                      title="Auto-switch between Unified and Split at 800px"
-                      onClick={() => selectMode("auto")}
-                    >
-                      Auto
-                    </button>
-                    <button
-                      type="button"
-                      class="diff-mode-btn"
-                      classList={{ active: preferredMode() === "unified" }}
-                      data-diff-mode-btn="unified"
-                      aria-pressed={preferredMode() === "unified"}
-                      onClick={() => selectMode("unified")}
-                    >
-                      Unified
-                    </button>
-                    <button
-                      type="button"
-                      class="diff-mode-btn"
-                      classList={{
-                        active: preferredMode() === "split",
-                        fallback: narrowFallback(),
-                      }}
-                      data-diff-mode-btn="split"
-                      aria-pressed={preferredMode() === "split"}
-                      title={
-                        narrowFallback()
-                          ? "Split view uses Unified automatically in narrow layouts"
-                          : "Side-by-side diff"
-                      }
-                      onClick={() => selectMode("split")}
-                    >
-                      Split
-                      <Show when={narrowFallback()}>
-                        <span class="diff-mode-auto"> (auto)</span>
-                      </Show>
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    class="diff-tool-btn"
-                    classList={{ active: wrapLines() }}
-                    data-diff-wrap-toggle
-                    aria-pressed={wrapLines()}
-                    title="Toggle line wrap (w)"
-                    onClick={toggleWrap}
-                  >
-                    <WrapText />
-                    <span>Wrap</span>
-                    <kbd>w</kbd>
-                  </button>
-                  <button
-                    type="button"
-                    class="diff-tool-btn"
-                    classList={{ active: showWhitespace() }}
-                    data-diff-whitespace-toggle
-                    aria-pressed={showWhitespace()}
-                    title="Show whitespace characters"
-                    onClick={toggleWhitespace}
-                  >
-                    <span>Whitespace</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="diff-tool-btn"
-                    classList={{ active: showWordDiffs() }}
-                    data-diff-word-diff-toggle
-                    aria-pressed={showWordDiffs()}
-                    title="Highlight intra-line word changes"
-                    onClick={toggleWordDiffs}
-                  >
-                    <span>Word diffs</span>
-                  </button>
-                  <div
                     class="diff-hunk-nav"
                     role="group"
                     aria-label="Hunk navigation"
@@ -3843,11 +4498,11 @@ export function DiffViewer(p: DocumentProps) {
                       data-diff-prev-hunk
                       disabled={hunks().length === 0}
                       title="Previous hunk (k / p)"
-                      aria-label="Previous hunk (k / p)"
+                      aria-label="Previous hunk"
                       onClick={() => jumpToHunk(-1)}
                     >
                       <ChevronUp />
-                      <kbd>p</kbd>
+                      <span>Prev</span>
                     </button>
                     <span
                       class="diff-hunk-counter mono muted"
@@ -3863,11 +4518,11 @@ export function DiffViewer(p: DocumentProps) {
                       data-diff-next-hunk
                       disabled={hunks().length === 0}
                       title="Next hunk (j / n)"
-                      aria-label="Next hunk (j / n)"
+                      aria-label="Next hunk"
                       onClick={() => jumpToHunk(1)}
                     >
+                      <span>Next</span>
                       <ChevronDown />
-                      <kbd>n</kbd>
                     </button>
                   </div>
                   <Show when={sessionRefs().length > 0}>
@@ -3887,20 +4542,183 @@ export function DiffViewer(p: DocumentProps) {
                       </span>
                     </button>
                   </Show>
-                  <button
-                    type="button"
-                    class="diff-tool-btn"
-                    data-diff-collapse-all
-                    aria-pressed={allCollapsed()}
-                    onClick={toggleCollapseAll}
-                  >
-                    <Show when={allCollapsed()} fallback={<ChevronsDownUp />}>
-                      <ChevronsUpDown />
+                  <div class="diff-options-wrap" ref={optionsWrapEl}>
+                    <button
+                      ref={optionsBtnEl}
+                      type="button"
+                      class="diff-tool-btn"
+                      classList={{ active: optionsOpen() }}
+                      data-diff-options-btn
+                      aria-haspopup="menu"
+                      aria-expanded={optionsOpen()}
+                      title="Diff display and review options"
+                      onClick={() => setOptionsOpen((v) => !v)}
+                    >
+                      <SlidersHorizontal />
+                      <span>Changes options</span>
+                    </button>
+                    <Show when={optionsOpen()}>
+                      <div
+                        class="diff-options-menu"
+                        role="menu"
+                        aria-label="Changes options"
+                        data-diff-options-menu
+                      >
+                        <div class="diff-options-section">
+                          <span class="diff-options-label">Layout</span>
+                          <div
+                            class="diff-mode-toggle"
+                            role="group"
+                            aria-label="Diff layout"
+                            data-diff-mode-toggle
+                          >
+                            <button
+                              type="button"
+                              class="diff-mode-btn"
+                              classList={{ active: preferredMode() === "auto" }}
+                              data-diff-mode-btn="auto"
+                              aria-pressed={preferredMode() === "auto"}
+                              title="Auto-switch between Unified and Split at 800px"
+                              onClick={() => selectMode("auto")}
+                            >
+                              Auto
+                            </button>
+                            <button
+                              type="button"
+                              class="diff-mode-btn"
+                              classList={{
+                                active: preferredMode() === "unified",
+                              }}
+                              data-diff-mode-btn="unified"
+                              aria-pressed={preferredMode() === "unified"}
+                              onClick={() => selectMode("unified")}
+                            >
+                              Unified
+                            </button>
+                            <button
+                              type="button"
+                              class="diff-mode-btn"
+                              classList={{
+                                active: preferredMode() === "split",
+                                fallback: narrowFallback(),
+                              }}
+                              data-diff-mode-btn="split"
+                              aria-pressed={preferredMode() === "split"}
+                              title={
+                                narrowFallback()
+                                  ? "Split view uses Unified automatically in narrow layouts"
+                                  : "Side-by-side diff"
+                              }
+                              onClick={() => selectMode("split")}
+                            >
+                              Split
+                              <Show when={narrowFallback()}>
+                                <span class="diff-mode-auto"> (auto)</span>
+                              </Show>
+                            </button>
+                          </div>
+                        </div>
+                        <div class="diff-options-sep" role="separator" />
+                        <button
+                          type="button"
+                          role="menuitemcheckbox"
+                          class="diff-options-item"
+                          data-diff-wrap-toggle
+                          aria-checked={wrapLines()}
+                          title="Toggle line wrap (w)"
+                          onClick={toggleWrap}
+                        >
+                          <span class="diff-options-item-main">
+                            <WrapText />
+                            <span>Wrap</span>
+                          </span>
+                          <span class="diff-options-check" aria-hidden="true">
+                            <Show when={wrapLines()}>
+                              <Check />
+                            </Show>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitemcheckbox"
+                          class="diff-options-item"
+                          data-diff-whitespace-toggle
+                          aria-checked={showWhitespace()}
+                          title="Show whitespace characters"
+                          onClick={toggleWhitespace}
+                        >
+                          <span class="diff-options-item-main">
+                            <span>Show whitespace</span>
+                          </span>
+                          <span class="diff-options-check" aria-hidden="true">
+                            <Show when={showWhitespace()}>
+                              <Check />
+                            </Show>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitemcheckbox"
+                          class="diff-options-item"
+                          data-diff-ignore-whitespace-toggle
+                          aria-checked={ignoreWhitespace()}
+                          title="Hide whitespace-only changes (read-only)"
+                          onClick={toggleIgnoreWhitespace}
+                        >
+                          <span class="diff-options-item-main">
+                            <span>Ignore whitespace</span>
+                          </span>
+                          <span class="diff-options-check" aria-hidden="true">
+                            <Show when={ignoreWhitespace()}>
+                              <Check />
+                            </Show>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitemcheckbox"
+                          class="diff-options-item"
+                          data-diff-word-diff-toggle
+                          aria-checked={showWordDiffs()}
+                          title="Highlight intra-line word changes"
+                          onClick={toggleWordDiffs}
+                        >
+                          <span class="diff-options-item-main">
+                            <span>Word diffs</span>
+                          </span>
+                          <span class="diff-options-check" aria-hidden="true">
+                            <Show when={showWordDiffs()}>
+                              <Check />
+                            </Show>
+                          </span>
+                        </button>
+                        <div class="diff-options-sep" role="separator" />
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="diff-options-item"
+                          data-diff-collapse-all
+                          aria-pressed={allCollapsed()}
+                          onClick={() => {
+                            toggleCollapseAll();
+                            setOptionsOpen(false);
+                          }}
+                        >
+                          <span class="diff-options-item-main">
+                            <Show
+                              when={allCollapsed()}
+                              fallback={<ChevronsDownUp />}
+                            >
+                              <ChevronsUpDown />
+                            </Show>
+                            <span>
+                              {allCollapsed() ? "Expand all" : "Collapse all"}
+                            </span>
+                          </span>
+                        </button>
+                      </div>
                     </Show>
-                    <span>
-                      {allCollapsed() ? "Expand all" : "Collapse all"}
-                    </span>
-                  </button>
+                  </div>
                 </div>
               </Show>
             </div>
@@ -3962,18 +4780,125 @@ export function DiffViewer(p: DocumentProps) {
               class="diff-sidebar-resizer"
               data-diff-sidebar-resizer
               role="separator"
+              tabIndex={0}
               aria-orientation="vertical"
               aria-label="Resize file tree sidebar"
+              aria-valuemin={SIDEBAR_MIN_WIDTH}
+              aria-valuemax={SIDEBAR_MAX_WIDTH}
+              aria-valuenow={Math.round(sidebarWidth())}
               onPointerDown={startSidebarResize}
+              onKeyDown={onSidebarResizeKeyDown}
+              onDblClick={(ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                resetSidebarWidth();
+              }}
             />
           </Show>
         </Show>
 
-        <div
-          class="scroll document diff-main"
-          ref={scroller}
-          onScroll={onScrollerScroll}
-        >
+        <div class="diff-main-wrap">
+          <Show when={findOpen()}>
+            <div
+              class="find-bar row diff-find-bar"
+              role="search"
+              aria-label="Find in diff"
+              data-find-bar
+              data-diff-find-bar
+              data-ui-control
+            >
+              <input
+                ref={findInputEl}
+                type="text"
+                data-find-input
+                data-diff-find-input
+                classList={{
+                  "find-unmatched":
+                    Boolean(findQuery().trim()) && findTotal() === 0,
+                }}
+                aria-label="Find in diff"
+                placeholder="Find in diff…"
+                value={findQuery()}
+                onInput={(e) => setFindQuery(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    stepFind(e.shiftKey ? -1 : 1);
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    closeFindBar();
+                  }
+                }}
+              />
+              <small
+                class="muted find-count"
+                classList={{
+                  "find-unmatched":
+                    Boolean(findQuery().trim()) && findTotal() === 0,
+                }}
+                data-find-count
+                data-diff-find-count
+                data-find-unmatched={
+                  findQuery().trim() && findTotal() === 0 ? "true" : undefined
+                }
+              >
+                {findQuery().trim()
+                  ? `${findTotal() ? findIdx() + 1 : 0} / ${findTotal()}`
+                  : ""}
+              </small>
+              <button
+                type="button"
+                class="find-case-btn"
+                classList={{ chosen: findCaseSensitive() }}
+                data-find-case
+                data-diff-find-case
+                title="Match case"
+                aria-label="Match case"
+                aria-pressed={findCaseSensitive()}
+                onClick={() => setFindCaseSensitive((v) => !v)}
+              >
+                Aa
+              </button>
+              <button
+                type="button"
+                title="Previous match (⇧⌘G)"
+                aria-label="Previous match"
+                data-find-prev
+                data-diff-find-prev
+                disabled={!findTotal()}
+                onClick={() => stepFind(-1)}
+              >
+                <ChevronUp />
+              </button>
+              <button
+                type="button"
+                title="Next match (⌘G)"
+                aria-label="Next match"
+                data-find-next
+                data-diff-find-next
+                disabled={!findTotal()}
+                onClick={() => stepFind(1)}
+              >
+                <ChevronDown />
+              </button>
+              <button
+                type="button"
+                title="Close find (Esc)"
+                aria-label="Close find"
+                data-find-close
+                data-diff-find-close
+                onClick={closeFindBar}
+              >
+                <X />
+              </button>
+            </div>
+          </Show>
+          <div
+            class="scroll document diff-main"
+            ref={scroller}
+            onScroll={onScrollerScroll}
+          >
           <div class="doc-inner diff-main-inner">
             <Show
               when={!diffError()}
@@ -4082,7 +5007,11 @@ export function DiffViewer(p: DocumentProps) {
                     >
                       {(f, fi) => {
                         const meta = statusMeta(f.status);
-                        const counts = fileCounts(f);
+                        const counts = () => displayCountsForFile(f);
+                        const displayInfo = () => displayFileMap().get(f.path);
+                        const displayHunks = () => displayInfo()?.hunks ?? [];
+                        const hiddenWsHunks = () =>
+                          displayInfo()?.hiddenWhitespaceHunkCount ?? 0;
                         const label = displayFilePath(f);
                         const collapsed = () => isFileCollapsed(f.path);
                         const viewed = () => isFileViewed(f.path);
@@ -4090,7 +5019,7 @@ export function DiffViewer(p: DocumentProps) {
                         const eofKey = `${f.path}:eof`;
                         const eofState = () => expandedGaps()[eofKey];
                         const canExpandEof = () =>
-                          f.hunks.length > 0 &&
+                          displayHunks().length > 0 &&
                           !f.is_binary &&
                           !f.truncated_reason &&
                           eofState()?.hasMore !== false;
@@ -4158,10 +5087,10 @@ export function DiffViewer(p: DocumentProps) {
                                   fallback={
                                     <span class="diff-counts mono">
                                       <span class="diff-add">
-                                        +{counts.additions}
+                                        +{counts().additions}
                                       </span>{" "}
                                       <span class="diff-del">
-                                        −{counts.deletions}
+                                        −{counts().deletions}
                                       </span>
                                     </span>
                                   }
@@ -4289,14 +5218,26 @@ export function DiffViewer(p: DocumentProps) {
                                   when={f.is_binary}
                                   fallback={
                                     <>
-                                      <For each={f.hunks}>
-                                        {(h, hi) => {
+                                      <Show when={hiddenWsHunks() > 0}>
+                                        <div
+                                          class="muted diff-file-notice"
+                                          data-diff-ws-hidden-notice={f.path}
+                                          data-diff-ws-hidden-count={hiddenWsHunks()}
+                                        >
+                                          {displayHunks().length === 0
+                                            ? `Whitespace-only changes hidden (${hiddenWsHunks()} ${hiddenWsHunks() === 1 ? "hunk" : "hunks"})`
+                                            : `${hiddenWsHunks()} whitespace-only ${hiddenWsHunks() === 1 ? "hunk" : "hunks"} hidden`}
+                                        </div>
+                                      </Show>
+                                      <For each={displayHunks()}>
+                                        {(h) => {
+                                          const origHi = h.origHunkIndex;
                                           const hunkId = () =>
-                                            `${fi()}:${hi()}`;
+                                            `${fi()}:${origHi}`;
                                           const isActiveHunk = () =>
                                             activeHunkId() === hunkId();
                                           const gap = () =>
-                                            gapDescriptor(f, hi());
+                                            gapDescriptor(f, origHi);
                                           const gapState = () => {
                                             const g = gap();
                                             return g
@@ -4332,7 +5273,7 @@ export function DiffViewer(p: DocumentProps) {
                                                       onClick={() =>
                                                         void expandGap(
                                                           f,
-                                                          hi(),
+                                                          origHi,
                                                           false,
                                                         )
                                                       }
@@ -4352,7 +5293,7 @@ export function DiffViewer(p: DocumentProps) {
                                                       onClick={() =>
                                                         void expandGap(
                                                           f,
-                                                          hi(),
+                                                          origHi,
                                                           true,
                                                         )
                                                       }
@@ -4389,12 +5330,12 @@ export function DiffViewer(p: DocumentProps) {
                                             return (
                                               <pre
                                                 class="diff-hunk diff-expanded-context"
-                                                data-diff-expanded-context={`${f.path}:${hi()}`}
+                                                data-diff-expanded-context={`${f.path}:${origHi}`}
                                               >
                                                 {renderDiffLines(
                                                   () => state.lines,
                                                   f.path,
-                                                  `gap:${f.path}:${hi()}`,
+                                                  `gap:${f.path}:${origHi}`,
                                                   d().spec_label,
                                                 )}
                                               </pre>
@@ -4452,7 +5393,7 @@ export function DiffViewer(p: DocumentProps) {
                                                 {renderDiffLines(
                                                   () => h.lines,
                                                   f.path,
-                                                  `hunk:${f.path}:${hi()}`,
+                                                  `hunk:${f.path}:${origHi}`,
                                                   d().spec_label,
                                                 )}
                                               </pre>
@@ -4566,6 +5507,7 @@ export function DiffViewer(p: DocumentProps) {
               </Show>
             </Show>
           </div>
+        </div>
         </div>
       </div>
 
