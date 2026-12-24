@@ -40,6 +40,7 @@ async function setupMock(
   initialTranscript: unknown[],
   options?: {
     searchHits?: Array<Record<string, unknown>>;
+    holdLink?: (release: () => void) => void;
   },
 ) {
   let emit!: (ev: Record<string, unknown>) => void;
@@ -50,7 +51,9 @@ async function setupMock(
       let data: unknown = { applied: true };
       if (req.type === "get_bootstrap") {
         data = {
-          sessions: [SESSION],
+          sessions: options?.holdLink ? [SESSION, {
+            ...SESSION, session_key: "local:other", session_id: "other", title: "Other session",
+          }] : [SESSION],
           archived_recent: [],
           slash_commands: [],
           hosts: [],
@@ -65,11 +68,11 @@ async function setupMock(
         };
       } else if (req.type === "subscribe_session") {
         data = {
-          session_key: "local:ux-collapse",
+          session_key: req.session_key,
           daemon_epoch: "epoch-1",
           cursor: "1",
           header: HEADER,
-          transcript: initialTranscript,
+          transcript: req.session_key === "local:other" ? [] : initialTranscript,
           has_older_history: false,
           oldest_history_token: null,
           interrogatives: [],
@@ -94,6 +97,14 @@ async function setupMock(
             plugins: [],
           },
         };
+      } else if (req.type === "resolve_transcript_paths" && options?.holdLink) {
+        const candidate = req.candidates[0];
+        const matches = [{
+          candidate, alternatives: [],
+          best: { rel_path: candidate, abs_path: "/repo/" + candidate, source: "session_evidence" },
+        }];
+        options.holdLink(() => ws.send(JSON.stringify({ id, res: { ok: true, data: { matches } } })));
+        return;
       } else if (req.type === "search_conversations") {
         const q = String(req.query ?? "").trim().toLowerCase();
         const hits = (options?.searchHits ?? []).filter((h) => {
@@ -956,3 +967,166 @@ test("global search jump to assistant hit reveals collapsed pre_answer_prose eve
       ),
   ).toBeVisible();
 });
+
+test("global search centers a folded prompt and a passage spanning inline Markdown", async ({
+  page,
+}) => {
+  const padding = "Some surrounding text.\n\n".repeat(65);
+  const hits = [
+    ["user", "hidden passage"],
+    ["assistant", "specific answer"],
+  ];
+  await setupMock(
+    page,
+    [
+      {
+        kind: "turn",
+        turn_id: "long",
+        prompt_id: "long-prompt",
+        user_prompt: { text: padding + "hidden passage" + padding },
+        pre_answer_prose: [],
+        activity_groups: [],
+        final_answer_markdown: padding + "specific **answer**" + padding,
+        completion: { state: "completed_collapsed", duration_ms: 100 },
+      },
+    ],
+    {
+      searchHits: hits.map(([role, text]) => ({
+        ...SESSION,
+        project_cwd: "/repo",
+        turn_index: 0,
+        prompt_id: "long-prompt",
+        role,
+        matched_text: text,
+        snippet: text,
+      })),
+    },
+  );
+  await page.goto("/?pt_token=test");
+  const toggle = page.locator(".prompt-toggle");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  for (const [role, text] of hits) {
+    await page.keyboard.press("Meta+k");
+    const palette = page.locator("[data-command-palette]");
+    await palette.getByRole("combobox", { name: "Search" }).fill(text);
+    await palette.locator(".palette-item", { hasText: text }).click();
+    await expect(toggle).toHaveAttribute(
+      "aria-expanded",
+      String(role === "user"),
+    );
+    await expect
+      .poll(() =>
+        page.locator(".thread").evaluate((thread) => {
+          const match = CSS.highlights.get("pt-search")?.values().next()
+            .value as Range | undefined;
+          if (!match) return null;
+          const rect = match.getBoundingClientRect();
+          const box = thread.getBoundingClientRect();
+          if (
+            Math.abs(rect.top + rect.height / 2 - box.top - box.height / 2) > 30
+          )
+            return null;
+          return match.toString();
+        }),
+      )
+      .toBe(text);
+  }
+});
+
+test("Show less dismisses just the current Find prompt reveal", async ({
+  page,
+}) => {
+  await setupMock(page, [
+    {
+      kind: "turn",
+      turn_id: "prompt",
+      prompt_id: "prompt-id",
+      user_prompt: { text: "padding\n".repeat(25) + "hidden phrase" },
+      pre_answer_prose: ["hidden phrase"],
+      activity_groups: [],
+      final_answer_markdown: "Done.",
+      completion: { state: "completed_collapsed", duration_ms: 100 },
+    },
+  ]);
+  await page.goto("/?pt_token=test");
+  const toggle = page.locator(".prompt-toggle");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await page.keyboard.press("Meta+f");
+  const input = page.locator("[data-find-input]");
+  await input.fill("hidden");
+  await expect(toggle).toHaveText("Show less");
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator(".activity")).toBeVisible();
+  await input.fill("phrase");
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await toggle.click();
+  await page.locator("[data-find-close]").click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await page.keyboard.press("Meta+f");
+  await input.fill("phrase");
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+});
+
+for (const change of ["session", "project"]) {
+  test(`late transcript link results cannot open a tab after a ${change} change`, async ({
+    page,
+  }) => {
+    let release: (() => void) | undefined;
+    const { emit } = await setupMock(
+      page,
+      [
+        {
+          kind: "turn",
+          turn_id: "link",
+          prompt_id: "link-id",
+          user_prompt: { text: "Which file?" },
+          pre_answer_prose: [],
+          activity_groups: [],
+          final_answer_markdown: "See src/old.ts",
+          completion: { state: "completed_collapsed", duration_ms: 100 },
+        },
+      ],
+      {
+        holdLink: (resolve) => {
+          release = resolve;
+        },
+      },
+    );
+    await page.goto("/?pt_token=test");
+    await page.locator('[data-session-id="local:ux-collapse"]').first().click();
+    await page.locator('[data-file-link="src/old.ts"]').click();
+    await expect.poll(() => !!release).toBe(true);
+    const switchSession = change === "session";
+    if (switchSession) {
+      await page.locator('[data-session-id="local:other"]').first().click();
+      await expect(page.locator('[data-turn="link"]')).toHaveCount(0);
+    } else {
+      emit({
+        type: "session_header_updated",
+        session_key: SESSION.session_key,
+        header: { ...HEADER, project_cwd: "/new-project", cwd: "/new-project" },
+      });
+    }
+    release!();
+    // A later event on the same socket ensures the resolution has been processed.
+    emit({
+      type: "session_turn_delta",
+      session_key: switchSession ? "local:other" : SESSION.session_key,
+      fyi_updates: [],
+      queued_inputs: [],
+      turn: {
+        kind: "turn",
+        turn_id: "other-turn",
+        prompt_id: "other-prompt",
+        user_prompt: { text: "Next" },
+        pre_answer_prose: [],
+        activity_groups: [],
+        final_answer_markdown: "Other response",
+        completion: { state: "completed_collapsed", duration_ms: 100 },
+      },
+    });
+    await expect(page.locator('[data-turn="other-turn"]')).toBeVisible();
+    await expect(page.locator('[data-tab-id="fs:src/old.ts"]')).toHaveCount(0);
+  });
+}

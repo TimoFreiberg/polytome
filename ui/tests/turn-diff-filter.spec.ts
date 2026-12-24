@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -488,10 +488,7 @@ test("P1: selecting a turn filter from a multi-commit range does not repopulate 
   }
 });
 
-test("P1 loading race & P2 workspace reconciliation: stale commit tabs stay hidden while loading, and agent_all reconciles + persists workspace", async ({
-  page,
-}) => {
-  test.setTimeout(45_000);
+async function openMockDiff(page: Page) {
   const pageErrors: string[] = [];
   page.on("pageerror", (err) => pageErrors.push(String(err)));
 
@@ -519,7 +516,10 @@ test("P1 loading race & P2 workspace reconciliation: stale commit tabs stay hidd
     completion: { state: "completed_collapsed", duration_ms: 120 },
   };
 
-  let currentTranscript = [turn1];
+  let currentTranscript: unknown[] = [turn1];
+  let evidenceCalls = 0;
+  let failEvidence = false;
+  let sourceSuffix = "";
   let currentEvidence: Array<Record<string, unknown>> = [
     {
       call_id: "e1",
@@ -574,7 +574,7 @@ test("P1 loading race & P2 workspace reconciliation: stale commit tabs stay hidd
                   kind: "add",
                   old_line: null,
                   new_line: 1,
-                  text: `// ${filePath}`,
+                  text: `// ${filePath}${sourceSuffix}`,
                 },
               ],
             },
@@ -680,6 +680,12 @@ test("P1 loading race & P2 workspace reconciliation: stale commit tabs stay hidd
         return;
       }
       if (req.type === "session_evidence") {
+        evidenceCalls++;
+        if (failEvidence) {
+          ws.send(JSON.stringify({ id, res: { ok: false,
+            error: { code: "daemon_error", message: "Evidence unavailable" } } }));
+          return;
+        }
         sendOk({ session_key: SESSION_KEY, entries: currentEvidence });
         return;
       }
@@ -731,6 +737,35 @@ test("P1 loading race & P2 workspace reconciliation: stale commit tabs stay hidd
   await expect(diffViewer).toBeVisible({ timeout: 15_000 });
   await expect(diffViewer).toHaveAttribute("data-diff-loading", "false");
 
+  return {
+    diffViewer, pageErrors, turn1, turn2, PROJECT_PATH,
+    evidence: currentEvidence,
+    calls: () => evidenceCalls,
+    workspaceCalls: () => wsADiffCalls,
+    fail: (value: boolean) => { failEvidence = value; },
+    changeSource: (suffix: string) => { sourceSuffix = suffix; },
+    hold: () => { holdWorkingCopyDiff = true; },
+    release: () => {
+      expect(releaseWorkingCopyDiff).not.toBeNull();
+      releaseWorkingCopyDiff!();
+      releaseWorkingCopyDiff = null;
+    },
+    replace: (transcript: unknown[]) => {
+      currentTranscript = transcript;
+      activeWs!.send(JSON.stringify({ event: {
+        type: "session_snapshot_replaced", session_key: SESSION_KEY,
+        reason: "resync", snapshot: makeSnapshot(transcript),
+      } }));
+    },
+  };
+}
+
+test("P1 loading race & P2 workspace reconciliation: stale commit tabs stay hidden while loading, and agent_all reconciles + persists workspace", async ({
+  page,
+}) => {
+  test.setTimeout(45_000);
+  const mock = await openMockDiff(page);
+  const { diffViewer, pageErrors, turn1, turn2, PROJECT_PATH } = mock;
   // --- P1 loading race: switch to multi-commit Branch range, hold working_copy fetch,
   // then select a turn filter. Stale commit tabs must stay gone while loading is true. ---
   const presetSelect = diffViewer.locator("[data-diff-preset]");
@@ -741,7 +776,7 @@ test("P1 loading race & P2 workspace reconciliation: stale commit tabs stay hidd
   const commitTabs = diffViewer.locator("[data-diff-commit-tabs]");
   await expect(commitTabs).toBeVisible();
 
-  holdWorkingCopyDiff = true;
+  mock.hold();
   const turnFilter = diffViewer.locator("[data-diff-turn-filter]");
   await turnFilter.click();
   await page.getByRole("option", { name: /All agent-edited files/ }).click();
@@ -751,9 +786,7 @@ test("P1 loading race & P2 workspace reconciliation: stale commit tabs stay hidd
   await expect(commitTabs).toHaveCount(0);
 
   // Release the working_copy diff response.
-  expect(releaseWorkingCopyDiff).not.toBeNull();
-  releaseWorkingCopyDiff!();
-  releaseWorkingCopyDiff = null;
+  mock.release();
 
   await expect(diffViewer).toHaveAttribute("data-diff-loading", "false");
   await expect(commitTabs).toHaveCount(0);
@@ -765,8 +798,7 @@ test("P1 loading race & P2 workspace reconciliation: stale commit tabs stay hidd
 
   // --- P2 workspace reconciliation: Turn 2 adds 2 edits in workspace `a`, shifting
   // agent_all's resolved workspace from "" to "a". ---
-  currentEvidence = [
-    ...currentEvidence,
+  mock.evidence.push(
     {
       call_id: "e2",
       prompt_id: "p2",
@@ -781,18 +813,8 @@ test("P1 loading race & P2 workspace reconciliation: stale commit tabs stay hidd
       kind: "write",
       abs_path: `${PROJECT_PATH}/.workspaces/a/two.ts`,
     },
-  ];
-  currentTranscript = [turn1, turn2];
-  activeWs!.send(
-    JSON.stringify({
-      event: {
-        type: "session_snapshot_replaced",
-        session_key: SESSION_KEY,
-        reason: "resync",
-        snapshot: makeSnapshot(currentTranscript),
-      },
-    }),
   );
+  mock.replace([turn1, turn2]);
 
   // Active DiffViewer reconciles workspace immediately to "a" without looping.
   await expect(diffViewer).toHaveAttribute("data-diff-loaded-workspace", "a", {
@@ -801,7 +823,7 @@ test("P1 loading race & P2 workspace reconciliation: stale commit tabs stay hidd
   await expect(diffViewer).toHaveAttribute("data-diff-loading", "false");
   await expect(turnFilter).toHaveAttribute("data-value", "agent_all");
   await expect(diffViewer.locator('[data-diff-file="one.ts"]')).toBeVisible();
-  const callsAfterReconcile = wsADiffCalls;
+  const callsAfterReconcile = mock.workspaceCalls();
   expect(callsAfterReconcile).toBe(1);
 
   // Closing and reopening DiffViewer restores the reconciled workspace "a", not stale "".
@@ -816,4 +838,72 @@ test("P1 loading race & P2 workspace reconciliation: stale commit tabs stay hidd
   await expect(diffViewer.locator('[data-diff-file="one.ts"]')).toBeVisible();
 
   expect(pageErrors).toEqual([]);
+});
+
+test("one evidence request per snapshot preserves turn scope through failure and clears on success", async ({
+  page,
+}) => {
+  const mock = await openMockDiff(page);
+  const filter = mock.diffViewer.locator("[data-diff-turn-filter]");
+  await filter.click();
+  await page.getByRole("option", { name: /Edit root file/ }).click();
+  await expect(filter).toHaveAttribute("data-value", "turn:t1");
+  expect(mock.calls()).toBe(1);
+
+  mock.fail(true);
+  mock.replace([{ ...mock.turn2, turn_index: 1 }]);
+  const retry = mock.diffViewer.locator("[data-evidence-error]");
+  await expect(retry).toBeVisible();
+  expect(mock.calls()).toBe(2);
+  await expect(filter).toHaveAttribute("data-value", "turn:t1");
+  await expect(
+    mock.diffViewer.locator("[data-diff-filter-banner]"),
+  ).toBeVisible();
+
+  mock.fail(false);
+  await retry.click();
+  await expect(retry).toHaveCount(0);
+  await expect(filter).toHaveAttribute("data-value", "all");
+  await filter.click();
+  await page.getByRole("option", { name: /All agent-edited files/ }).click();
+  await expect(filter).toHaveAttribute("data-value", "agent_all");
+  mock.evidence.length = 0;
+  mock.replace([mock.turn2]);
+  await expect(filter).toHaveCount(0);
+  await expect(
+    mock.diffViewer.locator("[data-diff-filter-banner]"),
+  ).toHaveCount(0);
+  expect(mock.calls()).toBe(4);
+  expect(mock.pageErrors).toEqual([]);
+});
+
+test("Quote retains unfinished prose only for the same source and Cancel discards it", async ({
+  page,
+}) => {
+  const mock = await openMockDiff(page);
+  const viewer = mock.diffViewer;
+  const comment = viewer.locator("[data-diff-comment-btn]").first();
+  const editor = viewer.locator("textarea[data-diff-comment-input]");
+  await comment.click({ force: true });
+  await editor.fill("unfinished review");
+  await viewer.locator("[data-diff-quote-btn]").click();
+  await expect(editor).toHaveCount(0);
+  await comment.click({ force: true });
+  await expect(editor).toHaveValue("unfinished review");
+
+  async function reopen(suffix: string) {
+    await page.locator("[data-right-sidebar-close]").click();
+    await expect(viewer).toHaveCount(0);
+    mock.changeSource(suffix);
+    await page.locator("[data-toggle-drawer]").click();
+    await comment.click({ force: true });
+  }
+  await reopen(" changed");
+  await expect(editor).toHaveValue("");
+  await reopen("");
+  await expect(editor).toHaveValue("unfinished review");
+  await viewer.getByRole("button", { name: "Cancel", exact: true }).click();
+  await comment.click({ force: true });
+  await expect(editor).toHaveValue("");
+  expect(mock.pageErrors).toEqual([]);
 });

@@ -11,6 +11,7 @@ import {
   isTurnActivityVisible,
   resolveTranscriptJumpTarget,
   shouldRevealActivityForTranscriptJump,
+  transcriptJumpSection,
 } from "./transcriptActivity";
 
 function makeGroup(
@@ -610,5 +611,33 @@ describe("createJumpHistoryProgressTracker", () => {
     expect(capped.completePage(r2!, "w:3:4", true, [], "stale")).toBe(true);
     const r3 = capped.beginPage("w:3:4", []);
     expect(capped.completePage(r3!, "w:4:4", true, [], "stale")).toBe(false);
+  });
+});
+
+describe("global search passage selection", () => {
+  const turn = {
+    user_prompt: { text: "shared token and prompt only" },
+    pre_answer_prose: ["shared token and **working** now"],
+    final_answer_markdown: "final **result** here",
+  };
+  it.each([
+    ["user", "shared token", "prompt"],
+    ["assistant", "shared token", "activity"],
+    ["assistant", "working now", "activity"],
+    ["assistant", "FINAL RESULT", "answer"],
+    [undefined, "prompt only", "prompt"],
+    [undefined, "shared token", "prompt"],
+    ["assistant", "   ", null],
+  ])("routes %s match %s to %s", (role, text, section) => {
+    expect(transcriptJumpSection(turn, text!, role ?? undefined)).toBe(section);
+  });
+  it("prefers visible final prose to an identical activity match", () => {
+    expect(
+      transcriptJumpSection(
+        { ...turn, final_answer_markdown: "shared token" },
+        "shared token",
+        "assistant",
+      ),
+    ).toBe("answer");
   });
 });

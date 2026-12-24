@@ -1,3 +1,4 @@
+import { useSessionEvidence } from "./sessionEvidence";
 import {
   batch,
   createEffect,
@@ -35,14 +36,12 @@ import {
   X,
 } from "lucide-solid";
 import type {
-  EvidenceEntry,
   VcsCommitSummary,
   VcsDiffDocument,
   VcsDiffSpec,
 } from "./bridge-contract";
 import { RetainedDiffPreviewView, editKindBadge } from "./Transcript";
 import {
-  buildSessionTurnDiffSummary,
   resolveTurnScope,
   shouldClearTurnFilterForSpec,
   shouldSyncRangeCommits,
@@ -327,15 +326,14 @@ const [diffDraftNotes, setDiffDraftNotes] = createSignal<
   Record<string, string>
 >({});
 
-function diffCommentDraftKey(draft: {
-  sessionKey: string;
-  workspace: string | null;
-  filePath: string;
-  revLabel: string;
-  side: "old" | "new" | "ctx";
-  startLine: number | null;
-  endLine: number | null;
-}): string {
+function diffCommentDraftKey(draft: DiffSelectionDraft): string {
+  // Keep the selected source out of persisted keys while distinguishing
+  // successive working-copy edits at the same line numbers.
+  const source = draft.lines.join("\n");
+  let hash = 0xcbf29ce484222325n;
+  for (let i = 0; i < source.length; i++) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(source.charCodeAt(i))) * 0x100000001b3n);
+  }
   return JSON.stringify([
     draft.sessionKey,
     draft.workspace ?? "",
@@ -344,6 +342,7 @@ function diffCommentDraftKey(draft: {
     draft.side,
     draft.startLine,
     draft.endLine,
+    hash.toString(16),
   ]);
 }
 
@@ -1178,10 +1177,8 @@ export function DiffViewer(p: DocumentProps) {
   // only finds per-turn diff useful for quick ad-hoc sessions). Keep the selector
   // hidden unless tool-edit evidence exists and never attribute dirty working-copy
   // edits to an agent turn.
-  const [evidenceEntries, setEvidenceEntries] = createSignal<EvidenceEntry[]>(
-    [],
-  );
-  const [evidenceLoaded, setEvidenceLoaded] = createSignal<boolean>(false);
+  const evidence = useSessionEvidence(p.client, p.view.session_key);
+  const turnSummary = evidence.summary;
   const [turnScope, setTurnScope] = createSignal<TurnDiffScope>("all");
   const [turnPreviewsOpen, setTurnPreviewsOpen] = createSignal<boolean | null>(
     null,
@@ -1400,108 +1397,13 @@ export function DiffViewer(p: DocumentProps) {
     clearDiffFilterRequest(p.view.session_key);
   }
 
-  const evidenceTrigger = createMemo(
-    () => {
-      const key = p.view.session_key;
-      if (!key || key.startsWith("new:")) return null;
-      const turns = p.view.transcript.filter((item) => item.kind === "turn");
-      const turnIds = turns.map((t) => `${t.turn_id}:${t.prompt_id ?? ""}`);
-      const turnSig = turns
-        .map(
-          (t) =>
-            `${t.turn_id}:${t.prompt_id ?? ""}:${t.completion.state}:${t.activity_groups.reduce((n, g) => n + g.items.length, 0)}`,
-        )
-        .join("|");
-      const jobSig = p.view.attached.jobs
-        .map((j) => `${j.handle}:${j.status}`)
-        .join(",");
-      return {
-        key,
-        epoch: p.view.daemon_epoch,
-        turnIds,
-        sig: `${key}\0${p.view.daemon_epoch}\0${turnSig}\0${jobSig}`,
-      };
-    },
-    undefined,
-    { equals: (a, b) => a?.sig === b?.sig },
-  );
-
-  let evidenceReqSeq = 0;
-  let lastEvidenceScope: {
-    key: string;
-    epoch: string;
-    turnIds: string[];
-  } | null = null;
-  onCleanup(() => {
-    evidenceReqSeq += 1;
-  });
-  createEffect(() => {
-    const trig = evidenceTrigger();
-    const reqId = ++evidenceReqSeq;
-    if (!trig) {
-      lastEvidenceScope = null;
-      batch(() => {
-        setEvidenceEntries([]);
-        setEvidenceLoaded(true);
-      });
-      return;
-    }
-    const prev = lastEvidenceScope;
-    const scopeInvalidated =
-      prev !== null &&
-      (prev.key !== trig.key ||
-        prev.epoch !== trig.epoch ||
-        trig.turnIds.length < prev.turnIds.length ||
-        prev.turnIds.some((id, i) => trig.turnIds[i] !== id));
-    if (scopeInvalidated) {
-      batch(() => {
-        setEvidenceEntries([]);
-        setEvidenceLoaded(false);
-      });
-    }
-    lastEvidenceScope = {
-      key: trig.key,
-      epoch: trig.epoch,
-      turnIds: trig.turnIds,
-    };
-    void p.client
-      .call({ type: "session_evidence", session_key: trig.key })
-      .then((res) => {
-        if (reqId === evidenceReqSeq) {
-          batch(() => {
-            setEvidenceEntries(res.entries ?? []);
-            setEvidenceLoaded(true);
-          });
-        }
-      })
-      .catch(() => {
-        if (reqId === evidenceReqSeq) {
-          batch(() => {
-            setEvidenceEntries([]);
-            setEvidenceLoaded(true);
-          });
-        }
-      });
-  });
-
-  const turnSummary = createMemo(() =>
-    buildSessionTurnDiffSummary(
-      p.view.transcript,
-      evidenceEntries(),
-      p.client.summary(p.view.session_key)?.project_path ||
-        p.view.header.project_cwd ||
-        p.view.header.cwd ||
-        undefined,
-    ),
-  );
-
   const activeTurnResolution = createMemo(() =>
     resolveTurnScope(turnSummary(), turnScope()),
   );
 
   const turnScopeOptions = createMemo<SelectOption<TurnDiffScope>[]>(() => {
     const summary = turnSummary();
-    if (summary.allFiles.length === 0 && summary.turns.length === 0) return [];
+    if (summary.allFiles.length === 0) return [];
     const totalCount = summary.allFiles.length;
     const opts: SelectOption<TurnDiffScope>[] = [
       { value: "all", label: "All workspace changes" },
@@ -1520,7 +1422,7 @@ export function DiffViewer(p: DocumentProps) {
 
   createEffect(() => {
     const scope = turnScope();
-    if (scope === "all" || !evidenceLoaded()) return;
+    if (scope === "all" || evidence.status() !== "success") return;
     const resolved = activeTurnResolution();
     if (!resolved.valid) {
       // Selected turn disappeared (e.g. after rewind); reset cleanly.
@@ -3852,7 +3754,7 @@ export function DiffViewer(p: DocumentProps) {
       anchor: origin,
       diff: anchorObj,
     });
-    clearDiffDraftNote(draftKey);
+    if (mode === "comment") clearDiffDraftNote(draftKey);
     setSelectionDraft(null);
     setDraftFocusToken(0);
   }
@@ -4737,7 +4639,12 @@ export function DiffViewer(p: DocumentProps) {
               onChange={(val) => selectWorkspace(val)}
             />
           </Show>
-          <Show when={turnSummary().turns.length > 0}>
+          <Show when={evidence.status() === "error"}>
+            <button type="button" class="muted" data-evidence-error onClick={evidence.retry}>
+              Agent edits failed to refresh · Retry
+            </button>
+          </Show>
+          <Show when={turnSummary().allFiles.length > 0}>
             <Select<TurnDiffScope>
               class="diff-turn-select"
               size="sm"

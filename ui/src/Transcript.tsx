@@ -61,7 +61,8 @@ import {
   isTurnActivityExpanded,
   isTurnActivityVisible,
   resolveTranscriptJumpTarget,
-  shouldRevealActivityForTranscriptJump,
+  stripInlineMarkdown,
+  transcriptJumpSection,
   summarizeActivityGroups,
   type JumpHistoryPageSnapshot,
   type JumpableTurnEntry,
@@ -115,12 +116,6 @@ export function requestTranscriptJump(target: Omit<TranscriptJumpTarget, "nonce"
 
 function escapeRegExp(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function stripInlineMarkdown(raw: string): string {
-  return raw
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/(\*\*|__|~~|`|\*|_)/g, "");
 }
 
 function CopyActionButton(p: {
@@ -2370,7 +2365,8 @@ function TurnView(p: {
   findRevealActivity: () => boolean;
   findDismissedActivity: () => boolean;
   searchJumpRevealActivity: () => boolean;
-  findRevealPrompt: () => boolean;
+  revealPrompt: () => boolean;
+  dismissPromptReveal: (id: string) => void;
   findOpenIds: () => ReadonlySet<string>;
   searchHighlighted?: () => boolean;
   minimapHighlighted?: () => boolean;
@@ -2609,7 +2605,7 @@ function TurnView(p: {
             q().text.length > LONG_PROMPT_CHAR_THRESHOLD ||
             q().text.split("\n").length > LONG_PROMPT_LINE_THRESHOLD;
           const isFolded = () =>
-            isLong() && !promptExpanded() && !p.findRevealPrompt();
+            isLong() && !promptExpanded() && !p.revealPrompt();
           return (
             <div class="operator-wrap">
               <div
@@ -2646,7 +2642,11 @@ function TurnView(p: {
                     type="button"
                     class="prompt-toggle"
                     aria-expanded={!isFolded()}
-                    onClick={() => setPromptExpanded(isFolded())}
+                    onClick={() => {
+                      const expand = isFolded();
+                      if (!expand && p.revealPrompt()) p.dismissPromptReveal(p.t().turn_id);
+                      setPromptExpanded(expand);
+                    }}
                   >
                     <Show
                       when={isFolded()}
@@ -3127,16 +3127,19 @@ export function Transcript(p: {
   >(p.sessionKey ? { ...(savedTerminalExpanded.get(p.sessionKey) ?? {}) } : {});
   const [activeTurnId, setActiveTurnId] = createSignal("");
   const [searchHighlightTurnId, setSearchHighlightTurnId] = createSignal<string | null>(null);
+  const [searchPromptId, setSearchPromptId] = createSignal<string | null>(null);
   const [searchJumpRevealTurnId, setSearchJumpRevealTurnId] = createSignal<string | null>(null);
   const [minimapFlashTurnId, setMinimapFlashTurnId] = createSignal<string | null>(null);
   createEffect(() => {
     void p.sessionKey;
     setSearchJumpRevealTurnId(null);
+    setSearchPromptId(null);
   });
   let searchHighlightTimer: number | undefined;
   let minimapFlashTimer: number | undefined;
   let searchJumpRaf: number | undefined;
   onCleanup(() => {
+    CSS.highlights?.delete("pt-search");
     if (searchHighlightTimer !== undefined) window.clearTimeout(searchHighlightTimer);
     if (minimapFlashTimer !== undefined) window.clearTimeout(minimapFlashTimer);
     if (searchJumpRaf !== undefined) window.cancelAnimationFrame(searchJumpRaf);
@@ -3149,6 +3152,7 @@ export function Transcript(p: {
   const [findOpen, setFindOpen] = createSignal(false);
   const [findQuery, setFindQuery] = createSignal("");
   const [findCaseSensitive, setFindCaseSensitive] = createSignal(false);
+  const [findDismissedPrompts, setFindDismissedPrompts] = createSignal<ReadonlySet<string>>(new Set());
   const [findDismissedTurns, setFindDismissedTurns] = createSignal<
     ReadonlySet<string>
   >(new Set());
@@ -3156,6 +3160,7 @@ export function Transcript(p: {
     void findOpen();
     void findQuery();
     void findCaseSensitive();
+    setFindDismissedPrompts(new Set<string>());
     setFindDismissedTurns((prev) =>
       prev.size === 0 ? prev : new Set<string>(),
     );
@@ -3560,12 +3565,14 @@ export function Transcript(p: {
     }
 
     const targetTurnId = target.turn.turn_id;
-    const revealActivity = shouldRevealActivityForTranscriptJump(
+    const section = transcriptJumpSection(
       target.turn,
       jump.matchedText,
       jump.role,
     );
-    setSearchJumpRevealTurnId(revealActivity ? targetTurnId : null);
+    CSS.highlights?.delete("pt-search");
+    setSearchPromptId(section === "prompt" ? targetTurnId : null);
+    setSearchJumpRevealTurnId(section === "activity" ? targetTurnId : null);
     follow = false;
     updateJumpPill();
     setActiveTurnId(targetTurnId);
@@ -3574,6 +3581,7 @@ export function Transcript(p: {
       window.clearTimeout(searchHighlightTimer);
     }
     searchHighlightTimer = window.setTimeout(() => {
+      CSS.highlights?.delete("pt-search");
       setSearchHighlightTurnId((cur) => (cur === targetTurnId ? null : cur));
     }, 3600);
 
@@ -3585,10 +3593,23 @@ export function Transcript(p: {
       const node = content?.querySelector<HTMLElement>(
         `article[data-turn="${CSS.escape(targetTurnId)}"]`,
       );
-      const scrollTarget =
-        (revealActivity ? node?.querySelector<HTMLElement>(".activity") : null) ??
-        node;
-      scrollTarget?.scrollIntoView({ block: "center" });
+      const selector = section === "prompt" ? ".operator-text"
+        : section === "activity" ? ".activity" : ".answer-wrap";
+      const scope = section && node?.querySelector<HTMLElement>(selector);
+      const needle = jump.matchedText?.trim();
+      if (scope && needle) {
+        const rendered = stripInlineMarkdown(needle);
+        const range = textRanges(scope, needle, false)[0] ??
+          (rendered && rendered !== needle && textRanges(scope, rendered, false)[0]);
+        if (range && range.getClientRects().length) {
+          if (CSS.highlights && typeof Highlight !== "undefined") {
+            CSS.highlights.set("pt-search", new Highlight(range));
+          }
+          scrollTextRange(range, true);
+          return;
+        }
+      }
+      (scope || node)?.scrollIntoView({ block: "center" });
     });
 
     setPendingTranscriptJump((cur) => (cur?.nonce === jump.nonce ? null : cur));
@@ -3740,13 +3761,19 @@ export function Transcript(p: {
     const r = findRanges[idx];
     if (!r || !el) return;
     paintFindHighlights(idx);
+    scrollTextRange(r, false);
+  }
+
+  function scrollTextRange(r: Range, center: boolean) {
+    if (!el) return;
     const rect = r.getBoundingClientRect();
     const box = el.getBoundingClientRect();
     if (rect.height === 0 && rect.width === 0) return;
     follow = false;
     lockedRestoreTop = null;
-    if (rect.top < box.top + 36 || rect.bottom > box.bottom - 36) {
-      el.scrollTop += rect.top - box.top - el.clientHeight * 0.4;
+    if (center || rect.top < box.top + 36 || rect.bottom > box.bottom - 36) {
+      const offset = center ? (el.clientHeight - rect.height) / 2 : el.clientHeight * 0.4;
+      el.scrollTop += rect.top - box.top - offset;
       lastScrollTop = el.scrollTop;
       updateJumpPill();
       captureReadingAnchor();
@@ -3757,22 +3784,8 @@ export function Transcript(p: {
     }
   }
 
-  function recomputeFindMatches(scrollToMatch: boolean) {
-    clearFindHighlights();
-    findRanges = [];
-    const rawQ = findOpen() ? findQuery().trim() : "";
-    const caseSensitive = findCaseSensitive();
-    if (!rawQ || !content) {
-      lastFindQuery = "";
-      lastFindCaseSensitive = caseSensitive;
-      setFindTotal(0);
-      setFindIdx(0);
-      return;
-    }
-    const queryChanged =
-      rawQ !== lastFindQuery || caseSensitive !== lastFindCaseSensitive;
-    lastFindQuery = rawQ;
-    lastFindCaseSensitive = caseSensitive;
+  function textRanges(content: HTMLElement, rawQ: string, caseSensitive: boolean) {
+    const ranges: Range[] = [];
     const re = new RegExp(escapeRegExp(rawQ), caseSensitive ? "g" : "gi");
     const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
@@ -3825,10 +3838,30 @@ export function Transcript(p: {
           const range = document.createRange();
           range.setStart(sSeg.node, mStart - sSeg.start);
           range.setEnd(eSeg.node, mEnd - eSeg.start);
-          findRanges.push(range);
+          ranges.push(range);
         }
       }
     }
+    return ranges;
+  }
+
+  function recomputeFindMatches(scrollToMatch: boolean) {
+    clearFindHighlights();
+    findRanges = [];
+    const rawQ = findOpen() ? findQuery().trim() : "";
+    const caseSensitive = findCaseSensitive();
+    if (!rawQ || !content) {
+      lastFindQuery = "";
+      lastFindCaseSensitive = caseSensitive;
+      setFindTotal(0);
+      setFindIdx(0);
+      return;
+    }
+    const queryChanged =
+      rawQ !== lastFindQuery || caseSensitive !== lastFindCaseSensitive;
+    lastFindQuery = rawQ;
+    lastFindCaseSensitive = caseSensitive;
+    findRanges = textRanges(content, rawQ, caseSensitive);
     setFindTotal(findRanges.length);
     if (!findRanges.length) {
       setFindIdx(0);
@@ -3862,6 +3895,7 @@ export function Transcript(p: {
     }
     findReveals();
     findDismissedTurns();
+    findDismissedPrompts();
     void q;
     void cs;
     queueMicrotask(() => recomputeFindMatches(false));
@@ -4489,13 +4523,17 @@ export function Transcript(p: {
                             e() as Extract<DisplayEntry, { kind: "turn" }>
                           ).turn.turn_id
                         }
-                        findRevealPrompt={() =>
-                          findReveals().promptTurns.has(
-                            (
-                              e() as Extract<DisplayEntry, { kind: "turn" }>
-                            ).turn.turn_id,
-                          )
-                        }
+                        revealPrompt={() => {
+                          const id = (e() as Extract<DisplayEntry, { kind: "turn" }>).turn.turn_id;
+                          return searchPromptId() === id ||
+                            (findReveals().promptTurns.has(id) && !findDismissedPrompts().has(id));
+                        }}
+                        dismissPromptReveal={(id) => {
+                          if (searchPromptId() === id) setSearchPromptId(null);
+                          if (findReveals().promptTurns.has(id)) {
+                            setFindDismissedPrompts(prev => new Set(prev).add(id));
+                          }
+                        }}
                         findOpenIds={() => findReveals().openIds}
                         searchHighlighted={() =>
                           searchHighlightTurnId() ===

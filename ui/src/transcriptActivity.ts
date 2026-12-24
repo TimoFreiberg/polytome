@@ -229,7 +229,7 @@ export function isTurnActivityExpanded(
   return liveExpanded[turnId] === true;
 }
 
-function stripInlineMarkdown(raw: string): string {
+export function stripInlineMarkdown(raw: string): string {
   return raw
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
     .replace(/(\*\*|__|~~|`|\*)/g, "")
@@ -444,6 +444,23 @@ export function shouldRevealActivityForTranscriptJump(
     textIncludesNeedle(turn.user_prompt?.text, needle) ||
     textIncludesNeedle(turn.final_answer_markdown, needle);
   return !inVisible;
+}
+
+export function transcriptJumpSection(
+  turn: Pick<Turn, "pre_answer_prose" | "user_prompt" | "final_answer_markdown">,
+  matchedText?: string,
+  role?: string,
+): "prompt" | "activity" | "answer" | null {
+  const needle = matchedText?.trim().toLowerCase();
+  if (!needle) return null;
+  const speaker = role?.trim().toLowerCase();
+  if (speaker === "user" ||
+      (speaker !== "assistant" && textIncludesNeedle(turn.user_prompt?.text, needle))) {
+    return "prompt";
+  }
+  return shouldRevealActivityForTranscriptJump(turn, matchedText, role)
+    ? "activity"
+    : "answer";
 }
 
 export interface TurnActivityVisibilityInput {

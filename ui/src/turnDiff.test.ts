@@ -392,3 +392,39 @@ describe("turnDiff (Z4)", () => {
     expect(summary.turns.map((t) => t.turnId)).toEqual(["t5"]);
   });
 });
+
+describe("unloaded edits and authoritative refreshes", () => {
+  const entry: EvidenceEntry = {
+    call_id: "early",
+    prompt_id: "p1",
+    turn_index: 0,
+    kind: "edit",
+    abs_path: "/repo/src/early.ts",
+    diff_preview: makePreview("src/early.ts"),
+  };
+  const later = makeTurn("t9", "p9", "No edits", 8);
+  it("keeps all agent edits selectable when no loaded turn has edits", () => {
+    const summary = buildSessionTurnDiffSummary(
+      [later],
+      [entry, entry],
+      "/repo",
+    );
+    expect(summary.turns).toEqual([]);
+    expect(summary.allFiles).toHaveLength(1);
+    const resolved = resolveTurnScope(summary, "agent_all");
+    expect(resolved.valid).toBe(true);
+    expect(resolved.paths).toEqual(["src/early.ts"]);
+    expect(resolved.previews).toHaveLength(1);
+    expect(resolveTurnScope(summary, "turn:t1").valid).toBe(false);
+  });
+  it("materializes an earlier turn once and invalidates both scopes on empty success", () => {
+    const turns = [makeTurn("t1", "p1", "Earlier edit", 0), later];
+    const loaded = buildSessionTurnDiffSummary(turns, [entry], "/repo");
+    const empty = buildSessionTurnDiffSummary(turns, [], "/repo");
+    for (const scope of ["turn:t1", "agent_all"] as const) {
+      expect(resolveTurnScope(loaded, scope).paths).toEqual(["src/early.ts"]);
+      expect(resolveTurnScope(empty, scope).valid).toBe(false);
+    }
+    expect(resolveTurnScope(empty, "all").valid).toBe(true);
+  });
+});

@@ -14,7 +14,7 @@ import {
   PowerOff,
   Upload,
 } from "lucide-solid";
-import type { EvidenceEntry } from "./bridge-contract";
+import { useSessionEvidence } from "./sessionEvidence";
 import type { Live } from "./live";
 import type { StripActions } from "./Workbench";
 import type { Pane } from "./model";
@@ -132,7 +132,6 @@ export function SessionPane(p: {
   }
   const [resuming, setResuming] = createSignal(false),
     [resumeError, setResumeError] = createSignal(""),
-    [evidenceEntries, setEvidenceEntries] = createSignal<EvidenceEntry[]>([]),
     [dropOverlay, setDropOverlay] = createSignal(false);
   const hasSubagent = createMemo(() => {
     const jobs = c.view(session_key)?.attached.jobs ?? [];
@@ -326,98 +325,40 @@ export function SessionPane(p: {
   }
   const stopped = () => c.summary(session_key)?.lifecycle === "stopped";
 
-  const evidenceTrigger = createMemo(
-    () => {
-      const key = p.id;
-      if (p.pane.kind !== "conversation" || key.startsWith("new:")) {
-        return null;
-      }
-      const view = c.view(key);
-      if (!view) return null;
-      const turns = view.transcript.filter((item) => item.kind === "turn");
-      const turnIds = turns.map((t) => `${t.turn_id}:${t.prompt_id ?? ""}`);
-      const turnSig = turns
-        .map(
-          (t) =>
-            `${t.turn_id}:${t.prompt_id ?? ""}:${t.completion.state}:${t.activity_groups.reduce((n, g) => n + g.items.length, 0)}`,
-        )
-        .join("|");
-      const jobSig = view.attached.jobs
-        .map((j) => `${j.handle}:${j.status}`)
-        .join(",");
-      return {
-        key,
-        epoch: view.daemon_epoch,
-        turnIds,
-        sig: `${key}\0${view.daemon_epoch}\0${turnSig}\0${jobSig}`,
-      };
-    },
-    undefined,
-    { equals: (a, b) => a?.sig === b?.sig },
-  );
+  const evidence = p.pane.kind === "conversation"
+    ? useSessionEvidence(c, session_key)
+    : undefined;
 
-  let evidenceReqSeq = 0;
-  let lastEvidenceScope: {
-    key: string;
-    epoch: string;
-    turnIds: string[];
-  } | null = null;
-  onCleanup(() => {
-    evidenceReqSeq += 1;
-  });
-  createEffect(() => {
-    const trig = evidenceTrigger();
-    const reqId = ++evidenceReqSeq;
-    if (!trig) {
-      lastEvidenceScope = null;
-      setEvidenceEntries([]);
-      return;
-    }
-    const prev = lastEvidenceScope;
-    const scopeInvalidated =
-      prev !== null &&
-      (prev.key !== trig.key ||
-        prev.epoch !== trig.epoch ||
-        trig.turnIds.length < prev.turnIds.length ||
-        prev.turnIds.some((id, i) => trig.turnIds[i] !== id));
-    if (scopeInvalidated) {
-      setEvidenceEntries([]);
-    }
-    lastEvidenceScope = {
-      key: trig.key,
-      epoch: trig.epoch,
-      turnIds: trig.turnIds,
+  const linkOrigin = createMemo(() => {
+    const view = c.view(session_key);
+    const summary = c.summary(session_key);
+    return {
+      host: summary?.host_id ?? "local",
+      root: summary?.project_path,
+      path: view?.header.project_cwd || view?.header.cwd || summary?.project_path,
     };
-    void c
-      .call({ type: "session_evidence", session_key: trig.key })
-      .then((res) => {
-        if (reqId === evidenceReqSeq) {
-          setEvidenceEntries(res.entries ?? []);
-        }
-      })
-      .catch(() => {
-        if (reqId === evidenceReqSeq) {
-          setEvidenceEntries([]);
-        }
-      });
+  }, undefined, {
+    equals: (a, b) => a?.host === b.host && a.root === b.root && a.path === b.path,
   });
+
   async function resolveAndOpenFileLink(opts: {
     candidate: string;
     turnIndex?: number;
     promptId?: string;
     fallbackRelPath?: string;
   }) {
-    const view = c.view(session_key);
-    const summary = c.summary(session_key);
-    const projectPath =
-      view?.header.project_cwd || view?.header.cwd || summary?.project_path;
+    const api = p.api();
+    const origin = linkOrigin();
+    const projectPath = origin.path;
+    const current = () =>
+      !sessionDisposed && p.id === session_key && p.api() === api && linkOrigin() === origin;
     const isDraft = session_key.startsWith("new:");
     try {
       const res = await c.call({
         type: "resolve_transcript_paths",
         ...(isDraft
           ? {
-              host_id: summary?.host_id ?? "local",
+              host_id: origin.host,
               project_root: projectPath,
             }
           : { session_key }),
@@ -425,14 +366,15 @@ export function SessionPane(p: {
         prompt_id: opts.promptId,
         candidates: [opts.candidate],
       });
+      if (!current()) return;
       if (
-        !openResolvedFileLink(res.matches[0], p.api().openFile, projectPath) &&
+        !openResolvedFileLink(res.matches[0], api.openFile, projectPath) &&
         opts.fallbackRelPath
       ) {
-        p.api().openFile(opts.fallbackRelPath);
+        api.openFile(opts.fallbackRelPath);
       }
     } catch {
-      if (opts.fallbackRelPath) p.api().openFile(opts.fallbackRelPath);
+      if (current() && opts.fallbackRelPath) api.openFile(opts.fallbackRelPath);
     }
   }
 
@@ -605,7 +547,7 @@ export function SessionPane(p: {
               <OverviewPopover
                 open={overviewOpen()}
                 view={v()}
-                evidence={evidenceEntries()}
+                evidence={evidence?.entries() ?? []}
                 projectPath={
                   v().header.project_cwd ||
                   v().header.cwd ||
@@ -748,7 +690,7 @@ export function SessionPane(p: {
                   );
                   return await c.loadOlderHistory(session_key);
                 }}
-                evidence={evidenceEntries()}
+                evidence={evidence?.entries() ?? []}
                 readAttachment={(artifact_id, offset) =>
                   c.call({
                     type: "read_attachment",

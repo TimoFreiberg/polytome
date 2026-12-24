@@ -2608,6 +2608,7 @@ article img {
   background-color: color-mix(in srgb, var(--gold) 26%, transparent);
   color: inherit;
 }
+::highlight(pt-search),
 ::highlight(pt-find-current),
 ::highlight(pt-md-find-current) {
   background-color: color-mix(in srgb, var(--gold) 58%, transparent);
