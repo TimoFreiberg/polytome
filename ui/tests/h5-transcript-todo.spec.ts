@@ -273,10 +273,11 @@ test("H5: incremental block Markdown, selection stability, hidden-doc SmoothMark
     document.dispatchEvent(new Event("visibilitychange"));
   });
 
-  // 4. Folded prompt aria-expanded + label stay synced on Cmd+F reveal.
+  // 4. Folded prompt aria-expanded + aria-label stay synced on Cmd+F reveal.
   const toggleBtn = page.locator('[data-turn="t-long"] .prompt-toggle');
   await expect(toggleBtn).toHaveAttribute("aria-expanded", "false");
-  await expect(toggleBtn).toHaveText("Show full prompt");
+  await expect(toggleBtn).toHaveAttribute("aria-label", "Expand prompt");
+  await expect(toggleBtn).toHaveText("");
 
   await page.keyboard.press("Meta+f");
   const findInput = page.locator("[data-find-input]");
@@ -287,11 +288,12 @@ test("H5: incremental block Markdown, selection stability, hidden-doc SmoothMark
     page.locator('[data-turn="t-long"] .operator.prompt-folded'),
   ).toHaveCount(0);
   await expect(toggleBtn).toHaveAttribute("aria-expanded", "true");
-  await expect(toggleBtn).toHaveText("Show less");
+  await expect(toggleBtn).toHaveAttribute("aria-label", "Collapse prompt");
+  await expect(toggleBtn).toHaveText("");
 
   await page.keyboard.press("Escape");
   await expect(toggleBtn).toHaveAttribute("aria-expanded", "false");
-  await expect(toggleBtn).toHaveText("Show full prompt");
+  await expect(toggleBtn).toHaveAttribute("aria-label", "Expand prompt");
 });
 
 test("H5: ResizeObserver scroll-pinning, jump-pill threshold, history prepend stability, and TodoBar unknown status + idle spinner", async ({

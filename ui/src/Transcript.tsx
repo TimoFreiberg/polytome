@@ -2729,12 +2729,33 @@ function TurnView(p: {
             q().text.split("\n").length > LONG_PROMPT_LINE_THRESHOLD;
           const isFolded = () =>
             isLong() && !promptExpanded() && !p.revealPrompt();
+          const togglePromptFold = () => {
+            const expand = isFolded();
+            if (!expand && p.revealPrompt()) p.dismissPromptReveal(p.t().turn_id);
+            setPromptExpanded(expand);
+          };
+          const handleFoldedBubbleClick = (e: MouseEvent) => {
+            if (!isFolded() || e.defaultPrevented) return;
+            const target = e.target;
+            if (
+              target instanceof Element &&
+              target.closest(
+                "a, button, input, textarea, select, [role='button'], [data-file-link], [data-prompt-image-thumb], [data-ui-control]",
+              )
+            ) {
+              return;
+            }
+            const sel = window.getSelection();
+            if (sel && !sel.isCollapsed && sel.toString().length > 0) return;
+            togglePromptFold();
+          };
           return (
             <div class="operator-wrap">
               <div
                 class="operator"
                 classList={{ "prompt-folded": isFolded() }}
                 data-origin="Your prompt"
+                onClick={handleFoldedBubbleClick}
               >
                 <Show when={q().text}>
                   <div class="operator-text">{q().text}</div>
@@ -2746,6 +2767,27 @@ function TurnView(p: {
                     readAttachment={p.readAttachment}
                     onOpenLightbox={p.onOpenLightbox}
                   />
+                </Show>
+                <Show when={isLong()}>
+                  <button
+                    type="button"
+                    class="prompt-toggle"
+                    data-ui-control
+                    aria-expanded={!isFolded()}
+                    aria-label={isFolded() ? "Expand prompt" : "Collapse prompt"}
+                    title={isFolded() ? "Expand prompt" : "Collapse prompt"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      togglePromptFold();
+                    }}
+                  >
+                    <Show
+                      when={isFolded()}
+                      fallback={<ChevronUp class="prompt-toggle-chevron" />}
+                    >
+                      <ChevronDown class="prompt-toggle-chevron" />
+                    </Show>
+                  </button>
                 </Show>
               </div>
               <div class="msg-meta operator-meta" data-ui-control>
@@ -2767,26 +2809,6 @@ function TurnView(p: {
                     }}
                   >
                     <RotateCcw />
-                  </button>
-                </Show>
-                <Show when={isLong()}>
-                  <button
-                    type="button"
-                    class="prompt-toggle"
-                    aria-expanded={!isFolded()}
-                    onClick={() => {
-                      const expand = isFolded();
-                      if (!expand && p.revealPrompt()) p.dismissPromptReveal(p.t().turn_id);
-                      setPromptExpanded(expand);
-                    }}
-                  >
-                    <Show
-                      when={isFolded()}
-                      fallback={<ChevronUp class="prompt-toggle-chevron" />}
-                    >
-                      <ChevronDown class="prompt-toggle-chevron" />
-                    </Show>
-                    <span>{!isFolded() ? "Show less" : "Show full prompt"}</span>
                   </button>
                 </Show>
                 <Show when={promptTimestamp()}>

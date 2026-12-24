@@ -1892,7 +1892,9 @@ test("REQ-008 reading, folding, copy, granular point-jump, scroll restore, and f
 
   // 3. Very long prompt folds while ordinary prompt ("Run flaky deploy") stays unfolded; Copy prompt/answer/code & timestamps.
   const promptToggle = p.locator('[data-turn="t-rich"] .prompt-toggle');
-  await expect(promptToggle).toHaveText("Show full prompt");
+  await expect(promptToggle).toHaveAttribute("aria-label", "Expand prompt");
+  await expect(promptToggle).toHaveAttribute("aria-expanded", "false");
+  await expect(promptToggle).toHaveText("");
   await expect(
     p.locator('[data-turn="t-fail"] .prompt-toggle'),
   ).toHaveCount(0);

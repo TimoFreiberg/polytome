@@ -114,6 +114,16 @@ async function setupMock(
         data = { hits, warnings: [] };
       } else if (req.type === "session_evidence") {
         data = { session_key: "local:ux-collapse", entries: [] };
+      } else if (req.type === "read_attachment") {
+        const tinyPng =
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+        data = {
+          artifact_id: String(req.artifact_id ?? ""),
+          offset: 0,
+          total_bytes: Buffer.from(tinyPng, "base64").length,
+          media_type: "image/png",
+          data_base64: tinyPng,
+        };
       } else if (req.type === "list_dir") {
         data = { entries: [] };
       }
@@ -1033,7 +1043,7 @@ test("global search centers a folded prompt and a passage spanning inline Markdo
   }
 });
 
-test("Show less dismisses just the current Find prompt reveal", async ({
+test("Collapse prompt dismisses just the current Find prompt reveal", async ({
   page,
 }) => {
   await setupMock(page, [
@@ -1054,7 +1064,9 @@ test("Show less dismisses just the current Find prompt reveal", async ({
   await page.keyboard.press("Meta+f");
   const input = page.locator("[data-find-input]");
   await input.fill("hidden");
-  await expect(toggle).toHaveText("Show less");
+  await expect(toggle).toHaveAttribute("aria-label", "Collapse prompt");
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(toggle).toHaveText("");
   await toggle.click();
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
   await expect(page.locator(".activity")).toBeVisible();
@@ -1066,6 +1078,104 @@ test("Show less dismisses just the current Find prompt reveal", async ({
   await page.keyboard.press("Meta+f");
   await input.fill("phrase");
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
+});
+
+test("folded user prompt shows bottom chevron, expands on bubble click, collapses via chevron, and respects selection and interactive children", async ({
+  page,
+}) => {
+  const longText =
+    "First line of a very long prompt with selectable text\n" +
+    "padding line\n".repeat(25) +
+    "Final hidden line of the long prompt";
+
+  await setupMock(page, [
+    {
+      kind: "turn",
+      turn_id: "t-fold-ux",
+      prompt_id: "p-fold-ux",
+      user_prompt: {
+        text: longText,
+        images_count: 1,
+        attachments: [
+          {
+            attachment_id: "att-1",
+            media_type: "image/png",
+            availability: "available",
+            text_fallback: "screenshot.png",
+          },
+        ],
+      },
+      pre_answer_prose: [],
+      activity_groups: [],
+      final_answer_markdown: "Acknowledged.",
+      completion: { state: "completed_collapsed", duration_ms: 100 },
+    },
+  ]);
+
+  await page.goto("/?pt_token=test");
+
+  const turn = page.locator('[data-turn="t-fold-ux"]');
+  const bubble = turn.locator(".operator");
+  const toggle = turn.locator(".operator .prompt-toggle");
+
+  // 1. Renders folded with icon-only chevron at bottom of bubble and no "Show full prompt" text.
+  await expect(bubble).toHaveClass(/prompt-folded/);
+  await expect(bubble).toHaveCSS("cursor", "pointer");
+  await expect(toggle).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-label", "Expand prompt");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(toggle).toHaveText("");
+  await expect(toggle.locator("svg.lucide")).toHaveCount(1);
+  await expect(turn.locator(".operator-meta .prompt-toggle")).toHaveCount(0);
+  await expect(turn).not.toContainText("Show full prompt");
+  await expect(turn).not.toContainText("Show less");
+
+  // 2. Clicking an attachment thumbnail inside the folded bubble opens lightbox without expanding.
+  const thumb = turn.locator("[data-prompt-image-thumb]");
+  await expect(thumb).toBeVisible();
+  await thumb.click();
+  await expect(page.locator("[data-image-lightbox]")).toBeVisible();
+  await expect(bubble).toHaveClass(/prompt-folded/);
+  await page.keyboard.press("Escape");
+  await expect(page.locator("[data-image-lightbox]")).toHaveCount(0);
+
+  // 3. Dragging a text selection inside the folded bubble does not expand it.
+  const textBox = await turn.locator(".operator-text").boundingBox();
+  expect(textBox).not.toBeNull();
+  await page.mouse.move(textBox!.x + 10, textBox!.y + 10);
+  await page.mouse.down();
+  await page.mouse.move(textBox!.x + 120, textBox!.y + 10, { steps: 6 });
+  await page.mouse.up();
+  const selected = await page.evaluate(() => window.getSelection()?.toString() ?? "");
+  expect(selected.length).toBeGreaterThan(0);
+  await expect(bubble).toHaveClass(/prompt-folded/);
+
+  // 4. Clicking the folded bubble body (outside the prior selection) expands the prompt.
+  await turn.locator(".operator-text").click({ position: { x: 20, y: 80 } });
+  await expect(bubble).not.toHaveClass(/prompt-folded/);
+  await expect(toggle).toHaveAttribute("aria-label", "Collapse prompt");
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(toggle).toHaveText("");
+  await expect(toggle.locator("svg.lucide")).toHaveCount(1);
+
+  // 5. Clicking inside the expanded bubble does not collapse it.
+  await turn.locator(".operator-text").click({ position: { x: 20, y: 20 } });
+  await expect(bubble).not.toHaveClass(/prompt-folded/);
+
+  // 6. Clicking the collapse chevron re-collapses the prompt.
+  await toggle.click();
+  await expect(bubble).toHaveClass(/prompt-folded/);
+  await expect(toggle).toHaveAttribute("aria-label", "Expand prompt");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+  // 7. Keyboard activation on the chevron expands and collapses cleanly.
+  await toggle.focus();
+  await page.keyboard.press("Enter");
+  await expect(bubble).not.toHaveClass(/prompt-folded/);
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await page.keyboard.press("Space");
+  await expect(bubble).toHaveClass(/prompt-folded/);
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
 });
 
 for (const change of ["session", "project"]) {
