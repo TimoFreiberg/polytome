@@ -503,6 +503,7 @@ pub struct Core {
     sandbox_task: JoinHandle<()>,
     delta_flush_task: JoinHandle<()>,
     auto_reload_task: JoinHandle<()>,
+    ssh_prefs_task: JoinHandle<()>,
     _config_watcher: Option<ConfigWatcherHandle>,
 }
 
@@ -513,6 +514,7 @@ impl Drop for Core {
         self.sandbox_task.abort();
         self.delta_flush_task.abort();
         self.auto_reload_task.abort();
+        self.ssh_prefs_task.abort();
         if let Ok(mut subscriptions) = self.inner.subscriptions.lock() {
             subscriptions.abort_all();
         }
@@ -594,6 +596,7 @@ impl Core {
         let queued_reload_timeout = options
             .config_reload_queued_timeout_override
             .unwrap_or(DEFAULT_QUEUED_RELOAD_TIMEOUT);
+        let (ssh_prefs_tx, ssh_prefs_rx) = tokio::sync::mpsc::unbounded_channel();
         let inner = Arc::new(Inner {
             app_mode: options.app_mode,
             state_dir,
@@ -620,17 +623,22 @@ impl Core {
                 committed_local_scan_gen: 0,
                 next_ssh_scan_gen: 0,
                 committed_ssh_scan_gen: 0,
+                next_poll_gen: 0,
+                applied_poll_gens: HashMap::new(),
                 bg_trackers: HashMap::new(),
                 stopping_sessions: HashMap::new(),
                 archived_recent: Vec::new(),
                 archived_runtimes: HashMap::new(),
                 ssh_hosts,
+                applied_ssh_prefs_gen: 0,
                 hosts: vec![local_host_summary()],
             }),
             subscriptions: StdMutex::new(SubscriptionTable::default()),
             evidence_sync_errors: StdMutex::new(HashMap::new()),
             #[cfg(test)]
             test_subscribe_after_baseline: StdMutex::new(None),
+            #[cfg(test)]
+            test_subscribe_after_commit: StdMutex::new(None),
             #[cfg(test)]
             test_after_local_discovery_scan: StdMutex::new(None),
             #[cfg(test)]
@@ -651,6 +659,8 @@ impl Core {
             on_confirm_quit: options.on_confirm_quit,
             on_sync_menu_accelerators: options.on_sync_menu_accelerators,
             next_client_epoch: AtomicU64::new(0),
+            next_ssh_prefs_gen: AtomicU64::new(0),
+            ssh_prefs_tx,
             menu_accel_sync_watermark: StdMutex::new((0, 0)),
             current_badge_count: AtomicUsize::new(0),
             quit_state: StdMutex::new(QuitState::default()),
@@ -713,6 +723,7 @@ impl Core {
         let ssh_watcher = tokio::spawn(watch_ssh_fleet(Arc::downgrade(&inner)));
         let delta_flush_task = tokio::spawn(Arc::clone(&event_coalescer).run_flush_loop());
         let auto_reload_task = tokio::spawn(run_auto_reload_scheduler(Arc::downgrade(&inner)));
+        let ssh_prefs_task = tokio::spawn(run_ssh_prefs_worker(Arc::downgrade(&inner), ssh_prefs_rx));
         Ok(Self {
             inner,
             local_watcher,
@@ -720,6 +731,7 @@ impl Core {
             sandbox_task,
             delta_flush_task,
             auto_reload_task,
+            ssh_prefs_task,
             _config_watcher: config_watcher,
         })
     }
@@ -1088,6 +1100,8 @@ pub(crate) struct Inner {
     #[cfg(test)]
     test_subscribe_after_baseline: StdMutex<Option<SubscribeTestHook>>,
     #[cfg(test)]
+    test_subscribe_after_commit: StdMutex<Option<SubscribeTestHook>>,
+    #[cfg(test)]
     test_after_local_discovery_scan: StdMutex<Option<AsyncUnitTestHook>>,
     #[cfg(test)]
     test_archive_before_post_commit: StdMutex<Option<AsyncKeyTestHook>>,
@@ -1107,6 +1121,8 @@ pub(crate) struct Inner {
     on_confirm_quit: Option<ConfirmQuitHandler>,
     on_sync_menu_accelerators: Option<SyncMenuAcceleratorsHandler>,
     next_client_epoch: AtomicU64,
+    next_ssh_prefs_gen: AtomicU64,
+    ssh_prefs_tx: tokio::sync::mpsc::UnboundedSender<SshPrefsApplyRequest>,
     menu_accel_sync_watermark: StdMutex<(u64, u64)>,
     current_badge_count: AtomicUsize,
     quit_state: StdMutex<QuitState>,
@@ -1378,6 +1394,14 @@ struct BackgroundTracker {
     last_summary_fp: Option<SummaryFingerprint>,
 }
 
+struct SshPrefsApplyRequest {
+    generation: u64,
+    preferences: PartialClientPreferences,
+    ssh_hosts: Vec<SshHostConfig>,
+    sync_desktop: bool,
+    reply: tokio::sync::oneshot::Sender<Result<Vec<HostSummary>, RpcError>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SessionIdentity {
     runtime_gen: u64,
@@ -1393,6 +1417,8 @@ struct FleetState {
     committed_local_scan_gen: u64,
     next_ssh_scan_gen: u64,
     committed_ssh_scan_gen: u64,
+    next_poll_gen: u64,
+    applied_poll_gens: HashMap<String, u64>,
     bg_trackers: HashMap<String, BackgroundTracker>,
     /// Sessions whose archive was accepted optimistically and whose daemon shutdown is
     /// still being verified in the background, mapped to the undo token of the archive
@@ -1401,6 +1427,7 @@ struct FleetState {
     archived_recent: Vec<ArchivedSessionEntry>,
     archived_runtimes: HashMap<String, SessionRuntime>,
     ssh_hosts: Vec<SshHostConfig>,
+    applied_ssh_prefs_gen: u64,
     hosts: Vec<HostSummary>,
 }
 
@@ -1424,6 +1451,17 @@ impl FleetState {
         }
         self.runtime_generations.insert(key.clone(), gen);
         self.sessions.insert(key, runtime);
+    }
+
+    fn bump_runtime_gen(&mut self, key: &str) {
+        self.next_runtime_gen = self.next_runtime_gen.wrapping_add(1).max(1);
+        let gen = self.next_runtime_gen;
+        self.runtime_generations.insert(key.to_string(), gen);
+    }
+
+    fn next_poll_gen(&mut self) -> u64 {
+        self.next_poll_gen = self.next_poll_gen.wrapping_add(1).max(1);
+        self.next_poll_gen
     }
 
     fn session_identity(&self, key: &str) -> Option<SessionIdentity> {
@@ -1461,6 +1499,7 @@ impl FleetState {
     fn remove_session(&mut self, key: &str) {
         self.sessions.remove(key);
         self.runtime_generations.remove(key);
+        self.applied_poll_gens.remove(key);
         self.bg_trackers.remove(key);
         self.order.retain(|existing| existing != key);
     }
@@ -1485,6 +1524,7 @@ impl FleetState {
     ) {
         let removed = self.sessions.remove(session_key);
         self.runtime_generations.remove(session_key);
+        self.applied_poll_gens.remove(session_key);
         self.bg_trackers.remove(session_key);
         self.order.retain(|key| key != session_key);
         if stopping {
@@ -1518,8 +1558,14 @@ struct SubscriptionEntry {
 }
 
 enum SubscriptionSlot {
-    Starting { gen: u64 },
-    Active { gen: u64, entry: SubscriptionEntry },
+    Starting {
+        gen: u64,
+    },
+    Active {
+        gen: u64,
+        entry: SubscriptionEntry,
+        ready: bool,
+    },
 }
 
 #[derive(Default)]
@@ -1557,12 +1603,21 @@ impl SubscriptionTable {
         }
     }
 
-    fn release_starting(&mut self, session_key: &str, gen: u64) {
-        if matches!(
-            self.slots.get(session_key),
-            Some(SubscriptionSlot::Starting { gen: current }) if *current == gen
-        ) {
-            self.slots.remove(session_key);
+    fn release_unready(&mut self, session_key: &str, gen: u64) -> Option<SubscriptionEntry> {
+        match self.slots.get(session_key) {
+            Some(SubscriptionSlot::Starting { gen: current }) if *current == gen => {
+                self.bump_gen(session_key);
+                self.slots.remove(session_key);
+                None
+            }
+            Some(SubscriptionSlot::Active { gen: current, .. }) if *current == gen => {
+                self.bump_gen(session_key);
+                match self.slots.remove(session_key) {
+                    Some(SubscriptionSlot::Active { entry, .. }) => Some(entry),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -1593,14 +1648,40 @@ impl SubscriptionTable {
         }
         self.slots.insert(
             session_key.to_string(),
-            SubscriptionSlot::Active { gen, entry },
+            SubscriptionSlot::Active {
+                gen,
+                entry,
+                ready: false,
+            },
         );
         Ok(())
     }
 
+    fn mark_ready(&mut self, session_key: &str, gen: u64) -> bool {
+        if self.generations.get(session_key).copied() != Some(gen) {
+            return false;
+        }
+        if let Some(SubscriptionSlot::Active {
+            gen: current,
+            ready,
+            ..
+        }) = self.slots.get_mut(session_key)
+        {
+            if *current == gen {
+                *ready = true;
+                return true;
+            }
+        }
+        false
+    }
+
     fn active_subscriber(&self, session_key: &str) -> Option<SessionSubscriber> {
         match self.slots.get(session_key) {
-            Some(SubscriptionSlot::Active { entry, .. }) => Some(entry.subscriber.clone()),
+            Some(SubscriptionSlot::Active {
+                entry,
+                ready: true,
+                ..
+            }) => Some(entry.subscriber.clone()),
             _ => None,
         }
     }
@@ -1661,8 +1742,16 @@ impl SubscriptionStartGuard {
 impl Drop for SubscriptionStartGuard {
     fn drop(&mut self) {
         if self.armed {
-            if let Ok(mut subscriptions) = self.inner.subscriptions.lock() {
-                subscriptions.release_starting(&self.session_key, self.gen);
+            let removed = self
+                .inner
+                .subscriptions
+                .lock()
+                .ok()
+                .and_then(|mut subscriptions| {
+                    subscriptions.release_unready(&self.session_key, self.gen)
+                });
+            if let Some(entry) = removed {
+                entry.task.abort();
             }
         }
     }
@@ -1713,6 +1802,16 @@ fn rpc_error(code: impl Into<String>, message: impl Into<String>) -> RpcError {
         message: message.into(),
         http_status: None,
         retryable: None,
+        raw: None,
+    }
+}
+
+fn retryable_rpc_error(code: impl Into<String>, message: impl Into<String>) -> RpcError {
+    RpcError {
+        code: code.into(),
+        message: message.into(),
+        http_status: None,
+        retryable: Some(true),
         raw: None,
     }
 }
@@ -2181,8 +2280,10 @@ fn daemon_signature(runtime: &SessionRuntime) -> Option<String> {
 fn merge_runtime(existing: &mut SessionRuntime, discovered: SessionRuntime) {
     let was_live = existing.summary.lifecycle == SessionLifecycleState::Live;
     let now_live = discovered.summary.lifecycle == SessionLifecycleState::Live;
+    let same_live_daemon =
+        was_live && now_live && daemon_signature(existing) == daemon_signature(&discovered);
     match (was_live, now_live) {
-        (true, true) => {
+        (true, true) if same_live_daemon => {
             existing.session_dir = discovered.session_dir;
             existing.record = discovered.record;
             existing.token = discovered.token;
@@ -2223,6 +2324,24 @@ fn merge_runtime(existing: &mut SessionRuntime, discovered: SessionRuntime) {
                         WarmCacheStatus::UnknownOrCold { pause_reason: None };
                 }
             }
+        }
+        (true, true) => {
+            // Different live daemon instance for the same session key: replace runtime cleanly
+            // so old activity/warm_cache/archive_risk/acknowledged_error do not leak across daemons.
+            let title = existing.summary.title.clone();
+            let starred = existing.summary.starred;
+            let started_at = existing.summary.started_at.clone();
+            let last_active_at_ms = existing.summary.last_active_at_ms;
+            let latest_fyi = existing.summary.latest_fyi.clone();
+            *existing = discovered;
+            if existing.summary.title.is_empty() && !title.is_empty() {
+                existing.summary.title = title;
+            }
+            existing.summary.starred = existing.summary.starred || starred;
+            existing.summary.started_at = existing.summary.started_at.clone().or(started_at);
+            existing.summary.last_active_at_ms =
+                max_optional_u64(existing.summary.last_active_at_ms, last_active_at_ms);
+            existing.summary.latest_fyi = existing.summary.latest_fyi.clone().or(latest_fyi);
         }
         (false, false) => {
             *existing = discovered;
@@ -2293,8 +2412,18 @@ fn summarize_systemic_failure(value: &Value) -> Option<String> {
     None
 }
 
+struct BackgroundPollTarget {
+    runtime: SessionRuntime,
+    tracker: BackgroundTracker,
+    managed_token: Option<u64>,
+    identity: SessionIdentity,
+    poll_gen: u64,
+}
+
 struct BackgroundPollOutcome {
     session_key: String,
+    identity: SessionIdentity,
+    poll_gen: u64,
     title: Option<String>,
     starred: Option<bool>,
     latest_fyi: Option<Option<String>>,
@@ -2306,10 +2435,15 @@ struct BackgroundPollOutcome {
 
 async fn poll_single_unsubscribed_session(
     inner: Arc<Inner>,
-    runtime: SessionRuntime,
-    mut tracker: BackgroundTracker,
-    managed_token: Option<u64>,
+    target: BackgroundPollTarget,
 ) -> Option<BackgroundPollOutcome> {
+    let BackgroundPollTarget {
+        runtime,
+        mut tracker,
+        managed_token,
+        identity,
+        poll_gen,
+    } = target;
     let session_key = runtime.summary.session_key.clone();
     if runtime.record.as_ref().and_then(|r| r.port).is_none() || runtime.token.is_none() {
         return None;
@@ -2335,6 +2469,8 @@ async fn poll_single_unsubscribed_session(
             activity.discreet_error = Some(err.message);
             return Some(BackgroundPollOutcome {
                 session_key,
+                identity,
+                poll_gen,
                 title: None,
                 starred: None,
                 latest_fyi: None,
@@ -2627,6 +2763,8 @@ async fn poll_single_unsubscribed_session(
 
     Some(BackgroundPollOutcome {
         session_key,
+        identity,
+        poll_gen,
         title,
         starred: Some(state.value.session_starred),
         latest_fyi: Some(latest_fyi),
@@ -2687,8 +2825,9 @@ enum DiscoveryScope {
 }
 
 struct ScopeCommitResult {
-    poll_targets: Vec<(SessionRuntime, BackgroundTracker, Option<u64>)>,
+    poll_targets: Vec<BackgroundPollTarget>,
     removed_keys: Vec<String>,
+    invalidated_subscription_keys: Vec<String>,
     changed_sessions: bool,
     changed_hosts: bool,
 }
@@ -2706,6 +2845,7 @@ async fn commit_scope_and_collect_polls(
                 return ScopeCommitResult {
                     poll_targets: Vec::new(),
                     removed_keys: Vec::new(),
+                    invalidated_subscription_keys: Vec::new(),
                     changed_sessions: false,
                     changed_hosts: false,
                 };
@@ -2717,6 +2857,7 @@ async fn commit_scope_and_collect_polls(
                 return ScopeCommitResult {
                     poll_targets: Vec::new(),
                     removed_keys: Vec::new(),
+                    invalidated_subscription_keys: Vec::new(),
                     changed_sessions: false,
                     changed_hosts: false,
                 };
@@ -2735,6 +2876,7 @@ async fn commit_scope_and_collect_polls(
     };
 
     let mut removed_keys: Vec<String> = Vec::new();
+    let mut invalidated_subscription_keys: Vec<String> = Vec::new();
     let mut admitted_keys: Vec<String> = Vec::new();
     let discovered_keys: HashSet<String> = discovered
         .iter()
@@ -2833,6 +2975,17 @@ async fn commit_scope_and_collect_polls(
         }
     }
 
+    let eligible_at_scan_start = match &scope {
+        DiscoveryScope::Local {
+            eligible_at_scan_start,
+            ..
+        }
+        | DiscoveryScope::Ssh {
+            eligible_at_scan_start,
+            ..
+        } => eligible_at_scan_start,
+    };
+
     for runtime in discovered {
         let key = runtime.summary.session_key.clone();
         let is_live = runtime.summary.lifecycle == SessionLifecycleState::Live;
@@ -2840,6 +2993,16 @@ async fn commit_scope_and_collect_polls(
 
         if fleet.stopping_sessions.contains_key(&key) {
             continue;
+        }
+
+        // Reject stale merges when a session was registered or replaced mid-scan.
+        if fleet.sessions.contains_key(&key) {
+            let matches_scan_start = eligible_at_scan_start
+                .get(&key)
+                .is_some_and(|expected| fleet.session_identity(&key).as_ref() == Some(expected));
+            if !matches_scan_start {
+                continue;
+            }
         }
 
         let mut re_admitting_archived = false;
@@ -2865,8 +3028,14 @@ async fn commit_scope_and_collect_polls(
         if re_admitting_archived || !membership_snap.working_set.contains(&key) {
             admitted_keys.push(key.clone());
         }
+        let old_sig = fleet.sessions.get(&key).and_then(daemon_signature);
         if let Some(existing) = fleet.sessions.get_mut(&key) {
             merge_runtime(existing, runtime);
+            if old_sig != sig {
+                fleet.bg_trackers.remove(&key);
+                fleet.bump_runtime_gen(&key);
+                invalidated_subscription_keys.push(key);
+            }
         } else {
             fleet.insert_session(key, runtime);
         }
@@ -2900,39 +3069,52 @@ async fn commit_scope_and_collect_polls(
     if matches!(scope, DiscoveryScope::Local { complete: true, .. }) {
         inner.reconcile_managed_local_daemons(&fleet);
     }
-    let poll_targets: Vec<(SessionRuntime, BackgroundTracker, Option<u64>)> = fleet
-        .order
-        .iter()
-        .filter(|key| !subscribed_keys.contains(*key))
-        .filter_map(|key| {
-            let rt = fleet.sessions.get(key)?;
-            if rt.ssh_alias.is_none() != is_local_scope {
-                return None;
-            }
-            if rt.summary.lifecycle != SessionLifecycleState::Live {
-                return None;
-            }
-            let managed_token = if rt.ssh_alias.is_none() {
-                inner
-                    .managed_local_instance(key)
-                    .filter(|inst| {
-                        rt.summary.session_id == inst.session_id
-                            && rt.record.as_ref().and_then(|r| r.pid) == inst.pid
-                            && rt.record.as_ref().and_then(|r| r.port) == inst.port
-                    })
-                    .map(|inst| inst.instance_token)
-            } else {
-                None
-            };
-            let tracker = fleet.bg_trackers.get(key).cloned().unwrap_or_default();
-            Some((rt.clone(), tracker, managed_token))
-        })
-        .collect();
+    let ordered_keys: Vec<String> = fleet.order.clone();
+    let mut poll_targets = Vec::new();
+    for key in &ordered_keys {
+        if subscribed_keys.contains(key) {
+            continue;
+        }
+        let Some(rt) = fleet.sessions.get(key).cloned() else {
+            continue;
+        };
+        if rt.ssh_alias.is_none() != is_local_scope {
+            continue;
+        }
+        if rt.summary.lifecycle != SessionLifecycleState::Live {
+            continue;
+        }
+        let Some(identity) = fleet.session_identity(key) else {
+            continue;
+        };
+        let managed_token = if rt.ssh_alias.is_none() {
+            inner
+                .managed_local_instance(key)
+                .filter(|inst| {
+                    rt.summary.session_id == inst.session_id
+                        && rt.record.as_ref().and_then(|r| r.pid) == inst.pid
+                        && rt.record.as_ref().and_then(|r| r.port) == inst.port
+                })
+                .map(|inst| inst.instance_token)
+        } else {
+            None
+        };
+        let tracker = fleet.bg_trackers.get(key).cloned().unwrap_or_default();
+        let poll_gen = fleet.next_poll_gen();
+        poll_targets.push(BackgroundPollTarget {
+            runtime: rt,
+            tracker,
+            managed_token,
+            identity,
+            poll_gen,
+        });
+    }
 
     let new_sessions = fleet.sessions_vec();
     ScopeCommitResult {
         poll_targets,
         removed_keys,
+        invalidated_subscription_keys,
         changed_sessions: new_sessions != old_sessions,
         changed_hosts: fleet.hosts != old_hosts,
     }
@@ -2940,18 +3122,16 @@ async fn commit_scope_and_collect_polls(
 
 async fn run_polls_and_apply(
     inner: &Arc<Inner>,
-    poll_targets: Vec<(SessionRuntime, BackgroundTracker, Option<u64>)>,
+    poll_targets: Vec<BackgroundPollTarget>,
 ) -> bool {
     if poll_targets.is_empty() {
         return false;
     }
     let mut poll_outcomes = Vec::new();
     let mut join_set = JoinSet::new();
-    for (runtime, tracker, managed_token) in poll_targets {
+    for target in poll_targets {
         let inner_clone = inner.clone();
-        join_set.spawn(async move {
-            poll_single_unsubscribed_session(inner_clone, runtime, tracker, managed_token).await
-        });
+        join_set.spawn(async move { poll_single_unsubscribed_session(inner_clone, target).await });
     }
     while let Some(res) = join_set.join_next().await {
         if let Ok(Some(outcome)) = res {
@@ -2971,6 +3151,16 @@ async fn run_polls_and_apply(
 
     for outcome in poll_outcomes {
         if subscribed_now.contains(&outcome.session_key) {
+            continue;
+        }
+        if fleet.session_identity(&outcome.session_key).as_ref() != Some(&outcome.identity) {
+            continue;
+        }
+        if fleet
+            .applied_poll_gens
+            .get(&outcome.session_key)
+            .is_some_and(|applied| outcome.poll_gen <= *applied)
+        {
             continue;
         }
         let mut updated = false;
@@ -3016,6 +3206,9 @@ async fn run_polls_and_apply(
             }
         }
         if updated {
+            fleet
+                .applied_poll_gens
+                .insert(outcome.session_key.clone(), outcome.poll_gen);
             fleet
                 .bg_trackers
                 .insert(outcome.session_key, outcome.tracker);
@@ -3092,7 +3285,11 @@ async fn refresh_local_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(
         None,
     )
     .await;
-    for key in local_commit.removed_keys {
+    for key in local_commit
+        .removed_keys
+        .into_iter()
+        .chain(local_commit.invalidated_subscription_keys)
+    {
         stop_subscription(inner, &key);
     }
     let local_poll_changed = run_polls_and_apply(inner, local_commit.poll_targets).await;
@@ -3218,7 +3415,11 @@ async fn refresh_ssh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(),
         Some(ssh_host_summaries),
     )
     .await;
-    for key in ssh_commit.removed_keys {
+    for key in ssh_commit
+        .removed_keys
+        .into_iter()
+        .chain(ssh_commit.invalidated_subscription_keys)
+    {
         stop_subscription(inner, &key);
     }
     let ssh_poll_changed = run_polls_and_apply(inner, ssh_commit.poll_targets).await;
@@ -3439,6 +3640,69 @@ fn reload_status_queued_unconfirmed_exhausted() -> SessionReloadStatus {
     }
 }
 
+struct ManualReloadGuard {
+    inner: Arc<Inner>,
+    session_key: String,
+    managed_token: Option<u64>,
+    published_reloading: bool,
+    armed: bool,
+}
+
+impl ManualReloadGuard {
+    fn new(inner: Arc<Inner>, session_key: String, managed_token: Option<u64>) -> Self {
+        Self {
+            inner,
+            session_key,
+            managed_token,
+            published_reloading: false,
+            armed: true,
+        }
+    }
+
+    fn mark_reloading_published(&mut self) {
+        self.published_reloading = true;
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ManualReloadGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(tok) = self.managed_token {
+            if !self.inner.auto_reload.is_current_token(&self.session_key, tok) {
+                return;
+            }
+            if self.inner.auto_reload.pending_origin(&self.session_key)
+                == PendingReloadOrigin::ManualInFlight
+            {
+                self.inner.auto_reload.set_pending_origin(
+                    &self.session_key,
+                    tok,
+                    PendingReloadOrigin::None,
+                );
+                if self.inner.auto_reload.has_any_active_dirty() {
+                    self.inner.auto_reload.notify_wake();
+                }
+            }
+        }
+        if self.published_reloading {
+            let still_reloading = self
+                .inner
+                .get_reload_status(&self.session_key)
+                .is_some_and(|st| st.phase == SessionReloadPhase::Reloading);
+            if still_reloading {
+                self.inner
+                    .update_session_reload_status(&self.session_key, None);
+            }
+        }
+    }
+}
+
 async fn reload_session_daemon(
     inner: &Arc<Inner>,
     session_key: &str,
@@ -3455,12 +3719,18 @@ async fn reload_session_daemon(
             .auto_reload
             .set_pending_origin(session_key, tok, PendingReloadOrigin::ManualInFlight);
     }
+    let mut manual_guard = ManualReloadGuard::new(
+        Arc::clone(inner),
+        session_key.to_string(),
+        managed_token,
+    );
 
     let connection = match connect_session(inner, session_key).await {
         Ok(conn) => conn,
         Err(err) => {
             if let Some(tok) = managed_token {
                 if !inner.auto_reload.is_current_token(session_key, tok) {
+                    manual_guard.disarm();
                     return Err(err);
                 }
                 inner
@@ -3473,6 +3743,7 @@ async fn reload_session_daemon(
                     err.message.clone(),
                 ))),
             );
+            manual_guard.disarm();
             return Err(err);
         }
     };
@@ -3493,6 +3764,7 @@ async fn reload_session_daemon(
     // Revalidate managed instance token after connect_session().await before publishing Reloading.
     if let Some(tok) = managed_token {
         if !inner.auto_reload.is_current_token(session_key, tok) {
+            manual_guard.disarm();
             return Err(rpc_error(
                 "session_replaced",
                 "managed session instance was replaced before reload dispatch",
@@ -3501,6 +3773,7 @@ async fn reload_session_daemon(
     }
 
     inner.update_session_reload_status(session_key, Some(reload_status_reloading()));
+    manual_guard.mark_reloading_published();
 
     let reload_result = connection.client.reload_daemon().await;
 
@@ -3508,6 +3781,7 @@ async fn reload_session_daemon(
     // discard stale status publication and coordinator origin updates.
     if let Some(tok) = managed_token {
         if !inner.auto_reload.is_current_token(session_key, tok) {
+            manual_guard.disarm();
             return match reload_result {
                 Ok(fetched) => Ok(fetched.value),
                 Err(err) => {
@@ -3607,6 +3881,7 @@ async fn reload_session_daemon(
                     );
                 }
             }
+            manual_guard.disarm();
             Ok(fetched.value)
         }
         Err(err) => {
@@ -3679,6 +3954,7 @@ async fn reload_session_daemon(
                     }
                 }
             }
+            manual_guard.disarm();
             Err(rpc_error)
         }
     }
@@ -4675,23 +4951,31 @@ async fn start_live_subscription(
                     }
                 }
             });
-            let ok = subscriptions
+            subscriptions
                 .commit_active(session_key, gen, SubscriptionEntry { subscriber, task })
-                .is_ok();
-            if ok {
-                start_guard.disarm();
-            }
-            ok
+                .is_ok()
         }
     };
     if !committed {
         if let Some(subscription) = subscription_opt {
             subscription.shutdown().await;
         }
-        return Err(rpc_error(
+        return Err(retryable_rpc_error(
             "subscription_cancelled",
             format!("subscription startup cancelled for {session_key}"),
         ));
+    }
+
+    #[cfg(test)]
+    {
+        let hook = inner
+            .test_subscribe_after_commit
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(hook) = hook {
+            hook(session_key, gen).await;
+        }
     }
 
     // Complete baseline summary installation BEFORE publishing baseline events and releasing
@@ -4703,18 +4987,22 @@ async fn start_live_subscription(
 
     let baseline_published = {
         match inner.subscriptions.lock() {
-            Ok(subs) if subs.is_active_current(session_key, gen) => {
+            Ok(mut subs) if subs.is_active_current(session_key, gen) => {
                 for event in baseline_events {
                     inner.emit_event(event);
                 }
-                true
+                subs.mark_ready(session_key, gen)
             }
             _ => false,
         }
     };
-    if baseline_published {
-        let _ = ready_tx.send(());
+    if !baseline_published || ready_tx.send(()).is_err() {
+        return Err(retryable_rpc_error(
+            "subscription_cancelled",
+            format!("subscription startup cancelled for {session_key}"),
+        ));
     }
+    start_guard.disarm();
     Ok(snapshot)
 }
 
@@ -4845,6 +5133,63 @@ fn hydrate_stopped_snapshot(runtime: &SessionRuntime) -> SessionViewSnapshot {
     }
 }
 
+async fn run_ssh_prefs_worker(
+    weak: Weak<Inner>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<SshPrefsApplyRequest>,
+) {
+    while let Some(req) = rx.recv().await {
+        let Some(inner) = weak.upgrade() else {
+            break;
+        };
+        let result = match inner.store.save_preferences(req.preferences).await {
+            Ok(()) => {
+                {
+                    let mut fleet = inner.fleet.lock().await;
+                    if req.generation > fleet.applied_ssh_prefs_gen {
+                        fleet.applied_ssh_prefs_gen = req.generation;
+                        fleet.ssh_hosts = req.ssh_hosts;
+                    }
+                }
+                let _ = refresh_fleet(&inner, true).await;
+                if req.sync_desktop {
+                    let sessions = inner.fleet.lock().await.sessions_vec();
+                    inner.sync_desktop_state(&sessions);
+                }
+                let hosts = inner.fleet.lock().await.hosts.clone();
+                Ok(hosts)
+            }
+            Err(error) => Err(rpc_error("store_error", error.to_string())),
+        };
+        let _ = req.reply.send(result);
+    }
+}
+
+async fn apply_ssh_preferences(
+    inner: &Arc<Inner>,
+    preferences: PartialClientPreferences,
+    ssh_hosts: Vec<SshHostConfig>,
+    sync_desktop: bool,
+) -> Result<Vec<HostSummary>, RpcError> {
+    let generation = inner
+        .next_ssh_prefs_gen
+        .fetch_add(1, AtomicOrdering::SeqCst)
+        + 1;
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    inner
+        .ssh_prefs_tx
+        .send(SshPrefsApplyRequest {
+            generation,
+            preferences,
+            ssh_hosts,
+            sync_desktop,
+            reply: reply_tx,
+        })
+        .map_err(|_| rpc_error("internal_error", "ssh preferences worker stopped"))?;
+    reply_rx
+        .await
+        .map_err(|_| rpc_error("internal_error", "ssh preferences worker cancelled"))?
+}
+
 async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcError> {
     match req {
         BridgeRequest::GetBootstrap => {
@@ -4854,17 +5199,16 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
         }
         BridgeRequest::ConfigureSshHosts { hosts } => {
             let hosts = validate_ssh_hosts(hosts)?;
-            inner
-                .store
-                .save_preferences(PartialClientPreferences {
+            let hosts = apply_ssh_preferences(
+                inner,
+                PartialClientPreferences {
                     ssh_hosts: Some(hosts.clone()),
                     ..PartialClientPreferences::default()
-                })
-                .await
-                .map_err(|error| rpc_error("store_error", error.to_string()))?;
-            inner.fleet.lock().await.ssh_hosts = hosts;
-            let _ = refresh_fleet(inner, true).await;
-            let hosts = inner.fleet.lock().await.hosts.clone();
+                },
+                hosts,
+                false,
+            )
+            .await?;
             encode(ConfigureSshHostsResponse { hosts })
         }
         BridgeRequest::CreateSession {
@@ -6226,16 +6570,14 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 }
                 None => None,
             };
-            inner
-                .store
-                .save_preferences(preferences)
-                .await
-                .map_err(|error| rpc_error("store_error", error.to_string()))?;
             if let Some(hosts) = ssh_hosts_update {
-                inner.fleet.lock().await.ssh_hosts = hosts;
-                let _ = refresh_fleet(inner, true).await;
-            }
-            {
+                apply_ssh_preferences(inner, preferences, hosts, true).await?;
+            } else {
+                inner
+                    .store
+                    .save_preferences(preferences)
+                    .await
+                    .map_err(|error| rpc_error("store_error", error.to_string()))?;
                 let sessions = inner.fleet.lock().await.sessions_vec();
                 inner.sync_desktop_state(&sessions);
             }
@@ -7198,7 +7540,7 @@ async fn archive_session(
     };
 
     if !daemon_present {
-        let (response, persist_result) = {
+        let (response, persist_result, archived_ptys) = {
             let mut fleet = inner.fleet.lock().await;
             fleet.remove_session_and_archive(
                 session_key,
@@ -7207,6 +7549,7 @@ async fn archive_session(
                 runtime.clone(),
                 false,
             );
+            let archived_ptys = inner.pty.fence_archive_session(session_key);
             let persist_res = inner
                 .membership
                 .lock()
@@ -7219,6 +7562,7 @@ async fn archive_session(
                     archived_recent: fleet.archived_recent.clone(),
                 },
                 persist_res,
+                archived_ptys,
             )
         };
         stop_subscription(inner, session_key);
@@ -7238,10 +7582,12 @@ async fn archive_session(
                     hook(&key_task).await;
                 }
             }
-            invalidate_local_search_index(&inner_task, &key_task).await;
-            let pty = Arc::clone(&inner_task.pty);
-            let key_for_pty = key_task.clone();
-            let _ = tokio::task::spawn_blocking(move || pty.archive_session(&key_for_pty)).await;
+            let _ = tokio::task::spawn_blocking(move || archived_ptys.terminate()).await;
+            let inner_search = Arc::clone(&inner_task);
+            let key_search = key_task.clone();
+            tokio::spawn(async move {
+                invalidate_local_search_index(&inner_search, &key_search).await;
+            });
             inner_task.emit_sessions_updated().await;
             let _ = done_tx.send(());
         });
@@ -7263,7 +7609,7 @@ async fn archive_session(
         return Ok(response);
     }
 
-    let response = {
+    let (response, archived_ptys) = {
         let mut fleet = inner.fleet.lock().await;
         fleet.remove_session_and_archive(
             session_key,
@@ -7272,11 +7618,15 @@ async fn archive_session(
             runtime.clone(),
             true,
         );
-        ArchiveSessionResponse::Accepted {
-            archived,
-            sessions: fleet.sessions_vec(),
-            archived_recent: fleet.archived_recent.clone(),
-        }
+        let archived_ptys = inner.pty.fence_archive_session(session_key);
+        (
+            ArchiveSessionResponse::Accepted {
+                archived,
+                sessions: fleet.sessions_vec(),
+                archived_recent: fleet.archived_recent.clone(),
+            },
+            archived_ptys,
+        )
     };
     stop_subscription(inner, session_key);
     inner.retire_managed_local_daemon(session_key);
@@ -7295,19 +7645,31 @@ async fn archive_session(
                 hook(&key_task).await;
             }
         }
-        invalidate_local_search_index(&inner_task, &key_task).await;
-        let pty = Arc::clone(&inner_task.pty);
-        let key_for_pty = key_task.clone();
-        let _ = tokio::task::spawn_blocking(move || pty.archive_session(&key_for_pty)).await;
+        let _ = tokio::task::spawn_blocking(move || archived_ptys.terminate()).await;
+        let still_owned = {
+            let fleet = inner_task.fleet.lock().await;
+            fleet.stopping_owned_by(&key_task, &undo_token)
+                && fleet
+                    .archived_recent
+                    .iter()
+                    .any(|entry| entry.undo_token == undo_token)
+        };
+        if still_owned {
+            spawn_archive_terminate(
+                &inner_task,
+                runtime,
+                key_task.clone(),
+                undo_token,
+                archived_sig,
+                archived_at_ms,
+            );
+        }
+        let inner_search = Arc::clone(&inner_task);
+        let key_search = key_task.clone();
+        tokio::spawn(async move {
+            invalidate_local_search_index(&inner_search, &key_search).await;
+        });
         inner_task.emit_sessions_updated().await;
-        spawn_archive_terminate(
-            &inner_task,
-            runtime,
-            key_task,
-            undo_token,
-            archived_sig,
-            archived_at_ms,
-        );
         let _ = done_tx.send(());
     });
     let _ = done_rx.await;
@@ -7369,6 +7731,7 @@ async fn undo_archive_session(
         let restored = runtime.summary.clone();
         let key = restored.session_key.clone();
         fleet.insert_session(key.clone(), runtime);
+        inner.pty.unarchive_session(&key);
         let persist_res = inner
             .membership
             .lock()
@@ -7384,7 +7747,6 @@ async fn undo_archive_session(
         )
     };
     stop_subscription(inner, &response.restored_session.session_key);
-    inner.pty.unarchive_session(&response.restored_session.session_key);
     inner.emit_sessions_updated().await;
     if let Err(err) = persist_result {
         return Err(RpcError {
@@ -11639,6 +12001,454 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cancelling_subscribe_after_commit_active_cleans_up_and_resubscribe_receives_live_events() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-sub-commit-cancel-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let handle = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id("0simsubcancel")
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Initial Title"),
+        )
+        .await
+        .expect("start simulator");
+        handle
+            .write_session_files(&sessions_v1)
+            .expect("write session files");
+
+        let core = Arc::new(
+            Core::with_options(CoreOptions {
+                app_mode: AppMode::Desktop,
+                state_dir_override: Some(state_dir),
+                polytoken_data_dir_override: Some(data_dir),
+                polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+                ..CoreOptions::default()
+            })
+            .await
+            .expect("create core"),
+        );
+
+        let session_key = "local:0simsubcancel";
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<u64>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(AsyncMutex::new(Some(release_rx)));
+        *core
+            .inner
+            .test_subscribe_after_commit
+            .lock()
+            .expect("hook lock") = Some(Arc::new(move |_key: &str, gen: u64| {
+            let entered_tx = Arc::clone(&entered_tx);
+            let release_rx = Arc::clone(&release_rx);
+            Box::pin(async move {
+                if let Some(tx) = entered_tx.lock().expect("entered lock").take() {
+                    let _ = tx.send(gen);
+                }
+                if let Some(rx) = release_rx.lock().await.take() {
+                    let _ = rx.await;
+                }
+            })
+        }));
+
+        let core_for_rpc = Arc::clone(&core);
+        let first_task = tokio::spawn(async move {
+            core_for_rpc
+                .rpc(json!({
+                    "type": "subscribe_session",
+                    "session_key": session_key,
+                }))
+                .await
+        });
+
+        let first_gen = tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("timed out waiting for commit_active hook")
+            .expect("entered_tx dropped");
+
+        // Confirm the unready Active slot is installed at first_gen before cancellation.
+        assert_eq!(
+            core.inner
+                .subscriptions
+                .lock()
+                .expect("subs lock")
+                .active_generation(session_key),
+            Some(first_gen)
+        );
+
+        // Cancel the RPC future after commit_active but before readiness publication.
+        first_task.abort();
+        let join_err = first_task
+            .await
+            .expect_err("aborted subscribe RPC should return JoinError");
+        assert!(join_err.is_cancelled());
+        drop(release_tx);
+
+        // SubscriptionStartGuard must have removed the unready Active generation.
+        {
+            let subs = core.inner.subscriptions.lock().expect("subs lock");
+            assert_eq!(subs.active_generation(session_key), None);
+            assert!(!subs.has_starting_slot(session_key));
+        }
+
+        // Clear the pause hook, listen for broadcast events, and resubscribe cleanly.
+        *core
+            .inner
+            .test_subscribe_after_commit
+            .lock()
+            .expect("hook lock") = None;
+        let mut events_rx = core.subscribe();
+        let resub_res = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+            }))
+            .await;
+        assert_eq!(resub_res["ok"], json!(true), "resubscribe failed: {resub_res}");
+
+        let second_gen = core
+            .inner
+            .subscriptions
+            .lock()
+            .expect("subs lock")
+            .active_generation(session_key)
+            .expect("second active generation");
+        assert!(second_gen > first_gen);
+
+        // Mutate the session title via RPC and verify a live header event arrives on the stream.
+        let rename_res = core
+            .rpc(json!({
+                "type": "set_title",
+                "session_key": session_key,
+                "title": "Live After Cancel",
+            }))
+            .await;
+        assert_eq!(rename_res["ok"], json!(true), "rename failed: {rename_res}");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_live_title = false;
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), events_rx.recv()).await {
+                Ok(Ok(ev)) => {
+                    if ev["type"] == json!("session_header_updated")
+                        && ev["session_key"] == json!(session_key)
+                        && ev["header"]["title"] == json!("Live After Cancel")
+                    {
+                        saw_live_title = true;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_live_title,
+            "resubscribed session did not receive live session_header_updated event"
+        );
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn delayed_archive_cleanup_does_not_terminate_restored_session_terminal_or_daemon() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-archive-restore-pty-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let handle = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id("0simarchrestore")
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Archive Restore PTY"),
+        )
+        .await
+        .expect("start simulator");
+        handle
+            .write_session_files(&sessions_v1)
+            .expect("write session files");
+
+        let core = Arc::new(
+            Core::with_options(CoreOptions {
+                app_mode: AppMode::Desktop,
+                state_dir_override: Some(state_dir),
+                polytoken_data_dir_override: Some(data_dir),
+                polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+                ..CoreOptions::default()
+            })
+            .await
+            .expect("create core"),
+        );
+
+        let session_key = "local:0simarchrestore";
+        let old_term = core
+            .inner
+            .pty
+            .create(session_key, &project_dir, None, Some(80), Some(24))
+            .expect("create initial terminal");
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(AsyncMutex::new(Some(release_rx)));
+        *core
+            .inner
+            .test_archive_before_post_commit
+            .lock()
+            .expect("hook lock") = Some(Arc::new(move |_key: &str| {
+            let entered_tx = Arc::clone(&entered_tx);
+            let release_rx = Arc::clone(&release_rx);
+            Box::pin(async move {
+                if let Some(tx) = entered_tx.lock().expect("entered lock").take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().await.take() {
+                    let _ = rx.await;
+                }
+            })
+        }));
+
+        let core_for_arch = Arc::clone(&core);
+        let archive_task = tokio::spawn(async move {
+            core_for_arch
+                .rpc(json!({
+                    "type": "archive_session",
+                    "session_key": session_key,
+                    "confirmed_active_work": true,
+                }))
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("timed out waiting for archive post-commit hook")
+            .expect("entered_tx dropped");
+
+        // Synchronous PTY fencing must already have removed the pre-archive terminal.
+        assert!(
+            core.inner.pty.list(session_key).is_empty(),
+            "old terminal should be fenced synchronously at archive commit"
+        );
+        assert!(
+            !core
+                .inner
+                .pty
+                .list(session_key)
+                .iter()
+                .any(|t| t.terminal_id == old_term.terminal_id)
+        );
+
+        // Interleave undo_archive_session + new terminal creation while the prior archive
+        // post-commit cleanup task is still paused.
+        let undo_token = {
+            let fleet = core.inner.fleet.lock().await;
+            fleet
+                .archived_recent
+                .iter()
+                .find(|entry| entry.session_key == session_key)
+                .expect("archived_recent entry present")
+                .undo_token
+                .clone()
+        };
+        let undo_res = core
+            .rpc(json!({
+                "type": "undo_archive_session",
+                "undo_token": undo_token,
+            }))
+            .await;
+        assert_eq!(undo_res["ok"], json!(true), "undo failed: {undo_res}");
+
+        let new_term = core
+            .inner
+            .pty
+            .create(session_key, &project_dir, None, Some(80), Some(24))
+            .expect("create new terminal after restore");
+
+        // Release the delayed archive cleanup task and let it run to completion.
+        let _ = release_tx.send(());
+        let archive_res = archive_task.await.expect("archive task join");
+        assert_eq!(archive_res["ok"], json!(true));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // The new terminal created after restore must still be alive.
+        let live_terms = core.inner.pty.list(session_key);
+        assert!(
+            live_terms
+                .iter()
+                .any(|t| t.terminal_id == new_term.terminal_id),
+            "delayed archive cleanup terminated restored session's new terminal: {live_terms:?}"
+        );
+
+        // The restored session's daemon must NOT have been terminated by the stale archive task.
+        let sub_res = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+            }))
+            .await;
+        assert_eq!(
+            sub_res["ok"],
+            json!(true),
+            "restored session daemon should still be live and subscribable: {sub_res}"
+        );
+        assert_ne!(
+            sub_res["data"]["daemon_epoch"],
+            json!("stopped"),
+            "delayed archive cleanup must not terminate restored session daemon"
+        );
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn mid_scan_register_session_not_overwritten_by_stale_stopped_discovery() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-midscan-register-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        let session_id = "0simmidscanreg";
+        let session_dir = sessions_v1.join(session_id);
+        std::fs::create_dir_all(&session_dir).expect("session dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        // Seed a stopped session on disk (session.json with no daemon.json).
+        std::fs::write(
+            session_dir.join("session.json"),
+            serde_json::to_vec(&json!({
+                "session_id": session_id,
+                "cwd": project_dir.to_string_lossy(),
+                "title": "Stopped On Disk",
+            }))
+            .expect("serialize session.json"),
+        )
+        .expect("write session.json");
+
+        let core = Arc::new(
+            Core::with_options(CoreOptions {
+                app_mode: AppMode::Desktop,
+                state_dir_override: Some(state_dir),
+                polytoken_data_dir_override: Some(data_dir),
+                polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+                ..CoreOptions::default()
+            })
+            .await
+            .expect("create core"),
+        );
+
+        let session_key = format!("local:{session_id}");
+        // Admit the stopped session into membership working_set so local discovery tracks it,
+        // while keeping it absent from fleet.sessions at scan start.
+        {
+            let mut membership = core.inner.membership.lock().expect("membership lock");
+            membership.admit_working(&session_key).expect("admit");
+        }
+        assert!(
+            !core.inner.fleet.lock().await.sessions.contains_key(&session_key),
+            "session should be absent from fleet.sessions at scan start"
+        );
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(AsyncMutex::new(Some(release_rx)));
+        *core
+            .inner
+            .test_after_local_discovery_scan
+            .lock()
+            .expect("hook lock") = Some(Arc::new(move || {
+            let entered_tx = Arc::clone(&entered_tx);
+            let release_rx = Arc::clone(&release_rx);
+            Box::pin(async move {
+                if let Some(tx) = entered_tx.lock().expect("entered lock").take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().await.take() {
+                    let _ = rx.await;
+                }
+            })
+        }));
+
+        // Start a local discovery scan that reads the Stopped session from disk, then pauses.
+        let inner_scan = Arc::clone(&core.inner);
+        let scan_task = tokio::spawn(async move { refresh_local_fleet(&inner_scan, false).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("timed out waiting for discovery scan hook")
+            .expect("entered_tx dropped");
+
+        // Mid-scan: start a live simulator for the same session and register it in fleet.
+        let handle = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id(session_id)
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Resumed Mid-Scan"),
+        )
+        .await
+        .expect("start simulator");
+        handle
+            .write_session_files(&sessions_v1)
+            .expect("write live session files");
+        let discovered_live = core
+            .inner
+            .local
+            .discover_active_and_tracked(&HashSet::from([session_id.to_string()]))
+            .await
+            .expect("discover live")
+            .into_iter()
+            .find(|s| s.session_id() == session_id)
+            .expect("live session found");
+        let live_port = discovered_live.record.as_ref().and_then(|r| r.port);
+        assert!(live_port.is_some(), "live session should have port");
+        register_session(&core.inner, runtime_from_local(discovered_live))
+            .await
+            .expect("register live session mid-scan");
+
+        // Release the older scan carrying the Stopped result and let it commit.
+        let _ = release_tx.send(());
+        scan_task
+            .await
+            .expect("scan task join")
+            .expect("scan succeeded");
+
+        // The live runtime registered mid-scan must NOT be overwritten by the stale Stopped scan.
+        let fleet = core.inner.fleet.lock().await;
+        let rt = fleet
+            .sessions
+            .get(&session_key)
+            .expect("session should remain in fleet");
+        assert_eq!(rt.summary.lifecycle, SessionLifecycleState::Live);
+        assert_eq!(rt.record.as_ref().and_then(|r| r.port), live_port);
+        drop(fleet);
 
         drop(core);
         handle.shutdown().await;

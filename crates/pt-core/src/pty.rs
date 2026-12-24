@@ -503,6 +503,23 @@ struct PtyState {
     archived_sessions: HashSet<String>,
 }
 
+/// Terminals captured synchronously when fencing a session for archive,
+/// so potentially blocking process termination can run asynchronously without
+/// touching terminals created after a concurrent restore/unarchive.
+pub struct ArchivedPtyTerminals {
+    sessions: Vec<Arc<PtySession>>,
+}
+
+impl ArchivedPtyTerminals {
+    pub fn terminate(self) -> usize {
+        let count = self.sessions.len();
+        for session in self.sessions {
+            session.terminate("session_archived");
+        }
+        count
+    }
+}
+
 /// Manages session-scoped local PTYs and streams their output over [`StreamHub`].
 pub struct PtyManager {
     streams: StreamHub,
@@ -727,23 +744,24 @@ impl PtyManager {
         sessions.into_iter().map(|s| s.info()).collect()
     }
 
+    pub fn fence_archive_session(&self, session_key: &str) -> ArchivedPtyTerminals {
+        let mut state = self.state.lock().expect("pty state lock");
+        state.archived_sessions.insert(session_key.to_string());
+        let ids: Vec<String> = state
+            .terminals
+            .iter()
+            .filter(|(_, s)| s.session_key == session_key)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let sessions = ids
+            .into_iter()
+            .filter_map(|id| state.terminals.remove(&id))
+            .collect();
+        ArchivedPtyTerminals { sessions }
+    }
+
     pub fn archive_session(&self, session_key: &str) -> usize {
-        let to_close: Vec<Arc<PtySession>> = {
-            let mut state = self.state.lock().expect("pty state lock");
-            state.archived_sessions.insert(session_key.to_string());
-            let ids: Vec<String> = state
-                .terminals
-                .iter()
-                .filter(|(_, s)| s.session_key == session_key)
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.into_iter().filter_map(|id| state.terminals.remove(&id)).collect()
-        };
-        let count = to_close.len();
-        for session in to_close {
-            session.terminate("session_archived");
-        }
-        count
+        self.fence_archive_session(session_key).terminate()
     }
 
     pub fn unarchive_session(&self, session_key: &str) {
