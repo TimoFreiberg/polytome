@@ -4,6 +4,12 @@ const FILE_ICON_SVG =
 const SEARCH_ICON_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="lucide"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>';
 
+export const FILE_LINK_COPY_ICON_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="lucide"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
+
+export const FILE_LINK_CHECK_ICON_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide"><path d="M20 6 9 17l-5-5"/></svg>';
+
 const KNOWN_BARE_NAMES = new Set([
   "Makefile",
   "Dockerfile",
@@ -81,7 +87,19 @@ function formatAbsoluteDisplay(candidate: string): string {
   return base + suffix;
 }
 
-function makeFileLinkElement(candidate: string, content: Node | string): HTMLAnchorElement {
+function makeFileLinkCopyButton(candidate: string): HTMLButtonElement {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "file-link-copy";
+  btn.setAttribute("data-file-link-copy", candidate);
+  btn.setAttribute("data-ui-control", "true");
+  btn.setAttribute("aria-label", "Copy path");
+  btn.title = "Copy path";
+  btn.innerHTML = FILE_LINK_COPY_ICON_SVG;
+  return btn;
+}
+
+function makeFileLinkElement(candidate: string, content: Node | string): HTMLElement {
   const exact = isAbsoluteCandidate(candidate);
   const a = document.createElement("a");
   a.href = "#";
@@ -106,7 +124,11 @@ function makeFileLinkElement(candidate: string, content: Node | string): HTMLAnc
     }
     a.append(content);
   }
-  return a;
+  if (!exact) return a;
+  const group = document.createElement("span");
+  group.className = "file-link-group";
+  group.append(a, makeFileLinkCopyButton(candidate));
+  return group;
 }
 
 function makeExternalLinkElement(url: string, content: Node | string): HTMLAnchorElement {
@@ -291,6 +313,12 @@ export function linkifyTranscriptElement(root: HTMLElement): void {
         icon.setAttribute("aria-hidden", "true");
         icon.innerHTML = FILE_ICON_SVG;
         a.prepend(icon);
+      }
+      if (!a.parentElement?.classList.contains("file-link-group")) {
+        const group = document.createElement("span");
+        group.className = "file-link-group";
+        a.replaceWith(group);
+        group.append(a, makeFileLinkCopyButton(file));
       }
     } else if (/^https?:\/\//i.test(href)) {
       a.setAttribute("data-external-url", "true");

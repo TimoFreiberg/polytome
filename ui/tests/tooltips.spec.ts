@@ -50,6 +50,7 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
         paddingRight: parseFloat(cs.paddingRight),
         maxWidth: parseFloat(cs.maxWidth),
         pointerEvents: cs.pointerEvents,
+        userSelect: cs.userSelect || cs.webkitUserSelect,
       };
     });
     expect(styles.fontSize).toBeGreaterThanOrEqual(12.5);
@@ -58,7 +59,8 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     expect(styles.paddingLeft).toBe(12);
     expect(styles.paddingRight).toBe(12);
     expect(styles.maxWidth).toBe(320);
-    expect(styles.pointerEvents).toBe("none");
+    expect(styles.pointerEvents).toBe("auto");
+    expect(styles.userSelect).toBe("text");
 
     // Verify data-tooltip + data-tooltip-shortcut and trailing " · ⌘J" parsing too.
     await p.evaluate(() => {
@@ -1225,5 +1227,119 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
         Math.abs(info.tipTop - (info.triggerBottom + 6)),
       ).toBeLessThanOrEqual(2);
     }
+  });
+
+  test("hovering onto .pt-tooltip keeps it open, allows selecting text, and dismisses on leave, Escape, or outside click", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1280, height: 840 });
+    await p.goto("/?demo");
+    await expect(p.locator(".operator")).toContainText("startup");
+
+    await p.evaluate(() => {
+      const btn = document.createElement("button");
+      btn.id = "pt-copyable-tip-trigger";
+      btn.textContent = "Inspect path";
+      btn.setAttribute(
+        "title",
+        "/Users/timo/sessions-v1/abc/scratch/report.md (⌘K)",
+      );
+      btn.style.position = "fixed";
+      btn.style.left = "420px";
+      btn.style.top = "260px";
+      btn.style.zIndex = "9999";
+      document.body.appendChild(btn);
+    });
+
+    const trigger = p.locator("#pt-copyable-tip-trigger");
+    const tooltip = p.locator("[data-pt-tooltip]");
+    const label = tooltip.locator(".pt-tooltip-label");
+    const kbd = tooltip.locator("kbd.pt-tooltip-kbd");
+
+    // 1. Open tooltip and move pointer from trigger onto the tooltip across the 8px gap.
+    await trigger.hover();
+    await expect(tooltip).toBeVisible({ timeout: 500 });
+    await expect(label).toHaveText(
+      "/Users/timo/sessions-v1/abc/scratch/report.md",
+    );
+    await expect(kbd).toHaveText("⌘K");
+
+    const kbdUserSelect = await kbd.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return cs.userSelect || cs.webkitUserSelect;
+    });
+    expect(kbdUserSelect).toBe("none");
+
+    const tipBox = (await tooltip.boundingBox())!;
+    await p.mouse.move(
+      tipBox.x + tipBox.width / 2,
+      tipBox.y + tipBox.height / 2,
+    );
+
+    // Wait longer than the 150ms hover-bridge close timer: tooltip must stay open.
+    await p.waitForTimeout(260);
+    await expect(tooltip).toBeVisible();
+
+    // 2. Drag-select text inside .pt-tooltip-label: tooltip stays open and selection matches.
+    const labelBox = (await label.boundingBox())!;
+    await p.mouse.move(labelBox.x + 2, labelBox.y + labelBox.height / 2);
+    await p.mouse.down();
+    await p.mouse.move(
+      labelBox.x + labelBox.width - 2,
+      labelBox.y + labelBox.height / 2,
+      { steps: 6 },
+    );
+    await p.mouse.up();
+
+    await expect(tooltip).toBeVisible();
+    const selectedText = await p.evaluate(
+      () => window.getSelection()?.toString() ?? "",
+    );
+    expect(selectedText.length).toBeGreaterThan(10);
+    expect("/Users/timo/sessions-v1/abc/scratch/report.md").toContain(
+      selectedText,
+    );
+
+    // Moving the pointer away while a non-collapsed selection exists inside the tooltip keeps it open.
+    await p.mouse.move(100, 100);
+    await p.waitForTimeout(260);
+    await expect(tooltip).toBeVisible();
+
+    // Pressing Escape dismisses immediately even with an active selection.
+    await p.keyboard.press("Escape");
+    await expect(tooltip).toHaveCount(0);
+
+    // 3. Re-open, hover into tooltip without selecting, then leave -> dismisses after hover-bridge delay.
+    await p.evaluate(() => window.getSelection()?.removeAllRanges());
+    await trigger.hover();
+    await expect(tooltip).toBeVisible({ timeout: 500 });
+    const tipBox2 = (await tooltip.boundingBox())!;
+    await p.mouse.move(
+      tipBox2.x + tipBox2.width / 2,
+      tipBox2.y + tipBox2.height / 2,
+    );
+    await p.waitForTimeout(220);
+    await expect(tooltip).toBeVisible();
+
+    await p.mouse.move(100, 100);
+    await expect(tooltip).toHaveCount(0, { timeout: 600 });
+
+    // 4. Re-open, hover into tooltip, then click outside -> dismisses immediately.
+    await trigger.hover();
+    await expect(tooltip).toBeVisible({ timeout: 500 });
+    const tipBox3 = (await tooltip.boundingBox())!;
+    await p.mouse.move(
+      tipBox3.x + tipBox3.width / 2,
+      tipBox3.y + tipBox3.height / 2,
+    );
+    await p.mouse.click(100, 100);
+    await expect(tooltip).toHaveCount(0);
+
+    await p.evaluate(() =>
+      document.getElementById("pt-copyable-tip-trigger")?.remove(),
+    );
   });
 });

@@ -62,7 +62,12 @@ import {
   splitRefFilePath,
   type PromptRefSegment,
 } from "./polytokenRefs";
-import { fileUriPath, linkifyTranscriptElement } from "./links";
+import {
+  FILE_LINK_CHECK_ICON_SVG,
+  FILE_LINK_COPY_ICON_SVG,
+  fileUriPath,
+  linkifyTranscriptElement,
+} from "./links";
 import { decorateFencedCodeBlocks, highlightCodeElement } from "./codeHighlight";
 import { mountMermaidBlock } from "./mermaidBlock";
 import { copyTextWithNotice, formatRelativeTime, writeClipboard } from "./model";
@@ -1214,6 +1219,8 @@ export function Markdown(p: {
   );
 }
 
+const fileLinkCopyTimers = new WeakMap<HTMLButtonElement, number>();
+
 function handleMarkdownClick(
   e: MouseEvent,
   opts: {
@@ -1228,6 +1235,33 @@ function handleMarkdownClick(
     e.preventDefault();
     e.stopPropagation();
     opts.onOpenImage(img);
+    return;
+  }
+  const copyBtn = (e.target as HTMLElement).closest<HTMLButtonElement>(
+    "[data-file-link-copy]",
+  );
+  if (copyBtn) {
+    e.preventDefault();
+    e.stopPropagation();
+    const path = copyBtn.dataset.fileLinkCopy;
+    if (!path) return;
+    void copyTextWithNotice(path, "Could not copy path.").then((ok) => {
+      if (!ok) return;
+      const prevTimer = fileLinkCopyTimers.get(copyBtn);
+      if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+      copyBtn.classList.add("copied");
+      copyBtn.innerHTML = FILE_LINK_CHECK_ICON_SVG;
+      copyBtn.title = "Copied";
+      copyBtn.setAttribute("aria-label", "Copied path");
+      const timer = window.setTimeout(() => {
+        fileLinkCopyTimers.delete(copyBtn);
+        copyBtn.classList.remove("copied");
+        copyBtn.innerHTML = FILE_LINK_COPY_ICON_SVG;
+        copyBtn.title = "Copy path";
+        copyBtn.setAttribute("aria-label", "Copy path");
+      }, 1200);
+      fileLinkCopyTimers.set(copyBtn, timer);
+    });
     return;
   }
   const fileLink = (e.target as HTMLElement).closest<HTMLElement>(

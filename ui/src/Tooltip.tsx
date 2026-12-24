@@ -3,6 +3,7 @@ import { Portal } from "solid-js/web";
 
 export const TOOLTIP_OPEN_DELAY_MS = 300;
 export const TOOLTIP_SKIP_DELAY_MS = 300;
+export const TOOLTIP_CLOSE_DELAY_MS = 150;
 const VIEWPORT_MARGIN = 8;
 const ANCHOR_GAP = 8;
 
@@ -178,8 +179,11 @@ export function TooltipHost(props: {
   let describedTarget: HTMLElement | null = null;
   let observedTarget: HTMLElement | null = null;
   let openTimer: number | undefined;
+  let closeTimer: number | undefined;
   let positionRaf: number | undefined;
   let lastClosedAt = 0;
+  let pointerInTooltip = false;
+  let pointerDownInTooltip = false;
 
   let targetAttrObserver: MutationObserver | null = null;
   let disconnectObserver: MutationObserver | null = null;
@@ -189,6 +193,33 @@ export function TooltipHost(props: {
       window.clearTimeout(openTimer);
       openTimer = undefined;
     }
+  }
+
+  function clearCloseTimer() {
+    if (closeTimer !== undefined) {
+      window.clearTimeout(closeTimer);
+      closeTimer = undefined;
+    }
+  }
+
+  function hasSelectionInsideTooltip(): boolean {
+    if (!tooltipEl || !tooltipEl.isConnected) return false;
+    const sel =
+      typeof window.getSelection === "function" ? window.getSelection() : null;
+    if (!sel || sel.isCollapsed || sel.toString().length === 0) return false;
+    const anchorIn =
+      sel.anchorNode !== null && tooltipEl.contains(sel.anchorNode);
+    const focusIn = sel.focusNode !== null && tooltipEl.contains(sel.focusNode);
+    return anchorIn || focusIn;
+  }
+
+  function scheduleClose(keepWarm: boolean) {
+    clearCloseTimer();
+    closeTimer = window.setTimeout(() => {
+      closeTimer = undefined;
+      if (pointerInTooltip || hasSelectionInsideTooltip()) return;
+      dismiss(keepWarm);
+    }, TOOLTIP_CLOSE_DELAY_MS);
   }
 
   function clearPositionRaf() {
@@ -382,9 +413,12 @@ export function TooltipHost(props: {
 
   function dismiss(keepWarm: boolean) {
     clearOpenTimer();
+    clearCloseTimer();
     clearPositionRaf();
     stopObservingTarget();
     clearDescribedBy();
+    pointerInTooltip = false;
+    pointerDownInTooltip = false;
     if (activeTarget) {
       lastClosedAt = keepWarm ? Date.now() : 0;
       restoreTitle(activeTarget);
@@ -463,25 +497,93 @@ export function TooltipHost(props: {
 
   function onPointerOver(e: PointerEvent) {
     if (e.pointerType === "touch") return;
+    if (tooltipEl && e.target instanceof Node && tooltipEl.contains(e.target)) {
+      pointerInTooltip = true;
+      clearCloseTimer();
+      return;
+    }
+    pointerInTooltip = false;
     const candidate = findTooltipTarget(e.target);
     if (!candidate) {
-      if (activeTarget || pendingTarget) {
-        dismiss(activeTarget !== null);
+      if (pendingTarget) {
+        dismiss(false);
+      } else if (activeTarget) {
+        if (!hasSelectionInsideTooltip() && closeTimer === undefined) {
+          scheduleClose(true);
+        }
       }
       return;
     }
+    if (candidate === activeTarget) {
+      clearCloseTimer();
+      return;
+    }
+    clearCloseTimer();
     scheduleFor(candidate);
   }
 
   function onPointerOut(e: PointerEvent) {
     if (e.pointerType === "touch") return;
-    const current = activeTarget ?? pendingTarget;
-    if (!current) return;
-    if (!(e.target instanceof Node) || !current.contains(e.target)) return;
-    if (e.relatedTarget instanceof Node && current.contains(e.relatedTarget)) {
+    const targetNode = e.target instanceof Node ? e.target : null;
+    const relatedNode = e.relatedTarget instanceof Node ? e.relatedTarget : null;
+    if (!targetNode) return;
+
+    if (tooltipEl && tooltipEl.contains(targetNode)) {
+      if (relatedNode && tooltipEl.contains(relatedNode)) {
+        return;
+      }
+      pointerInTooltip = false;
+      if (relatedNode && activeTarget && activeTarget.contains(relatedNode)) {
+        clearCloseTimer();
+        return;
+      }
+      if (activeTarget && !hasSelectionInsideTooltip()) {
+        scheduleClose(true);
+      }
       return;
     }
-    dismiss(activeTarget === current);
+
+    const current = activeTarget ?? pendingTarget;
+    if (!current) return;
+    if (!current.contains(targetNode)) return;
+    if (relatedNode && current.contains(relatedNode)) {
+      return;
+    }
+    if (relatedNode && tooltipEl && tooltipEl.contains(relatedNode)) {
+      pointerInTooltip = true;
+      clearCloseTimer();
+      return;
+    }
+    if (activeTarget === current) {
+      if (!hasSelectionInsideTooltip()) {
+        scheduleClose(true);
+      }
+    } else {
+      dismiss(false);
+    }
+  }
+
+  function onPointerDown(e: PointerEvent) {
+    if (tooltipEl && e.target instanceof Node && tooltipEl.contains(e.target)) {
+      pointerDownInTooltip = true;
+      clearCloseTimer();
+      return;
+    }
+    pointerDownInTooltip = false;
+    onDismissImmediate();
+  }
+
+  function onClick(e: MouseEvent) {
+    const startedInTooltip = pointerDownInTooltip;
+    pointerDownInTooltip = false;
+    if (tooltipEl && e.target instanceof Node && tooltipEl.contains(e.target)) {
+      clearCloseTimer();
+      return;
+    }
+    if (startedInTooltip && hasSelectionInsideTooltip()) {
+      return;
+    }
+    onDismissImmediate();
   }
 
   function onFocusIn(e: FocusEvent) {
@@ -563,8 +665,8 @@ export function TooltipHost(props: {
   onMount(() => {
     document.addEventListener("pointerover", onPointerOver, true);
     document.addEventListener("pointerout", onPointerOut, true);
-    document.addEventListener("pointerdown", onDismissImmediate, true);
-    document.addEventListener("click", onDismissImmediate, true);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("click", onClick, true);
     document.addEventListener("focusin", onFocusIn, true);
     document.addEventListener("focusout", onFocusOut, true);
     document.addEventListener("keydown", onKeyDown, true);
@@ -575,8 +677,8 @@ export function TooltipHost(props: {
     onCleanup(() => {
       document.removeEventListener("pointerover", onPointerOver, true);
       document.removeEventListener("pointerout", onPointerOut, true);
-      document.removeEventListener("pointerdown", onDismissImmediate, true);
-      document.removeEventListener("click", onDismissImmediate, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("click", onClick, true);
       document.removeEventListener("focusin", onFocusIn, true);
       document.removeEventListener("focusout", onFocusOut, true);
       document.removeEventListener("keydown", onKeyDown, true);

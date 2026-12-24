@@ -2208,6 +2208,46 @@ iframe {
   width: 12px;
   height: 12px;
 }
+.file-link-group {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+  max-width: 100%;
+}
+.file-link-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mut);
+  opacity: 0.65;
+  cursor: pointer;
+  flex-shrink: 0;
+  vertical-align: middle;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+.file-link-group:hover .file-link-copy,
+.file-link-copy:focus-visible,
+.file-link-copy.copied {
+  opacity: 1;
+}
+.file-link-copy:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+.file-link-copy.copied {
+  color: var(--success);
+}
+.file-link-copy svg {
+  width: 12px;
+  height: 12px;
+}
 .markdown > .md-block:first-child > :first-child,
 .markdown > :first-child {
   margin-top: 0;
@@ -8218,8 +8258,10 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   line-height: 18px;
   font-weight: 500;
   box-shadow: var(--shadow);
-  pointer-events: none;
-  user-select: none;
+  pointer-events: auto;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
   white-space: normal;
   overflow-wrap: break-word;
 }
@@ -8237,6 +8279,9 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   background: var(--hover);
   color: var(--mut);
   white-space: nowrap;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
 }
 
 /* Popover enter motion */
