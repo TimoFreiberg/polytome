@@ -1,4 +1,13 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
+import {
+  Index,
+  Show,
+  createComputed,
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  type JSX,
+} from "solid-js";
 import { Portal } from "solid-js/web";
 import { isImeEvent } from "./keys";
 import {
@@ -310,6 +319,52 @@ export function ContextMenu(p: ContextMenuProps) {
     return (labelEl?.textContent ?? el.textContent ?? "").trim().toLowerCase();
   }
 
+  function getMenuItemId(
+    item: Exclude<ContextMenuItem, { kind: "separator" }>,
+  ): string {
+    return item.id ?? item.attrs?.["data-menu-item-id"] ?? item.label;
+  }
+
+  let pendingFocusItemId: string | null = null;
+  let pendingFocusHadMenuFocus = false;
+
+  createComputed(() => {
+    void normalizedItems();
+    const active = document.activeElement;
+    if (menuEl && active instanceof HTMLElement && menuEl.contains(active)) {
+      pendingFocusHadMenuFocus = true;
+      pendingFocusItemId = active.getAttribute("data-menu-item-id");
+    } else {
+      pendingFocusHadMenuFocus = false;
+      pendingFocusItemId = null;
+    }
+  });
+
+  createEffect(() => {
+    void normalizedItems();
+    const hadFocus = pendingFocusHadMenuFocus;
+    const targetId = pendingFocusItemId;
+    pendingFocusHadMenuFocus = false;
+    pendingFocusItemId = null;
+    if (!hadFocus || !menuEl) return;
+    const enabled = getEnabledItems();
+    if (enabled.length === 0) return;
+    const match = targetId
+      ? enabled.find((el) => el.getAttribute("data-menu-item-id") === targetId)
+      : undefined;
+    const next =
+      match ??
+      (document.activeElement instanceof HTMLButtonElement &&
+      menuEl.contains(document.activeElement) &&
+      !document.activeElement.disabled
+        ? document.activeElement
+        : enabled[0]);
+    if (next && document.activeElement !== next) {
+      next.focus({ preventScroll: true });
+      scrollItemIntoView(next);
+    }
+  });
+
   createEffect(() => {
     void p.x;
     void p.y;
@@ -531,71 +586,88 @@ export function ContextMenu(p: ContextMenuProps) {
             : {}),
         }}
       >
-        <For each={normalizedItems()}>
-          {(item) =>
-            item.kind === "separator" ? (
-              <div class="context-menu-sep" role="separator" />
-            ) : (
-              <button
-                type="button"
-                role={item.role ?? "menuitem"}
-                aria-checked={
-                  item.role === "menuitemradio" ? !!item.checked : undefined
-                }
-                class={
-                  item.itemClass
-                    ? `context-menu-item ${item.itemClass}`
-                    : "context-menu-item"
-                }
-                classList={{
-                  danger: !!item.danger,
-                  active: item.role === "menuitemradio" && !!item.checked,
-                }}
-                disabled={item.disabled}
-                title={item.title}
-                {...(item.attrs ?? {})}
-                onClick={(ev) => {
-                  if (item.disabled) return;
-                  const wasKeyboard = ev.detail === 0;
-                  const invoker = wasKeyboard ? resolveInvoker() : null;
-                  p.onClose();
-                  item.onSelect();
-                  if (
-                    wasKeyboard &&
-                    invoker &&
-                    invoker.isConnected &&
-                    (!document.activeElement ||
-                      document.activeElement === document.body ||
-                      document.activeElement === document.documentElement)
-                  ) {
-                    invoker.focus({ preventScroll: true });
-                  }
-                }}
-              >
-                <Show when={hasAnyIcon()}>
-                  <span class="context-menu-icon" aria-hidden="true">
-                    {item.icon?.()}
-                  </span>
-                </Show>
-                <span
-                  class={
-                    item.labelClass
-                      ? `context-menu-label fill truncate ${item.labelClass}`
-                      : "context-menu-label fill truncate"
-                  }
-                >
-                  {item.label}
-                </span>
-                <Show when={item.trailing}>
-                  <span class="context-menu-trailing">{item.trailing?.()}</span>
-                </Show>
-                <Show when={item.shortcut}>
-                  <kbd class="context-menu-shortcut">{item.shortcut}</kbd>
-                </Show>
-              </button>
-            )
-          }
-        </For>
+        <Index each={normalizedItems()}>
+          {(item) => (
+            <Show
+              when={item().kind !== "separator"}
+              fallback={<div class="context-menu-sep" role="separator" />}
+            >
+              {(() => {
+                const actionItem = () =>
+                  item() as Exclude<ContextMenuItem, { kind: "separator" }>;
+                return (
+                  <button
+                    type="button"
+                    role={actionItem().role ?? "menuitem"}
+                    aria-checked={
+                      actionItem().role === "menuitemradio"
+                        ? !!actionItem().checked
+                        : undefined
+                    }
+                    class={
+                      actionItem().itemClass
+                        ? `context-menu-item ${actionItem().itemClass}`
+                        : "context-menu-item"
+                    }
+                    classList={{
+                      danger: !!actionItem().danger,
+                      active:
+                        actionItem().role === "menuitemradio" &&
+                        !!actionItem().checked,
+                    }}
+                    disabled={actionItem().disabled}
+                    title={actionItem().title}
+                    data-menu-item-id={getMenuItemId(actionItem())}
+                    {...(actionItem().attrs ?? {})}
+                    onClick={(ev) => {
+                      const current = actionItem();
+                      if (current.disabled) return;
+                      const wasKeyboard = ev.detail === 0;
+                      const invoker = wasKeyboard ? resolveInvoker() : null;
+                      p.onClose();
+                      current.onSelect();
+                      if (
+                        wasKeyboard &&
+                        invoker &&
+                        invoker.isConnected &&
+                        (!document.activeElement ||
+                          document.activeElement === document.body ||
+                          document.activeElement === document.documentElement)
+                      ) {
+                        invoker.focus({ preventScroll: true });
+                      }
+                    }}
+                  >
+                    <Show when={hasAnyIcon()}>
+                      <span class="context-menu-icon" aria-hidden="true">
+                        {actionItem().icon?.()}
+                      </span>
+                    </Show>
+                    <span
+                      class={
+                        actionItem().labelClass
+                          ? `context-menu-label fill truncate ${actionItem().labelClass}`
+                          : "context-menu-label fill truncate"
+                      }
+                    >
+                      {actionItem().label}
+                    </span>
+                    <Show when={actionItem().trailing}>
+                      <span class="context-menu-trailing">
+                        {actionItem().trailing?.()}
+                      </span>
+                    </Show>
+                    <Show when={actionItem().shortcut}>
+                      <kbd class="context-menu-shortcut">
+                        {actionItem().shortcut}
+                      </kbd>
+                    </Show>
+                  </button>
+                );
+              })()}
+            </Show>
+          )}
+        </Index>
       </div>
     </Portal>
   );

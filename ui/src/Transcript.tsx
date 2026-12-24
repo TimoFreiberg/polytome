@@ -2508,6 +2508,13 @@ function TurnView(p: {
       ) {
         return;
       }
+      if (
+        document.querySelector(
+          '.context-menu, [data-pt-select-menu], [role="menu"], [role="listbox"], .foot-pop',
+        )
+      ) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       dismissRewindConfirm();
@@ -4024,44 +4031,51 @@ export function Transcript(p: {
       const myPane = el.closest("[data-pane]");
       if (!myPane || myPane.hasAttribute("hidden")) return;
       if (myPane.getAttribute("data-pane") !== "chat") return;
-      if (detail?.pane && detail.pane !== myPane) return;
+      const hasExplicitPane = !!(
+        detail?.pane ||
+        detail?.pane_id ||
+        detail?.paneId
+      );
+      if (detail?.pane) {
+        if (
+          typeof detail.pane === "string"
+            ? detail.pane !== "chat" && detail.pane !== "transcript"
+            : detail.pane !== myPane
+        ) {
+          return;
+        }
+      }
       const targetPaneId = detail?.pane_id ?? detail?.paneId;
-      if (targetPaneId && targetPaneId !== "chat") return;
+      if (
+        targetPaneId &&
+        targetPaneId !== "chat" &&
+        targetPaneId !== "transcript"
+      ) {
+        return;
+      }
       const targetSession = detail?.session_key ?? detail?.sessionKey;
       if (targetSession && targetSession !== p.sessionKey) return;
+      if (!hasExplicitPane) {
+        const isForeignPaneNode = (node: EventTarget | null) => {
+          if (!(node instanceof Element)) return false;
+          const pane = node.closest("[data-pane]");
+          if (pane && pane !== myPane) return true;
+          return !!node.closest(".right-sidebar");
+        };
+        if (
+          isForeignPaneNode(detail?.target ?? null) ||
+          isForeignPaneNode(ev.target) ||
+          isForeignPaneNode(document.activeElement)
+        ) {
+          return;
+        }
+      }
       openFindBar();
     };
     window.addEventListener(PANE_FIND_EVENT, onPaneFind);
 
     const onWindowKey = (e: KeyboardEvent) => {
       if (isImeEvent(e) || e.defaultPrevented || hasOpenModal()) return;
-      if (
-        (e.metaKey || e.ctrlKey) &&
-        !e.shiftKey &&
-        !e.altKey &&
-        e.code === "KeyF"
-      ) {
-        const myPane = el.closest("[data-pane]");
-        if (!myPane || myPane.hasAttribute("hidden")) return;
-        if (myPane.getAttribute("data-pane") !== "chat") return;
-        const active = document.activeElement;
-        if (active instanceof HTMLIFrameElement) return;
-        if (active instanceof Element) {
-          const activePane = active.closest("[data-pane]");
-          if (activePane && activePane !== myPane) return;
-          if (
-            active.closest(
-              ".modal, .foot-pop, textarea, input:not([data-find-input])",
-            )
-          ) {
-            return;
-          }
-        }
-        e.preventDefault();
-        e.stopPropagation();
-        openFindBar();
-        return;
-      }
       if (
         findOpen() &&
         e.metaKey !== e.ctrlKey &&

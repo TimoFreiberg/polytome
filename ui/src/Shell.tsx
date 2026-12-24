@@ -4087,6 +4087,7 @@ export function Shell(p: {
                       const selected =
                         !activityViewActive() && activityFilter() === f.id;
                       return {
+                        id: `filter:${f.id}`,
                         role: "menuitemradio",
                         checked: selected,
                         label: f.label,
@@ -4111,6 +4112,7 @@ export function Shell(p: {
                       list.push(
                         { kind: "separator" },
                         {
+                          id: "filter-clear",
                           label: "Clear filter",
                           itemClass: "sidebar-filter-action",
                           attrs: { "data-filter-clear": "" },
@@ -4125,6 +4127,7 @@ export function Shell(p: {
                       list.push(
                         { kind: "separator" },
                         {
+                          id: "filter-clear-all-unreads",
                           label: "Mark all as read",
                           itemClass: "sidebar-filter-action",
                           attrs: { "data-clear-all-unreads": "" },
@@ -4136,6 +4139,7 @@ export function Shell(p: {
                     list.push(
                       { kind: "separator" },
                       {
+                        id: "filter-archived",
                         label: "Archived sessions…",
                         itemClass: "sidebar-filter-item sidebar-filter-action",
                         icon: () => <Archive />,
