@@ -644,6 +644,60 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     expect(setModelCall?.model).toBe("google/gemini-flash");
   });
 
+  test("pointer movement across another row while an inactive model's effort segment is focused does not hijack Enter", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const { rpcCalls } = await setupComposerMock(page);
+    await page.goto("/?pt_token=test");
+
+    const modelBtn = page.locator('[data-popup-trigger="model"]');
+    await modelBtn.click();
+    const modelPop = page.locator('[data-session-popup="model"]');
+    await expect(modelPop).toBeVisible();
+
+    // Keyboard-focus the "max" effort segment on inactive model openai/gpt-5.4 (idx 1).
+    await page.keyboard.press("ArrowDown");
+    const gptRow = modelPop.locator('[data-model-locator="openai/gpt-5.4"]');
+    const gptStrip = gptRow.locator("[data-effort-strip]");
+    await expect(gptStrip).toBeVisible();
+    await page.keyboard.press("ArrowRight");
+    await expect(gptStrip.locator('[data-effort-option="high"]')).toBeFocused();
+    await page.keyboard.press("ArrowRight");
+    const maxSeg = gptStrip.locator('[data-effort-option="max"]');
+    await expect(maxSeg).toBeFocused();
+
+    // Move the pointer across another row (google/gemini-flash, idx 2) without clicking.
+    const geminiRow = modelPop.locator(
+      '[data-model-locator="google/gemini-flash"]',
+    );
+    const geminiBox = (await geminiRow.boundingBox())!;
+    await page.mouse.move(
+      geminiBox.x + 20,
+      geminiBox.y + geminiBox.height / 2,
+    );
+    await page.mouse.move(
+      geminiBox.x + geminiBox.width / 2,
+      geminiBox.y + geminiBox.height / 2,
+      { steps: 6 },
+    );
+
+    // The focused effort strip and keyboard choice must stay intact.
+    await expect(gptRow).toHaveClass(/kbd-active/);
+    await expect(geminiRow).not.toHaveClass(/kbd-active/);
+    await expect(maxSeg).toBeFocused();
+
+    // Pressing Enter must commit the keyboard-selected model + effort, not the hovered row.
+    await page.keyboard.press("Enter");
+    await expect(modelPop).toHaveCount(0);
+    const setModelCall = rpcCalls.filter((c) => c.type === "set_model").at(-1);
+    expect(setModelCall?.model).toBe("openai/gpt-5.4");
+    expect(setModelCall?.reasoning_effort).toBe("max");
+  });
+
   test("effort strip renders inline on the same row as the targeted model, cache-pill is non-interactive, and MCP rows show status dots", async ({
     page,
   }) => {

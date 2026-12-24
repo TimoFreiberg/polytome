@@ -170,9 +170,19 @@ async function setupHarness(
   });
 
   await page.goto("/?live=1");
-  await expect(page.locator('[data-popup-trigger="permissions"]')).toBeVisible({
-    timeout: 15_000,
-  });
+  if (sessions.length > 0) {
+    await expect(
+      page.locator('[data-popup-trigger="permissions"]'),
+    ).toBeVisible({
+      timeout: 15_000,
+    });
+  } else {
+    await expect(
+      page.getByRole("button", { name: /^New session/ }).first(),
+    ).toBeVisible({
+      timeout: 15_000,
+    });
+  }
   return { rpcCalls };
 }
 
@@ -454,4 +464,52 @@ test("compact preserves failed submissions and newer edits, then clears on succe
   await expect(input).toHaveCount(0);
   await trigger.click();
   await expect(input).toHaveValue("");
+});
+
+test("opening facet popup by shortcut in a fresh draft with an empty catalog focuses help, toggles via keyboard, and dismisses with Escape", async ({
+  page,
+}) => {
+  await setupHarness(page, { sessions: [] });
+
+  await page.getByRole("button", { name: /^New session/ }).first().click();
+  const projectInput = page.getByLabel("Search projects or enter path");
+  await expect(projectInput).toBeVisible();
+  await projectInput.fill("/tmp/fresh-project");
+  await projectInput.press("Enter");
+
+  const composer = page.locator("[data-composer]");
+  await expect(composer).toBeVisible();
+  await composer.click();
+  await expect(composer).toBeFocused();
+
+  const mod = process.platform === "darwin" ? "Meta" : "Control";
+  await page.keyboard.press(`${mod}+Shift+KeyF`);
+
+  const facetPop = page.locator('[data-session-popup="facet"]');
+  await expect(facetPop).toBeVisible();
+  await expect(facetPop.locator(".pop-item")).toHaveCount(0);
+  await expect(facetPop).toContainText(
+    "Start a session in this project to load available facets.",
+  );
+
+  const helpBtn = facetPop.locator("[data-facet-help]");
+  await expect(helpBtn).toBeFocused();
+  await expect(helpBtn).toHaveAttribute("aria-expanded", "false");
+
+  // Toggle help banner via Enter and Space while staying in the dialog.
+  await page.keyboard.press("Enter");
+  await expect(helpBtn).toHaveAttribute("aria-expanded", "true");
+  await expect(facetPop.locator("[data-facet-help-text]")).toHaveClass(
+    /pop-help-banner/,
+  );
+  await expect(facetPop).toBeVisible();
+
+  await page.keyboard.press("Space");
+  await expect(helpBtn).toHaveAttribute("aria-expanded", "false");
+  await expect(facetPop).toBeVisible();
+
+  // Dismiss cleanly with Escape and return focus to composer.
+  await page.keyboard.press("Escape");
+  await expect(facetPop).toHaveCount(0);
+  await expect(composer).toBeFocused();
 });

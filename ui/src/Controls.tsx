@@ -484,6 +484,16 @@ export function SessionFooter(p: {
     }
     if (next === "facet" || next === "permissions") {
       const items = getPopupControls(popEl, ".pop-item:not([disabled])");
+      if (items.length === 0 && next === "facet") {
+        const helpItems = getPopupControls(
+          popEl,
+          "[data-facet-help]:not([disabled])",
+        );
+        if (helpItems.length > 0) {
+          applyKbdHighlight(popEl, helpItems, 0);
+          return;
+        }
+      }
       const idx = Math.max(
         0,
         items.findIndex((el) => el.classList.contains("chosen")),
@@ -591,7 +601,7 @@ export function SessionFooter(p: {
         targetEl === document.documentElement;
       if (focusOnDocument && targetOnDocument) {
         if (e.key === "Escape") return true;
-        if (popEl.querySelector("[data-kbd-focus], .kbd-active")) return true;
+        if (popEl.querySelector("[data-kbd-focus]")) return true;
       }
       return false;
     };
@@ -1178,6 +1188,14 @@ export function SessionFooter(p: {
                       setActiveEffortIdx(null);
                     }
                   };
+                  const hasFocusedEffortSegment = () => {
+                    const active = document.activeElement;
+                    return (
+                      active instanceof HTMLElement &&
+                      !!modelPopEl?.contains(active) &&
+                      active.hasAttribute("data-effort-option")
+                    );
+                  };
                   return (
                     <div
                       class="pop-item model-row"
@@ -1187,7 +1205,10 @@ export function SessionFooter(p: {
                         chosen: isActive(),
                         "kbd-active": isTargeted(),
                       }}
-                      onMouseMove={(e) => modelHover.onMove(e, activateRow)}
+                      onMouseMove={(e) => {
+                        if (hasFocusedEffortSegment()) return;
+                        modelHover.onMove(e, activateRow);
+                      }}
                     >
                       <button
                         type="button"
