@@ -317,14 +317,34 @@ impl DraftRecordStore {
         }
 
         let lock = acquire_draft_lock(&store.lock_path)?;
+        let had_quarantine = store.reload_records_locked(quarantine, recovery_warnings, &lock)?;
+        if !had_quarantine {
+            store.collect_orphaned_blobs(&lock);
+        }
+
+        Ok(store)
+    }
+
+    fn reload_records_locked<F>(
+        &mut self,
+        quarantine: &F,
+        recovery_warnings: &mut Vec<StoreRecoveryWarning>,
+        _lock: &DraftLock,
+    ) -> Result<bool>
+    where
+        F: Fn(&Path, &str) -> Result<PathBuf>,
+    {
+        self.prompt_drafts.clear();
+        self.interview_drafts.clear();
+        self.record_digests.clear();
 
         let mut paths = Vec::new();
         let mut had_quarantine = false;
-        match std::fs::read_dir(&store.drafts_dir) {
+        match std::fs::read_dir(&self.drafts_dir) {
             Ok(entries) => {
                 for entry in entries {
                     let entry = entry.with_context(|| {
-                        format!("read drafts directory entry in {}", store.drafts_dir.display())
+                        format!("read drafts directory entry in {}", self.drafts_dir.display())
                     })?;
                     let path = entry.path();
                     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -344,22 +364,18 @@ impl DraftRecordStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
                 return Err(err).with_context(|| {
-                    format!("read drafts directory {}", store.drafts_dir.display())
+                    format!("read drafts directory {}", self.drafts_dir.display())
                 });
             }
         }
 
         for path in paths {
-            if store.load_record_file(&path, quarantine, recovery_warnings)? {
+            if self.load_record_file(&path, quarantine, recovery_warnings)? {
                 had_quarantine = true;
             }
         }
 
-        if !had_quarantine {
-            store.collect_orphaned_blobs(&lock);
-        }
-
-        Ok(store)
+        Ok(had_quarantine)
     }
 
     fn load_record_file<F>(
@@ -443,6 +459,7 @@ impl DraftRecordStore {
             .join(format!("{}-{}.json", ns.file_prefix(), sha256_hex(key.as_bytes())))
     }
 
+    #[cfg(test)]
     fn migrate_legacy_drafts<F>(
         &mut self,
         prompt_drafts: BTreeMap<String, Value>,
@@ -457,6 +474,26 @@ impl DraftRecordStore {
             return Ok(());
         }
         let lock = acquire_draft_lock(&self.lock_path)?;
+        self.migrate_legacy_drafts_locked(
+            prompt_drafts,
+            interview_drafts,
+            quarantine,
+            recovery_warnings,
+            &lock,
+        )
+    }
+
+    fn migrate_legacy_drafts_locked<F>(
+        &mut self,
+        prompt_drafts: BTreeMap<String, Value>,
+        interview_drafts: BTreeMap<String, Value>,
+        quarantine: &F,
+        recovery_warnings: &mut Vec<StoreRecoveryWarning>,
+        lock: &DraftLock,
+    ) -> Result<()>
+    where
+        F: Fn(&Path, &str) -> Result<PathBuf>,
+    {
         for (ns, entries) in [
             (DraftNamespace::Prompt, prompt_drafts),
             (DraftNamespace::Interview, interview_drafts),
@@ -467,9 +504,13 @@ impl DraftRecordStore {
                     .try_exists()
                     .with_context(|| format!("stat draft record {}", path.display()))?;
                 if !exists {
-                    self.put_locked(ns, key, Some(value), &lock)?;
+                    self.put_locked(ns, key, Some(value), lock)?;
                 } else {
-                    self.load_record_file(&path, quarantine, recovery_warnings)?;
+                    let quarantined =
+                        self.load_record_file(&path, quarantine, recovery_warnings)?;
+                    if quarantined {
+                        self.put_locked(ns, key, Some(value), lock)?;
+                    }
                 }
             }
         }
@@ -938,38 +979,57 @@ impl ClientStore {
             }
         };
 
+        let mut view_strips = legacy.snapshot.view_strips;
+        let mut workbench_tabs = legacy.snapshot.workbench_tabs;
+        let mut preferences = legacy.snapshot.preferences;
+
         let mut drafts =
             DraftRecordStore::load_with_quarantine(state_dir, &quarantine, &mut recovery_warnings)?;
 
         let had_legacy_drafts = !legacy.snapshot.prompt_drafts.is_empty()
             || !legacy.snapshot.interview_drafts.is_empty();
         if had_legacy_drafts {
-            drafts.migrate_legacy_drafts(
-                legacy.snapshot.prompt_drafts,
-                legacy.snapshot.interview_drafts,
-                &quarantine,
-                &mut recovery_warnings,
-            )?;
+            let lock = acquire_draft_lock(&drafts.lock_path)?;
+            match read_json_partition::<LegacyClientStoreFile>(&path, "client store", false)? {
+                PartitionReadOutcome::Loaded(current) => {
+                    view_strips = current.snapshot.view_strips;
+                    workbench_tabs = current.snapshot.workbench_tabs;
+                    preferences = current.snapshot.preferences;
+                    let still_has_legacy_drafts = !current.snapshot.prompt_drafts.is_empty()
+                        || !current.snapshot.interview_drafts.is_empty();
+                    if still_has_legacy_drafts {
+                        drafts.migrate_legacy_drafts_locked(
+                            current.snapshot.prompt_drafts,
+                            current.snapshot.interview_drafts,
+                            &quarantine,
+                            &mut recovery_warnings,
+                            &lock,
+                        )?;
+                        Self::write_client_store_file_at(
+                            &path,
+                            &view_strips,
+                            &workbench_tabs,
+                            &preferences,
+                        )?;
+                    } else {
+                        drafts.reload_records_locked(&quarantine, &mut recovery_warnings, &lock)?;
+                    }
+                }
+                PartitionReadOutcome::Missing | PartitionReadOutcome::Malformed => {}
+            }
+            drop(lock);
         }
 
         let store = Self {
             path,
             evidence_path,
-            view_strips: legacy.snapshot.view_strips,
-            workbench_tabs: legacy.snapshot.workbench_tabs,
-            preferences: legacy.snapshot.preferences,
+            view_strips,
+            workbench_tabs,
+            preferences,
             drafts,
             session_evidence,
             recovery_warnings,
         };
-
-        if had_legacy_drafts {
-            store.write_client_store_file(
-                &store.view_strips,
-                &store.workbench_tabs,
-                &store.preferences,
-            )?;
-        }
 
         Ok(store)
     }
@@ -1176,8 +1236,8 @@ impl ClientStore {
         Ok(())
     }
 
-    fn write_client_store_file(
-        &self,
+    fn write_client_store_file_at(
+        path: &Path,
         view_strips: &BTreeMap<String, Value>,
         workbench_tabs: &BTreeMap<String, Value>,
         preferences: &ClientPreferences,
@@ -1190,7 +1250,16 @@ impl ClientStore {
         };
         let bytes =
             serde_json::to_vec_pretty(&persisted).context("serialize client store snapshot")?;
-        atomic_write_0600(&self.path, "client store", &bytes)
+        atomic_write_0600(path, "client store", &bytes)
+    }
+
+    fn write_client_store_file(
+        &self,
+        view_strips: &BTreeMap<String, Value>,
+        workbench_tabs: &BTreeMap<String, Value>,
+        preferences: &ClientPreferences,
+    ) -> Result<()> {
+        Self::write_client_store_file_at(&self.path, view_strips, workbench_tabs, preferences)
     }
 
     fn commit_evidence(&mut self, next: BTreeMap<String, Vec<EvidenceEntry>>) -> Result<()> {
@@ -3382,6 +3451,279 @@ mod tests {
         assert_eq!(
             reloaded.snapshot().prompt_drafts["local:legacy-only"]["parts"][0],
             "migrated legacy-only prompt"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_migration_does_not_resurrect_draft_migrated_and_deleted_by_peer() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-legacy-no-resurrect-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let client_path = dir.join("client-store.json");
+        let legacy_payload = json!({
+            "schema_version": CURRENT_STORE_SCHEMA_VERSION,
+            "prompt_drafts": {
+                "local:deleted": { "parts": ["should stay deleted"] },
+                "local:kept": { "parts": ["kept draft"] }
+            },
+            "interview_drafts": {
+                "[\"local:deleted\",\"req-1\"]": {
+                    "fingerprint": "fp-del",
+                    "index": 0,
+                    "answers": [],
+                    "feedback": "should stay deleted"
+                }
+            },
+            "preferences": { "theme_id": "legacy" }
+        });
+        std::fs::write(
+            &client_path,
+            serde_json::to_vec_pretty(&legacy_payload).expect("serialize legacy client-store"),
+        )
+        .expect("write legacy client-store");
+
+        // Hold `.drafts.lock` before spawning the loader. Because `drafts/` and
+        // `draft-attachments/` do not exist yet, `ClientStore::load` reads the legacy
+        // `client-store.json`, skips the initial draft scan lock, and blocks when acquiring
+        // `.drafts.lock` for migration.
+        let peer_lock = acquire_draft_lock(&dir.join(".drafts.lock")).expect("acquire peer lock");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let loader_dir = dir.clone();
+        let loader = std::thread::spawn(move || {
+            let res = ClientStore::load(&loader_dir);
+            let _ = tx.send(res);
+        });
+
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(150)).is_err(),
+            "ClientStore::load must wait on .drafts.lock before migrating legacy drafts"
+        );
+
+        // Peer migrates legacy drafts, strips `client-store.json`, and deletes `local:deleted`
+        // (leaving only `local:kept`) before releasing `.drafts.lock`.
+        let drafts_dir = dir.join("drafts");
+        std::fs::create_dir_all(&drafts_dir).expect("create drafts dir");
+        let kept_path = drafts_dir.join(format!(
+            "{}-{}.json",
+            DraftNamespace::Prompt.file_prefix(),
+            sha256_hex("local:kept".as_bytes())
+        ));
+        let kept_record = DraftRecordFile {
+            schema_version: CURRENT_STORE_SCHEMA_VERSION,
+            namespace: DraftNamespace::Prompt.as_str().to_string(),
+            key: "local:kept".to_string(),
+            value: json!({ "parts": ["kept draft"] }),
+        };
+        std::fs::write(
+            &kept_path,
+            serde_json::to_vec_pretty(&kept_record).expect("serialize kept record"),
+        )
+        .expect("write kept record");
+
+        let stripped_client = json!({
+            "schema_version": CURRENT_STORE_SCHEMA_VERSION,
+            "view_strips": {},
+            "workbench_tabs": {},
+            "preferences": { "theme_id": "peer-updated" }
+        });
+        atomic_write_0600(
+            &client_path,
+            "client store",
+            &serde_json::to_vec_pretty(&stripped_client).expect("serialize stripped client"),
+        )
+        .expect("rewrite client-store without legacy drafts");
+        drop(peer_lock);
+
+        let loaded = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("loader must finish once .drafts.lock is released")
+            .expect("loader should succeed");
+        loader.join().expect("join loader thread");
+
+        let deleted_prompt_path = drafts_dir.join(format!(
+            "{}-{}.json",
+            DraftNamespace::Prompt.file_prefix(),
+            sha256_hex("local:deleted".as_bytes())
+        ));
+        let deleted_interview_path = drafts_dir.join(format!(
+            "{}-{}.json",
+            DraftNamespace::Interview.file_prefix(),
+            sha256_hex("[\"local:deleted\",\"req-1\"]".as_bytes())
+        ));
+        assert!(
+            !deleted_prompt_path.exists(),
+            "deleted prompt draft must not be resurrected on disk"
+        );
+        assert!(
+            !deleted_interview_path.exists(),
+            "deleted interview draft must not be resurrected on disk"
+        );
+        assert!(
+            !loaded.snapshot().prompt_drafts.contains_key("local:deleted"),
+            "deleted prompt draft must not appear in loaded snapshot"
+        );
+        assert!(
+            !loaded
+                .snapshot()
+                .interview_drafts
+                .contains_key("[\"local:deleted\",\"req-1\"]"),
+            "deleted interview draft must not appear in loaded snapshot"
+        );
+        assert_eq!(
+            loaded.snapshot().prompt_drafts["local:kept"]["parts"][0],
+            "kept draft"
+        );
+        assert_eq!(
+            loaded.snapshot().preferences.theme_id.as_deref(),
+            Some("peer-updated")
+        );
+
+        let reloaded = ClientStore::load(&dir).expect("reload store");
+        assert!(!reloaded.snapshot().prompt_drafts.contains_key("local:deleted"));
+        assert!(
+            !reloaded
+                .snapshot()
+                .interview_drafts
+                .contains_key("[\"local:deleted\",\"req-1\"]")
+        );
+        assert_eq!(
+            reloaded.snapshot().prompt_drafts["local:kept"]["parts"][0],
+            "kept draft"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_migration_quarantines_corrupt_conflict_and_persists_legacy_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-legacy-corrupt-conflict-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let fallback_bytes = b"legacy-fallback-attachment";
+        let fallback_b64 = base64::engine::general_purpose::STANDARD.encode(fallback_bytes);
+
+        let client_path = dir.join("client-store.json");
+        let legacy_payload = json!({
+            "schema_version": CURRENT_STORE_SCHEMA_VERSION,
+            "prompt_drafts": {
+                "local:corrupt-conflict": {
+                    "parts": ["valid legacy prompt fallback"],
+                    "images": [{ "media_type": "image/png", "data_base64": fallback_b64 }]
+                }
+            },
+            "interview_drafts": {
+                "[\"local:corrupt-conflict\",\"req-1\"]": {
+                    "fingerprint": "fp-fallback",
+                    "index": 1,
+                    "answers": ["a1"],
+                    "feedback": "valid legacy interview fallback"
+                }
+            },
+            "preferences": { "theme_id": "default" }
+        });
+        std::fs::write(
+            &client_path,
+            serde_json::to_vec_pretty(&legacy_payload).expect("serialize legacy client-store"),
+        )
+        .expect("write legacy client-store");
+
+        // Hold `.drafts.lock` while `drafts/` does not yet exist so `ClientStore::load`
+        // passes the initial draft scan and blocks at the migration lock; then plant
+        // corrupt conflicting records on disk so `migrate_legacy_drafts_locked` hits the
+        // `exists == true` -> `load_record_file` quarantine branch.
+        let peer_lock = acquire_draft_lock(&dir.join(".drafts.lock")).expect("acquire peer lock");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let loader_dir = dir.clone();
+        let loader = std::thread::spawn(move || {
+            let res = ClientStore::load(&loader_dir);
+            let _ = tx.send(res);
+        });
+
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(150)).is_err(),
+            "ClientStore::load must wait on .drafts.lock before migrating legacy drafts"
+        );
+
+        let drafts_dir = dir.join("drafts");
+        std::fs::create_dir_all(&drafts_dir).expect("create drafts dir");
+        let corrupt_prompt_path = drafts_dir.join(format!(
+            "{}-{}.json",
+            DraftNamespace::Prompt.file_prefix(),
+            sha256_hex("local:corrupt-conflict".as_bytes())
+        ));
+        let corrupt_interview_path = drafts_dir.join(format!(
+            "{}-{}.json",
+            DraftNamespace::Interview.file_prefix(),
+            sha256_hex("[\"local:corrupt-conflict\",\"req-1\"]".as_bytes())
+        ));
+        std::fs::write(&corrupt_prompt_path, b"{ truncated corrupt prompt")
+            .expect("write corrupt prompt conflict");
+        std::fs::write(&corrupt_interview_path, b"{ truncated corrupt interview")
+            .expect("write corrupt interview conflict");
+        drop(peer_lock);
+
+        let loaded = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("loader must finish once .drafts.lock is released")
+            .expect("migration should quarantine corrupt conflicts and persist legacy fallbacks");
+        loader.join().expect("join loader thread");
+
+        // Both corrupt conflicting records must be quarantined with warnings.
+        assert_eq!(loaded.recovery_warnings().len(), 2);
+        for warn in loaded.recovery_warnings() {
+            assert_eq!(warn.affected_data, "draft_record");
+            let qpath = PathBuf::from(&warn.quarantine_path);
+            assert!(qpath.is_file(), "quarantine file must exist: {qpath:?}");
+            #[cfg(unix)]
+            assert_mode_0600(&qpath);
+        }
+
+        // Valid legacy fallbacks must be present in memory and persisted on disk.
+        assert_eq!(
+            loaded.snapshot().prompt_drafts["local:corrupt-conflict"]["parts"][0],
+            "valid legacy prompt fallback"
+        );
+        assert_eq!(
+            loaded.snapshot().prompt_drafts["local:corrupt-conflict"]["images"][0]["data_base64"],
+            fallback_b64
+        );
+        assert_eq!(
+            loaded.snapshot().interview_drafts["[\"local:corrupt-conflict\",\"req-1\"]"]["feedback"],
+            "valid legacy interview fallback"
+        );
+
+        // `client-store.json` must have legacy draft fields stripped.
+        let raw_client: Value = serde_json::from_slice(
+            &std::fs::read(&client_path).expect("read rewritten client-store.json"),
+        )
+        .expect("parse rewritten client-store.json");
+        assert!(raw_client.get("prompt_drafts").is_none());
+        assert!(raw_client.get("interview_drafts").is_none());
+
+        // Reloading from disk confirms both fallbacks were durably persisted instead of lost.
+        let reloaded = ClientStore::load(&dir).expect("reload store after fallback persistence");
+        assert!(reloaded.recovery_warnings().is_empty());
+        assert_eq!(
+            reloaded.snapshot().prompt_drafts["local:corrupt-conflict"]["parts"][0],
+            "valid legacy prompt fallback"
+        );
+        assert_eq!(
+            reloaded.snapshot().prompt_drafts["local:corrupt-conflict"]["images"][0]["data_base64"],
+            fallback_b64
+        );
+        assert_eq!(
+            reloaded.snapshot().interview_drafts["[\"local:corrupt-conflict\",\"req-1\"]"]["feedback"],
+            "valid legacy interview fallback"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
