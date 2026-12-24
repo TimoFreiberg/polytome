@@ -222,6 +222,19 @@ async fn bootstrap_streaming_and_durable_client_store() {
             .with_prose("Hello"),
     );
     let mut events = core.subscribe();
+    // A competing history writer must not delay the daemon acknowledgement.
+    let history = pt_core::prompt_history::PromptHistoryStore::from_core_dirs(Some(&data_dir), None);
+    let history_path = history.history_file_path(&project_dir).unwrap();
+    let parent = history_path.parent().unwrap();
+    std::fs::create_dir_all(parent).unwrap();
+    let lock = std::fs::File::create(parent.join(".prompt_prompt.txt.lock")).unwrap();
+    lock.lock().unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let released = wait.recv_timeout(Duration::from_secs(5)).is_ok();
+        drop(lock);
+        released
+    });
     let prompt_response = core
         .rpc(json!({
             "type": "send_prompt",
@@ -230,6 +243,14 @@ async fn bootstrap_streaming_and_durable_client_store() {
             "text": "Hello"
         }))
         .await;
+    release.send(()).unwrap();
+    assert!(holder.join().unwrap(), "send waited for the history lock");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !history_path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(history.read(&project_dir).entries, ["Hello"]);
     let prompt_data = expect_ok(&prompt_response).clone();
     assert_eq!(prompt_data["client_draft_id"], "draft-1");
     assert_eq!(prompt_data["disposition"], "accepted");
@@ -429,6 +450,11 @@ async fn artifact_ticket_isolation_security_and_plugin_proxy() {
             .await
         }
     };
+
+    let oversized = scratch.join("oversized.html");
+    std::fs::File::create(&oversized).unwrap().set_len(16 * 1024 * 1024 + 1).unwrap();
+    let failure = open(oversized.to_string_lossy().into_owned(), false).await;
+    assert_eq!(expect_err(&failure)["code"], "artifact_read_failed");
 
     // HTML artifact: isolated origin, strict headers, pointing script.
     let html_ticket = expect_ok(

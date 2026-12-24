@@ -138,6 +138,7 @@ impl SubscriberSlot {
 
 #[derive(Default)]
 struct StreamEntry {
+    terminal_exit: Option<String>,
     next_seq: u64,
     subscribers: HashMap<u64, Arc<SubscriberSlot>>,
 }
@@ -223,13 +224,13 @@ impl StreamHub {
             let mut state = self.inner.state.lock().expect("stream hub lock");
             let id = state.next_sub_id;
             state.next_sub_id += 1;
-            state
-                .streams
-                .entry(stream_name.clone())
-                .or_default()
-                .subscribers
-                .insert(id, Arc::clone(&slot));
-            state.sub_to_stream.insert(id, stream_name.clone());
+            let entry = state.streams.entry(stream_name.clone()).or_default();
+            if let Some(reason) = &entry.terminal_exit {
+                slot.close(entry.next_seq, Some(reason.clone()));
+            } else {
+                entry.subscribers.insert(id, Arc::clone(&slot));
+                state.sub_to_stream.insert(id, stream_name.clone());
+            }
             id
         };
         StreamSubscription {
@@ -276,6 +277,23 @@ impl StreamHub {
             seq,
             delivered,
             overflowed,
+        }
+    }
+
+    /// Keep the final sequence and reason until the terminal owner calls close.
+    /// Check disposal under the same lock so a racing EOF cannot resurrect it.
+    pub(crate) fn terminal_eof(&self, stream: &str, reason: String, disposing: &std::sync::atomic::AtomicBool) {
+        let mut state = self.inner.state.lock().expect("stream hub lock");
+        if disposing.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let entry = state.streams.entry(stream.to_owned()).or_default();
+        entry.next_seq += 1;
+        let seq = entry.next_seq;
+        entry.terminal_exit = Some(reason.clone());
+        for (id, slot) in std::mem::take(&mut entry.subscribers) {
+            state.sub_to_stream.remove(&id);
+            slot.close(seq, Some(reason.clone()));
         }
     }
 
@@ -341,6 +359,23 @@ impl Drop for StreamSubscription {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn silent_terminal_replays_exit_until_disposal() {
+        let hub = StreamHub::new();
+        let disposing = std::sync::atomic::AtomicBool::new(false);
+        hub.terminal_eof("term", "exit:7".into(), &disposing);
+        for _ in 0..2 {
+            let mut sub = hub.subscribe("term");
+            assert_eq!(hub.subscriber_count("term"), 0);
+            assert!(matches!(sub.recv().await, Some(StreamFrame::Closed { seq: 1, reason: Some(r) }) if r == "exit:7"));
+            assert!(sub.recv().await.is_none());
+        }
+        disposing.store(true, std::sync::atomic::Ordering::SeqCst);
+        hub.close("term", None);
+        hub.terminal_eof("term", "eof".into(), &disposing);
+        assert!(hub.inner.state.lock().unwrap().streams.is_empty());
+    }
 
     #[tokio::test]
     async fn ordered_bytes_and_json_frames() {

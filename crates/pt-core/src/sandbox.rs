@@ -526,6 +526,20 @@ fn artifact_html(state: &TicketState, html: &str, head: bool) -> Response {
     html_response(StatusCode::OK, body, head, FILE_CSP)
 }
 
+pub(crate) const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
+
+async fn read_artifact(path: PathBuf) -> Result<Vec<u8>, Response> {
+    match tokio::task::spawn_blocking(move || {
+        pt_fleet::host_fs::read_bounded(&path, MAX_ARTIFACT_BYTES)
+    }).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(pt_fleet::HostFsError::FileTooLarge { .. })) => {
+            Err(text_response(StatusCode::PAYLOAD_TOO_LARGE, "Artifact too large", FILE_CSP))
+        }
+        _ => Err(text_response(StatusCode::NOT_FOUND, "Not found", FILE_CSP)),
+    }
+}
+
 async fn serve_file(
     state: &TicketState,
     payload: &FilePayload,
@@ -568,9 +582,9 @@ async fn serve_file(
                     return text_response(StatusCode::NOT_FOUND, "Not found", FILE_CSP);
                 }
             };
-            let bytes = match tokio::fs::read(&resolved).await {
+            let bytes = match read_artifact(resolved.clone()).await {
                 Ok(bytes) => bytes,
-                Err(_) => return text_response(StatusCode::NOT_FOUND, "Not found", FILE_CSP),
+                Err(response) => return response,
             };
             let mime = mime_for_path(&resolved);
             if mime.starts_with("text/html") {
@@ -609,10 +623,7 @@ async fn read_payload(payload: &FilePayload) -> Result<Vec<u8>, Response> {
             {
                 return Err(text_response(StatusCode::FORBIDDEN, "Forbidden", FILE_CSP));
             }
-            match tokio::fs::read(&canonical).await {
-                Ok(bytes) => Ok(bytes),
-                Err(_) => Err(text_response(StatusCode::NOT_FOUND, "Not found", FILE_CSP)),
-            }
+            read_artifact(canonical).await
         }
     }
 }
@@ -1445,6 +1456,15 @@ mod tests {
         assert_security_headers(sc_res.headers());
         let sc_body = sc_res.text().await.unwrap();
         assert!(sc_body.contains("Scratch") && sc_body.contains("overlay=false"));
+
+        for name in ["artifact.html", "large.css"] {
+            std::fs::File::create(project.join(name)).unwrap()
+                .set_len(MAX_ARTIFACT_BYTES as u64 + 1).unwrap();
+        }
+        for name in ["index.html", "large.css"] {
+            let response = client.get(format!("{base}/sandbox/t-root/{name}")).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        }
 
         handle.abort();
     }

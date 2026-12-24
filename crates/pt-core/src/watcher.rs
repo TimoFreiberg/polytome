@@ -50,24 +50,33 @@ enum WorkerMsg {
     Stop,
 }
 
+#[derive(Default)]
 struct WatchScope {
     canon_root: PathBuf,
     watched_dirs: HashSet<String>,
     watched_files: HashSet<String>,
+    aliases: HashMap<PathBuf, HashSet<String>>,
+    links: HashSet<PathBuf>,
+    backend: Option<Backend>,
+}
+
+struct Backend {
+    watcher: RecommendedWatcher,
+    os_dirs: HashSet<PathBuf>,
+    paths: Vec<String>,
 }
 
 struct ResolvedScope {
     watched_dirs: HashSet<String>,
     watched_files: HashSet<String>,
+    aliases: HashMap<PathBuf, HashSet<String>>,
+    links: HashSet<PathBuf>,
     os_dirs: HashSet<PathBuf>,
 }
 
 struct ActiveWatch {
     stream_name: String,
-    canon_root: PathBuf,
     scope: Arc<StdMutex<WatchScope>>,
-    os_dirs: HashSet<PathBuf>,
-    watcher: RecommendedWatcher,
     tx: SyncSender<WorkerMsg>,
     shutdown: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -77,7 +86,7 @@ impl ActiveWatch {
     fn shutdown(mut self, streams: &StreamHub) {
         self.shutdown.store(true, Ordering::Release);
         let _ = self.tx.try_send(WorkerMsg::Stop);
-        drop(self.watcher);
+        drop(self.scope);
         drop(self.tx);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -116,21 +125,14 @@ impl FsWatcherManager {
             return Err(WatcherError::UnsupportedRemote(host_id.to_string()));
         }
         let canon_root = canonicalize_root(project_root)?;
-        let resolved = resolve_scope(&canon_root, paths)?;
         let watch_id = format!("watch-{}", Uuid::new_v4().simple());
         let stream_name = format!("fs_watch:{watch_id}");
-        let scope = Arc::new(StdMutex::new(WatchScope {
-            canon_root: canon_root.clone(),
-            watched_dirs: resolved.watched_dirs,
-            watched_files: resolved.watched_files,
-        }));
-
         let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(RAW_EVENT_CHANNEL_CAPACITY);
         let overflow = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let cb_tx = tx.clone();
         let cb_overflow = Arc::clone(&overflow);
-        let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+        let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             let msg = match res {
                 Ok(ev) => WorkerMsg::Event(ev),
                 Err(_) => WorkerMsg::Rescan,
@@ -138,10 +140,13 @@ impl FsWatcherManager {
             enqueue_raw_msg(&cb_tx, &cb_overflow, msg);
         })
         .map_err(|e| WatcherError::Notify(e.to_string()))?;
-        for dir in &resolved.os_dirs {
-            watcher.watch(dir, RecursiveMode::NonRecursive)
-                .map_err(|e| WatcherError::Notify(format!("{}: {e}", dir.display())))?;
-        }
+        let mut scope = WatchScope {
+            canon_root,
+            backend: Some(Backend { watcher, os_dirs: HashSet::new(), paths: Vec::new() }),
+            ..Default::default()
+        };
+        scope.update(paths, false)?;
+        let scope = Arc::new(StdMutex::new(scope));
 
         let (w_streams, w_name, w_scope, debounce) =
             (self.streams.clone(), stream_name.clone(), Arc::clone(&scope), self.debounce);
@@ -155,8 +160,7 @@ impl FsWatcherManager {
             .map_err(WatcherError::Io)?;
 
         self.watches.lock().expect("watcher lock").insert(watch_id.clone(), ActiveWatch {
-            stream_name: stream_name.clone(), canon_root, scope, os_dirs: resolved.os_dirs,
-            watcher, tx, shutdown, worker: Some(worker),
+            stream_name: stream_name.clone(), scope, tx, shutdown, worker: Some(worker),
         });
         Ok(FsWatchResponse { watch_id, stream_name })
     }
@@ -164,23 +168,8 @@ impl FsWatcherManager {
     pub fn update(&self, watch_id: &str, paths: &[String]) -> Result<(), WatcherError> {
         let mut watches = self.watches.lock().expect("watcher lock");
         let active = watches.get_mut(watch_id).ok_or_else(|| WatcherError::WatchNotFound(watch_id.into()))?;
-        apply_watch_update(
-            &active.canon_root,
-            paths,
-            &mut active.watcher,
-            &mut active.os_dirs,
-            &active.scope,
-            |watcher, old_dir| match watcher.unwatch(old_dir) {
-                Ok(()) => Ok(()),
-                Err(e) if matches!(e.kind, notify::ErrorKind::WatchNotFound) => Ok(()),
-                Err(e) => Err(e.to_string()),
-            },
-            |watcher, new_dir| {
-                watcher
-                    .watch(new_dir, RecursiveMode::NonRecursive)
-                    .map_err(|e| e.to_string())
-            },
-        )
+        let mut scope = active.scope.lock().expect("watch scope lock");
+        scope.update(paths, false)
     }
 
     pub fn stop(&self, watch_id: &str) -> Result<(), WatcherError> {
@@ -206,25 +195,39 @@ impl Drop for FsWatcherManager {
     fn drop(&mut self) { let _ = self.stop_all(); }
 }
 
-fn apply_watch_update<T, U, W>(
-    canon_root: &Path,
-    paths: &[String],
-    target: &mut T,
-    os_dirs: &mut HashSet<PathBuf>,
-    scope: &StdMutex<WatchScope>,
-    unwatch: U,
-    watch: W,
-) -> Result<(), WatcherError>
-where
-    U: FnMut(&mut T, &Path) -> Result<(), String>,
-    W: FnMut(&mut T, &Path) -> Result<(), String>,
-{
-    let resolved = resolve_scope(canon_root, paths)?;
-    sync_os_dirs(target, os_dirs, &resolved.os_dirs, unwatch, watch)?;
-    let mut scope_guard = scope.lock().expect("watch scope lock");
-    scope_guard.watched_dirs = resolved.watched_dirs;
-    scope_guard.watched_files = resolved.watched_files;
-    Ok(())
+impl WatchScope {
+    fn update(&mut self, paths: &[String], refreshing: bool) -> Result<(), WatcherError> {
+        let resolved = resolve_scope(&self.canon_root, paths, refreshing)?;
+        let backend = self.backend.as_mut().expect("watch backend");
+        sync_os_dirs(
+            &mut backend.watcher,
+            &mut backend.os_dirs,
+            &resolved.os_dirs,
+            |watcher, old_dir| match watcher.unwatch(old_dir) {
+                Ok(()) => Ok(()),
+                Err(e) if matches!(e.kind, notify::ErrorKind::WatchNotFound) => Ok(()),
+                Err(e) => Err(e.to_string()),
+            },
+            |watcher, new_dir| {
+                watcher
+                    .watch(new_dir, RecursiveMode::NonRecursive)
+                    .map_err(|e| e.to_string())
+            },
+        )?;
+        backend.paths = paths.to_vec();
+        self.watched_dirs = resolved.watched_dirs;
+        self.watched_files = resolved.watched_files;
+        self.aliases = resolved.aliases;
+        self.links = resolved.links;
+        Ok(())
+    }
+
+    fn refresh(&mut self) -> Result<(), WatcherError> {
+        if let Some(backend) = &self.backend {
+            self.update(&backend.paths.clone(), true)?;
+        }
+        Ok(())
+    }
 }
 
 fn sync_os_dirs<T, U, W>(
@@ -309,38 +312,61 @@ fn is_vcs_internal(rel: &str) -> bool {
     rel == ".git" || rel.starts_with(".git/") || rel == ".jj" || rel.starts_with(".jj/")
 }
 
-fn resolve_scope(canon_root: &Path, paths: &[String]) -> Result<ResolvedScope, WatcherError> {
+fn resolve_scope(canon_root: &Path, paths: &[String], refreshing: bool) -> Result<ResolvedScope, WatcherError> {
     let (mut watched_dirs, mut watched_files, mut os_dirs) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut aliases = HashMap::<PathBuf, HashSet<String>>::new();
+    let mut links = HashSet::new();
     'paths: for raw in paths {
         let clean = parse_rel_path(raw)?;
         let rel_str = rel_to_slash(&clean);
         let mut prefix = canon_root.to_path_buf();
-        let mut last_meta = None;
         for comp in clean.components() {
             prefix.push(comp);
             let meta = match std::fs::symlink_metadata(&prefix) {
                 Ok(meta) => meta,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue 'paths,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !refreshing => continue 'paths,
+                Err(_) if refreshing => {
+                    // Keep watching for recreation between unlink and symlink.
+                    os_dirs.insert(prefix.parent().unwrap().to_owned());
+                    links.insert(prefix.clone());
+                    aliases.entry(prefix).or_default().insert(rel_str.clone());
+                    watched_files.insert(rel_str);
+                    continue 'paths;
+                }
                 Err(e) => return Err(WatcherError::Io(e)),
             };
             if meta.file_type().is_symlink() {
-                let target = std::fs::canonicalize(&prefix)
-                    .map_err(|_| WatcherError::PathOutsideRoot(rel_str.clone()))?;
-                if !target.starts_with(canon_root) {
-                    return Err(WatcherError::PathOutsideRoot(rel_str));
+                os_dirs.insert(prefix.parent().unwrap().to_owned());
+                links.insert(prefix.clone());
+                aliases.entry(prefix.clone()).or_default().insert(rel_str.clone());
+                match std::fs::canonicalize(&prefix) {
+                    Ok(target) if target.starts_with(canon_root) => prefix = target,
+                    _ if refreshing => {
+                        watched_files.insert(rel_str);
+                        continue 'paths;
+                    }
+                    _ => return Err(WatcherError::PathOutsideRoot(rel_str)),
                 }
             }
-            last_meta = Some(meta);
         }
-        let candidate = prefix;
-        let is_symlink = last_meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
-        let canon = match std::fs::canonicalize(&candidate) {
+        let canon = match std::fs::canonicalize(&prefix) {
             Ok(canon) => canon,
-            Err(_) if is_symlink => return Err(WatcherError::PathOutsideRoot(rel_str)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue 'paths,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !refreshing => continue 'paths,
+            Err(_) if refreshing => {
+                if let Some(parent) = prefix.parent() {
+                    os_dirs.insert(parent.to_owned());
+                }
+                links.insert(prefix.clone());
+                aliases.entry(prefix).or_default().insert(rel_str.clone());
+                watched_files.insert(rel_str);
+                continue 'paths;
+            }
             Err(e) => return Err(WatcherError::Io(e)),
         };
         if !canon.starts_with(canon_root) { return Err(WatcherError::PathOutsideRoot(rel_str)); }
+        if canon != canon_root.join(&clean) {
+            aliases.entry(canon.clone()).or_default().insert(rel_str.clone());
+        }
         if canon.is_dir() {
             watched_dirs.insert(rel_str);
             os_dirs.insert(canon);
@@ -351,7 +377,7 @@ fn resolve_scope(canon_root: &Path, paths: &[String]) -> Result<ResolvedScope, W
             os_dirs.insert(parent.to_path_buf());
         }
     }
-    Ok(ResolvedScope { watched_dirs, watched_files, os_dirs })
+    Ok(ResolvedScope { watched_dirs, watched_files, os_dirs, aliases, links })
 }
 
 fn merge_kind(prev: Option<FsWatchEventKind>, next: FsWatchEventKind) -> FsWatchEventKind {
@@ -381,29 +407,41 @@ fn fold_event(event: Event, scope: &WatchScope, pending: &mut BTreeMap<String, F
     };
     for path in event.paths {
         let Ok(rel) = path.strip_prefix(&scope.canon_root) else { continue };
-        let rel_path = rel_to_slash(rel);
-        if rel_path.is_empty() { continue; }
-        let in_file = scope.watched_files.contains(&rel_path);
-        let is_dir = scope.watched_dirs.contains(&rel_path);
-        if is_vcs_internal(&rel_path) && !in_file && !is_dir { continue; }
-        let in_dir = scope.watched_dirs.contains(parent_rel_path(&rel_path));
-        if !in_file && !in_dir && !is_dir { continue; }
-        let kind = if !path.exists() {
-            FsWatchEventKind::Removed
-        } else {
-            match base_kind {
-                Some(FsWatchEventKind::Removed) => FsWatchEventKind::Changed,
-                Some(k) => k,
-                None => if in_file { FsWatchEventKind::Changed } else { FsWatchEventKind::Created },
+        let mut visible = HashSet::from([rel_to_slash(rel)]);
+        if let Some(aliases) = scope.aliases.get(&path) {
+            visible.extend(aliases.iter().cloned());
+        }
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            if let Some(dirs) = scope.aliases.get(parent) {
+                for dir in dirs.iter().filter(|dir| scope.watched_dirs.contains(*dir)) {
+                    visible.insert(format!("{dir}/{}", name.to_string_lossy()));
+                }
             }
-        };
-        if is_dir && !in_file && !in_dir && kind == FsWatchEventKind::Changed { continue; }
-        let merged = merge_kind(pending.get(&rel_path).copied(), kind);
-        pending.insert(rel_path, merged);
-        if pending.len() > MAX_PENDING_WATCH_PATHS {
-            pending.clear();
-            *rescan = true;
-            return;
+        }
+        for rel_path in visible {
+            if rel_path.is_empty() { continue; }
+            let in_file = scope.watched_files.contains(&rel_path);
+            let is_dir = scope.watched_dirs.contains(&rel_path);
+            if is_vcs_internal(&rel_path) && !in_file && !is_dir { continue; }
+            let in_dir = scope.watched_dirs.contains(parent_rel_path(&rel_path));
+            if !in_file && !in_dir && !is_dir { continue; }
+            let kind = if !path.exists() {
+                FsWatchEventKind::Removed
+            } else {
+                match base_kind {
+                    Some(FsWatchEventKind::Removed) => FsWatchEventKind::Changed,
+                    Some(k) => k,
+                    None => if in_file { FsWatchEventKind::Changed } else { FsWatchEventKind::Created },
+                }
+            };
+            if !scope.links.contains(&path) && is_dir && !in_file && !in_dir && kind == FsWatchEventKind::Changed { continue; }
+            let merged = merge_kind(pending.get(&rel_path).copied(), kind);
+            pending.insert(rel_path, merged);
+            if pending.len() > MAX_PENDING_WATCH_PATHS {
+                pending.clear();
+                *rescan = true;
+                return;
+            }
         }
     }
 }
@@ -425,6 +463,21 @@ fn flush_pending(streams: &StreamHub, stream_name: &str, pending: &mut BTreeMap<
     }
 }
 
+fn handle_event(event: Event, scope: &StdMutex<WatchScope>, pending: &mut BTreeMap<String, FsWatchEventKind>, rescan: &mut bool) {
+    let mut scope = scope.lock().expect("watch scope lock");
+    let refresh = !matches!(event.kind, EventKind::Access(_)) && event.paths.iter().any(|path| {
+        scope.links.contains(path) || (path.strip_prefix(&scope.canon_root).is_ok_and(|rel| {
+            let rel_str = rel_to_slash(rel);
+            scope.watched_files.contains(&rel_str) || scope.watched_dirs.contains(&rel_str)
+        }) && path.is_symlink())
+    });
+    fold_event(event, &scope, pending, rescan);
+    if refresh && scope.refresh().is_err() {
+        pending.clear();
+        *rescan = true;
+    }
+}
+
 fn run_debounce_loop(
     rx: mpsc::Receiver<WorkerMsg>,
     scope: Arc<StdMutex<WatchScope>>,
@@ -434,6 +487,13 @@ fn run_debounce_loop(
     overflow: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 ) {
+    let flush = |pending: &mut BTreeMap<_, _>, rescan: &mut bool| {
+        if *rescan {
+            let _ = scope.lock().expect("watch scope lock").refresh();
+            pending.clear();
+        }
+        flush_pending(&streams, &stream_name, pending, rescan);
+    };
     let (mut pending, mut rescan, mut deadline) = (BTreeMap::new(), false, None::<Instant>);
     loop {
         if shutdown.load(Ordering::Acquire) {
@@ -447,7 +507,7 @@ fn run_debounce_loop(
         if let Some(dl) = deadline {
             let now = Instant::now();
             if now >= dl {
-                flush_pending(&streams, &stream_name, &mut pending, &mut rescan);
+                flush(&mut pending, &mut rescan);
                 deadline = None;
                 continue;
             }
@@ -463,9 +523,9 @@ fn run_debounce_loop(
                             rescan = true;
                         }
                         WorkerMsg::Event(ev) => {
-                            fold_event(
+                            handle_event(
                                 ev,
-                                &scope.lock().expect("watch scope lock"),
+                                &scope,
                                 &mut pending,
                                 &mut rescan,
                             );
@@ -476,7 +536,7 @@ fn run_debounce_loop(
                             pending.clear();
                             rescan = true;
                         }
-                        flush_pending(&streams, &stream_name, &mut pending, &mut rescan);
+                        flush(&mut pending, &mut rescan);
                         deadline = None;
                     }
                 }
@@ -488,7 +548,7 @@ fn run_debounce_loop(
                         pending.clear();
                         rescan = true;
                     }
-                    flush_pending(&streams, &stream_name, &mut pending, &mut rescan);
+                    flush(&mut pending, &mut rescan);
                     deadline = None;
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -507,9 +567,9 @@ fn run_debounce_loop(
                             deadline = Some(Instant::now() + debounce);
                         }
                         WorkerMsg::Event(ev) => {
-                            fold_event(
+                            handle_event(
                                 ev,
-                                &scope.lock().expect("watch scope lock"),
+                                &scope,
                                 &mut pending,
                                 &mut rescan,
                             );
@@ -584,6 +644,40 @@ mod tests {
         assert_eq!(mgr.active_count(), 0);
         assert!(matches!(tokio::time::timeout(Duration::from_secs(2), sub.recv()).await.unwrap(), Some(StreamFrame::Closed { .. })));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watches_aliases_and_follows_atomic_link_replacement() {
+        use std::os::unix::fs::symlink;
+        let root = temp_dir("aliases").canonicalize().unwrap();
+        for dir in ["one", "two"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("file"), "initial").unwrap();
+        }
+        symlink("one/file", root.join("alias")).unwrap();
+        symlink("one", root.join("dir")).unwrap();
+        let hub = StreamHub::new();
+        let mgr = FsWatcherManager::with_debounce(hub.clone(), Duration::from_millis(80));
+        let watch = mgr.start("local", &root, &["alias".into(), "dir/file".into()]).unwrap();
+        let mut sub = hub.subscribe(&watch.stream_name);
+        let timeout = Duration::from_secs(3);
+        std::fs::write(root.join("one/file"), "first").unwrap();
+        assert_eq!(recv_event(&mut sub, timeout).await.unwrap().paths, ["alias", "dir/file"]);
+
+        symlink("two/file", root.join("new")).unwrap();
+        std::fs::rename(root.join("new"), root.join("alias")).unwrap();
+        assert_eq!(recv_event(&mut sub, timeout).await.unwrap().paths, ["alias"]);
+        std::fs::write(root.join("two/file"), "second").unwrap();
+        assert_eq!(recv_event(&mut sub, timeout).await.unwrap().paths, ["alias"]);
+        std::fs::write(root.join("one/file"), "third").unwrap();
+        assert_eq!(recv_event(&mut sub, timeout).await.unwrap().paths, ["dir/file"]);
+
+        mgr.update(&watch.watch_id, &["dir".into()]).unwrap();
+        std::fs::write(root.join("one/child"), "new").unwrap();
+        assert_eq!(recv_event(&mut sub, timeout).await.unwrap().paths, ["dir/child"]);
+        mgr.stop_all();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -676,6 +770,7 @@ mod tests {
             canon_root: root.clone(),
             watched_dirs: HashSet::from([String::new()]),
             watched_files: HashSet::new(),
+            ..Default::default()
         };
         let mut pending = BTreeMap::new();
         let mut rescan = false;
@@ -818,41 +913,17 @@ mod tests {
         std::fs::create_dir_all(&new_ok).unwrap();
         std::fs::create_dir_all(&new_bad).unwrap();
 
-        let mut os_dirs = HashSet::from([old_dir.clone()]);
-        let scope = StdMutex::new(WatchScope {
-            canon_root: canon_root.clone(),
-            watched_dirs: HashSet::from(["old".to_string()]),
-            watched_files: HashSet::new(),
-        });
-        let mut fake_os_watches = HashSet::from([old_dir.clone()]);
-
-        let res = apply_watch_update(
-            &canon_root,
-            &["new_ok".into(), "new_bad".into()],
-            &mut fake_os_watches,
-            &mut os_dirs,
-            &scope,
-            |active, dir| {
-                active.remove(dir);
-                Ok(())
-            },
-            |active, dir| {
-                if dir == new_bad.as_path() {
-                    Err("watch limit exceeded".into())
-                } else {
-                    active.insert(dir.to_path_buf());
-                    Ok(())
-                }
-            },
-        );
-
-        assert!(matches!(res, Err(WatcherError::Notify(_))));
-        assert_eq!(fake_os_watches, HashSet::from([old_dir.clone()]));
-        assert_eq!(os_dirs, HashSet::from([old_dir]));
-        let scope_guard = scope.lock().unwrap();
-        assert_eq!(scope_guard.watched_dirs, HashSet::from(["old".to_string()]));
-        assert!(scope_guard.watched_files.is_empty());
-
+        let mgr = FsWatcherManager::new(StreamHub::new());
+        let watch = mgr.start("local", &root, &["old".into()]).unwrap();
+        assert!(mgr.update(&watch.watch_id, &["new_ok".into(), "../bad".into()]).is_err());
+        let watches = mgr.watches.lock().unwrap();
+        let scope = watches[&watch.watch_id].scope.lock().unwrap();
+        assert_eq!(scope.backend.as_ref().unwrap().os_dirs, HashSet::from([old_dir]));
+        assert_eq!(scope.watched_dirs, HashSet::from(["old".to_string()]));
+        assert!(scope.watched_files.is_empty());
+        drop(scope);
+        drop(watches);
+        mgr.stop_all();
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -873,6 +944,7 @@ mod tests {
                 canon_root: canon_root.clone(),
                 watched_dirs: HashSet::from([String::new()]),
                 watched_files: HashSet::new(),
+                ..Default::default()
             }));
             let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(4);
             let overflow = Arc::new(AtomicBool::new(false));
@@ -932,6 +1004,7 @@ mod tests {
                 canon_root: canon_root.clone(),
                 watched_dirs: HashSet::from([String::new()]),
                 watched_files: HashSet::new(),
+                ..Default::default()
             }));
             let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(RAW_EVENT_CHANNEL_CAPACITY);
             let overflow = Arc::new(AtomicBool::new(false));

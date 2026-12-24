@@ -295,8 +295,48 @@ fn entry_from_meta(name: String, rel_path: String, meta: &std::fs::Metadata) -> 
     }
 }
 
-fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, HostFsError> {
-    let meta = std::fs::metadata(path)?;
+// Walk the already authorized canonical name from a pinned root. A swapped
+// ancestor or leaf must never redirect the open through a new symlink.
+#[cfg(unix)]
+fn open_canonical(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut parts = path.components().peekable();
+    if parts.next() != Some(Component::RootDir) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut file = std::fs::File::open("/")?;
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        let name = std::ffi::CString::new(name.as_bytes())?;
+        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY;
+        if parts.peek().is_some() {
+            flags |= libc::O_DIRECTORY;
+        }
+        // SAFETY: file owns the live directory fd, name is NUL terminated,
+        // and a successful openat returns a fresh descriptor owned here.
+        let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        file = unsafe { std::fs::File::from_raw_fd(fd) };
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_canonical(_: &Path) -> std::io::Result<std::fs::File> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Read a policy-checked absolute canonical path without following replacement
+/// links. Check the opened file and cap the read even if it grows after stat.
+pub fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, HostFsError> {
+    let file = open_canonical(path)?;
+    let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(HostFsError::NotAFile(path.display().to_string()));
     }
@@ -304,7 +344,7 @@ fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, HostFsError> {
         return Err(HostFsError::FileTooLarge { size: meta.len(), max_bytes: max_bytes as u64 });
     }
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
-    std::fs::File::open(path)?.take(max_bytes as u64 + 1).read_to_end(&mut buf)?;
+    file.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf)?;
     if buf.len() > max_bytes {
         return Err(HostFsError::FileTooLarge { size: buf.len() as u64, max_bytes: max_bytes as u64 });
     }
@@ -1359,6 +1399,28 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pt-hostfs-{label}-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_read_rejects_replaced_leaf_and_ancestor() {
+        use std::os::unix::fs::symlink;
+        let root = temp_dir("pinned").canonicalize().unwrap();
+        let dir = root.join("allowed");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("file");
+        std::fs::write(&path, "safe").unwrap();
+        assert_eq!(read_bounded(&path, 4).unwrap(), b"safe");
+        assert!(matches!(read_bounded(&path, 3), Err(HostFsError::FileTooLarge { .. })));
+        assert!(matches!(read_bounded(&dir, 4), Err(HostFsError::NotAFile(_))));
+        std::fs::write(root.join("file"), "secret").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        symlink("../file", &path).unwrap();
+        assert!(read_bounded(&path, 64).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+        symlink(&root, &dir).unwrap();
+        assert!(read_bounded(&path, 64).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

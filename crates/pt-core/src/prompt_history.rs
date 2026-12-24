@@ -13,6 +13,8 @@
 //!   unknown fields, both `read` and `append` refuse to overwrite it and return `read_only: true`
 //!   with an inspectable `notice`, leaving the on-disk bytes untouched.
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -34,12 +36,14 @@ pub const DEFAULT_MAX_PROMPT_HISTORY_ENTRIES: usize = 1_000;
 pub struct PromptHistoryStore {
     base_dir: Option<PathBuf>,
     max_entries: usize,
+    pending: Arc<Mutex<Option<VecDeque<(PathBuf, String)>>>>,
 }
 
 impl PromptHistoryStore {
     pub fn new(base_dir: Option<PathBuf>) -> Self {
         Self {
             base_dir,
+            pending: Arc::default(),
             max_entries: DEFAULT_MAX_PROMPT_HISTORY_ENTRIES,
         }
     }
@@ -131,6 +135,39 @@ impl PromptHistoryStore {
                 notice: Some(read_only_notice(&file_path, &reason)),
             },
         }
+    }
+
+    /// One blocking worker drains accepted prompts in order. Never hold the
+    /// queue mutex across filesystem access or wait for space in the queue.
+    pub(crate) fn record_accepted(&self, project: PathBuf, text: String) {
+        let mut pending = self.pending.lock().expect("history queue");
+        if let Some(queue) = pending.as_mut() {
+            if queue.len() >= 256 {
+                eprintln!("warning: prompt history queue full, skipping accepted prompt");
+            } else {
+                queue.push_back((project, text));
+            }
+            return;
+        }
+        *pending = Some(VecDeque::from([(project, text)]));
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || loop {
+            let (project, text) = {
+                let mut pending = store.pending.lock().expect("history queue");
+                let Some(item) = pending.as_mut().and_then(VecDeque::pop_front) else {
+                    *pending = None;
+                    return;
+                };
+                item
+            };
+            let warning = match store.append(&project, &text) {
+                Ok(response) => response.notice,
+                Err(error) => Some(error.message),
+            };
+            if let Some(message) = warning {
+                eprintln!("warning: could not record accepted prompt in history: {message}");
+            }
+        });
     }
 
     /// Append a prompt entry using lock + re-read + merge + atomic sibling temp-file rename.
@@ -439,6 +476,32 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[tokio::test]
+    async fn accepted_prompts_queue_behind_lock_and_survive_failed_append() {
+        let root = temp_dir("accepted");
+        let store = PromptHistoryStore::new(Some(root.clone()));
+        let path = store.history_file_path(&root).unwrap();
+        let parent = path.parent().unwrap();
+        fs::create_dir_all(parent).unwrap();
+        let lock = File::create(parent.join(PROMPT_HISTORY_LOCK_NAME)).unwrap();
+        lock.lock().unwrap();
+        let bad = root.join("bad");
+        fs::write(store.history_file_path(&bad).unwrap().parent().unwrap(), "blocked").unwrap();
+        store.record_accepted(root.clone(), "first".into());
+        store.record_accepted(bad, "failed".into());
+        store.record_accepted(root.clone(), "second".into());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!path.exists());
+        drop(lock);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while store.pending.lock().unwrap().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(store.read(&root).entries, ["first", "second"]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

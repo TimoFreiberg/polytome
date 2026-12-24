@@ -6323,7 +6323,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     .as_deref()
                     .filter(|text| !text.trim().is_empty())
                 {
-                    let _ = inner.prompt_history.append(&canonical, prompt);
+                    inner.prompt_history.record_accepted(canonical, prompt.to_owned());
                 }
                 local_managed_discovered = Some(discovered.clone());
                 runtime_from_local(discovered)
@@ -6842,7 +6842,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 };
                 if let Some(project_path) = local_project {
                     let expanded = expand_tilde_local(&project_path);
-                    let _ = inner.prompt_history.append(&expanded, &text);
+                    inner.prompt_history.record_accepted(expanded, text);
                 }
             }
             let disposition = if accepted.queued_item.is_some() {
@@ -9619,7 +9619,7 @@ fn resolve_local_artifact(
                 "artifact path is outside allowed roots",
             ));
         }
-        let bytes = std::fs::read(&canonical)
+        let bytes = pt_fleet::host_fs::read_bounded(&canonical, sandbox::MAX_ARTIFACT_BYTES)
             .map_err(|error| artifact_error("artifact_read_failed", error.to_string()))?;
         let is_scratch = scratch_root
             .as_ref()

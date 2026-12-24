@@ -56,6 +56,26 @@ struct ChildHandle {
     exit_status: Option<ExitStatus>,
 }
 
+/// Own the child until the reader thread and terminal registration are live.
+struct StartupGuard(Option<Arc<StdMutex<ChildHandle>>>);
+
+impl Drop for StartupGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            let mut handle = child.lock().expect("pty child lock");
+            if !handle.reaped {
+                #[cfg(unix)]
+                if let Some(pid) = handle.child.process_id().and_then(|id| i32::try_from(id).ok()) {
+                    signal_shell_and_fg(Some(pid), None, libc::SIGKILL);
+                }
+                let _ = handle.child.kill();
+                handle.exit_status = handle.child.wait().ok();
+                handle.reaped = true;
+            }
+        }
+    }
+}
+
 struct ScrollbackRing {
     cap: usize,
     buf: VecDeque<u8>,
@@ -579,13 +599,6 @@ impl PtyManager {
             cmd.env(k, v);
         }
 
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|err| PtyError::Io(format!("spawn shell {shell:?} failed: {err}")))?;
-        drop(pair.slave);
-
-        let pid = child.process_id();
         let mut reader = pair
             .master
             .try_clone_reader()
@@ -595,6 +608,13 @@ impl PtyManager {
             .take_writer()
             .map_err(|err| PtyError::Io(format!("take pty writer failed: {err}")))?;
 
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|err| PtyError::Io(format!("spawn shell {shell:?} failed: {err}")))?;
+        drop(pair.slave);
+
+        let pid = child.process_id();
         let terminal_id = format!("term-{}", uuid::Uuid::new_v4());
         let stream_name = format!("terminal:{terminal_id}");
         let alive = Arc::new(AtomicBool::new(true));
@@ -603,37 +623,15 @@ impl PtyManager {
             Arc::new(StdMutex::new(ChildHandle { child, reaped: false, exit_status: None }));
         let scrollback = Arc::new(StdMutex::new(ScrollbackRing::new(DEFAULT_SCROLLBACK_BYTES)));
 
-        let session = {
-            let mut state = self.state.lock().expect("pty state lock");
-            let entry = Arc::new(PtySession {
-                terminal_id: terminal_id.clone(),
-                session_key: session_key.to_string(),
-                stream_name: stream_name.clone(),
-                cwd: resolved_cwd.to_string_lossy().into_owned(),
-                created_seq: state.next_seq + 1,
-                size: StdMutex::new((cols, rows)),
-                alive: Arc::clone(&alive),
-                terminating: Arc::clone(&terminating),
-                pid,
-                master: StdMutex::new(Some(pair.master)),
-                writer: StdMutex::new(Some(writer)),
-                child: Arc::clone(&child_arc),
-                scrollback: Arc::clone(&scrollback),
-                streams: self.streams.clone(),
-            });
-            if state.archived_sessions.contains(session_key) {
-                drop(state);
-                entry.terminate("session_archived");
-                return Err(PtyError::SessionArchived(session_key.to_string()));
-            }
-            state.next_seq += 1;
-            state.terminals.insert(terminal_id.clone(), Arc::clone(&entry));
-            entry
-        };
+        let mut startup = StartupGuard(Some(Arc::clone(&child_arc)));
+        let mut state = self.state.lock().expect("pty state lock");
+        if state.archived_sessions.contains(session_key) {
+            return Err(PtyError::SessionArchived(session_key.to_string()));
+        }
 
         let (streams_r, stream_r, alive_r, terminating_r, child_r, scrollback_r) = (
             self.streams.clone(),
-            stream_name,
+            stream_name.clone(),
             Arc::clone(&alive),
             Arc::clone(&terminating),
             Arc::clone(&child_arc),
@@ -652,10 +650,10 @@ impl PtyManager {
                     ring.push(chunk, stats.seq);
                 });
             })
-            .ok();
+            .map_err(|err| PtyError::Io(format!("spawn pty coalescer failed: {err}")))?;
 
         let thread_name = format!("pty-read-{short_id}");
-        let _ = std::thread::Builder::new().name(thread_name).spawn(move || {
+        std::thread::Builder::new().name(thread_name).spawn(move || {
             let mut buf = vec![0u8; READ_BUF_BYTES];
             let mut tx = Some(tx);
             while let Ok(n) = reader.read(&mut buf) {
@@ -676,9 +674,7 @@ impl PtyManager {
                 }
             }
             drop(tx);
-            if let Some(handle) = coalescer_join {
-                let _ = handle.join();
-            }
+            let _ = coalescer_join.join();
             alive_r.store(false, Ordering::SeqCst);
             let close_reason = if !terminating_r.load(Ordering::SeqCst) {
                 let mut handle = child_r.lock().expect("pty child lock");
@@ -700,9 +696,28 @@ impl PtyManager {
             } else {
                 "eof".to_string()
             };
-            streams_r.close(&stream_r, Some(close_reason));
-        });
+            streams_r.terminal_eof(&stream_r, close_reason, &terminating_r);
+        }).map_err(|err| PtyError::Io(format!("spawn pty reader failed: {err}")))?;
 
+        let session = Arc::new(PtySession {
+            terminal_id: terminal_id.clone(),
+            session_key: session_key.to_string(),
+            stream_name: stream_name.clone(),
+            cwd: resolved_cwd.to_string_lossy().into_owned(),
+            created_seq: state.next_seq + 1,
+            size: StdMutex::new((cols, rows)),
+            alive: Arc::clone(&alive),
+            terminating: Arc::clone(&terminating),
+            pid,
+            master: StdMutex::new(Some(pair.master)),
+            writer: StdMutex::new(Some(writer)),
+            child: Arc::clone(&child_arc),
+            scrollback: Arc::clone(&scrollback),
+            streams: self.streams.clone(),
+        });
+        state.next_seq += 1;
+        state.terminals.insert(terminal_id, Arc::clone(&session));
+        startup.0 = None;
         Ok(session.info())
     }
 
@@ -1158,7 +1173,13 @@ mod tests {
         }
         assert_pid_esrch(pid, "naturally exited shell");
 
+        let mut late = hub.subscribe(&info.stream_name);
+        let frame = tokio::time::timeout(Duration::from_secs(1), late.recv()).await.unwrap();
+        assert!(matches!(frame, Some(StreamFrame::Closed { reason: Some(r), .. }) if r == "eof"));
+        assert!(late.recv().await.is_none());
         mgr.close(&info.terminal_id).expect("close after natural exit");
+        let _fresh = hub.subscribe(&info.stream_name);
+        assert_eq!(hub.subscriber_count(&info.stream_name), 1);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -1483,5 +1504,30 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_guard_kills_and_reaps_child_on_drop() {
+        let pair = native_pty_system()
+            .openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 })
+            .expect("openpty");
+        let mut cmd = CommandBuilder::new("sleep");
+        cmd.arg("60");
+        let child = pair.slave.spawn_command(cmd).expect("spawn sleep");
+        drop(pair.slave);
+        let pid = child.process_id().expect("child pid");
+        let child_arc = Arc::new(StdMutex::new(ChildHandle {
+            child,
+            reaped: false,
+            exit_status: None,
+        }));
+
+        {
+            let _guard = StartupGuard(Some(Arc::clone(&child_arc)));
+        }
+
+        assert!(child_arc.lock().expect("child lock").reaped, "guard must reap child on drop");
+        wait_for_pid_esrch(pid, "startup-guarded child").await;
     }
 }
