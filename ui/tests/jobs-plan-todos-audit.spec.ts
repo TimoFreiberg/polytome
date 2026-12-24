@@ -909,7 +909,10 @@ test("Job pane final stderr fetch is not blocked by an obsolete stalled stdout p
           const payload = {
             handle: req.handle,
             stream: "stdout",
-            content: "stdout initial\n",
+            content:
+              stdoutCalls === 2
+                ? "stdout stale late response\n"
+                : "stdout initial\n",
             is_complete: false,
           };
           if (stdoutCalls === 2) {
@@ -986,10 +989,46 @@ test("Job pane final stderr fetch is not blocked by an obsolete stalled stdout p
   // Releasing the obsolete stalled stdout response later must not clobber stderr
   // or trigger another fetch.
   releaseStalledStdout!();
+
+  // Synchronize on browser processing of the released stdout response: a
+  // subsequent event on the same WebSocket is delivered strictly after the
+  // stale response, so once the DOM reflects the updated label and a browser
+  // frame/macrotask completes, the stale response and its microtasks have settled.
+  currentJob = { ...currentJob, label: "Build script (synced)" };
+  activeWs!.send(
+    JSON.stringify({
+      event: {
+        type: "session_attached_updated",
+        session_key: "local:r2",
+        attached: {
+          jobs: [currentJob],
+          todos: [],
+          active_plan: null,
+          surfaces: [],
+          flags: [],
+          artifacts: [],
+        },
+      },
+    }),
+  );
+  await expect(pane.locator("[data-job-title]")).toHaveText(
+    "Build script (synced)",
+  );
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => setTimeout(resolve, 0)),
+      ),
+  );
+
   await expect(pane.locator("[data-job-scroller='stderr']")).toContainText(
     "final stderr line",
   );
+  await expect(pane.locator("[data-job-scroller='stderr']")).not.toContainText(
+    "stdout stale late response",
+  );
   expect(stderrCalls).toBe(2);
+  expect(stdoutCalls).toBe(2);
 });
 
 for (const { initialStatus, terminalStatus, finalAnswer } of [
