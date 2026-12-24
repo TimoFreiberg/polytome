@@ -102,13 +102,106 @@ fn updater_rpc_error(code: &str, message: impl Into<String>) -> RpcError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallExitAction {
+    /// No bundle swap is in progress; proceed with normal quit/exit handling.
+    ProceedNormalExit,
+    /// Bundle swap is in progress; defer ordinary exit until installation completes.
+    DeferUntilInstallFinishes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallFinishAction {
+    /// Installation succeeded; execute one coordinated exit and relaunch the updated bundle.
+    Relaunch(PathBuf),
+    /// Installation failed and an ordinary quit was deferred while installing; exit normally now.
+    CompleteDeferredExit,
+    /// Installation failed and no quit was requested; stay running with the error state visible.
+    StayRunning,
+}
+
+#[derive(Debug, Default)]
+struct CriticalSectionState {
+    install_in_progress: bool,
+    deferred_exit_requested: bool,
+}
+
+/// Coordinates the bundle-swap critical section so ordinary quit/exit requests never interrupt
+/// `update.install(bytes)` mid-swap.
+#[derive(Debug, Default)]
+pub struct InstallCriticalSection {
+    state: Mutex<CriticalSectionState>,
+}
+
+impl InstallCriticalSection {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn enter_install(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.install_in_progress = true;
+        guard.deferred_exit_requested = false;
+    }
+
+    pub fn is_install_in_progress(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .install_in_progress
+    }
+
+    pub fn try_defer_exit(&self) -> InstallExitAction {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.install_in_progress {
+            guard.deferred_exit_requested = true;
+            InstallExitAction::DeferUntilInstallFinishes
+        } else {
+            InstallExitAction::ProceedNormalExit
+        }
+    }
+
+    pub fn finish_install_success(&self, bundle_path: PathBuf) -> InstallFinishAction {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.install_in_progress = false;
+        guard.deferred_exit_requested = false;
+        InstallFinishAction::Relaunch(bundle_path)
+    }
+
+    pub fn finish_install_failure(&self) -> InstallFinishAction {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.install_in_progress = false;
+        let deferred = std::mem::take(&mut guard.deferred_exit_requested);
+        if deferred {
+            InstallFinishAction::CompleteDeferredExit
+        } else {
+            InstallFinishAction::StayRunning
+        }
+    }
+}
+
 /// Pure, runtime-independent updater state machine for unit testing and `UpdaterService`.
 #[derive(Debug)]
 pub struct UpdaterStateMachine {
     snapshot: UpdateStateSnapshot,
     bundle_path: Option<PathBuf>,
     check_in_flight: bool,
+    check_generation: u64,
+    active_check_gen: Option<u64>,
     install_in_flight: bool,
+    ready_to_install: bool,
     last_emitted_percent: Option<u8>,
     last_emitted_bytes: u64,
 }
@@ -125,6 +218,7 @@ impl UpdaterStateMachine {
         };
         Self {
             snapshot: UpdateStateSnapshot {
+                state_revision: 1,
                 current_version,
                 commit_sha,
                 status,
@@ -137,10 +231,17 @@ impl UpdaterStateMachine {
             },
             bundle_path,
             check_in_flight: false,
+            check_generation: 0,
+            active_check_gen: None,
             install_in_flight: false,
+            ready_to_install: false,
             last_emitted_percent: None,
             last_emitted_bytes: 0,
         }
+    }
+
+    fn bump_revision(&mut self) {
+        self.snapshot.state_revision = self.snapshot.state_revision.saturating_add(1);
     }
 
     pub fn snapshot(&self) -> UpdateStateSnapshot {
@@ -155,53 +256,80 @@ impl UpdaterStateMachine {
         self.bundle_path.clone()
     }
 
-    /// Attempts to transition into `Checking`. Returns `Some(snapshot)` if the caller should
-    /// perform the check, or `None` if disabled or another check/install is already in progress.
-    pub fn begin_check(&mut self, quiet: bool) -> Option<UpdateStateSnapshot> {
+    /// Attempts to transition into `Checking`. Returns `Some((check_gen, snapshot))` if the caller
+    /// should perform the check, or `None` if disabled or another check/install is already in progress.
+    pub fn begin_check(&mut self, quiet: bool) -> Option<(u64, UpdateStateSnapshot)> {
         if !self.is_enabled() || self.check_in_flight || self.install_in_flight {
             return None;
         }
         self.check_in_flight = true;
+        self.check_generation = self.check_generation.saturating_add(1);
+        let check_gen = self.check_generation;
+        self.active_check_gen = Some(check_gen);
         if !quiet {
             self.snapshot.status = UpdateStatus::Checking;
             self.snapshot.error = None;
             self.snapshot.progress_percent = None;
             self.snapshot.downloaded_bytes = None;
             self.snapshot.total_bytes = None;
+            self.bump_revision();
         }
-        Some(self.snapshot.clone())
+        Some((check_gen, self.snapshot.clone()))
     }
 
-    pub fn finish_check_available(&mut self, target_version: String) -> UpdateStateSnapshot {
+    /// Completes a check that found an update. Returns `None` if the check was superseded by an
+    /// active installation or a newer operation.
+    pub fn finish_check_available(
+        &mut self,
+        check_gen: u64,
+        target_version: String,
+    ) -> Option<UpdateStateSnapshot> {
+        if self.install_in_flight || self.active_check_gen != Some(check_gen) {
+            return None;
+        }
         self.check_in_flight = false;
+        self.active_check_gen = None;
         self.snapshot.status = UpdateStatus::Available;
         self.snapshot.target_version = Some(target_version);
         self.snapshot.progress_percent = None;
         self.snapshot.downloaded_bytes = None;
         self.snapshot.total_bytes = None;
         self.snapshot.error = None;
-        self.snapshot.clone()
+        self.bump_revision();
+        Some(self.snapshot.clone())
     }
 
-    pub fn finish_check_up_to_date(&mut self) -> UpdateStateSnapshot {
+    /// Completes a check that found no update. Returns `None` if the check was superseded by an
+    /// active installation or a newer operation.
+    pub fn finish_check_up_to_date(&mut self, check_gen: u64) -> Option<UpdateStateSnapshot> {
+        if self.install_in_flight || self.active_check_gen != Some(check_gen) {
+            return None;
+        }
         self.check_in_flight = false;
+        self.active_check_gen = None;
         self.snapshot.status = UpdateStatus::Idle;
         self.snapshot.target_version = None;
         self.snapshot.progress_percent = None;
         self.snapshot.downloaded_bytes = None;
         self.snapshot.total_bytes = None;
         self.snapshot.error = None;
-        self.snapshot.clone()
+        self.bump_revision();
+        Some(self.snapshot.clone())
     }
 
     /// Completes a failed check. Quiet background checks do not surface transient network errors
-    /// into the visible UI state.
+    /// into the visible UI state. Superseded checks are discarded.
     pub fn finish_check_error(
         &mut self,
+        check_gen: u64,
         quiet: bool,
         message: String,
     ) -> Option<UpdateStateSnapshot> {
+        if self.install_in_flight || self.active_check_gen != Some(check_gen) {
+            return None;
+        }
         self.check_in_flight = false;
+        self.active_check_gen = None;
         if quiet {
             return None;
         }
@@ -210,11 +338,12 @@ impl UpdaterStateMachine {
         self.snapshot.progress_percent = None;
         self.snapshot.downloaded_bytes = None;
         self.snapshot.total_bytes = None;
+        self.bump_revision();
         Some(self.snapshot.clone())
     }
 
-    /// Attempts to transition into `Downloading`. Returns `Err` if disabled, `Ok(None)` if an
-    /// install is already in flight, or `Ok(Some(snapshot))` when the caller should start.
+    /// Attempts to transition into `Downloading`. Invalidates any in-flight check so its late
+    /// completion cannot overwrite active installation state.
     pub fn begin_install(&mut self) -> Result<Option<UpdateStateSnapshot>, RpcError> {
         if !self.is_enabled() {
             return Err(updater_rpc_error(
@@ -225,7 +354,13 @@ impl UpdaterStateMachine {
         if self.install_in_flight {
             return Ok(None);
         }
+        // Invalidate any in-flight check so its completion is discarded.
+        self.check_in_flight = false;
+        self.active_check_gen = None;
+        self.check_generation = self.check_generation.saturating_add(1);
+
         self.install_in_flight = true;
+        self.ready_to_install = false;
         self.last_emitted_percent = Some(0);
         self.last_emitted_bytes = 0;
         self.snapshot.status = UpdateStatus::Downloading;
@@ -233,6 +368,7 @@ impl UpdaterStateMachine {
         self.snapshot.downloaded_bytes = Some(0);
         self.snapshot.total_bytes = None;
         self.snapshot.error = None;
+        self.bump_revision();
         Ok(Some(self.snapshot.clone()))
     }
 
@@ -242,7 +378,10 @@ impl UpdaterStateMachine {
         downloaded: u64,
         total: Option<u64>,
     ) -> Option<UpdateStateSnapshot> {
-        if !self.install_in_flight {
+        if !self.install_in_flight
+            || self.ready_to_install
+            || self.snapshot.status != UpdateStatus::Downloading
+        {
             return None;
         }
         let pct = compute_progress_percent(downloaded, total);
@@ -256,20 +395,78 @@ impl UpdaterStateMachine {
         if percent_changed || bytes_stepped {
             self.last_emitted_percent = pct;
             self.last_emitted_bytes = downloaded;
+            self.bump_revision();
             return Some(self.snapshot.clone());
         }
         None
     }
 
-    pub fn enter_installing(&mut self) -> UpdateStateSnapshot {
+    /// Transitions from `Downloading` into `ReadyToInstall`, awaiting the renderer's final
+    /// persistence drain before committing the bundle swap.
+    pub fn enter_ready_to_install(&mut self) -> Option<UpdateStateSnapshot> {
+        if !self.install_in_flight || self.snapshot.status != UpdateStatus::Downloading {
+            return None;
+        }
+        self.ready_to_install = true;
+        self.snapshot.status = UpdateStatus::ReadyToInstall;
+        self.snapshot.progress_percent = Some(100);
+        self.snapshot.error = None;
+        self.bump_revision();
+        Some(self.snapshot.clone())
+    }
+
+    /// Transitions from `ReadyToInstall` into `Installing` once the renderer has drained
+    /// persistence and blocked further edits.
+    pub fn begin_commit_install(&mut self) -> Result<Option<UpdateStateSnapshot>, RpcError> {
+        if !self.is_enabled() {
+            return Err(updater_rpc_error(
+                "updater_disabled",
+                "Updates are disabled in this build.",
+            ));
+        }
+        if self.snapshot.status == UpdateStatus::Installing {
+            return Ok(None);
+        }
+        if !self.ready_to_install || self.snapshot.status != UpdateStatus::ReadyToInstall {
+            return Err(updater_rpc_error(
+                "update_not_ready",
+                "No downloaded update is ready to install.",
+            ));
+        }
+        self.ready_to_install = false;
         self.snapshot.status = UpdateStatus::Installing;
         self.snapshot.progress_percent = Some(100);
         self.snapshot.error = None;
-        self.snapshot.clone()
+        self.bump_revision();
+        Ok(Some(self.snapshot.clone()))
+    }
+
+    /// Aborts a staged `ReadyToInstall` update (for example when the final persistence drain fails)
+    /// and returns cleanly to a retryable `Available` (or `Idle`) state.
+    pub fn abort_ready_install(&mut self) -> Option<UpdateStateSnapshot> {
+        if !self.ready_to_install || self.snapshot.status != UpdateStatus::ReadyToInstall {
+            return None;
+        }
+        self.install_in_flight = false;
+        self.ready_to_install = false;
+        self.last_emitted_percent = None;
+        self.last_emitted_bytes = 0;
+        self.snapshot.status = if self.snapshot.target_version.is_some() {
+            UpdateStatus::Available
+        } else {
+            UpdateStatus::Idle
+        };
+        self.snapshot.progress_percent = None;
+        self.snapshot.downloaded_bytes = None;
+        self.snapshot.total_bytes = None;
+        self.snapshot.error = None;
+        self.bump_revision();
+        Some(self.snapshot.clone())
     }
 
     pub fn fail_install(&mut self, message: String) -> UpdateStateSnapshot {
         self.install_in_flight = false;
+        self.ready_to_install = false;
         self.last_emitted_percent = None;
         self.last_emitted_bytes = 0;
         self.snapshot.status = UpdateStatus::Error;
@@ -277,11 +474,13 @@ impl UpdaterStateMachine {
         self.snapshot.progress_percent = None;
         self.snapshot.downloaded_bytes = None;
         self.snapshot.total_bytes = None;
+        self.bump_revision();
         self.snapshot.clone()
     }
 
     pub fn cancel_install_no_update(&mut self) -> UpdateStateSnapshot {
         self.install_in_flight = false;
+        self.ready_to_install = false;
         self.last_emitted_percent = None;
         self.last_emitted_bytes = 0;
         self.snapshot.status = UpdateStatus::Idle;
@@ -290,27 +489,39 @@ impl UpdaterStateMachine {
         self.snapshot.downloaded_bytes = None;
         self.snapshot.total_bytes = None;
         self.snapshot.error = None;
+        self.bump_revision();
         self.snapshot.clone()
     }
+}
+
+struct StagedInstall {
+    update: Update,
+    bytes: Vec<u8>,
+    bundle_path: PathBuf,
 }
 
 struct UpdaterServiceInner {
     machine: UpdaterStateMachine,
     pending_update: Option<Update>,
+    staged_install: Option<StagedInstall>,
 }
 
 pub struct UpdaterService<R: tauri::Runtime> {
     app: tauri::AppHandle<R>,
     inner: Mutex<UpdaterServiceInner>,
+    install_critical_section: Arc<InstallCriticalSection>,
     emit_state: Arc<dyn Fn(UpdateStateSnapshot) + Send + Sync>,
     on_commit_restart: Arc<dyn Fn(PathBuf) + Send + Sync>,
+    on_deferred_exit: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl<R: tauri::Runtime> UpdaterService<R> {
     pub fn new(
         app: tauri::AppHandle<R>,
+        install_critical_section: Arc<InstallCriticalSection>,
         emit_state: Arc<dyn Fn(UpdateStateSnapshot) + Send + Sync>,
         on_commit_restart: Arc<dyn Fn(PathBuf) + Send + Sync>,
+        on_deferred_exit: Arc<dyn Fn() + Send + Sync>,
     ) -> Arc<Self> {
         let current_version = app.package_info().version.to_string();
         let commit_sha = embedded_commit_sha();
@@ -325,9 +536,12 @@ impl<R: tauri::Runtime> UpdaterService<R> {
             inner: Mutex::new(UpdaterServiceInner {
                 machine: UpdaterStateMachine::new(current_version, commit_sha, availability),
                 pending_update: None,
+                staged_install: None,
             }),
+            install_critical_section,
             emit_state,
             on_commit_restart,
+            on_deferred_exit,
         })
     }
 
@@ -370,15 +584,15 @@ impl<R: tauri::Runtime> UpdaterService<R> {
                 return Ok(guard.machine.snapshot());
             }
             match guard.machine.begin_check(false) {
-                Some(snap) => Some(snap),
+                Some(pair) => Some(pair),
                 None => return Ok(guard.machine.snapshot()),
             }
         };
-        if let Some(snap) = started {
+        if let Some((check_gen, snap)) = started {
             (self.emit_state)(snap.clone());
             let service = Arc::clone(self);
             tauri::async_runtime::spawn(async move {
-                service.finish_check_task(false).await;
+                service.finish_check_task(check_gen, false).await;
             });
             return Ok(snap);
         }
@@ -386,16 +600,16 @@ impl<R: tauri::Runtime> UpdaterService<R> {
     }
 
     async fn run_check_async(self: &Arc<Self>, quiet: bool) {
-        let should_run = {
+        let started = {
             let mut guard = self.inner.lock().expect("updater state lock poisoned");
-            guard.machine.begin_check(quiet).is_some()
+            guard.machine.begin_check(quiet).map(|(gen, _)| gen)
         };
-        if should_run {
-            self.finish_check_task(quiet).await;
+        if let Some(check_gen) = started {
+            self.finish_check_task(check_gen, quiet).await;
         }
     }
 
-    async fn finish_check_task(self: &Arc<Self>, quiet: bool) {
+    async fn finish_check_task(self: &Arc<Self>, check_gen: u64, quiet: bool) {
         let check_result = match self.app.updater() {
             Ok(updater) => updater.check().await.map_err(|e| e.to_string()),
             Err(e) => Err(e.to_string()),
@@ -406,14 +620,22 @@ impl<R: tauri::Runtime> UpdaterService<R> {
             match check_result {
                 Ok(Some(update)) => {
                     let version = update.version.clone();
-                    guard.pending_update = Some(update);
-                    Some(guard.machine.finish_check_available(version))
+                    if let Some(snap) = guard.machine.finish_check_available(check_gen, version) {
+                        guard.pending_update = Some(update);
+                        Some(snap)
+                    } else {
+                        None
+                    }
                 }
                 Ok(None) => {
-                    guard.pending_update = None;
-                    Some(guard.machine.finish_check_up_to_date())
+                    if let Some(snap) = guard.machine.finish_check_up_to_date(check_gen) {
+                        guard.pending_update = None;
+                        Some(snap)
+                    } else {
+                        None
+                    }
                 }
-                Err(err) => guard.machine.finish_check_error(quiet, err),
+                Err(err) => guard.machine.finish_check_error(check_gen, quiet, err),
             }
         };
 
@@ -433,14 +655,15 @@ impl<R: tauri::Runtime> UpdaterService<R> {
         (self.emit_state)(snap.clone());
         let service = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
-            service.run_install_task().await;
+            service.run_download_task().await;
         });
         Ok(snap)
     }
 
-    async fn run_install_task(self: &Arc<Self>) {
+    async fn run_download_task(self: &Arc<Self>) {
         let (pending, bundle_path) = {
             let mut guard = self.inner.lock().expect("updater state lock poisoned");
+            guard.staged_install = None;
             (guard.pending_update.take(), guard.machine.bundle_path())
         };
 
@@ -540,35 +763,117 @@ impl<R: tauri::Runtime> UpdaterService<R> {
             }
         };
 
-        let installing_snap = {
+        // Stage the downloaded update and notify the renderer so it can block further edits and
+        // run a final persistence drain before committing the bundle swap + restart.
+        let ready_snap = {
             let mut guard = self.inner.lock().expect("updater state lock poisoned");
-            guard.machine.enter_installing()
+            let snap = guard.machine.enter_ready_to_install();
+            if snap.is_some() {
+                guard.staged_install = Some(StagedInstall {
+                    update,
+                    bytes,
+                    bundle_path,
+                });
+            }
+            snap
         };
-        (self.emit_state)(installing_snap);
-
-        let install_result = tokio::task::spawn_blocking(move || update.install(bytes)).await;
-        match install_result {
-            Ok(Ok(())) => {
-                // Only after atomic swap succeeds: commit restart (sets is_quitting + exits + relaunches).
-                (self.on_commit_restart)(bundle_path);
-            }
-            Ok(Err(e)) => {
-                let snap = {
-                    let mut guard = self.inner.lock().expect("updater state lock poisoned");
-                    guard.machine.fail_install(e.to_string())
-                };
-                (self.emit_state)(snap);
-            }
-            Err(e) => {
-                let snap = {
-                    let mut guard = self.inner.lock().expect("updater state lock poisoned");
-                    guard
-                        .machine
-                        .fail_install(format!("Update install task failed: {e}"))
-                };
-                (self.emit_state)(snap);
-            }
+        if let Some(snap) = ready_snap {
+            (self.emit_state)(snap);
         }
+    }
+
+    pub fn commit_update_install(self: &Arc<Self>) -> Result<UpdateStateSnapshot, RpcError> {
+        let (installing_snap, staged) = {
+            let mut guard = self.inner.lock().expect("updater state lock poisoned");
+            let Some(snap) = guard.machine.begin_commit_install()? else {
+                return Ok(guard.machine.snapshot());
+            };
+            let Some(staged) = guard.staged_install.take() else {
+                let err_snap = guard
+                    .machine
+                    .fail_install("Downloaded update payload is no longer staged.".to_string());
+                drop(guard);
+                (self.emit_state)(err_snap.clone());
+                return Ok(err_snap);
+            };
+            (snap, staged)
+        };
+
+        // Enter the install critical section before returning so no ordinary quit can interrupt
+        // the bundle swap.
+        self.install_critical_section.enter_install();
+        (self.emit_state)(installing_snap.clone());
+
+        let service = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let StagedInstall {
+                update,
+                bytes,
+                bundle_path,
+            } = staged;
+            let install_result = tokio::task::spawn_blocking(move || update.install(bytes)).await;
+            match install_result {
+                Ok(Ok(())) => {
+                    if let InstallFinishAction::Relaunch(bundle_path) =
+                        service.install_critical_section.finish_install_success(bundle_path)
+                    {
+                        // Only after atomic swap succeeds: commit restart (sets is_quitting + exits + relaunches).
+                        (service.on_commit_restart)(bundle_path);
+                    }
+                }
+                Ok(Err(e)) => {
+                    let snap = {
+                        let mut guard = service.inner.lock().expect("updater state lock poisoned");
+                        guard.machine.fail_install(e.to_string())
+                    };
+                    (service.emit_state)(snap);
+                    if service.install_critical_section.finish_install_failure()
+                        == InstallFinishAction::CompleteDeferredExit
+                    {
+                        (service.on_deferred_exit)();
+                    }
+                }
+                Err(e) => {
+                    let snap = {
+                        let mut guard = service.inner.lock().expect("updater state lock poisoned");
+                        guard
+                            .machine
+                            .fail_install(format!("Update install task failed: {e}"))
+                    };
+                    (service.emit_state)(snap);
+                    if service.install_critical_section.finish_install_failure()
+                        == InstallFinishAction::CompleteDeferredExit
+                    {
+                        (service.on_deferred_exit)();
+                    }
+                }
+            }
+        });
+
+        Ok(installing_snap)
+    }
+
+    pub fn abort_update_install(
+        self: &Arc<Self>,
+        _reason: Option<String>,
+    ) -> Result<UpdateStateSnapshot, RpcError> {
+        let emitted = {
+            let mut guard = self.inner.lock().expect("updater state lock poisoned");
+            if let Some(snap) = guard.machine.abort_ready_install() {
+                if let Some(staged) = guard.staged_install.take() {
+                    // Retain the update metadata for immediate retry while dropping downloaded bytes.
+                    guard.pending_update = Some(staged.update);
+                }
+                Some(snap)
+            } else {
+                None
+            }
+        };
+        if let Some(snap) = emitted {
+            (self.emit_state)(snap.clone());
+            return Ok(snap);
+        }
+        Ok(self.get_state())
     }
 }
 
@@ -634,22 +939,27 @@ mod tests {
     }
 
     #[test]
-    fn state_machine_failure_is_retryable_and_does_not_wedge() {
+    fn state_machine_ready_to_install_commit_abort_and_revisions_are_monotonic() {
         let mut sm = UpdaterStateMachine::new(
             "0.1.0".to_string(),
             Some("abc1234".to_string()),
             Ok(PathBuf::from("/Applications/Polytome.app")),
         );
+        let r0 = sm.snapshot().state_revision;
         assert_eq!(sm.snapshot().status, UpdateStatus::Idle);
 
-        let checking = sm.begin_check(false).expect("starts manual check");
+        let (check_gen, checking) = sm.begin_check(false).expect("starts manual check");
         assert_eq!(checking.status, UpdateStatus::Checking);
+        assert!(checking.state_revision > r0);
         // Coalesces duplicate check while in flight.
         assert!(sm.begin_check(false).is_none());
 
-        let avail = sm.finish_check_available("0.1.1".to_string());
+        let avail = sm
+            .finish_check_available(check_gen, "0.1.1".to_string())
+            .expect("completes check");
         assert_eq!(avail.status, UpdateStatus::Available);
         assert_eq!(avail.target_version.as_deref(), Some("0.1.1"));
+        assert!(avail.state_revision > checking.state_revision);
 
         let dl = sm
             .begin_install()
@@ -657,30 +967,103 @@ mod tests {
             .expect("starts install");
         assert_eq!(dl.status, UpdateStatus::Downloading);
         assert_eq!(dl.progress_percent, Some(0));
+        assert!(dl.state_revision > avail.state_revision);
 
         let prog = sm
             .record_download_progress(420_000, Some(1_000_000))
             .expect("emits progress");
         assert_eq!(prog.progress_percent, Some(42));
-        assert_eq!(prog.downloaded_bytes, Some(420_000));
-        assert_eq!(prog.total_bytes, Some(1_000_000));
+        assert!(prog.state_revision > dl.state_revision);
 
-        let inst = sm.enter_installing();
+        let ready = sm
+            .enter_ready_to_install()
+            .expect("enters ready_to_install");
+        assert_eq!(ready.status, UpdateStatus::ReadyToInstall);
+        assert_eq!(ready.progress_percent, Some(100));
+        assert!(ready.state_revision > prog.state_revision);
+
+        // Aborting ReadyToInstall (e.g. final persistence drain failed) returns cleanly to Available.
+        let aborted = sm.abort_ready_install().expect("aborts ready_to_install");
+        assert_eq!(aborted.status, UpdateStatus::Available);
+        assert_eq!(aborted.target_version.as_deref(), Some("0.1.1"));
+        assert!(aborted.state_revision > ready.state_revision);
+
+        // Retry -> Downloading -> ReadyToInstall -> Installing -> Error -> Retry.
+        let retry_dl = sm
+            .begin_install()
+            .expect("retry allowed")
+            .expect("starts retry");
+        assert_eq!(retry_dl.status, UpdateStatus::Downloading);
+        assert!(retry_dl.state_revision > aborted.state_revision);
+
+        let ready2 = sm
+            .enter_ready_to_install()
+            .expect("re-enters ready_to_install");
+        let inst = sm
+            .begin_commit_install()
+            .expect("commit allowed")
+            .expect("enters installing");
         assert_eq!(inst.status, UpdateStatus::Installing);
         assert_eq!(inst.progress_percent, Some(100));
+        assert!(inst.state_revision > ready2.state_revision);
+
+        // Duplicate commit while already Installing is a no-op.
+        assert!(sm.begin_commit_install().expect("idempotent").is_none());
 
         let failed = sm.fail_install("signature mismatch".to_string());
         assert_eq!(failed.status, UpdateStatus::Error);
         assert_eq!(failed.error.as_deref(), Some("signature mismatch"));
         assert_eq!(failed.target_version.as_deref(), Some("0.1.1"));
+        assert!(failed.state_revision > inst.state_revision);
 
-        // Retry succeeds cleanly.
-        let retry = sm
+        let retry2 = sm
             .begin_install()
-            .expect("retry allowed")
-            .expect("starts retry");
-        assert_eq!(retry.status, UpdateStatus::Downloading);
-        assert_eq!(retry.error, None);
+            .expect("retry after error allowed")
+            .expect("starts retry after error");
+        assert_eq!(retry2.status, UpdateStatus::Downloading);
+        assert_eq!(retry2.error, None);
+        assert!(retry2.state_revision > failed.state_revision);
+    }
+
+    #[test]
+    fn in_flight_background_check_cannot_overwrite_active_install() {
+        let mut sm = UpdaterStateMachine::new(
+            "0.1.0".to_string(),
+            None,
+            Ok(PathBuf::from("/Applications/Polytome.app")),
+        );
+        // First find an available update.
+        let (gen0, _) = sm.begin_check(true).expect("initial check");
+        let avail = sm
+            .finish_check_available(gen0, "0.1.2".to_string())
+            .expect("available");
+        assert_eq!(avail.status, UpdateStatus::Available);
+
+        // Start a quiet background check, then start install while that check is still in flight.
+        let (bg_gen, _) = sm.begin_check(true).expect("bg check starts");
+        let dl = sm
+            .begin_install()
+            .expect("install allowed")
+            .expect("install starts");
+        assert_eq!(dl.status, UpdateStatus::Downloading);
+
+        // A new check cannot start while installing.
+        assert!(sm.begin_check(true).is_none());
+        assert!(sm.begin_check(false).is_none());
+
+        // Late completions from the superseded background check are completely discarded.
+        assert!(sm.finish_check_up_to_date(bg_gen).is_none());
+        assert!(sm
+            .finish_check_available(bg_gen, "0.1.3".to_string())
+            .is_none());
+        assert!(sm
+            .finish_check_error(bg_gen, false, "offline".to_string())
+            .is_none());
+
+        // State remained untouched in Downloading at the exact same revision.
+        assert_eq!(sm.snapshot().status, UpdateStatus::Downloading);
+        assert_eq!(sm.snapshot().target_version.as_deref(), Some("0.1.2"));
+        assert_eq!(sm.snapshot().state_revision, dl.state_revision);
     }
 
     #[test]
@@ -690,12 +1073,55 @@ mod tests {
             None,
             Ok(PathBuf::from("/Applications/Polytome.app")),
         );
-        assert!(sm.begin_check(true).is_some());
+        let (check_gen, _) = sm.begin_check(true).expect("quiet check starts");
         assert_eq!(sm.snapshot().status, UpdateStatus::Idle);
         assert!(sm
-            .finish_check_error(true, "offline".to_string())
+            .finish_check_error(check_gen, true, "offline".to_string())
             .is_none());
         assert_eq!(sm.snapshot().status, UpdateStatus::Idle);
         assert_eq!(sm.snapshot().error, None);
+    }
+
+    #[test]
+    fn install_critical_section_defers_quit_and_coordinates_exit() {
+        let cs = InstallCriticalSection::new();
+        assert_eq!(cs.try_defer_exit(), InstallExitAction::ProceedNormalExit);
+
+        // Enter critical section: ordinary quit is deferred.
+        cs.enter_install();
+        assert!(cs.is_install_in_progress());
+        assert_eq!(
+            cs.try_defer_exit(),
+            InstallExitAction::DeferUntilInstallFinishes
+        );
+
+        // If install succeeds, coordinated action is Relaunch (single exit + relaunch).
+        let bundle = PathBuf::from("/Applications/Polytome.app");
+        assert_eq!(
+            cs.finish_install_success(bundle.clone()),
+            InstallFinishAction::Relaunch(bundle)
+        );
+        assert!(!cs.is_install_in_progress());
+        assert_eq!(cs.try_defer_exit(), InstallExitAction::ProceedNormalExit);
+
+        // If install fails with a deferred quit pending, complete the deferred normal exit.
+        cs.enter_install();
+        assert_eq!(
+            cs.try_defer_exit(),
+            InstallExitAction::DeferUntilInstallFinishes
+        );
+        assert_eq!(
+            cs.finish_install_failure(),
+            InstallFinishAction::CompleteDeferredExit
+        );
+        assert!(!cs.is_install_in_progress());
+
+        // If install fails with no deferred quit, stay running.
+        cs.enter_install();
+        assert_eq!(
+            cs.finish_install_failure(),
+            InstallFinishAction::StayRunning
+        );
+        assert!(!cs.is_install_in_progress());
     }
 }

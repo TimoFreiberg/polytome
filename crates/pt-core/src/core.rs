@@ -142,6 +142,10 @@ pub type CheckForUpdateHandler =
     Arc<dyn Fn() -> Result<UpdateStateSnapshot, RpcError> + Send + Sync>;
 pub type InstallUpdateHandler =
     Arc<dyn Fn() -> Result<UpdateStateSnapshot, RpcError> + Send + Sync>;
+pub type CommitUpdateInstallHandler =
+    Arc<dyn Fn() -> Result<UpdateStateSnapshot, RpcError> + Send + Sync>;
+pub type AbortUpdateInstallHandler =
+    Arc<dyn Fn(Option<String>) -> Result<UpdateStateSnapshot, RpcError> + Send + Sync>;
 
 /// Options controlling how [`Core`] locates state, data and the Polytoken binary.
 #[derive(Clone)]
@@ -163,6 +167,8 @@ pub struct CoreOptions {
     pub on_get_update_state: Option<GetUpdateStateHandler>,
     pub on_check_for_update: Option<CheckForUpdateHandler>,
     pub on_install_update: Option<InstallUpdateHandler>,
+    pub on_commit_update_install: Option<CommitUpdateInstallHandler>,
+    pub on_abort_update_install: Option<AbortUpdateInstallHandler>,
 }
 
 impl std::fmt::Debug for CoreOptions {
@@ -209,6 +215,14 @@ impl std::fmt::Debug for CoreOptions {
             .field("on_get_update_state", &self.on_get_update_state.is_some())
             .field("on_check_for_update", &self.on_check_for_update.is_some())
             .field("on_install_update", &self.on_install_update.is_some())
+            .field(
+                "on_commit_update_install",
+                &self.on_commit_update_install.is_some(),
+            )
+            .field(
+                "on_abort_update_install",
+                &self.on_abort_update_install.is_some(),
+            )
             .finish()
     }
 }
@@ -233,6 +247,8 @@ impl Default for CoreOptions {
             on_get_update_state: None,
             on_check_for_update: None,
             on_install_update: None,
+            on_commit_update_install: None,
+            on_abort_update_install: None,
         }
     }
 }
@@ -516,6 +532,8 @@ impl Core {
             on_get_update_state: options.on_get_update_state,
             on_check_for_update: options.on_check_for_update,
             on_install_update: options.on_install_update,
+            on_commit_update_install: options.on_commit_update_install,
+            on_abort_update_install: options.on_abort_update_install,
             backend_incarnation_id: uuid::Uuid::new_v4().to_string(),
             next_client_epoch: AtomicU64::new(0),
             next_ssh_prefs_gen: AtomicU64::new(0),
@@ -1002,6 +1020,8 @@ pub(crate) struct Inner {
     on_get_update_state: Option<GetUpdateStateHandler>,
     on_check_for_update: Option<CheckForUpdateHandler>,
     on_install_update: Option<InstallUpdateHandler>,
+    on_commit_update_install: Option<CommitUpdateInstallHandler>,
+    on_abort_update_install: Option<AbortUpdateInstallHandler>,
     backend_incarnation_id: String,
     next_client_epoch: AtomicU64,
     next_ssh_prefs_gen: AtomicU64,
@@ -8472,6 +8492,32 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             };
             encode(snapshot)
         }
+        BridgeRequest::CommitUpdateInstall => {
+            let snapshot = if let Some(handler) = inner.on_commit_update_install.clone() {
+                tokio::task::spawn_blocking(move || handler())
+                    .await
+                    .map_err(|_| rpc_error("internal_error", "update commit task failed"))??
+            } else {
+                return Err(rpc_error(
+                    "updater_disabled",
+                    "Updates are not available in this build.",
+                ));
+            };
+            encode(snapshot)
+        }
+        BridgeRequest::AbortUpdateInstall { reason } => {
+            let snapshot = if let Some(handler) = inner.on_abort_update_install.clone() {
+                tokio::task::spawn_blocking(move || handler(reason))
+                    .await
+                    .map_err(|_| rpc_error("internal_error", "update abort task failed"))??
+            } else {
+                return Err(rpc_error(
+                    "updater_disabled",
+                    "Updates are not available in this build.",
+                ));
+            };
+            encode(snapshot)
+        }
     }
 }
 
@@ -8481,6 +8527,7 @@ fn default_disabled_update_state() -> UpdateStateSnapshot {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     UpdateStateSnapshot {
+        state_revision: 0,
         current_version: env!("CARGO_PKG_VERSION").to_string(),
         commit_sha,
         status: UpdateStatus::Disabled,
@@ -20667,6 +20714,7 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let shared_state = Arc::new(StdMutex::new(UpdateStateSnapshot {
+            state_revision: 1,
             current_version: "0.1.0".to_string(),
             commit_sha: Some("deadbee".to_string()),
             status: UpdateStatus::Idle,
@@ -20721,6 +20769,7 @@ mod tests {
         assert_eq!(res["data"]["error"], json!("network timeout"));
 
         let emitted = UpdateStateSnapshot {
+            state_revision: 4,
             current_version: "0.1.0".to_string(),
             commit_sha: Some("deadbee".to_string()),
             status: UpdateStatus::Downloading,

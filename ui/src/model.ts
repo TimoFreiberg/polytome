@@ -142,6 +142,8 @@ export interface Client {
   getUpdateState?: () => Promise<UpdateStateSnapshot>;
   checkForUpdate?: () => Promise<UpdateStateSnapshot>;
   installUpdate?: () => Promise<UpdateStateSnapshot>;
+  commitUpdateInstall?: () => Promise<UpdateStateSnapshot>;
+  abortUpdateInstall?: (reason?: string) => Promise<UpdateStateSnapshot>;
   hideWindow?: () => Promise<void>;
   syncMenuAccelerators?: (accelerators: Record<string, string>) => Promise<void>;
   rename?: (id: string, title: string) => Promise<void>;

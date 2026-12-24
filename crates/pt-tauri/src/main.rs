@@ -1059,6 +1059,7 @@ where
 fn trigger_renderer_quit_probe<R: tauri::Runtime>(
     app_handle: &tauri::AppHandle<R>,
     core: &Arc<Core>,
+    install_critical_section: &Arc<updater::InstallCriticalSection>,
 ) {
     focus_main_window(app_handle);
     let (probe_gen, sync_seq_before) = match core.begin_quit_probe() {
@@ -1072,6 +1073,7 @@ fn trigger_renderer_quit_probe<R: tauri::Runtime>(
 
     let app_handle = app_handle.clone();
     let core = Arc::clone(core);
+    let install_critical_section = Arc::clone(install_critical_section);
     tauri::async_runtime::spawn(async move {
         let _ = run_quit_probe_fallback(
             QUIT_PROBE_FALLBACK_TIMEOUT,
@@ -1080,6 +1082,11 @@ fn trigger_renderer_quit_probe<R: tauri::Runtime>(
             core,
             show_native_quit_fallback_dialog,
             move || {
+                if install_critical_section.try_defer_exit()
+                    == updater::InstallExitAction::DeferUntilInstallFinishes
+                {
+                    return;
+                }
                 app_handle.exit(0);
             },
         )
@@ -1092,6 +1099,7 @@ fn trigger_quit_fallback_without_core<R: tauri::Runtime>(
     is_quitting: &Arc<AtomicBool>,
     fallback_dialog_open: &Arc<AtomicBool>,
     unresponsive_quit_arm: &Arc<UnresponsiveQuitArm>,
+    install_critical_section: &Arc<updater::InstallCriticalSection>,
 ) {
     if is_quitting.load(Ordering::SeqCst)
         || fallback_dialog_open
@@ -1104,6 +1112,7 @@ fn trigger_quit_fallback_without_core<R: tauri::Runtime>(
     let is_quitting = Arc::clone(is_quitting);
     let fallback_dialog_open = Arc::clone(fallback_dialog_open);
     let unresponsive_quit_arm = Arc::clone(unresponsive_quit_arm);
+    let install_critical_section = Arc::clone(install_critical_section);
     tauri::async_runtime::spawn(async move {
         let _guard = FallbackDialogGuard(fallback_dialog_open);
         let choice = tokio::task::spawn_blocking(|| show_native_quit_fallback_dialog(0))
@@ -1112,6 +1121,11 @@ fn trigger_quit_fallback_without_core<R: tauri::Runtime>(
         match choice {
             QuitFallbackChoice::QuitAnyway => {
                 unresponsive_quit_arm.clear();
+                if install_critical_section.try_defer_exit()
+                    == updater::InstallExitAction::DeferUntilInstallFinishes
+                {
+                    return;
+                }
                 if !is_quitting.swap(true, Ordering::SeqCst) {
                     app_handle.exit(0);
                 }
@@ -1123,9 +1137,15 @@ fn trigger_quit_fallback_without_core<R: tauri::Runtime>(
                 if unresponsive_quit_arm.consume_if_armed_or_arm(
                     std::time::Instant::now(),
                     UNRESPONSIVE_QUIT_ARM_WINDOW,
-                ) && !is_quitting.swap(true, Ordering::SeqCst)
-                {
-                    app_handle.exit(0);
+                ) {
+                    if install_critical_section.try_defer_exit()
+                        == updater::InstallExitAction::DeferUntilInstallFinishes
+                    {
+                        return;
+                    }
+                    if !is_quitting.swap(true, Ordering::SeqCst) {
+                        app_handle.exit(0);
+                    }
                 }
             }
         }
@@ -1160,6 +1180,29 @@ fn commit_update_restart_state(
     }
 }
 
+fn commit_deferred_normal_exit_state(
+    is_quitting: &AtomicBool,
+    relaunch_bundle_path: &Mutex<Option<PathBuf>>,
+    core: Option<&Core>,
+) {
+    if let Ok(mut slot) = relaunch_bundle_path.lock() {
+        *slot = None;
+    }
+    is_quitting.store(true, Ordering::SeqCst);
+    if let Some(core) = core {
+        core.mark_quitting();
+    }
+}
+
+fn should_defer_exit_for_install(
+    is_quitting: bool,
+    install_critical_section: &updater::InstallCriticalSection,
+) -> bool {
+    !is_quitting
+        && install_critical_section.try_defer_exit()
+            == updater::InstallExitAction::DeferUntilInstallFinishes
+}
+
 fn main() {
     if let Some(code) = pt_core::maybe_run_env_probe_cli() {
         std::process::exit(code);
@@ -1168,6 +1211,8 @@ fn main() {
     let is_quitting_for_setup = Arc::clone(&is_quitting);
     let relaunch_bundle_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     let relaunch_bundle_path_for_setup = Arc::clone(&relaunch_bundle_path);
+    let install_critical_section = Arc::new(updater::InstallCriticalSection::new());
+    let install_cs_for_setup = Arc::clone(&install_critical_section);
     let fallback_dialog_open = Arc::new(AtomicBool::new(false));
     let unresponsive_quit_arm = Arc::new(UnresponsiveQuitArm::new());
 
@@ -1191,7 +1236,13 @@ fn main() {
             {
                 let quit_handle = app.handle().clone();
                 let quitting_flag = Arc::clone(&is_quitting_for_setup);
+                let install_cs = Arc::clone(&install_cs_for_setup);
                 options.on_confirm_quit = Some(Arc::new(move || {
+                    if install_cs.try_defer_exit()
+                        == updater::InstallExitAction::DeferUntilInstallFinishes
+                    {
+                        return;
+                    }
                     quitting_flag.store(true, Ordering::SeqCst);
                     quit_handle.exit(0);
                 }));
@@ -1199,11 +1250,16 @@ fn main() {
             let updater_service = {
                 let core_slot_emit = Arc::clone(&core_slot);
                 let core_slot_restart = Arc::clone(&core_slot);
+                let core_slot_deferred_exit = Arc::clone(&core_slot);
                 let quitting_flag = Arc::clone(&is_quitting_for_setup);
+                let quitting_flag_deferred = Arc::clone(&is_quitting_for_setup);
                 let relaunch_slot = Arc::clone(&relaunch_bundle_path_for_setup);
+                let relaunch_slot_deferred = Arc::clone(&relaunch_bundle_path_for_setup);
                 let restart_handle = app.handle().clone();
+                let deferred_exit_handle = app.handle().clone();
                 updater::UpdaterService::new(
                     app.handle().clone(),
+                    Arc::clone(&install_cs_for_setup),
                     Arc::new(move |state| {
                         if let Some(core) = core_slot_emit.get().and_then(Weak::upgrade) {
                             core.emit_update_state_changed(state);
@@ -1219,6 +1275,15 @@ fn main() {
                         );
                         restart_handle.exit(0);
                     }),
+                    Arc::new(move || {
+                        let core = core_slot_deferred_exit.get().and_then(Weak::upgrade);
+                        commit_deferred_normal_exit_state(
+                            &quitting_flag_deferred,
+                            &relaunch_slot_deferred,
+                            core.as_deref(),
+                        );
+                        deferred_exit_handle.exit(0);
+                    }),
                 )
             };
             {
@@ -1232,6 +1297,16 @@ fn main() {
             {
                 let svc = Arc::clone(&updater_service);
                 options.on_install_update = Some(Arc::new(move || svc.install_update()));
+            }
+            {
+                let svc = Arc::clone(&updater_service);
+                options.on_commit_update_install =
+                    Some(Arc::new(move || svc.commit_update_install()));
+            }
+            {
+                let svc = Arc::clone(&updater_service);
+                options.on_abort_update_install =
+                    Some(Arc::new(move |reason| svc.abort_update_install(reason)));
             }
             {
                 let hide_handle = app.handle().clone();
@@ -1338,6 +1413,7 @@ fn main() {
                 let state_for_events = Arc::clone(&window_state);
                 let core_for_events = Arc::clone(&core);
                 let app_handle_for_events = app.handle().clone();
+                let install_cs_for_events = Arc::clone(&install_cs_for_setup);
                 window.on_window_event(move |event| match event {
                     tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
                         state_for_events.update_from_window(&win_for_events);
@@ -1349,6 +1425,10 @@ fn main() {
                     tauri::WindowEvent::CloseRequested { api, .. } => {
                         state_for_events.update_from_window(&win_for_events);
                         state_for_events.persist();
+                        if install_cs_for_events.is_install_in_progress() {
+                            api.prevent_close();
+                            return;
+                        }
                         let dirty_count = core_for_events.dirty_buffer_count();
                         match close_request_action(
                             cfg!(target_os = "macos"),
@@ -1366,6 +1446,7 @@ fn main() {
                                 trigger_renderer_quit_probe(
                                     &app_handle_for_events,
                                     &core_for_events,
+                                    &install_cs_for_events,
                                 );
                             }
                         }
@@ -1399,6 +1480,13 @@ fn main() {
         .expect("desktop runtime build failed")
         .run(move |app_handle, event| match event {
             tauri::RunEvent::ExitRequested { api, .. } => {
+                if should_defer_exit_for_install(
+                    is_quitting.load(Ordering::SeqCst),
+                    &install_critical_section,
+                ) {
+                    api.prevent_exit();
+                    return;
+                }
                 let has_live_window = app_handle.get_webview_window("main").is_some();
                 let core = app_handle.try_state::<Arc<Core>>().map(|s| Arc::clone(&*s));
                 let dirty_count = core
@@ -1416,7 +1504,7 @@ fn main() {
                 ) {
                     api.prevent_exit();
                     if let Some(core) = core {
-                        trigger_renderer_quit_probe(app_handle, &core);
+                        trigger_renderer_quit_probe(app_handle, &core, &install_critical_section);
                     } else {
                         focus_main_window(app_handle);
                         trigger_quit_fallback_without_core(
@@ -1424,6 +1512,7 @@ fn main() {
                             &is_quitting,
                             &fallback_dialog_open,
                             &unresponsive_quit_arm,
+                            &install_critical_section,
                         );
                     }
                 } else {
@@ -2737,5 +2826,29 @@ mod tests {
             relaunch_slot.lock().unwrap().as_deref(),
             Some(std::path::Path::new("/Applications/Polytome.app"))
         );
+    }
+
+    #[test]
+    fn ordinary_exit_is_deferred_during_install_and_cleared_for_deferred_normal_exit() {
+        let cs = super::updater::InstallCriticalSection::new();
+        assert!(!super::should_defer_exit_for_install(false, &cs));
+
+        cs.enter_install();
+        assert!(super::should_defer_exit_for_install(false, &cs));
+        // Coordinated exit after install sets is_quitting=true and is never deferred.
+        assert!(!super::should_defer_exit_for_install(true, &cs));
+
+        assert_eq!(
+            cs.finish_install_failure(),
+            super::updater::InstallFinishAction::CompleteDeferredExit
+        );
+        assert!(!super::should_defer_exit_for_install(false, &cs));
+
+        let is_quitting = std::sync::atomic::AtomicBool::new(false);
+        let relaunch_slot: std::sync::Mutex<Option<std::path::PathBuf>> =
+            std::sync::Mutex::new(Some(std::path::PathBuf::from("/Applications/Polytome.app")));
+        super::commit_deferred_normal_exit_state(&is_quitting, &relaunch_slot, None);
+        assert!(is_quitting.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(relaunch_slot.lock().unwrap().is_none());
     }
 }

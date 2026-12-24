@@ -15,6 +15,26 @@ import type {
   UpdateStateSnapshot,
 } from "./bridge-contract";
 import type { ArchiveSessionResponse } from "./responses";
+
+export function shouldApplyUpdateState(
+  current: UpdateStateSnapshot | null,
+  next: UpdateStateSnapshot,
+): boolean {
+  if (!current) return true;
+  const curRev = current.state_revision;
+  const nextRev = next.state_revision;
+  const hasCur =
+    typeof curRev === "number" && Number.isFinite(curRev) && curRev > 0;
+  const hasNext =
+    typeof nextRev === "number" && Number.isFinite(nextRev) && nextRev > 0;
+  if (hasCur && hasNext) {
+    return nextRev > curRev;
+  }
+  if (hasCur && !hasNext) {
+    return false;
+  }
+  return true;
+}
 import {
   PersistenceQuitError,
   type PersistenceFailureCategory,
@@ -1488,6 +1508,12 @@ export async function live(): Promise<Live> {
   >([]);
   const [updateState, setUpdateState] =
     createSignal<UpdateStateSnapshot | null>(null);
+  function applyUpdateState(
+    snap: UpdateStateSnapshot | null | undefined,
+  ): void {
+    if (disposed || !snap || typeof snap.status !== "string") return;
+    setUpdateState((prev) => (shouldApplyUpdateState(prev, snap) ? snap : prev));
+  }
   let hostsEventEpoch = 0;
   let configWatcherEventEpoch = 0;
   const inFlightSnapshotBuffers = new Map<
@@ -1957,7 +1983,7 @@ export async function live(): Promise<Live> {
       return;
     }
     if (e.type === "update_state_changed") {
-      setUpdateState(e.state);
+      applyUpdateState(e.state);
       return;
     }
     if (e.type === "sessions_updated") {
@@ -2351,9 +2377,7 @@ export async function live(): Promise<Live> {
   hydrateDirtyBuffers(boot.client_store?.dirty_buffers);
   void call({ type: "get_update_state" })
     .then((snap) => {
-      if (!disposed && snap && typeof snap.status === "string") {
-        setUpdateState(snap);
-      }
+      applyUpdateState(snap);
     })
     .catch(() => {});
   const putStore: Live["putStore"] = (namespace, key, value) =>
@@ -3380,23 +3404,30 @@ export async function live(): Promise<Live> {
     updateState,
     getUpdateState: async () => {
       const snap = await call({ type: "get_update_state" });
-      if (!disposed && snap && typeof snap.status === "string") {
-        setUpdateState(snap);
-      }
+      applyUpdateState(snap);
       return snap;
     },
     checkForUpdate: async () => {
       const snap = await call({ type: "check_for_update" });
-      if (!disposed && snap && typeof snap.status === "string") {
-        setUpdateState(snap);
-      }
+      applyUpdateState(snap);
       return snap;
     },
     installUpdate: async () => {
       const snap = await call({ type: "install_update" });
-      if (!disposed && snap && typeof snap.status === "string") {
-        setUpdateState(snap);
-      }
+      applyUpdateState(snap);
+      return snap;
+    },
+    commitUpdateInstall: async () => {
+      const snap = await call({ type: "commit_update_install" });
+      applyUpdateState(snap);
+      return snap;
+    },
+    abortUpdateInstall: async (reason?: string) => {
+      const snap = await call({
+        type: "abort_update_install",
+        ...(reason ? { reason } : {}),
+      });
+      applyUpdateState(snap);
       return snap;
     },
     confirmQuit: async (opts) => {

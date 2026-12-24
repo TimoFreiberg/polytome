@@ -3526,17 +3526,83 @@ export function Shell(p: {
 
   const updateState = () => c.updateState?.() ?? null;
   const [localUpdateStarting, setLocalUpdateStarting] = createSignal(false);
+  const [committingUpdateInstall, setCommittingUpdateInstall] =
+    createSignal(false);
   const [localUpdateError, setLocalUpdateError] = createSignal<string | null>(
     null,
   );
   const [localUpdateChecking, setLocalUpdateChecking] = createSignal(false);
+  let lastHandledReadyRev: number | null = null;
+
+  async function finalizeReadyUpdateInstall(): Promise<void> {
+    if (committingUpdateInstall()) return;
+    setCommittingUpdateInstall(true);
+    setLocalUpdateError(null);
+
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    flushPendingDraftWrites();
+    documentBuffers.flushPendingRecoveryWrites();
+
+    if (c.drainPersistenceForExit) {
+      try {
+        await c.drainPersistenceForExit({ flushTimeoutMs: 5000 });
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err ?? "");
+        try {
+          await c.abortUpdateInstall?.(detail);
+        } catch {
+          // Best-effort abort; still surface the persistence failure cleanly.
+        }
+        lastHandledReadyRev = null;
+        setCommittingUpdateInstall(false);
+        if (isPersistenceQuitError(err)) {
+          quitCoordinator.openPersistenceFailure(
+            detail,
+            getPersistenceFailureDetails(err),
+          );
+          return;
+        }
+        setLocalUpdateError(
+          detail || "Failed to save state before installing update.",
+        );
+        return;
+      }
+    }
+
+    try {
+      const committed = await c.commitUpdateInstall?.();
+      if (committed?.status === "error") {
+        setLocalUpdateError(committed.error ?? "Update failed");
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err ?? "");
+      setLocalUpdateError(detail || "Update failed");
+    } finally {
+      setCommittingUpdateInstall(false);
+    }
+  }
 
   createEffect(() => {
-    const st = updateState()?.status;
+    const snap = updateState();
+    const st = snap?.status;
     if (st === "downloading" || st === "installing") {
       setLocalUpdateStarting(false);
       setLocalUpdateError(null);
       setLocalUpdateChecking(false);
+    } else if (st === "ready_to_install") {
+      setLocalUpdateStarting(false);
+      setLocalUpdateError(null);
+      setLocalUpdateChecking(false);
+      const rev =
+        typeof snap?.state_revision === "number" && snap.state_revision > 0
+          ? snap.state_revision
+          : -1;
+      if (!committingUpdateInstall() && (rev < 0 || lastHandledReadyRev !== rev)) {
+        lastHandledReadyRev = rev;
+        void finalizeReadyUpdateInstall();
+      }
     } else if (st === "error") {
       setLocalUpdateStarting(false);
       setLocalUpdateChecking(false);
@@ -3544,11 +3610,20 @@ export function Shell(p: {
       setLocalUpdateError(null);
       setLocalUpdateChecking(false);
     }
+    if (st !== "ready_to_install") {
+      lastHandledReadyRev = null;
+    }
   });
 
   const effectiveUpdateStatus = createMemo(() => {
     const st = updateState()?.status;
-    if (st === "installing") return "installing" as const;
+    if (
+      st === "installing" ||
+      st === "ready_to_install" ||
+      committingUpdateInstall()
+    ) {
+      return "installing" as const;
+    }
     if (localUpdateStarting() || st === "downloading") {
       return "downloading" as const;
     }
@@ -6784,7 +6859,13 @@ export function Shell(p: {
           }}
         />
       </Show>
-      <Show when={updateState()?.status === "installing"}>
+      <Show
+        when={
+          updateState()?.status === "installing" ||
+          updateState()?.status === "ready_to_install" ||
+          committingUpdateInstall()
+        }
+      >
         <div
           class="overlay updating-overlay"
           data-updating-overlay

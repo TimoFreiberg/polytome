@@ -2067,6 +2067,11 @@ pub enum BridgeRequest {
     GetUpdateState,
     CheckForUpdate,
     InstallUpdate,
+    CommitUpdateInstall,
+    AbortUpdateInstall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2077,12 +2082,15 @@ pub enum UpdateStatus {
     Checking,
     Available,
     Downloading,
+    ReadyToInstall,
     Installing,
     Error,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateStateSnapshot {
+    #[serde(default)]
+    pub state_revision: u64,
     pub current_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_sha: Option<String>,
@@ -3623,6 +3631,16 @@ mod tests {
                 BridgeRequest::InstallUpdate,
                 json!({ "type": "install_update" }),
             ),
+            (
+                BridgeRequest::CommitUpdateInstall,
+                json!({ "type": "commit_update_install" }),
+            ),
+            (
+                BridgeRequest::AbortUpdateInstall {
+                    reason: Some("persistence failed".to_string()),
+                },
+                json!({ "type": "abort_update_install", "reason": "persistence failed" }),
+            ),
         ] {
             let encoded = serde_json::to_value(&req).expect("encodes updater request");
             assert_eq!(encoded, expected);
@@ -3632,6 +3650,7 @@ mod tests {
         }
 
         let snapshot = UpdateStateSnapshot {
+            state_revision: 7,
             current_version: "0.1.0".to_string(),
             commit_sha: Some("abc1234".to_string()),
             status: UpdateStatus::Downloading,
@@ -3648,6 +3667,7 @@ mod tests {
         let expected_event = json!({
             "type": "update_state_changed",
             "state": {
+                "state_revision": 7,
                 "current_version": "0.1.0",
                 "commit_sha": "abc1234",
                 "status": "downloading",
@@ -3669,6 +3689,7 @@ mod tests {
             (UpdateStatus::Checking, "checking"),
             (UpdateStatus::Available, "available"),
             (UpdateStatus::Downloading, "downloading"),
+            (UpdateStatus::ReadyToInstall, "ready_to_install"),
             (UpdateStatus::Installing, "installing"),
             (UpdateStatus::Error, "error"),
         ] {

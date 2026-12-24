@@ -1230,6 +1230,13 @@ export type BridgeRequest =
     }
   | {
       type: "install_update";
+    }
+  | {
+      type: "commit_update_install";
+    }
+  | {
+      type: "abort_update_install";
+      reason?: string | null;
     };
 
 export type UpdateStatus =
@@ -1238,10 +1245,12 @@ export type UpdateStatus =
   | "checking"
   | "available"
   | "downloading"
+  | "ready_to_install"
   | "installing"
   | "error";
 
 export interface UpdateStateSnapshot {
+  state_revision?: number;
   current_version: string;
   commit_sha?: string | null;
   status: UpdateStatus;

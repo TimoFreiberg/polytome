@@ -442,6 +442,8 @@ export interface BridgeResponseMap {
   get_update_state: UpdateStateSnapshot;
   check_for_update: UpdateStateSnapshot;
   install_update: UpdateStateSnapshot;
+  commit_update_install: UpdateStateSnapshot;
+  abort_update_install: UpdateStateSnapshot;
 }
 
 export type BridgeResponseFor<R extends { type: keyof BridgeResponseMap }> =

@@ -1,5 +1,14 @@
 import { createRoot } from "solid-js";
 import { describe, expect, it, vi } from "vitest";
+import type { UpdateStateSnapshot } from "./bridge-contract";
+
+vi.mock("./TerminalPane", () => ({
+  disposeSessionTerminal: vi.fn(),
+  pruneSessionTerminals: vi.fn(),
+  reconcileTerminalsOnReconnect: vi.fn(),
+}));
+
+import { shouldApplyUpdateState } from "./live";
 import { createQuitCoordinator } from "./quitCoordinator";
 
 function makeBuffers(dirtyCount = 0) {
@@ -56,5 +65,54 @@ describe("quitCoordinator.openPersistenceFailure (updater fallback)", () => {
       coordinator.dispose();
       dispose();
     });
+  });
+});
+
+describe("shouldApplyUpdateState (monotonic state_revision guard)", () => {
+  const snap = (
+    status: UpdateStateSnapshot["status"],
+    state_revision?: number,
+    progress_percent?: number,
+  ): UpdateStateSnapshot => ({
+    current_version: "0.1.0",
+    status,
+    ...(state_revision !== undefined ? { state_revision } : {}),
+    ...(progress_percent !== undefined ? { progress_percent } : {}),
+  });
+
+  it("accepts initial snapshot and strictly increasing revisions", () => {
+    expect(shouldApplyUpdateState(null, snap("idle", 1))).toBe(true);
+    expect(shouldApplyUpdateState(snap("idle", 1), snap("available", 2))).toBe(
+      true,
+    );
+    expect(
+      shouldApplyUpdateState(snap("downloading", 3, 0), snap("downloading", 5, 42)),
+    ).toBe(true);
+    expect(
+      shouldApplyUpdateState(
+        snap("downloading", 5, 42),
+        snap("ready_to_install", 6, 100),
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects stale or duplicate revisions from late RPC responses", () => {
+    const current = snap("downloading", 5, 85);
+    expect(shouldApplyUpdateState(current, snap("idle", 1))).toBe(false);
+    expect(shouldApplyUpdateState(current, snap("downloading", 3, 0))).toBe(
+      false,
+    );
+    expect(shouldApplyUpdateState(current, snap("downloading", 5, 85))).toBe(
+      false,
+    );
+    expect(shouldApplyUpdateState(current, snap("idle"))).toBe(false);
+    expect(shouldApplyUpdateState(current, snap("idle", 0))).toBe(false);
+  });
+
+  it("allows unversioned transitions when neither snapshot carries a positive revision", () => {
+    expect(shouldApplyUpdateState(snap("idle"), snap("available"))).toBe(true);
+    expect(shouldApplyUpdateState(snap("idle", 0), snap("available", 0))).toBe(
+      true,
+    );
   });
 });

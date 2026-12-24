@@ -42,6 +42,15 @@ In GitHub → **Settings** → **Environments**, create an environment named `re
 | `APPLE_SIGNING_IDENTITY` | Common name of the certificate (e.g. `Polytome Local Signing`) |
 | `TAURI_SIGNING_PRIVATE_KEY` | Contents of `~/.polytome-updater.key` |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Passphrase for the updater private key |
+| `TAURI_UPDATER_PUBKEY` *(optional)* | Contents of `~/.polytome-updater.key.pub` to inject at build time instead of relying solely on `crates/pt-tauri/tauri.conf.json` |
+
+### Release key verification gate
+
+Before building or publishing a release, `.github/workflows/release.yml` enforces three checks:
+
+1. **Rejects placeholder or all-zero keys**: fails before compilation if the effective updater public key (`TAURI_UPDATER_PUBKEY` secret if set, otherwise `plugins.updater.pubkey` in `crates/pt-tauri/tauri.conf.json`) is empty, malformed, contains `"placeholder"`, or has an all-zero Ed25519 key.
+2. **Verifies binary embedding**: checks that the built `Polytome.app/Contents/MacOS/pt-tauri` binary embeds the exact validated public key.
+3. **Verifies the signed archive**: cryptographically verifies `Polytome.app.tar.gz.sig` (both the archive signature and the signed `app_version:<version>` trusted comment) against that exact embedded public key before creating or publishing the GitHub Release.
 
 ## Publishing a release
 

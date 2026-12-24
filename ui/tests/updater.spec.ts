@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 
 interface UpdateStatePayload {
+  state_revision?: number;
   current_version: string;
   commit_sha?: string | null;
   status:
@@ -9,6 +10,7 @@ interface UpdateStatePayload {
     | "checking"
     | "available"
     | "downloading"
+    | "ready_to_install"
     | "installing"
     | "error";
   disabled_reason?: string | null;
@@ -23,8 +25,11 @@ interface UpdaterMockBridge {
   pushEvent: (event: Record<string, unknown>) => void;
   setUpdateState: (state: UpdateStatePayload) => void;
   resolvePendingInstall: (state?: UpdateStatePayload) => void;
+  setFailDirtyBufferStoreWrite: (fail: boolean) => void;
   checkCalls: number;
   installCalls: number;
+  commitCalls: number;
+  abortCalls: number;
   dirtyBufferWrites: number;
 }
 
@@ -36,10 +41,23 @@ async function setupUpdaterMockBridge(
     failDirtyBufferStoreWrite?: boolean;
   },
 ): Promise<UpdaterMockBridge> {
-  let state: UpdateStatePayload = opts?.initialState ?? {
-    current_version: "0.1.0",
-    commit_sha: "abc1234",
-    status: "idle",
+  let revisionCounter = opts?.initialState?.state_revision ?? 1;
+  let failDirtyBufferStoreWrite = Boolean(opts?.failDirtyBufferStoreWrite);
+  const stamp = (s: UpdateStatePayload): UpdateStatePayload => {
+    if (typeof s.state_revision === "number") {
+      revisionCounter = Math.max(revisionCounter, s.state_revision);
+      return s;
+    }
+    revisionCounter += 1;
+    return { ...s, state_revision: revisionCounter };
+  };
+  let state: UpdateStatePayload = {
+    ...(opts?.initialState ?? {
+      current_version: "0.1.0",
+      commit_sha: "abc1234",
+      status: "idle",
+    }),
+    state_revision: revisionCounter,
   };
   let activeWs: { send: (data: string) => void } | null = null;
   let pendingInstallResolve: ((snap: UpdateStatePayload) => void) | null = null;
@@ -49,26 +67,37 @@ async function setupUpdaterMockBridge(
       activeWs?.send(JSON.stringify({ event }));
     },
     setUpdateState(next) {
-      state = next;
+      const stamped = stamp(next);
+      state = stamped;
       activeWs?.send(
-        JSON.stringify({ event: { type: "update_state_changed", state: next } }),
+        JSON.stringify({
+          event: { type: "update_state_changed", state: stamped },
+        }),
       );
     },
     resolvePendingInstall(next) {
       const fn = pendingInstallResolve;
       pendingInstallResolve = null;
       if (fn) {
-        const finalState = next ?? {
-          ...state,
-          status: "downloading",
-          progress_percent: 0,
-        };
+        const finalState = stamp(
+          next ?? {
+            ...state,
+            status: "downloading",
+            progress_percent: 0,
+            state_revision: undefined,
+          },
+        );
         state = finalState;
         fn(finalState);
       }
     },
+    setFailDirtyBufferStoreWrite(fail) {
+      failDirtyBufferStoreWrite = fail;
+    },
     checkCalls: 0,
     installCalls: 0,
+    commitCalls: 0,
+    abortCalls: 0,
     dirtyBufferWrites: 0,
   };
 
@@ -148,11 +177,35 @@ async function setupUpdaterMockBridge(
           pendingInstallResolve = (snap) => reply(snap);
           return;
         }
-        state = {
+        state = stamp({
           ...state,
           status: "downloading",
           progress_percent: 0,
-        };
+          state_revision: undefined,
+        });
+        return reply(state);
+      }
+      if (req.type === "commit_update_install") {
+        bridge.commitCalls += 1;
+        state = stamp({
+          ...state,
+          status: "installing",
+          progress_percent: 100,
+          state_revision: undefined,
+        });
+        return reply(state);
+      }
+      if (req.type === "abort_update_install") {
+        bridge.abortCalls += 1;
+        state = stamp({
+          ...state,
+          status: state.target_version ? "available" : "idle",
+          progress_percent: null,
+          downloaded_bytes: null,
+          total_bytes: null,
+          error: null,
+          state_revision: undefined,
+        });
         return reply(state);
       }
       if (req.type === "put_client_store_entry") {
@@ -161,7 +214,7 @@ async function setupUpdaterMockBridge(
           req.namespace === "prompt_drafts"
         ) {
           bridge.dirtyBufferWrites += 1;
-          if (opts?.failDirtyBufferStoreWrite) {
+          if (failDirtyBufferStoreWrite) {
             return replyErr("io_error", "Simulated disk full on recovery write");
           }
         }
@@ -445,5 +498,140 @@ test.describe("In-app updater UI", () => {
     await expect(page.locator("[data-sidebar-update-btn]")).toContainText(
       "Update available",
     );
+  });
+
+  test("edits made during download are drained at ready_to_install before commit, and drain failure aborts cleanly", async ({
+    page,
+  }) => {
+    // Part A: edit made during download is persisted before commit_update_install
+    const okBridge = await setupUpdaterMockBridge(page, {
+      initialState: {
+        current_version: "0.1.0",
+        commit_sha: "abc1234",
+        status: "available",
+        target_version: "0.1.4",
+      },
+    });
+
+    await page.locator("[data-sidebar-update-btn]").click();
+    await expect.poll(() => okBridge.installCalls).toBe(1);
+    await expect(page.locator("[data-sidebar-update-btn]")).toContainText(
+      "Downloading…",
+    );
+    // App stays editable during download
+    await expect(page.locator("[data-updating-overlay]")).toHaveCount(0);
+    const writesBeforeEdit = okBridge.dirtyBufferWrites;
+    const composer = page.getByRole("combobox", { name: "Message session" });
+    await composer.click();
+    await page.keyboard.type("draft typed while update downloads");
+
+    // Backend finishes download and enters ready_to_install
+    okBridge.setUpdateState({
+      current_version: "0.1.0",
+      commit_sha: "abc1234",
+      status: "ready_to_install",
+      target_version: "0.1.4",
+      progress_percent: 100,
+    });
+
+    // Final drain persists the draft and then commits the install with blocking overlay
+    await expect.poll(() => okBridge.dirtyBufferWrites).toBeGreaterThan(
+      writesBeforeEdit,
+    );
+    await expect.poll(() => okBridge.commitCalls).toBe(1);
+    await expect(page.locator("[data-updating-overlay]")).toBeVisible();
+
+    // Part B: persistence failure at ready_to_install aborts install and opens modal
+    const failBridge = await setupUpdaterMockBridge(page, {
+      initialState: {
+        current_version: "0.1.0",
+        commit_sha: "abc1234",
+        status: "available",
+        target_version: "0.1.4",
+      },
+    });
+
+    await page.locator("[data-sidebar-update-btn]").click();
+    await expect.poll(() => failBridge.installCalls).toBe(1);
+
+    // Simulate disk failure starting while download is in flight
+    failBridge.setFailDirtyBufferStoreWrite(true);
+    const composer2 = page.getByRole("combobox", { name: "Message session" });
+    await composer2.click();
+    await page.keyboard.type("draft that fails final drain");
+
+    failBridge.setUpdateState({
+      current_version: "0.1.0",
+      commit_sha: "abc1234",
+      status: "ready_to_install",
+      target_version: "0.1.4",
+      progress_percent: 100,
+    });
+
+    await expect.poll(() => failBridge.abortCalls).toBe(1);
+    expect(failBridge.commitCalls).toBe(0);
+    const modal = page.locator("[data-quit-confirm-modal]");
+    await expect(modal).toBeVisible();
+    await expect(modal).toContainText("Simulated disk full on recovery write");
+    await expect(page.locator("[data-updating-overlay]")).toHaveCount(0);
+
+    // Cancelling leaves the update cleanly retryable
+    await modal.locator("[data-quit-cancel]").click();
+    await expect(modal).toHaveCount(0);
+    await expect(page.locator("[data-sidebar-update-btn]")).toBeEnabled();
+    await expect(page.locator("[data-sidebar-update-btn]")).toContainText(
+      "Update available",
+    );
+  });
+
+  test("late RPC response with older state_revision cannot regress newer updater state", async ({
+    page,
+  }) => {
+    const bridge = await setupUpdaterMockBridge(page, {
+      initialState: {
+        state_revision: 1,
+        current_version: "0.1.0",
+        commit_sha: "abc1234",
+        status: "available",
+        target_version: "0.1.5",
+      },
+      holdInstall: true,
+    });
+
+    const updateBtn = page.locator("[data-sidebar-update-btn]");
+    await updateBtn.click();
+    await expect.poll(() => bridge.installCalls).toBe(1);
+
+    // Newer progress events arrive BEFORE install_update RPC resolves
+    bridge.setUpdateState({
+      state_revision: 5,
+      current_version: "0.1.0",
+      commit_sha: "abc1234",
+      status: "downloading",
+      target_version: "0.1.5",
+      progress_percent: 85,
+    });
+    await expect(updateBtn).toContainText("Downloading… 85%");
+
+    // Late install_update RPC resolves with older revision (rev 3, 0%)
+    bridge.resolvePendingInstall({
+      state_revision: 3,
+      current_version: "0.1.0",
+      commit_sha: "abc1234",
+      status: "downloading",
+      target_version: "0.1.5",
+      progress_percent: 0,
+    });
+
+    // Also push an even older stale event (rev 1, idle)
+    bridge.setUpdateState({
+      state_revision: 1,
+      current_version: "0.1.0",
+      commit_sha: "abc1234",
+      status: "idle",
+    });
+
+    // UI must stay at 85% and never regress
+    await expect(updateBtn).toContainText("Downloading… 85%");
   });
 });
