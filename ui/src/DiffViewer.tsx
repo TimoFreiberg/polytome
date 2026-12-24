@@ -1,4 +1,5 @@
 import { useSessionEvidence } from "./sessionEvidence";
+import { formatError, formatErrorDetails } from "./formatError";
 import {
   batch,
   createEffect,
@@ -286,18 +287,14 @@ function resolveRangeInputSpec(fromRaw: string, toRaw: string): VcsDiffSpec | nu
   return { kind: "range", from, to };
 }
 
-function formatDiffError(err: unknown): string {
-  if (err instanceof Error && err.message) return err.message;
-  return String(err);
-}
-
 function parseDiffFetchError(err: unknown): {
   error: string;
   errorCode: string | null;
   tooLarge: { bytes: number; limitBytes: number } | null;
 } {
-  const error = formatDiffError(err);
-  let errorCode: string | null = null;
+  const details = formatErrorDetails(err);
+  const error = details.message;
+  let errorCode: string | null = details.code ?? null;
   let tooLarge: { bytes: number; limitBytes: number } | null = null;
   if (err instanceof RpcCallError) {
     errorCode = err.code;
@@ -307,8 +304,6 @@ function parseDiffFetchError(err: unknown): {
         tooLarge = { bytes: raw.bytes, limitBytes: raw.limit_bytes };
       }
     }
-  } else if (error.startsWith("diff_too_large · ")) {
-    errorCode = "diff_too_large";
   }
   return { error, errorCode, tooLarge };
 }
@@ -1380,13 +1375,9 @@ export function DiffViewer(p: DocumentProps) {
       }
     } catch (err) {
       if (gen === workspaceRefreshGen && p.view.session_key === sessionKey) {
-        const msg =
-          err instanceof Error && err.message
-            ? err.message
-            : typeof err === "string" && err
-              ? err
-              : "Could not refresh workspaces.";
-        setWorkspaceDiscoveryError(msg);
+        setWorkspaceDiscoveryError(
+          formatError(err, "Could not refresh workspaces."),
+        );
       }
     }
   }
@@ -1721,7 +1712,7 @@ export function DiffViewer(p: DocumentProps) {
         rel_path: relPath,
       });
     } catch (err) {
-      setExternalOpenError(String(err));
+      setExternalOpenError(formatError(err));
     }
   }
 
@@ -1739,7 +1730,7 @@ export function DiffViewer(p: DocumentProps) {
         ...(relPath ? { rel_path: relPath } : {}),
       });
     } catch (err) {
-      setExternalOpenError(String(err));
+      setExternalOpenError(formatError(err));
     }
   }
 
@@ -2178,7 +2169,7 @@ export function DiffViewer(p: DocumentProps) {
         [gap.key]: {
           lines: prev[gap.key]?.lines ?? [],
           loading: false,
-          error: String(err),
+          error: formatError(err),
         },
       }));
     }
@@ -2281,7 +2272,7 @@ export function DiffViewer(p: DocumentProps) {
         [key]: {
           lines: prev[key]?.lines ?? [],
           loading: false,
-          error: String(err),
+          error: formatError(err),
           hasMore: prev[key]?.hasMore,
           totalLines: prev[key]?.totalLines,
         },
@@ -6390,6 +6381,17 @@ export function DiffViewer(p: DocumentProps) {
                     <div class="diff-error" data-diff-error role="alert">
                       <div class="diff-error-title">Diff failed</div>
                       <pre class="diff-error-detail mono">{diffError()}</pre>
+                      <div class="diff-error-actions">
+                        <button
+                          type="button"
+                          class="primary"
+                          data-diff-retry
+                          disabled={data.loading}
+                          onClick={() => setRefreshSeq((n) => n + 1)}
+                        >
+                          {data.loading ? "Retrying…" : "Retry"}
+                        </button>
+                      </div>
                     </div>
                   }
                 >

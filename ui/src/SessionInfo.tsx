@@ -573,7 +573,7 @@ export function SessionInfo(p: {
                   <span class="fill truncate">
                     <strong>{s.name}</strong>{" "}
                     <small class="muted">
-                      · {s.enabled ? s.state : "disabled"}
+                      {s.enabled ? s.state : "disabled"}
                       {s.transport ? ` · ${s.transport}` : ""}
                       {s.tool_count !== undefined
                         ? ` · ${s.tool_count} ${s.tool_count === 1 ? "tool" : "tools"}`

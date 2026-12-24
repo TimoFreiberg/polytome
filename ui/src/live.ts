@@ -15,6 +15,7 @@ import type {
   UpdateStateSnapshot,
 } from "./bridge-contract";
 import type { ArchiveSessionResponse } from "./responses";
+import { formatError } from "./formatError";
 
 export function shouldApplyUpdateState(
   current: UpdateStateSnapshot | null,
@@ -781,7 +782,7 @@ export async function live(): Promise<Live> {
         entry.cleanupGen === generation &&
         active() === ""
       ) {
-        setRecoveryFailure(String(e));
+        setRecoveryFailure(formatError(e));
       }
     });
   }
@@ -1480,10 +1481,7 @@ export async function live(): Promise<Live> {
           }
         },
         (err) => {
-          const detail =
-            err instanceof Error
-              ? err.message
-              : String(err ?? "Store write failed");
+          const detail = formatError(err, "Store write failed");
           if (latestStoreWriteSeq.get(queueKey) === seq) {
             storeWriteFailures.set(queueKey, {
               namespace,
@@ -1791,7 +1789,7 @@ export async function live(): Promise<Live> {
             continue;
           }
           scheduleBootstrapRetry(
-            "Bridge lagged; retrying sync… " + String(err),
+            "Bridge lagged; retrying sync… " + formatError(err),
           );
           break;
         }
@@ -1965,7 +1963,7 @@ export async function live(): Promise<Live> {
           }
           if (iterEpoch === recoveryEpoch) {
             scheduleRecoveryRetry(
-              "Bridge lagged; retrying sync… " + String(err),
+              "Bridge lagged; retrying sync… " + formatError(err),
               iterEpoch,
             );
           }
@@ -2227,10 +2225,7 @@ export async function live(): Promise<Live> {
       syncPrefFields(["ssh_hosts"]);
       return res;
     } catch (err) {
-      const detail =
-        err instanceof Error
-          ? err.message
-          : String(err ?? "Preference write failed");
+      const detail = formatError(err, "Preference write failed");
       if (isPrefWriteCancelled("ssh_hosts", writeId)) {
         const existing = prefWriteFailures.get("ssh_hosts");
         if (existing?.kind === "ssh_hosts" && existing.writeId === writeId) {
@@ -2327,7 +2322,7 @@ export async function live(): Promise<Live> {
           curEpoch === recoveryEpoch
         ) {
           scheduleRecoveryRetry(
-            "Session sync failed after host reconnect; retrying… " + String(err),
+            "Session sync failed after host reconnect; retrying… " + formatError(err),
             curEpoch,
           );
         }
@@ -2451,10 +2446,7 @@ export async function live(): Promise<Live> {
       }
       syncPrefFields(keys);
     } catch (err) {
-      const detail =
-        err instanceof Error
-          ? err.message
-          : String(err ?? "Preference write failed");
+      const detail = formatError(err, "Preference write failed");
       for (const k of keys) {
         prefWriteFailures.set(k, {
           kind: "pref",
@@ -3350,7 +3342,7 @@ export async function live(): Promise<Live> {
         ack = res;
       } catch (e) {
         // Genuine submission failure: preserve intact first payload (directly if empty, or alongside newer draft if user already started typing).
-        const msg = "First prompt was not sent: " + String(e);
+        const msg = "First prompt was not sent: " + formatError(e);
         recordRejectedFirstPrompt(
           realKey,
           intactFirstPayload,
@@ -3404,7 +3396,7 @@ export async function live(): Promise<Live> {
           );
         } catch (subErr) {
           if (active() === realKey && generation === curGen) {
-            setRecoveryFailure(String(subErr));
+            setRecoveryFailure(formatError(subErr));
           }
         }
       }
@@ -3757,10 +3749,11 @@ export async function live(): Promise<Live> {
             typeof e === "object" && e !== null && "code" in e
               ? String((e as { code?: unknown }).code ?? "")
               : "";
-          const msg = String(e);
+          const rawMsg = String(e);
+          const msg = formatError(e);
           const isStaleCursor =
             code === "stale_history_cursor" ||
-            msg.includes("stale_history_cursor");
+            rawMsg.includes("stale_history_cursor");
           const viewMoved =
             viewStore.generationOf(id) !== beforeGen ||
             views[id]?.oldest_history_token !== before_token;
@@ -3780,7 +3773,7 @@ export async function live(): Promise<Live> {
                   curGen,
                 );
               } catch (refreshErr) {
-                const refreshMsg = String(refreshErr);
+                const refreshMsg = formatError(refreshErr);
                 if (
                   bridgeState() !== "connected" ||
                   isTransportDisconnectError(refreshErr)
@@ -3871,9 +3864,9 @@ export async function live(): Promise<Live> {
           (pendingBootstrap || subEpoch === recoveryEpoch)
         ) {
           if (!isRpcError(e) || e.retryable || isTransportDisconnectError(e)) {
-            scheduleRecoveryRetry("Session sync failed. Retrying… " + String(e), recoveryEpoch, rev);
+            scheduleRecoveryRetry("Session sync failed. Retrying… " + formatError(e), recoveryEpoch, rev);
           } else {
-            setRecoveryFailure(String(e));
+            setRecoveryFailure(formatError(e));
           }
         }
       });
@@ -3910,7 +3903,7 @@ export async function live(): Promise<Live> {
       try {
         await requestDaemonReload(call, id);
       } catch (error) {
-        setRecoveryFailure("Reload unconfirmed. " + String(error));
+        setRecoveryFailure("Reload unconfirmed. " + formatError(error));
       }
     },
     archived: () => [

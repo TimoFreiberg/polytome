@@ -17,7 +17,7 @@ function stripInternalPrefixes(raw: string): {
   message: string;
   code?: string;
 } {
-  let text = raw.trim();
+  let text = (raw ?? "").trim();
   let code: string | undefined;
 
   for (let i = 0; i < 4; i += 1) {
@@ -77,9 +77,15 @@ export function formatErrorDetails(
   fallback = DEFAULT_FALLBACK,
 ): FormattedError {
   if (isRpcError(err)) {
+    const rawMsg =
+      typeof err.rpcMessage === "string"
+        ? err.rpcMessage
+        : typeof err.message === "string"
+          ? err.message
+          : "";
     return formatFromCodeAndMessage(
       err.code,
-      err.rpcMessage,
+      rawMsg,
       err.httpStatus,
       fallback,
     );

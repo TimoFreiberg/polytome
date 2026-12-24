@@ -23,6 +23,7 @@ import type {
   StreamFrame,
   WorkbenchLayout,
 } from "./bridge-contract";
+import { formatError } from "./formatError";
 import { executeCommand, isImeEvent } from "./keys";
 import type { Live } from "./live";
 import { local, persist, type Pane } from "./model";
@@ -433,7 +434,7 @@ function getOrCreateEntry(client: Live, sessionKey: string): SessionTerminalEntr
           ) {
             return;
           }
-          const msg = err instanceof Error ? err.message : String(err);
+          const msg = formatError(err, "");
           created.setWriteError(
             msg ? `Terminal input failed: ${msg}` : "Terminal input failed",
           );
@@ -534,27 +535,25 @@ function applyTerminalFrame(
 class StreamSubscribeError extends Error {
   readonly cause: unknown;
   constructor(cause: unknown) {
-    const msg = cause instanceof Error ? cause.message : String(cause);
-    super(msg || "Terminal stream subscription failed");
+    const msg = formatError(cause, "Terminal stream subscription failed");
+    super(msg);
     this.name = "StreamSubscribeError";
     this.cause = cause;
   }
 }
 
+function hasTerminalErrorCode(err: unknown, code: string): boolean {
+  if (err instanceof RpcCallError) return err.code === code;
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw.startsWith(code);
+}
+
 function isAuthoritativeTerminalGoneError(err: unknown): boolean {
   if (err instanceof StreamSubscribeError) return false;
-  if (err instanceof RpcCallError) {
-    return (
-      err.code === "not_found" ||
-      err.code === "terminal_closed" ||
-      err.code === "session_archived"
-    );
-  }
-  const msg = err instanceof Error ? err.message : String(err);
   return (
-    msg.startsWith("not_found") ||
-    msg.startsWith("terminal_closed") ||
-    msg.startsWith("session_archived")
+    hasTerminalErrorCode(err, "not_found") ||
+    hasTerminalErrorCode(err, "terminal_closed") ||
+    hasTerminalErrorCode(err, "session_archived")
   );
 }
 
@@ -641,20 +640,14 @@ export async function reconcileTerminalsOnReconnect(rpc: Rpc): Promise<void> {
               return;
             }
             if (!isAuthoritativeTerminalGoneError(attachErr)) {
-              const msg =
-                attachErr instanceof Error
-                  ? attachErr.message
-                  : String(attachErr);
               entry.pendingReattach = true;
               entry.pendingReattachTerminalId = existing.terminal_id;
               entry.setTerminalId(null);
               entry.setStatus("error");
-              entry.setErrorDetail(msg);
+              entry.setErrorDetail(formatError(attachErr));
               return;
             }
-            const msg =
-              attachErr instanceof Error ? attachErr.message : String(attachErr);
-            if (msg.startsWith("session_archived")) {
+            if (hasTerminalErrorCode(attachErr, "session_archived")) {
               const client = entry.client;
               disposeSessionTerminal(sessionKey);
               notifyTerminalExited(sessionKey, client);
@@ -880,15 +873,13 @@ async function startTerminal(
         } catch (attachErr) {
           if (isStale()) return;
           if (!isAuthoritativeTerminalGoneError(attachErr)) {
-            const msg = attachErr instanceof Error ? attachErr.message : String(attachErr);
             entry.pendingReattach = true;
             entry.pendingReattachTerminalId = existing.terminal_id;
             entry.setStatus("error");
-            entry.setErrorDetail(msg);
+            entry.setErrorDetail(formatError(attachErr));
             return;
           }
-          const msg = attachErr instanceof Error ? attachErr.message : String(attachErr);
-          if (msg.startsWith("session_archived")) {
+          if (hasTerminalErrorCode(attachErr, "session_archived")) {
             const sessionKey = entry.sessionKey;
             const client = entry.client;
             disposeSessionTerminal(sessionKey);
@@ -908,13 +899,12 @@ async function startTerminal(
       }
     } catch (err) {
       if (isStale()) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.startsWith("unsupported_remote")) {
+      if (hasTerminalErrorCode(err, "unsupported_remote")) {
         entry.setStatus("unsupported_remote");
         entry.setErrorDetail("Not available over SSH yet");
         return;
       }
-      if (msg.startsWith("session_archived")) {
+      if (hasTerminalErrorCode(err, "session_archived")) {
         const sessionKey = entry.sessionKey;
         const client = entry.client;
         disposeSessionTerminal(sessionKey);
@@ -925,7 +915,7 @@ async function startTerminal(
         entry.pendingReattach = true;
         entry.pendingReattachTerminalId = expectedTid;
         entry.setStatus("error");
-        entry.setErrorDetail(msg);
+        entry.setErrorDetail(formatError(err));
         return;
       }
     }
@@ -969,11 +959,10 @@ async function startTerminal(
       }
       return;
     }
-    const msg = err instanceof Error ? err.message : String(err);
-    if (!(err instanceof StreamSubscribeError) && msg.startsWith("unsupported_remote")) {
+    if (!(err instanceof StreamSubscribeError) && hasTerminalErrorCode(err, "unsupported_remote")) {
       entry.setStatus("unsupported_remote");
       entry.setErrorDetail("Not available over SSH yet");
-    } else if (!(err instanceof StreamSubscribeError) && msg.startsWith("session_archived")) {
+    } else if (!(err instanceof StreamSubscribeError) && hasTerminalErrorCode(err, "session_archived")) {
       const sessionKey = entry.sessionKey;
       const client = entry.client;
       disposeSessionTerminal(sessionKey);
@@ -984,7 +973,7 @@ async function startTerminal(
         entry.pendingReattachTerminalId = createdInfo.terminal_id;
       }
       entry.setStatus("error");
-      entry.setErrorDetail(msg);
+      entry.setErrorDetail(formatError(err));
     }
   }
 }
@@ -1238,7 +1227,7 @@ export function TerminalPane(p: {
         entry.setStatus("exited");
         return;
       }
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = formatError(err, "");
       entry.setKillError(msg ? `Failed to kill terminal: ${msg}` : "Failed to kill terminal");
     }
   };

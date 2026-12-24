@@ -1330,11 +1330,26 @@ details.unknown-wire-card > pre {
   bottom: 15px;
   right: 15px;
   max-width: min(360px, 92vw);
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  gap: 10px;
   font-size: calc(13px * var(--pt-font-scale, 1));
   animation: pt-surface-enter 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
-.toast > .row {
-  margin-top: 6px;
+.toast-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.toast-message {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.toast-dismiss {
+  flex: none;
+}
+.toast .row {
+  margin-top: 8px;
 }
 input {
   width: 100%;

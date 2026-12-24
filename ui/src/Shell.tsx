@@ -585,12 +585,7 @@ export function Shell(p: {
     failureLabel = "preferences",
   ) {
     void c.savePrefs?.(patch).catch((err) => {
-      const detail =
-        err instanceof Error && err.message
-          ? err.message
-          : typeof err === "string" && err.trim()
-            ? err.trim()
-            : "";
+      const detail = formatError(err, "");
       note(
         detail
           ? `Could not save ${failureLabel}. ${detail}`
@@ -696,6 +691,7 @@ export function Shell(p: {
       anchor?: HTMLElement | null;
       ids: string[];
       invoker?: HTMLElement | null;
+      temporarySelection?: boolean;
     } | null>(null),
     [projMenu, setProjMenu] = createSignal<{
       x: number;
@@ -833,13 +829,13 @@ export function Shell(p: {
       ? cur.filter((p) => p !== pid)
       : [...cur, pid];
     void c.setPinnedProjects(next).catch((err) => {
-      note("Could not update pinned projects. " + String(err));
+      note("Could not update pinned projects. " + formatError(err));
     });
   }
   function togglePinSession(x: Session) {
     if (!c.toggleStar || x.isDraft) return;
     void c.toggleStar(x.id).catch((err) => {
-      note("Could not pin session. " + String(err));
+      note("Could not pin session. " + formatError(err));
     });
   }
   function isSessionSnoozed(x: Session, now = relativeTimeNow()): boolean {
@@ -1640,7 +1636,7 @@ export function Shell(p: {
       .catch((e) => {
         if (seq === historySeq) {
           setHistoryRows([]);
-          setHistoryNote(String(e));
+          setHistoryNote(formatError(e));
           setHistoryLoading(false);
         }
       });
@@ -1683,7 +1679,7 @@ export function Shell(p: {
         activeSshWrite = undefined;
         if (modal() === "SSH Hosts" && formInstanceId === sshFormInstanceId) {
           failedSshWrite = { id: writeId, formInstanceId };
-          setHostNote(String(e));
+          setHostNote(formatError(e));
         }
       }
     } finally {
@@ -1758,7 +1754,7 @@ export function Shell(p: {
       go(key);
     } catch (e) {
       dialog();
-      note(String(e), 8000);
+      note(formatError(e), 8000);
     }
   }
   async function jumpToSearchHit(hit: ConversationSearchHit) {
@@ -1908,7 +1904,7 @@ export function Shell(p: {
     }
   }
   async function archiveBatch(targetIds: string[]) {
-    setCtxMenu(null);
+    closeCtxMenu();
     if (pending()) return;
     const allTargets = c.sessions().filter((s) => targetIds.includes(s.id));
     const launchingDrafts = allTargets.filter((s) => s.isDraft && s.launching);
@@ -2013,7 +2009,7 @@ export function Shell(p: {
           }
         } else {
           clearArchivePending([targetId]);
-          if (!firstError) firstError = String(result.reason);
+          if (!firstError) firstError = formatError(result.reason);
         }
       });
       setSelected((prev) =>
@@ -2080,8 +2076,15 @@ export function Shell(p: {
       stop("");
     }
   }
-  function onSessionClick(e: MouseEvent, x: Session) {
+  function closeCtxMenu() {
+    const menu = ctxMenu();
+    if (menu?.temporarySelection) {
+      setSelected([]);
+    }
     setCtxMenu(null);
+  }
+  function onSessionClick(e: MouseEvent, x: Session) {
+    closeCtxMenu();
     if (e.shiftKey) {
       e.preventDefault();
       const list = visibleSessions();
@@ -2121,16 +2124,24 @@ export function Shell(p: {
     const cur = selected();
     const targetIds =
       cur.length > 0 && cur.includes(x.id) ? cur : [x.id];
-    if (!cur.includes(x.id)) {
+    const temporarySelection = !cur.includes(x.id);
+    if (temporarySelection) {
       setSelected([x.id]);
       setAnchor(x.id);
     }
     setProjMenu(null);
+    const invokerEl =
+      e.currentTarget instanceof HTMLElement
+        ? (e.currentTarget.querySelector<HTMLButtonElement>(
+            ":scope > button.fill",
+          ) ?? e.currentTarget)
+        : null;
     setCtxMenu({
       x: e.clientX,
       y: e.clientY,
       ids: targetIds,
-      invoker: e.currentTarget instanceof HTMLElement ? e.currentTarget : null,
+      invoker: invokerEl,
+      temporarySelection,
     });
   }
   function go(next: string, opts?: { autoResume?: boolean }) {
@@ -2337,7 +2348,7 @@ export function Shell(p: {
       })
       .catch((e) => {
         dialog("", false);
-        note(String(e));
+        note(formatError(e));
       });
   }
   function pickProjectFromModal(dest: DraftDestination) {
@@ -2449,7 +2460,7 @@ export function Shell(p: {
       .catch((e) => {
         if (seq === projectSeq) {
           setProjectsLoading(false);
-          note(String(e));
+          note(formatError(e));
         }
       });
   }
@@ -2753,8 +2764,12 @@ export function Shell(p: {
       if (ctxMenu() || projMenu()) {
         e.preventDefault();
         e.stopPropagation();
-        setCtxMenu(null);
+        const invoker = ctxMenu()?.invoker ?? projMenu()?.invoker ?? null;
+        closeCtxMenu();
         setProjMenu(null);
+        if (invoker && invoker.isConnected) {
+          invoker.focus({ preventScroll: true });
+        }
         return;
       }
       if (renamingId()) {
@@ -3027,7 +3042,7 @@ export function Shell(p: {
       if (!unread && !hadManual && current()?.id === id) {
         autoReadFailedKeys.add(id);
       }
-      note("Could not update unread state. " + String(err));
+      note("Could not update unread state. " + formatError(err));
     } finally {
       if (!unread) autoReadInFlight.delete(id);
     }
@@ -3104,7 +3119,7 @@ export function Shell(p: {
             return;
           }
           autoReadFailedKeys.add(curId);
-          note("Could not clear unread state. " + String(err));
+          note("Could not clear unread state. " + formatError(err));
         })
         .finally(() => {
           autoReadInFlight.delete(curId);
@@ -3343,7 +3358,7 @@ export function Shell(p: {
   let filterTriggerEl: HTMLButtonElement | undefined;
 
   function openFilterMenu() {
-    setCtxMenu(null);
+    closeCtxMenu();
     setProjMenu(null);
     setFilterMenuOpen(true);
   }
@@ -3422,7 +3437,7 @@ export function Shell(p: {
   const blur = () => {
     syncWindowActive();
     if (confirm() || confirmBatch()) clear();
-    setCtxMenu(null);
+    closeCtxMenu();
     setProjMenu(null);
     setFilterMenuOpen(false);
   };
@@ -3438,7 +3453,7 @@ export function Shell(p: {
       ) {
         return;
       }
-      setCtxMenu(null);
+      closeCtxMenu();
       setProjMenu(null);
     }
   };
@@ -3485,7 +3500,7 @@ export function Shell(p: {
   function onProjectContextMenu(e: MouseEvent, groupKey: string, first?: Session) {
     e.preventDefault();
     e.stopPropagation();
-    setCtxMenu(null);
+    closeCtxMenu();
     if (!first) return;
     const hostId = hostIdOfSession(first);
     const actualPath = first.projectPath || first.project;
@@ -3594,7 +3609,7 @@ export function Shell(p: {
           retryFailedWrites: true,
         });
       } catch (err) {
-        const detail = err instanceof Error ? err.message : String(err ?? "");
+        const detail = formatError(err, "");
         try {
           await c.abortUpdateInstall?.(detail);
         } catch {
@@ -3624,7 +3639,7 @@ export function Shell(p: {
         setLocalUpdateError(committed.error ?? "Update failed");
       }
     } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err ?? "");
+      const detail = formatError(err, "");
       const reconciled = await c.getUpdateState?.().catch(() => null);
       const authoritativeStatus = reconciled?.status ?? updateState()?.status;
       if (authoritativeStatus !== "installing") {
@@ -3716,7 +3731,7 @@ export function Shell(p: {
     try {
       await c.checkForUpdate?.();
     } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err ?? "");
+      const detail = formatError(err, "");
       setLocalUpdateError(detail || "Failed to check for updates.");
     } finally {
       setLocalUpdateChecking(false);
@@ -3747,7 +3762,7 @@ export function Shell(p: {
         });
       } catch (err) {
         setLocalUpdateStarting(false);
-        const detail = err instanceof Error ? err.message : String(err ?? "");
+        const detail = formatError(err, "");
         if (isPersistenceQuitError(err)) {
           quitCoordinator.openPersistenceFailure(
             detail,
@@ -3768,7 +3783,7 @@ export function Shell(p: {
       }
     } catch (err) {
       setLocalUpdateStarting(false);
-      const detail = err instanceof Error ? err.message : String(err ?? "");
+      const detail = formatError(err, "");
       setLocalUpdateError(detail || "Update failed");
     }
   }
@@ -4330,7 +4345,7 @@ export function Shell(p: {
                 if (b.kind === "host" && b.hostId) {
                   setReconnectingBanner(true);
                   void triggerHostReconnect(b.hostId)
-                    .catch((err) => note(String(err)))
+                    .catch((err) => note(formatError(err)))
                     .finally(() => setReconnectingBanner(false));
                 } else {
                   c.reconnectNow?.();
@@ -5277,7 +5292,7 @@ export function Shell(p: {
                 setProjMenu(null);
                 setFilterMenuOpen(false);
                 if (opts.anchor && ctxMenu()?.anchor === opts.anchor) {
-                  setCtxMenu(null);
+                  closeCtxMenu();
                   return;
                 }
                 setCtxMenu({
@@ -5294,33 +5309,43 @@ export function Shell(p: {
       </div>
       <Show when={alert()}>
         <div role="status" class="toast">
-          {alert()}
-          <div class="row">
-            <Show when={confirm()}>
-              {(x) => (
-                <button class="danger" onClick={() => archive(x())}>
-                  Stop &amp; archive
-                  {binding("archive") ? ` ${pretty(binding("archive"))}` : ""}
-                </button>
-              )}
+          <div class="toast-body">
+            <span class="toast-message">{alert()}</span>
+            <Show when={confirm() || confirmBatch() || undo()}>
+              <div class="row">
+                <Show when={confirm()}>
+                  {(x) => (
+                    <button class="danger" onClick={() => archive(x())}>
+                      Stop &amp; archive
+                      {binding("archive") ? ` ${pretty(binding("archive"))}` : ""}
+                    </button>
+                  )}
+                </Show>
+                <Show when={confirmBatch()}>
+                  {(batch) => (
+                    <button
+                      class="danger"
+                      onClick={() => void archiveBatch(batch().ids)}
+                    >
+                      Stop &amp; archive {batch().ids.length} sessions
+                    </button>
+                  )}
+                </Show>
+                <Show when={undo()}>
+                  <button onClick={() => restore(undo())}>Undo</button>
+                </Show>
+              </div>
             </Show>
-            <Show when={confirmBatch()}>
-              {(batch) => (
-                <button
-                  class="danger"
-                  onClick={() => void archiveBatch(batch().ids)}
-                >
-                  Stop &amp; archive {batch().ids.length} sessions
-                </button>
-              )}
-            </Show>
-            <Show when={undo()}>
-              <button onClick={() => restore(undo())}>Undo</button>
-            </Show>
-            <button type="button" title="Dismiss" aria-label="Dismiss" onClick={clear}>
-              <X />
-            </button>
           </div>
+          <button
+            type="button"
+            class="toast-dismiss"
+            title="Dismiss"
+            aria-label="Dismiss"
+            onClick={clear}
+          >
+            <X />
+          </button>
         </div>
       </Show>
       <Show when={modal() === "Search sessions"}>
@@ -6054,7 +6079,7 @@ export function Shell(p: {
                               picked,
                           });
                         })
-                        .catch((err) => note(String(err)));
+                        .catch((err) => note(formatError(err)));
                     }}
                   >
                     <FolderOpen />
@@ -6236,7 +6261,7 @@ export function Shell(p: {
                     void c
                       .saveProjectRoots?.(next)
                       .then(() => loadProjectsForPicker())
-                      .catch((err) => note(String(err)));
+                      .catch((err) => note(formatError(err)));
                   }}
                 >
                   <div class="row">
@@ -6682,7 +6707,7 @@ export function Shell(p: {
               mount={shellEl}
               ariaLabel="Session actions"
               attrs={{ "data-session-context-menu": "" }}
-              onClose={() => setCtxMenu(null)}
+              onClose={() => closeCtxMenu()}
             />
           );
         }}
@@ -6739,7 +6764,9 @@ export function Shell(p: {
                 icon: () => <FolderOpen />,
                 attrs: { "data-reveal-finder": "" },
                 onSelect: () =>
-                  void c.revealInFinder!(pth).catch((err) => note(String(err))),
+                  void c
+                    .revealInFinder!(pth)
+                    .catch((err) => note(formatError(err))),
               });
             }
             list.push({
