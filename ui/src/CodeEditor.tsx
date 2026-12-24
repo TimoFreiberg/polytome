@@ -704,7 +704,7 @@ export function CodeEditor(props: CodeEditorProps) {
       if (ev.cancelable) ev.preventDefault();
       openSearchPanel(view);
     };
-    window.addEventListener(PANE_FIND_EVENT, onPaneFind);
+    window.addEventListener(PANE_FIND_EVENT, onPaneFind, true);
 
     onCleanup(() => {
       disposed = true;
@@ -712,7 +712,7 @@ export function CodeEditor(props: CodeEditorProps) {
         cancelAnimationFrame(parseRaf);
         parseRaf = undefined;
       }
-      window.removeEventListener(PANE_FIND_EVENT, onPaneFind);
+      window.removeEventListener(PANE_FIND_EVENT, onPaneFind, true);
       props.onCleanupView?.();
       view?.destroy();
       view = undefined;

@@ -4051,7 +4051,7 @@ export function Transcript(p: {
       }
       openFindBar();
     };
-    window.addEventListener(PANE_FIND_EVENT, onPaneFind);
+    window.addEventListener(PANE_FIND_EVENT, onPaneFind, true);
 
     const onWindowKey = (e: KeyboardEvent) => {
       if (isImeEvent(e) || e.defaultPrevented || hasOpenModal()) return;
@@ -4154,7 +4154,7 @@ export function Transcript(p: {
       window.removeEventListener("pt-resume-follow", onResumeFollow);
       window.removeEventListener("pt-prepare-history-prepend", onPrepareHistoryPrepend);
       window.removeEventListener("pt-reveal-upload", onRevealUpload);
-      window.removeEventListener(PANE_FIND_EVENT, onPaneFind);
+      window.removeEventListener(PANE_FIND_EVENT, onPaneFind, true);
       window.removeEventListener("keydown", onWindowKey, true);
     });
   });

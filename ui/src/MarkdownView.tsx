@@ -401,10 +401,10 @@ export function MarkdownView(p: MarkdownViewProps) {
     };
 
     window.addEventListener("keydown", onWindowKeyDown, true);
-    window.addEventListener(PANE_FIND_EVENT, onPaneFind);
+    window.addEventListener(PANE_FIND_EVENT, onPaneFind, true);
     onCleanup(() => {
       window.removeEventListener("keydown", onWindowKeyDown, true);
-      window.removeEventListener(PANE_FIND_EVENT, onPaneFind);
+      window.removeEventListener(PANE_FIND_EVENT, onPaneFind, true);
     });
   });
 

@@ -92,20 +92,25 @@ export function matchesPaneFindEvent(
 
 export function dispatchPaneFindEvent(
   target: EventTarget,
-  detail: PaneFindEventDetail,
+  detail: PaneFindEventDetail = {},
 ): CustomEvent<PaneFindEventDetail> {
   const paneId = detail.paneId ?? detail.pane_id;
   const sessionKey = detail.sessionKey ?? detail.session_key;
+  const hasExplicitDestination =
+    (typeof paneId === "string" && paneId.length > 0) ||
+    (typeof detail.pane === "string" && detail.pane.length > 0) ||
+    detail.pane instanceof Element ||
+    detail.target instanceof Node;
   const targetNode =
     detail.target !== undefined
       ? detail.target
-      : target instanceof Node
+      : !hasExplicitDestination && target instanceof Node
         ? target
         : undefined;
   const pane =
     detail.pane !== undefined
       ? detail.pane
-      : target instanceof Element
+      : !hasExplicitDestination && target instanceof Element
         ? target
         : undefined;
   const normalized: PaneFindEventDetail = {

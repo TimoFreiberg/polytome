@@ -479,4 +479,140 @@ test.describe("R41 ctx split highlight and window-level editor/terminal pane fin
 
     expect(pageErrors).toEqual([]);
   });
+
+  test("direct non-bubbling pt-pane-find and dispatchPaneFindEvent sibling/untargeted routing", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    await page.setViewportSize({ width: 1440, height: 870 });
+    await setupMockBridge(page);
+    await page.goto("/");
+
+    await expect(page.locator("[data-composer]")).toBeVisible();
+    await page.locator("[data-toggle-drawer]").click();
+    const sidebar = page.locator("[data-right-sidebar]");
+    const chatPane = page.locator('[data-pane="chat"]');
+
+    // --- 1. CodeEditor ---
+    await page.evaluate((sessionKey) => {
+      window.dispatchEvent(
+        new CustomEvent("pt-open-file", {
+          detail: {
+            session_key: sessionKey,
+            rel_path: "src/r41_demo.ts",
+            pin: true,
+          },
+        }),
+      );
+    }, SESSION_KEY);
+
+    const codePane = sidebar.locator('[data-pane="fs:src/r41_demo.ts"]');
+    await expect(codePane.locator(".cm-content")).toBeVisible({ timeout: 15_000 });
+
+    // Direct non-bubbling CustomEvent("pt-pane-find") on codePane opens CodeEditor search.
+    await page.locator("[data-composer]").click();
+    await codePane.evaluate((el) => {
+      el.dispatchEvent(new CustomEvent("pt-pane-find"));
+    });
+    await expect(codePane.locator(".cm-search")).toBeVisible();
+    await expect(chatPane.locator("[data-find-bar]")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(codePane.locator(".cm-search")).toHaveCount(0);
+
+    // dispatchPaneFindEvent(chatPane, { paneId: "fs:src/r41_demo.ts" }) routes to CodeEditor without inferring pane/target from chatPane.
+    const codeEvDetail = await chatPane.evaluate(async (el) => {
+      const modPath = "/src/paneFind.ts";
+      const { dispatchPaneFindEvent } = (await import(
+        modPath
+      )) as typeof import("../src/paneFind");
+      const ev = dispatchPaneFindEvent(el, { paneId: "fs:src/r41_demo.ts" });
+      return {
+        pane: ev.detail.pane,
+        paneId: ev.detail.paneId,
+        targetIsUndefined: ev.detail.target === undefined,
+      };
+    });
+    expect(codeEvDetail).toEqual({
+      pane: undefined,
+      paneId: "fs:src/r41_demo.ts",
+      targetIsUndefined: true,
+    });
+    await expect(codePane.locator(".cm-search")).toBeVisible();
+    await expect(chatPane.locator("[data-find-bar]")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(codePane.locator(".cm-search")).toHaveCount(0);
+
+    // Untargeted dispatchPaneFindEvent(chatPane) infers origin and stays local to chatPane.
+    const chatEvDetail = await chatPane.evaluate(async (el) => {
+      const modPath = "/src/paneFind.ts";
+      const { dispatchPaneFindEvent } = (await import(
+        modPath
+      )) as typeof import("../src/paneFind");
+      const ev = dispatchPaneFindEvent(el);
+      return {
+        paneIsOrigin: ev.detail.pane === el,
+        targetIsOrigin: ev.detail.target === el,
+      };
+    });
+    expect(chatEvDetail).toEqual({
+      paneIsOrigin: true,
+      targetIsOrigin: true,
+    });
+    await expect(chatPane.locator("[data-find-bar]")).toBeVisible();
+    await expect(codePane.locator(".cm-search")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(chatPane.locator("[data-find-bar]")).toHaveCount(0);
+
+    // --- 2. TerminalPane ---
+    await sidebar.locator("[data-rs-new-tab]").click();
+    await sidebar.locator('[data-rs-action="terminal"]').click();
+    const termPane = sidebar.locator("[data-terminal-pane]");
+    await expect(termPane).toBeVisible({ timeout: 15_000 });
+
+    // Direct non-bubbling CustomEvent("pt-pane-find") on termPane opens TerminalPane find.
+    await page.locator("[data-composer]").click();
+    await termPane.evaluate((el) => {
+      el.dispatchEvent(new CustomEvent("pt-pane-find"));
+    });
+    await expect(sidebar.locator("[data-terminal-find-bar]")).toBeVisible();
+    await expect(chatPane.locator("[data-find-bar]")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(sidebar.locator("[data-terminal-find-bar]")).toHaveCount(0);
+
+    // dispatchPaneFindEvent(chatPane, { pane: "terminal" }) routes to TerminalPane without inferring target from chatPane.
+    const termEvDetail = await chatPane.evaluate(async (el) => {
+      const modPath = "/src/paneFind.ts";
+      const { dispatchPaneFindEvent } = (await import(
+        modPath
+      )) as typeof import("../src/paneFind");
+      const ev = dispatchPaneFindEvent(el, { pane: "terminal" });
+      return {
+        pane: ev.detail.pane,
+        targetIsUndefined: ev.detail.target === undefined,
+      };
+    });
+    expect(termEvDetail).toEqual({
+      pane: "terminal",
+      targetIsUndefined: true,
+    });
+    await expect(sidebar.locator("[data-terminal-find-bar]")).toBeVisible();
+    await expect(chatPane.locator("[data-find-bar]")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(sidebar.locator("[data-terminal-find-bar]")).toHaveCount(0);
+
+    // Untargeted dispatchPaneFindEvent(chatPane) stays local to chatPane even with TerminalPane open.
+    await chatPane.evaluate(async (el) => {
+      const modPath = "/src/paneFind.ts";
+      const { dispatchPaneFindEvent } = (await import(
+        modPath
+      )) as typeof import("../src/paneFind");
+      dispatchPaneFindEvent(el);
+    });
+    await expect(chatPane.locator("[data-find-bar]")).toBeVisible();
+    await expect(sidebar.locator("[data-terminal-find-bar]")).toHaveCount(0);
+
+    expect(pageErrors).toEqual([]);
+  });
 });

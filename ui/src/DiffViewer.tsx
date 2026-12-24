@@ -3097,7 +3097,7 @@ export function DiffViewer(p: DocumentProps) {
       if (ev.cancelable) ev.preventDefault();
       openFindBar(detail?.query);
     };
-    window.addEventListener(PANE_FIND_EVENT, onPaneFind);
+    window.addEventListener(PANE_FIND_EVENT, onPaneFind, true);
 
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.defaultPrevented || isImeEvent(ev)) return;
@@ -3149,7 +3149,7 @@ export function DiffViewer(p: DocumentProps) {
 
     onCleanup(() => {
       window.removeEventListener("keydown", onCaptureKeyDown, true);
-      window.removeEventListener(PANE_FIND_EVENT, onPaneFind);
+      window.removeEventListener(PANE_FIND_EVENT, onPaneFind, true);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pt-diff-jump-ref", onJumpDiffRef);

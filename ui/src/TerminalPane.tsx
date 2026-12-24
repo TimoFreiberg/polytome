@@ -741,7 +741,7 @@ export function TerminalPane(p: {
       if (ev.cancelable) ev.preventDefault();
       openFind();
     };
-    window.addEventListener(PANE_FIND_EVENT, onPaneFind);
+    window.addEventListener(PANE_FIND_EVENT, onPaneFind, true);
     const onPaneKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || isImeEvent(e)) return;
       const isMac = isMacPlatform();
@@ -768,7 +768,7 @@ export function TerminalPane(p: {
       });
     }
     onCleanup(() => {
-      window.removeEventListener(PANE_FIND_EVENT, onPaneFind);
+      window.removeEventListener(PANE_FIND_EVENT, onPaneFind, true);
       paneEl.removeEventListener("keydown", onPaneKeyDown, true);
       unsubSearch();
       delete viewportEl.__ptGetTerminalText;
