@@ -26,7 +26,7 @@ import type {
 import { isImeEvent } from "./keys";
 import type { Live } from "./live";
 import { local, persist, type Pane } from "./model";
-import { PANE_FIND_EVENT, matchesPaneFindEvent, nodeMatchesPane } from "./paneFind";
+import { PANE_FIND_EVENT, matchesPaneFindEvent } from "./paneFind";
 import { closeWorkbenchTabs, normalizeWorkbenchState } from "./RightSidebar";
 import {
   RpcCallError,
@@ -732,8 +732,6 @@ export function TerminalPane(p: {
           rootEl: paneEl,
           paneIds: [p.pane.id, "terminal"],
           sessionKey,
-          matchesFallback: (event) =>
-            nodeMatchesPane(event.target, myPane, paneEl),
         })
       ) {
         return;

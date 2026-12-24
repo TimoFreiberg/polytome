@@ -35,7 +35,7 @@ import {
 import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { defaultKeymap, history, historyKeymap, invertedEffects } from "@codemirror/commands";
 import { tags } from "@lezer/highlight";
-import { PANE_FIND_EVENT, matchesPaneFindEvent, nodeMatchesPane } from "./paneFind";
+import { PANE_FIND_EVENT, matchesPaneFindEvent } from "./paneFind";
 import {
   getCachedSyntaxLanguage,
   languageKeyForPath,
@@ -695,8 +695,6 @@ export function CodeEditor(props: CodeEditorProps) {
           rootEl: hostEl,
           paneIds: [props.paneId, "editor"],
           sessionKey: props.sessionKey,
-          matchesFallback: (event) =>
-            nodeMatchesPane(event.target, paneEl, hostEl),
         })
       ) {
         return;

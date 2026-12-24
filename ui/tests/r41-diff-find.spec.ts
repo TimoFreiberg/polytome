@@ -150,8 +150,9 @@ async function setupMockBridge(p: Page) {
       }
       if (req.type === "fs_read") {
         const rel = String(req.rel_path ?? "src/r41_demo.ts");
-        const content =
-          "export function demo(x: number) {\n  const keptA = x + 1;\n  const keptB = keptA * 2;\n  return keptB;\n}\n";
+        const content = rel.endsWith(".md")
+          ? "# R41 Markdown\n\nSome markdown needle text here.\n"
+          : "export function demo(x: number) {\n  const keptA = x + 1;\n  const keptB = keptA * 2;\n  return keptB;\n}\n";
         return reply({
           rel_path: rel,
           path: rel,
@@ -612,6 +613,139 @@ test.describe("R41 ctx split highlight and window-level editor/terminal pane fin
     });
     await expect(chatPane.locator("[data-find-bar]")).toBeVisible();
     await expect(sidebar.locator("[data-terminal-find-bar]")).toHaveCount(0);
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("direct paneEl pt-pane-find without explicit destination routes by ev.target pane origin over sibling focus, while window falls back to focus", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    await page.setViewportSize({ width: 1440, height: 870 });
+    await setupMockBridge(page);
+    await page.goto("/");
+
+    const diffPane = await openDiffPane(page);
+    const sidebar = page.locator("[data-right-sidebar]");
+    const chatPane = page.locator('[data-pane="chat"]');
+
+    // --- 1. DiffViewer <-> Transcript ---
+    // Focus Transcript (sibling), dispatch direct CustomEvent("pt-pane-find") on diffPane -> opens only DiffViewer find.
+    await page.locator("[data-composer]").click();
+    await diffPane.evaluate((el) => {
+      el.dispatchEvent(new CustomEvent("pt-pane-find"));
+    });
+    await expect(diffPane.locator("[data-diff-find-bar]")).toBeVisible();
+    await expect(chatPane.locator("[data-find-bar]")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(diffPane.locator("[data-diff-find-bar]")).toHaveCount(0);
+
+    // Focus DiffViewer (sibling), dispatch direct CustomEvent("pt-pane-find") on chatPane -> opens only Transcript find.
+    await diffPane.locator("[data-diff-viewer]").click();
+    await chatPane.evaluate((el) => {
+      el.dispatchEvent(new CustomEvent("pt-pane-find"));
+    });
+    await expect(chatPane.locator("[data-find-bar]")).toBeVisible();
+    await expect(diffPane.locator("[data-diff-find-bar]")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(chatPane.locator("[data-find-bar]")).toHaveCount(0);
+
+    // Focus DiffViewer, dispatch window.dispatchEvent(new CustomEvent("pt-pane-find")) (no pane origin) -> focus fallback opens DiffViewer find.
+    await diffPane.locator("[data-diff-viewer]").click();
+    await page.evaluate(() => {
+      window.dispatchEvent(new CustomEvent("pt-pane-find"));
+    });
+    await expect(diffPane.locator("[data-diff-find-bar]")).toBeVisible();
+    await expect(chatPane.locator("[data-find-bar]")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(diffPane.locator("[data-diff-find-bar]")).toHaveCount(0);
+
+    // Focus Transcript, dispatch window.dispatchEvent(new CustomEvent("pt-pane-find")) (no pane origin) -> focus fallback opens Transcript find.
+    await page.locator("[data-composer]").click();
+    await page.evaluate(() => {
+      window.dispatchEvent(new CustomEvent("pt-pane-find"));
+    });
+    await expect(chatPane.locator("[data-find-bar]")).toBeVisible();
+    await expect(diffPane.locator("[data-diff-find-bar]")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(chatPane.locator("[data-find-bar]")).toHaveCount(0);
+
+    // --- 2. MarkdownView <-> Transcript ---
+    await page.evaluate((sessionKey) => {
+      window.dispatchEvent(
+        new CustomEvent("pt-open-file", {
+          detail: {
+            session_key: sessionKey,
+            rel_path: "README.md",
+            pin: true,
+          },
+        }),
+      );
+    }, SESSION_KEY);
+    const mdPane = sidebar.locator('[data-pane="fs:README.md"]');
+    await expect(mdPane).toBeVisible({ timeout: 15_000 });
+    const readBtn = sidebar.locator('[data-md-mode="read"]');
+    if ((await readBtn.count()) > 0) {
+      await readBtn.click();
+    }
+    const mdView = mdPane.locator("[data-markdown-view]");
+    await expect(mdView).toBeVisible({ timeout: 15_000 });
+
+    // Focus Transcript (sibling), dispatch direct CustomEvent("pt-pane-find") on mdPane -> opens only MarkdownView find.
+    await page.locator("[data-composer]").click();
+    await mdPane.evaluate((el) => {
+      el.dispatchEvent(new CustomEvent("pt-pane-find"));
+    });
+    await expect(mdPane.locator("[data-md-find-bar]")).toBeVisible();
+    await expect(chatPane.locator("[data-find-bar]")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(mdPane.locator("[data-md-find-bar]")).toHaveCount(0);
+
+    // Focus MarkdownView (sibling), dispatch direct CustomEvent("pt-pane-find") on chatPane -> opens only Transcript find.
+    await mdView.click();
+    await chatPane.evaluate((el) => {
+      el.dispatchEvent(new CustomEvent("pt-pane-find"));
+    });
+    await expect(chatPane.locator("[data-find-bar]")).toBeVisible();
+    await expect(mdPane.locator("[data-md-find-bar]")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(chatPane.locator("[data-find-bar]")).toHaveCount(0);
+
+    // Focus MarkdownView, dispatch window.dispatchEvent(new CustomEvent("pt-pane-find")) -> focus fallback opens MarkdownView find.
+    await mdView.click();
+    await page.evaluate(() => {
+      window.dispatchEvent(new CustomEvent("pt-pane-find"));
+    });
+    await expect(mdPane.locator("[data-md-find-bar]")).toBeVisible();
+    await expect(chatPane.locator("[data-find-bar]")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(mdPane.locator("[data-md-find-bar]")).toHaveCount(0);
+
+    // --- 3. CodeEditor -> Transcript (reverse direction with focus in CodeEditor) ---
+    await page.evaluate((sessionKey) => {
+      window.dispatchEvent(
+        new CustomEvent("pt-open-file", {
+          detail: {
+            session_key: sessionKey,
+            rel_path: "src/r41_demo.ts",
+            pin: true,
+          },
+        }),
+      );
+    }, SESSION_KEY);
+    const codePane = sidebar.locator('[data-pane="fs:src/r41_demo.ts"]');
+    const cmContent = codePane.locator(".cm-content");
+    await expect(cmContent).toBeVisible({ timeout: 15_000 });
+    await cmContent.click();
+    await chatPane.evaluate((el) => {
+      el.dispatchEvent(new CustomEvent("pt-pane-find"));
+    });
+    await expect(chatPane.locator("[data-find-bar]")).toBeVisible();
+    await expect(codePane.locator(".cm-search")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(chatPane.locator("[data-find-bar]")).toHaveCount(0);
 
     expect(pageErrors).toEqual([]);
   });

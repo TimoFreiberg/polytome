@@ -32,6 +32,14 @@ export function nodeMatchesPane(
   return false;
 }
 
+function eventTargetPaneOrigin(
+  node: EventTarget | null | undefined,
+): Element | null {
+  if (!(node instanceof Node)) return null;
+  const el = node instanceof Element ? node : node.parentElement;
+  return el?.closest("[data-pane]") ?? null;
+}
+
 export function matchesPaneFindEvent(
   ev: Event,
   opts: PaneFindMatcherOptions,
@@ -42,11 +50,12 @@ export function matchesPaneFindEvent(
     return false;
   }
 
+  const ownPane = opts.paneEl ?? opts.rootEl?.closest("[data-pane]") ?? null;
   const acceptedIds = new Set<string>();
   for (const id of opts.paneIds ?? []) {
     if (id) acceptedIds.add(id);
   }
-  const paneAttr = opts.paneEl?.getAttribute("data-pane");
+  const paneAttr = ownPane?.getAttribute("data-pane");
   if (paneAttr) acceptedIds.add(paneAttr);
 
   const targetPaneId = detail?.paneId ?? detail?.pane_id;
@@ -74,16 +83,24 @@ export function matchesPaneFindEvent(
     }
     if (
       hasExplicitPaneEl &&
-      !nodeMatchesPane(targetPane, opts.paneEl, opts.rootEl)
+      !nodeMatchesPane(targetPane, ownPane, opts.rootEl)
     ) {
       return false;
     }
     if (
       hasExplicitTarget &&
-      !nodeMatchesPane(targetNode, opts.paneEl, opts.rootEl)
+      !nodeMatchesPane(targetNode, ownPane, opts.rootEl)
     ) {
       return false;
     }
+    return true;
+  }
+
+  const originPane = eventTargetPaneOrigin(ev.target);
+  if (originPane) {
+    return ownPane ? originPane === ownPane : false;
+  }
+  if (nodeMatchesPane(ev.target, ownPane, opts.rootEl)) {
     return true;
   }
 
