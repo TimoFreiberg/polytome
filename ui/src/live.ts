@@ -3330,16 +3330,29 @@ export async function live(): Promise<Live> {
             if (isStaleCursor && !viewMoved && currentSub && currentSub.id === id) {
               const targetSub = currentSub;
               const curGen = targetSub.rev;
-              void subscribeWithEventReplay(
-                id,
-                () =>
-                  currentSub === targetSub &&
-                  currentSub.id === id &&
-                  currentSub.rev === curGen &&
-                  id === active() &&
-                  curGen === generation,
-                curGen,
-              ).catch(() => {});
+              try {
+                await subscribeWithEventReplay(
+                  id,
+                  () =>
+                    currentSub === targetSub &&
+                    currentSub.id === id &&
+                    currentSub.rev === curGen &&
+                    id === active() &&
+                    curGen === generation,
+                  curGen,
+                );
+              } catch (refreshErr) {
+                const refreshMsg = String(refreshErr);
+                if (
+                  bridgeState() !== "connected" ||
+                  isTransportDisconnectError(refreshErr)
+                ) {
+                  setRecoveryFailure(refreshMsg);
+                } else {
+                  setHistoryFailure(refreshMsg);
+                }
+                return "error";
+              }
             }
             return "stale";
           }

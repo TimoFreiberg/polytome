@@ -54,6 +54,7 @@ import { copyTextWithNotice, formatRelativeTime, writeClipboard } from "./model"
 import {
   canToggleTurnActivity,
   computeTurnActivityToggle,
+  createJumpHistoryProgressTracker,
   fmtElapsed,
   formatCompletedTurnSummary,
   formatStepCountLabel,
@@ -62,6 +63,7 @@ import {
   resolveTranscriptJumpTarget,
   shouldRevealActivityForTranscriptJump,
   summarizeActivityGroups,
+  type JumpHistoryPageSnapshot,
   type JumpableTurnEntry,
   type TranscriptJumpTarget,
   type TurnActivityToggleResult,
@@ -97,76 +99,12 @@ const savedScrollState = new Map<
 >();
 
 export {
+  createJumpHistoryProgressTracker,
   resolveTranscriptJumpTarget,
+  type JumpHistoryPageSnapshot,
   type JumpableTurnEntry,
   type TranscriptJumpTarget,
 };
-
-const MAX_JUMP_HISTORY_PAGES = 200;
-
-function transcriptItemProgressKey(item: TranscriptItem | undefined): string {
-  if (!item) return "";
-  if (item.kind === "turn") return `turn:${item.turn_id}`;
-  if (item.kind === "lifecycle_marker") return `marker:${item.id}`;
-  return `unknown:${item.diagnostic.id}`;
-}
-
-export interface JumpHistoryPageSnapshot {
-  readonly token: string | null | undefined;
-  readonly itemsLen: number;
-  readonly firstItemKey: string;
-}
-
-export function createJumpHistoryProgressTracker(
-  maxPages = MAX_JUMP_HISTORY_PAGES,
-) {
-  const visitedTokens = new Set<string>();
-  let pagesLoaded = 0;
-
-  return {
-    beginPage(
-      token: string | null | undefined,
-      items: readonly TranscriptItem[],
-    ): JumpHistoryPageSnapshot | null {
-      if (pagesLoaded >= maxPages) return null;
-      if (token !== undefined && token !== null) {
-        if (visitedTokens.has(token)) return null;
-        visitedTokens.add(token);
-      }
-      return {
-        token,
-        itemsLen: items.length,
-        firstItemKey: transcriptItemProgressKey(items[0]),
-      };
-    },
-    completePage(
-      snapshot: JumpHistoryPageSnapshot,
-      nextToken: string | null | undefined,
-      nextHasOlder: boolean,
-      nextItems: readonly TranscriptItem[],
-    ): boolean {
-      pagesLoaded += 1;
-      if (!nextHasOlder) return true;
-      if (pagesLoaded >= maxPages) return false;
-      if (snapshot.token !== undefined || nextToken !== undefined) {
-        if (nextToken === snapshot.token) return false;
-        if (
-          nextToken !== undefined &&
-          nextToken !== null &&
-          visitedTokens.has(nextToken)
-        ) {
-          return false;
-        }
-        return true;
-      }
-      const nextFirstKey = transcriptItemProgressKey(nextItems[0]);
-      return (
-        nextItems.length > snapshot.itemsLen ||
-        nextFirstKey !== snapshot.firstItemKey
-      );
-    },
-  };
-}
 
 const [pendingTranscriptJump, setPendingTranscriptJump] =
   createSignal<TranscriptJumpTarget | null>(null);
@@ -3584,11 +3522,7 @@ export function Transcript(p: {
           .onLoadOlderHistory()
           .then((status) => {
             if (transcriptDisposed) return;
-            if (
-              status === "exhausted" ||
-              status === "stale" ||
-              status === "error"
-            ) {
+            if (status === "exhausted" || status === "error") {
               olderLoadExhaustedNonce = jump.nonce;
               return;
             }
@@ -3597,6 +3531,7 @@ export function Transcript(p: {
               p.olderHistoryToken,
               Boolean(p.hasOlderHistory),
               p.items,
+              status ?? "loaded",
             );
             if (!advanced) {
               olderLoadExhaustedNonce = jump.nonce;

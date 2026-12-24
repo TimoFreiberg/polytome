@@ -4,6 +4,7 @@ import {
   canToggleTurnActivity,
   computeTurnActivityToggle,
   countTurnActivitySteps,
+  createJumpHistoryProgressTracker,
   formatCompletedTurnSummary,
   formatStepCountLabel,
   isTurnActivityExpanded,
@@ -484,5 +485,130 @@ describe("resolveTranscriptJumpTarget", () => {
       true,
     );
     expect(resolved?.turn.turn_id).toBe("t11");
+  });
+
+  it("rejects evicted logical indices when retained history is exhausted instead of jumping to an unrelated turn", () => {
+    // Turns 0..49 were evicted; turns 50 and 51 are all that remain retained (hasOlderHistory = false).
+    const retainedEntries = [
+      {
+        turnIndex: 50,
+        turn: {
+          turn_id: "t51",
+          turn_index: 50,
+          prompt_id: "p51",
+          user_prompt: { text: "Check repeated_token" },
+          pre_answer_prose: [],
+          final_answer_markdown: "Found repeated_token in turn 51.",
+        },
+      },
+      {
+        turnIndex: 51,
+        turn: {
+          turn_id: "t52",
+          turn_index: 51,
+          prompt_id: "p52",
+          user_prompt: { text: "Next" },
+          pre_answer_prose: [],
+          final_answer_markdown: "Done.",
+        },
+      },
+    ];
+
+    // Promptless hit targeting evicted logical turn_index 2 must NOT fall back to turn 51
+    // even though hasOlderHistory is false and both role + snippet match.
+    expect(
+      resolveTranscriptJumpTarget(
+        retainedEntries,
+        {
+          turnIndex: 2,
+          role: "assistant",
+          matchedText: "repeated_token",
+        },
+        false,
+      ),
+    ).toBeUndefined();
+  });
+
+  it("rejects incompatible role or snippet matches on authoritative turn_index instead of falling back", () => {
+    const retainedEntries = [
+      {
+        turnIndex: 10,
+        turn: {
+          turn_id: "t11",
+          turn_index: 10,
+          prompt_id: "p11",
+          user_prompt: { text: "User mentions shared_phrase" },
+          pre_answer_prose: [],
+          final_answer_markdown: "Unrelated answer.",
+        },
+      },
+      {
+        turnIndex: 11,
+        turn: {
+          turn_id: "t12",
+          turn_index: 11,
+          prompt_id: "p12",
+          user_prompt: { text: "Follow up" },
+          pre_answer_prose: [],
+          final_answer_markdown: "Assistant mentions shared_phrase.",
+        },
+      },
+    ];
+
+    // Hit targets turn_index 10 with role="assistant" and "shared_phrase":
+    // turn 10 only has "shared_phrase" in user_prompt (incompatible role), and turn 11 is a different index.
+    // Must return undefined rather than falling back to turn 10 (byIndex) or turn 11.
+    expect(
+      resolveTranscriptJumpTarget(
+        retainedEntries,
+        {
+          turnIndex: 10,
+          role: "assistant",
+          matchedText: "shared_phrase",
+        },
+        false,
+      ),
+    ).toBeUndefined();
+  });
+});
+
+describe("createJumpHistoryProgressTracker", () => {
+  it("allows bounded stale-cursor recovery when refresh advances to a new cursor", () => {
+    const tracker = createJumpHistoryProgressTracker(10, 2);
+    const snap1 = tracker.beginPage("w:1:4", []);
+    expect(snap1).not.toBeNull();
+    // Stale cursor refresh produced a new unvisited cursor "w:2:2": progress continues.
+    expect(tracker.completePage(snap1!, "w:2:2", true, [], "stale")).toBe(true);
+
+    const snap2 = tracker.beginPage("w:2:2", []);
+    expect(snap2).not.toBeNull();
+    expect(tracker.completePage(snap2!, "w:2:0", true, [], "loaded")).toBe(
+      true,
+    );
+  });
+
+  it("stops stale-cursor recovery when cursor does not change, repeats, or exceeds retry cap", () => {
+    // 1. Unchanged cursor terminates immediately.
+    const unchanged = createJumpHistoryProgressTracker(10, 3);
+    const uSnap = unchanged.beginPage("w:1:4", []);
+    expect(unchanged.completePage(uSnap!, "w:1:4", true, [], "stale")).toBe(
+      false,
+    );
+
+    // 2. Repeated cursor terminates immediately.
+    const cyclic = createJumpHistoryProgressTracker(10, 3);
+    const c1 = cyclic.beginPage("w:1:4", []);
+    expect(cyclic.completePage(c1!, "w:2:2", true, [], "stale")).toBe(true);
+    const c2 = cyclic.beginPage("w:2:2", []);
+    expect(cyclic.completePage(c2!, "w:1:4", true, [], "stale")).toBe(false);
+
+    // 3. Exceeding maxStaleRetries terminates even with fresh tokens.
+    const capped = createJumpHistoryProgressTracker(10, 2);
+    const r1 = capped.beginPage("w:1:4", []);
+    expect(capped.completePage(r1!, "w:2:4", true, [], "stale")).toBe(true);
+    const r2 = capped.beginPage("w:2:4", []);
+    expect(capped.completePage(r2!, "w:3:4", true, [], "stale")).toBe(true);
+    const r3 = capped.beginPage("w:3:4", []);
+    expect(capped.completePage(r3!, "w:4:4", true, [], "stale")).toBe(false);
   });
 });

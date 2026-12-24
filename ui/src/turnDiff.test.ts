@@ -345,4 +345,50 @@ describe("turnDiff (Z4)", () => {
       1, 2, 51,
     ]);
   });
+
+  it("excludes stale rewound entries at or beyond the materialized window while keeping valid evicted subagent edits", () => {
+    const tailTranscript: TranscriptItem[] = [
+      makeTurn("t4", "p4-new", "Turn 4", 3),
+      makeTurn("t5", "p5", "Turn 5", 4),
+    ];
+    const entries: EvidenceEntry[] = [
+      // Valid surviving subagent edit from an evicted turn (turn 0).
+      {
+        call_id: "sub-evicted-valid",
+        prompt_id: "p1",
+        turn_index: 0,
+        kind: "edit",
+        abs_path: "/repo/src/evicted-valid.ts",
+        subagent_id: "sub-1",
+      },
+      // Stale rewound subagent edit targeting materialized turn 3 with old prompt_id.
+      {
+        call_id: "sub-rewound-materialized",
+        prompt_id: "p4-old",
+        turn_index: 3,
+        kind: "edit",
+        abs_path: "/repo/src/rewound-stale.ts",
+        subagent_id: "sub-2",
+      },
+      // Valid materialized turn 4 edit.
+      {
+        call_id: "main-t5",
+        prompt_id: "p5",
+        turn_index: 4,
+        kind: "edit",
+        abs_path: "/repo/src/current.ts",
+      },
+    ];
+
+    const summary = buildSessionTurnDiffSummary(
+      tailTranscript,
+      entries,
+      "/repo",
+    );
+    expect(summary.allFiles.map((f) => f.relPath)).toEqual([
+      "src/evicted-valid.ts",
+      "src/current.ts",
+    ]);
+    expect(summary.turns.map((t) => t.turnId)).toEqual(["t5"]);
+  });
 });

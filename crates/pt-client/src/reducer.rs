@@ -1246,6 +1246,7 @@ pub struct SessionReducer {
     older_history_page_turns: usize,
     max_retained_turns: usize,
     evicted_turn_count: usize,
+    evicted_turns: Vec<(u64, Option<String>)>,
     next_turn_index: u64,
     interrogatives: Vec<PendingInterrogative>,
     pending_resync: Option<(String, SnapshotReplaceReason)>,
@@ -2328,6 +2329,7 @@ impl SessionReducer {
             older_history_page_turns: DEFAULT_OLDER_HISTORY_PAGE_TURNS,
             max_retained_turns: DEFAULT_MAX_RETAINED_TURNS,
             evicted_turn_count: 0,
+            evicted_turns: Vec::new(),
             next_turn_index: 0,
             interrogatives: Vec::new(),
             pending_resync: None,
@@ -2582,7 +2584,8 @@ impl SessionReducer {
     }
 
     pub fn surviving_turns(&self) -> Vec<(u64, Option<String>)> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.evicted_turns.len() + self.turns.len());
+        out.extend(self.evicted_turns.iter().cloned());
         for slot in &self.slots {
             if let TranscriptSlot::Turn(id) = slot {
                 if let Some(turn) = self.turns.get(id) {
@@ -3336,7 +3339,10 @@ impl SessionReducer {
         for slot in removed_slots {
             match slot {
                 TranscriptSlot::Turn(turn_id) => {
-                    self.turns.remove(&turn_id);
+                    if let Some(turn) = self.turns.remove(&turn_id) {
+                        let prompt_id = turn.prompt_id.or_else(|| Some(turn_id));
+                        self.evicted_turns.push((turn.turn_index, prompt_id));
+                    }
                     self.evicted_turn_count += 1;
                 }
                 TranscriptSlot::Marker(marker_id) => {
@@ -3618,6 +3624,8 @@ impl SessionReducer {
         self.cursor = sync_value.cursor.clone();
         self.slots.clear();
         self.turns.clear();
+        self.evicted_turns.clear();
+        self.evicted_turn_count = 0;
         self.markers.clear();
         self.history_seen.clear();
         self.history_item_count = 0;
@@ -3817,7 +3825,6 @@ impl SessionReducer {
         all_diagnostics.extend(history_diagnostics);
         all_diagnostics.extend(jobs_diagnostics);
         pre_events.extend(self.record_unknown_diagnostics(&all_diagnostics));
-        self.evicted_turn_count = 0;
         let evicted = self.enforce_retained_turn_cap();
         if !evicted {
             self.history_window_gen = self.history_window_gen.wrapping_add(1);
@@ -8492,6 +8499,87 @@ mod tests {
             !matches!(t1.completion, TurnCompletionState::InProgress { .. }),
             "stale /sync must not recreate already-finalized turn as InProgress, got {:?}",
             t1.completion
+        );
+    }
+
+    #[test]
+    fn surviving_turns_retains_evicted_turn_identities_for_evidence_validation() {
+        fn make_user_item(raw_index: u64, prompt_id: &str) -> PublicHistoryItemV1 {
+            serde_json::from_value(serde_json::json!({
+                "raw_index": raw_index,
+                "lineage": "main",
+                "prompt_id": prompt_id,
+                "emitted_at": "2026-12-20T12:00:00Z",
+                "attribution": { "provenance": "user", "secret_coverage": "none" },
+                "body": {
+                    "type": "user_message",
+                    "content": { "text": format!("Prompt {prompt_id}"), "truncated": false },
+                    "attachments": []
+                }
+            }))
+            .expect("user history item")
+        }
+        fn make_outcome_item(raw_index: u64, prompt_id: &str, outcome: &str) -> PublicHistoryItemV1 {
+            PublicHistoryItemV1 {
+                raw_index,
+                lineage: "main".into(),
+                attribution: pt_wire::PublicAttributionV1 {
+                    facet: None,
+                    model: None,
+                    provenance: "assistant".into(),
+                    secret_coverage: "none".into(),
+                    unknown_fields: BTreeMap::new(),
+                },
+                prompt_id: Some(prompt_id.into()),
+                emitted_at: Some("2026-12-20T12:00:05Z".into()),
+                body: PublicHistoryBodyV1::TurnOutcomeV1(pt_wire::PublicTurnOutcomeBodyV1 {
+                    prompt_id: prompt_id.into(),
+                    outcome: outcome.into(),
+                    ended_at: "2026-12-20T12:00:05Z".into(),
+                    superseded_by: None,
+                    unknown_fields: BTreeMap::new(),
+                }),
+                unknown_fields: BTreeMap::new(),
+            }
+        }
+
+        let mut r = test_reducer();
+        r.set_max_retained_turns(2);
+        let mut baseline = make_idle_baseline(0, serde_json::Value::Null);
+        for idx in 0..5u64 {
+            let pid = format!("p{idx}-branch-b");
+            baseline.history_items.push(make_user_item(idx * 2, &pid));
+            baseline
+                .history_items
+                .push(make_outcome_item(idx * 2 + 1, &pid, "completed"));
+        }
+        let _ = r.replace_baseline(baseline, SnapshotReplaceReason::Initial);
+
+        assert_eq!(r.evicted_turn_count(), 3);
+        assert_eq!(
+            r.surviving_turns(),
+            vec![
+                (0, Some("p0-branch-b".to_string())),
+                (1, Some("p1-branch-b".to_string())),
+                (2, Some("p2-branch-b".to_string())),
+                (3, Some("p3-branch-b".to_string())),
+                (4, Some("p4-branch-b".to_string())),
+            ],
+            "surviving_turns must retain compact (logical_turn_index, prompt_id) for evicted turns"
+        );
+
+        // Replacing baseline with a shorter rewound session must reset evicted turn identities.
+        let mut rewound = make_idle_baseline(0, serde_json::Value::Null);
+        rewound.history_items.push(make_user_item(0, "p0-branch-c"));
+        rewound
+            .history_items
+            .push(make_outcome_item(1, "p0-branch-c", "completed"));
+        let _ = r.replace_baseline(rewound, SnapshotReplaceReason::Rewind);
+
+        assert_eq!(r.evicted_turn_count(), 0);
+        assert_eq!(
+            r.surviving_turns(),
+            vec![(0, Some("p0-branch-c".to_string()))]
         );
     }
 }

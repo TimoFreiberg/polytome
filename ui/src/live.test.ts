@@ -3585,13 +3585,14 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
     }
   });
 
-  it("refreshes the authoritative snapshot when loadOlderHistory gets stale_history_cursor", async () => {
+  it("awaits the authoritative snapshot refresh on stale_history_cursor and retries cleanly with the replacement cursor", async () => {
     connectMock.mockImplementationOnce(() => rpcCallMock);
 
     const sessionId = "local:sess-stale-cursor";
-    const turnItem = (id: string, text: string) => ({
+    const turnItem = (id: string, text: string, turn_index?: number) => ({
       kind: "turn" as const,
       turn_id: id,
+      turn_index,
       user_prompt: { text, attachments: [] },
       pre_answer_prose: [],
       activity_groups: [],
@@ -3599,6 +3600,7 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       completion: { state: "completed_collapsed" as const },
     });
     let subscribeCalls = 0;
+    const seenBeforeTokens: string[] = [];
 
     rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
       if (req.type === "get_bootstrap") {
@@ -3646,15 +3648,129 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
             ...makeSnapshot(sessionId),
             has_older_history: true,
             oldest_history_token: "w:1:4",
-            transcript: [turnItem("t5", "p5"), turnItem("t6", "p6")],
+            transcript: [turnItem("t5", "p5", 4), turnItem("t6", "p6", 5)],
           };
         }
         return {
           ...makeSnapshot(sessionId),
           has_older_history: true,
           oldest_history_token: "w:2:2",
-          transcript: [turnItem("t6", "p6"), turnItem("t7", "p7")],
+          transcript: [turnItem("t6", "p6", 5), turnItem("t7", "p7", 6)],
         };
+      }
+      if (req.type === "load_older_history") {
+        const beforeToken = String(req.before_token ?? "");
+        seenBeforeTokens.push(beforeToken);
+        if (beforeToken === "w:1:4") {
+          throw Object.assign(new Error("stale_history_cursor"), {
+            code: "stale_history_cursor",
+          });
+        }
+        if (beforeToken === "w:2:2") {
+          return {
+            prepended_items: [turnItem("t4", "p4", 3), turnItem("t5", "p5", 4)],
+            has_older_history: false,
+            oldest_history_token: null,
+          };
+        }
+      }
+      return {};
+    });
+
+    const client = await live();
+    try {
+      const unsub = client.subscribe(sessionId);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(subscribeCalls).toBe(1);
+      expect(client.view(sessionId)?.oldest_history_token).toBe("w:1:4");
+
+      // Refresh must complete BEFORE loadOlderHistory resolves so callers (like search jump)
+      // immediately observe the replacement cursor and can retry without terminating.
+      const status = await client.loadOlderHistory(sessionId);
+      expect(status).toBe("stale");
+      expect(subscribeCalls).toBe(2);
+      expect(client.view(sessionId)?.oldest_history_token).toBe("w:2:2");
+      expect(
+        client
+          .view(sessionId)
+          ?.transcript.map((i) => (i.kind === "turn" ? i.turn_id : i.kind)),
+      ).toEqual(["t6", "t7"]);
+
+      // Retrying immediately uses the replacement cursor and prepends older history.
+      const retryStatus = await client.loadOlderHistory(sessionId);
+      expect(retryStatus).toBe("loaded");
+      expect(seenBeforeTokens).toEqual(["w:1:4", "w:2:2"]);
+      expect(client.view(sessionId)?.has_older_history).toBe(false);
+      expect(client.view(sessionId)?.oldest_history_token).toBeNull();
+      expect(
+        client
+          .view(sessionId)
+          ?.transcript.map((i) => (i.kind === "turn" ? i.turn_id : i.kind)),
+      ).toEqual(["t4", "t5", "t6", "t7"]);
+
+      unsub();
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("returns error when snapshot refresh fails during stale_history_cursor recovery", async () => {
+    connectMock.mockImplementationOnce(() => rpcCallMock);
+
+    const sessionId = "local:sess-stale-refresh-fail";
+    let subscribeCalls = 0;
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          backend_incarnation_id: "inc-stale-fail",
+          client_epoch: 1,
+          sessions: [
+            {
+              session_key: sessionId,
+              host_id: "local",
+              session_id: "sess-stale-refresh-fail",
+              project_path: "/tmp/proj",
+              project_name: "proj",
+              title: "Stale cursor fail",
+              starred: false,
+              lifecycle: "live",
+              activity: {
+                turn_in_flight: false,
+                active_job_count: 0,
+                active_service_count: 0,
+                unread_completion: false,
+                unread_error: false,
+              },
+              warm_cache: { status: "unknown_or_cold" },
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "subscribe_session") {
+        subscribeCalls += 1;
+        if (subscribeCalls === 1) {
+          return {
+            ...makeSnapshot(sessionId),
+            has_older_history: true,
+            oldest_history_token: "w:1:4",
+            transcript: [],
+          };
+        }
+        throw new Error("subscribe_refresh_failed");
       }
       if (req.type === "load_older_history") {
         throw Object.assign(new Error("stale_history_cursor"), {
@@ -3670,21 +3786,10 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       await Promise.resolve();
       await Promise.resolve();
       expect(subscribeCalls).toBe(1);
-      expect(client.view(sessionId)?.oldest_history_token).toBe("w:1:4");
 
       const status = await client.loadOlderHistory(sessionId);
-      expect(status).toBe("stale");
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-
+      expect(status).toBe("error");
       expect(subscribeCalls).toBe(2);
-      expect(client.view(sessionId)?.oldest_history_token).toBe("w:2:2");
-      expect(
-        client
-          .view(sessionId)
-          ?.transcript.map((i) => (i.kind === "turn" ? i.turn_id : i.kind)),
-      ).toEqual(["t6", "t7"]);
 
       unsub();
     } finally {

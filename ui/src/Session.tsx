@@ -739,6 +739,7 @@ export function SessionPane(p: {
                 hasOlderHistory={Boolean(
                   v().has_older_history && v().oldest_history_token,
                 )}
+                olderHistoryToken={v().oldest_history_token}
                 onLoadOlderHistory={async () => {
                   window.dispatchEvent(
                     new CustomEvent("pt-prepare-history-prepend", {

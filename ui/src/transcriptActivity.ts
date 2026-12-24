@@ -3,6 +3,7 @@ import type {
   TranscriptItem,
   TurnCompletionState,
 } from "./bridge-contract";
+import type { LoadOlderHistoryStatus } from "./model";
 
 type Turn = Extract<TranscriptItem, { kind: "turn" }>;
 
@@ -302,8 +303,7 @@ export function resolveTranscriptJumpTarget<T extends JumpableTurnEntry>(
   }
 
   const needle = jump.matchedText?.trim().toLowerCase() || "";
-  const hasAuthoritativeIndices =
-    !hasOlderHistory || entries.some((e) => e.turn.turn_index != null);
+  const hasAuthoritativeIndices = entries.some((e) => e.turn.turn_index != null);
 
   if (hasAuthoritativeIndices) {
     const byIndex = entries.find((e) =>
@@ -311,28 +311,26 @@ export function resolveTranscriptJumpTarget<T extends JumpableTurnEntry>(
         ? e.turn.turn_index === jump.turnIndex
         : e.turnIndex === jump.turnIndex,
     );
-    if (byIndex) {
-      if (!needle || matchesTranscriptJumpSnippet(byIndex, needle, jump.role)) {
-        return byIndex;
-      }
-      if (!hasOlderHistory) {
-        return (
-          entries.find((e) =>
-            matchesTranscriptJumpSnippet(e, needle, jump.role),
-          ) ?? byIndex
-        );
-      }
+    if (!byIndex) {
       return undefined;
     }
-    if (!hasOlderHistory && needle) {
-      return entries.find((e) =>
-        matchesTranscriptJumpSnippet(e, needle, jump.role),
-      );
+    if (!needle || matchesTranscriptJumpSnippet(byIndex, needle, jump.role)) {
+      return byIndex;
     }
     return undefined;
   }
 
-  // Older history exists without authoritative turn_index on loaded turns:
+  if (!hasOlderHistory) {
+    const byIndex = entries.find((e) => e.turnIndex === jump.turnIndex);
+    if (
+      byIndex &&
+      (!needle || matchesTranscriptJumpSnippet(byIndex, needle, jump.role))
+    ) {
+      return byIndex;
+    }
+  }
+
+  // Without authoritative turn_index on loaded turns:
   // only accept a match verified by snippet text within the hit role.
   if (needle) {
     return entries.find((e) =>
@@ -340,6 +338,80 @@ export function resolveTranscriptJumpTarget<T extends JumpableTurnEntry>(
     );
   }
   return undefined;
+}
+
+const MAX_JUMP_HISTORY_PAGES = 200;
+const MAX_JUMP_STALE_RETRIES = 5;
+
+function transcriptItemProgressKey(item: TranscriptItem | undefined): string {
+  if (!item) return "";
+  if (item.kind === "turn") return `turn:${item.turn_id}`;
+  if (item.kind === "lifecycle_marker") return `marker:${item.id}`;
+  return `unknown:${item.diagnostic.id}`;
+}
+
+export interface JumpHistoryPageSnapshot {
+  readonly token: string | null | undefined;
+  readonly itemsLen: number;
+  readonly firstItemKey: string;
+}
+
+export function createJumpHistoryProgressTracker(
+  maxPages = MAX_JUMP_HISTORY_PAGES,
+  maxStaleRetries = MAX_JUMP_STALE_RETRIES,
+) {
+  const visitedTokens = new Set<string>();
+  let pagesLoaded = 0;
+  let staleRetries = 0;
+
+  return {
+    beginPage(
+      token: string | null | undefined,
+      items: readonly TranscriptItem[],
+    ): JumpHistoryPageSnapshot | null {
+      if (pagesLoaded >= maxPages) return null;
+      if (token !== undefined && token !== null) {
+        if (visitedTokens.has(token)) return null;
+        visitedTokens.add(token);
+      }
+      return {
+        token,
+        itemsLen: items.length,
+        firstItemKey: transcriptItemProgressKey(items[0]),
+      };
+    },
+    completePage(
+      snapshot: JumpHistoryPageSnapshot,
+      nextToken: string | null | undefined,
+      nextHasOlder: boolean,
+      nextItems: readonly TranscriptItem[],
+      status: LoadOlderHistoryStatus = "loaded",
+    ): boolean {
+      pagesLoaded += 1;
+      if (status === "stale") {
+        staleRetries += 1;
+        if (staleRetries > maxStaleRetries) return false;
+      }
+      if (!nextHasOlder) return true;
+      if (pagesLoaded >= maxPages) return false;
+      if (snapshot.token !== undefined || nextToken !== undefined) {
+        if (nextToken === snapshot.token) return false;
+        if (
+          nextToken !== undefined &&
+          nextToken !== null &&
+          visitedTokens.has(nextToken)
+        ) {
+          return false;
+        }
+        return true;
+      }
+      const nextFirstKey = transcriptItemProgressKey(nextItems[0]);
+      return (
+        nextItems.length > snapshot.itemsLen ||
+        nextFirstKey !== snapshot.firstItemKey
+      );
+    },
+  };
 }
 
 /**

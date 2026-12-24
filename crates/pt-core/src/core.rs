@@ -18968,4 +18968,105 @@ mod tests {
 
         sim.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn sync_session_evidence_drops_rewound_subagent_evidence_on_evicted_turns() {
+        let mut config = pt_sim::SimConfig::new();
+        for idx in 1..=5 {
+            config = config.with_seeded_turn(
+                format!("prompt {idx}"),
+                pt_sim::ScriptedTurn::new().with_final_prose(format!("answer {idx}")),
+            );
+        }
+        let sim = pt_sim::SimDaemon::start(config).await.expect("start sim");
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-evict-evidence-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+
+        let core = Core::with_options(CoreOptions {
+            app_mode: AppMode::Desktop,
+            state_dir_override: Some(state_dir),
+            polytoken_data_dir_override: Some(data_dir),
+            polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+            ..CoreOptions::default()
+        })
+        .await
+        .expect("create core");
+
+        let session_key = format!("local:{}", sim.session_id());
+        let client = pt_client::DaemonClient::new(
+            sim.base_url(),
+            sim.token().to_string().into(),
+        );
+        let metadata = pt_client::SessionMetadata::local(sim.session_id(), "/tmp/pt-evict-core");
+        let subscriber = pt_client::SessionSubscriber::new(Arc::new(client), metadata)
+            .with_max_retained_turns(2)
+            .with_snapshot_window_turns(2);
+        let _ = subscriber
+            .load_baseline(pt_bridge::SnapshotReplaceReason::Initial)
+            .await
+            .expect("load baseline");
+        assert_eq!(subscriber.evicted_turn_count(), 3);
+
+        let surviving = subscriber.surviving_turns();
+        assert_eq!(surviving.len(), 5);
+        let turn0_prompt_id = surviving[0].1.clone();
+        assert!(turn0_prompt_id.is_some());
+
+        // Seed persisted store with a valid subagent entry on evicted turn 0 and a stale
+        // rewound-branch subagent entry on evicted turn 1.
+        core.inner
+            .store
+            .set_session_evidence(
+                session_key.clone(),
+                vec![
+                    pt_bridge::EvidenceEntry {
+                        call_id: Some("sub-valid-t0".to_string()),
+                        prompt_id: turn0_prompt_id,
+                        turn_index: 0,
+                        kind: pt_bridge::EvidenceKind::Edit,
+                        abs_path: "/tmp/pt-evict-core/valid-t0.rs".to_string(),
+                        diff_preview: None,
+                        subagent_id: Some("sub-0".to_string()),
+                    },
+                    pt_bridge::EvidenceEntry {
+                        call_id: Some("sub-stale-t1".to_string()),
+                        prompt_id: Some("p1-rewound-old-branch".to_string()),
+                        turn_index: 1,
+                        kind: pt_bridge::EvidenceKind::Edit,
+                        abs_path: "/tmp/pt-evict-core/stale-t1.rs".to_string(),
+                        diff_preview: None,
+                        subagent_id: Some("sub-1".to_string()),
+                    },
+                ],
+            )
+            .await
+            .expect("seed persisted evidence");
+
+        sync_session_evidence(&core.inner, &session_key, &subscriber, true, false)
+            .await
+            .expect("sync evidence");
+
+        let stored = core.inner.store.session_evidence(&session_key);
+        let stored_ids: Vec<&str> = stored
+            .iter()
+            .filter_map(|e| e.call_id.as_deref())
+            .collect();
+        assert!(
+            stored_ids.contains(&"sub-valid-t0"),
+            "valid evicted turn 0 subagent evidence must survive sync: {stored:?}"
+        );
+        assert!(
+            !stored_ids.contains(&"sub-stale-t1"),
+            "rewound subagent evidence on evicted turn 1 must be dropped during sync: {stored:?}"
+        );
+
+        sim.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

@@ -6,15 +6,16 @@ use pt_bridge::EvidenceEntry;
 
 /// Truncate an evidence log so only entries belonging to surviving logical turns remain.
 ///
-/// `surviving_turns` is the ordered list of `(logical_turn_index, prompt_id)` currently retained
-/// in the session transcript. When turns have been evicted from memory, `surviving_turns` starts
-/// at the first retained logical turn index (`>= evicted_turn_count`), so truncation compares
-/// against the highest surviving logical turn index rather than `surviving_turns.len()`:
+/// `surviving_turns` is the ordered list of `(logical_turn_index, prompt_id)` for all surviving
+/// turns in the session (including compact identity metadata retained for turns evicted from
+/// memory):
 /// - If `surviving_turns` is empty, all entries are removed.
 /// - Any entry with `turn_index > max_surviving_turn_index` (rewound away) is removed.
-/// - Any entry (main-agent or subagent) whose `prompt_id` conflicts with the retained surviving
-///   turn at the same `turn_index` (e.g., after rewind + re-prompt) is removed.
-/// - Entries from evicted earlier turns (`turn_index < min_surviving_turn_index`) remain intact.
+/// - Any entry (main-agent or subagent) whose `prompt_id` conflicts with the surviving turn at
+///   the same `turn_index` (e.g., after rewind + re-prompt, even when that replacement turn was
+///   subsequently evicted from memory) is removed.
+/// - Entries from earlier turns whose `turn_index` is absent from `surviving_turns` (for callers
+///   passing only a retained suffix) remain intact when `turn_index <= max_surviving_turn_index`.
 pub fn truncate_evidence_for_turns(
     entries: Vec<EvidenceEntry>,
     surviving_turns: &[(u64, Option<String>)],
@@ -162,5 +163,41 @@ mod tests {
 
         // Empty surviving_turns drops all evidence (e.g. rewind to turn 0).
         assert!(truncate_evidence_for_turns(kept, &[]).is_empty());
+    }
+
+    #[test]
+    fn merge_reopened_evidence_drops_rewound_subagent_entries_on_evicted_turns() {
+        // Full surviving turn identities include evicted turns 0..=2 and retained turns 3..=4.
+        // Turn 1 was rewound and re-prompted offline (`p1-old` -> `p1-new`) before eviction.
+        let surviving = vec![
+            (0, Some("p0".to_string())),
+            (1, Some("p1-new".to_string())),
+            (2, Some("p2-new".to_string())),
+            (3, Some("p3".to_string())),
+            (4, Some("p4".to_string())),
+        ];
+
+        let mut valid_evicted_subagent = ev("sub-t0", Some("p0"), 0, "/repo/t0-sub.rs");
+        valid_evicted_subagent.subagent_id = Some("sub-0".to_string());
+
+        let mut stale_evicted_subagent = ev("sub-t1-old", Some("p1-old"), 1, "/repo/t1-old-sub.rs");
+        stale_evicted_subagent.subagent_id = Some("sub-1".to_string());
+
+        let mut valid_replaced_subagent = ev("sub-t1-new", Some("p1-new"), 1, "/repo/t1-new-sub.rs");
+        valid_replaced_subagent.subagent_id = Some("sub-2".to_string());
+
+        let persisted = vec![
+            valid_evicted_subagent,
+            stale_evicted_subagent,
+            valid_replaced_subagent,
+        ];
+        let fresh = vec![ev("main-t4", Some("p4"), 4, "/repo/t4-main.rs")];
+
+        let merged = merge_reopened_evidence(persisted, fresh, &surviving, false);
+        let merged_ids: Vec<&str> = merged
+            .iter()
+            .filter_map(|e| e.call_id.as_deref())
+            .collect();
+        assert_eq!(merged_ids, vec!["sub-t0", "sub-t1-new", "main-t4"]);
     }
 }

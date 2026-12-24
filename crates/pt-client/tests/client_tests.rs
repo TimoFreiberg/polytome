@@ -2549,16 +2549,36 @@ async fn baseline_evicts_oldest_turns_on_memory_cap_preserving_cwd_evidence_and_
         "evidence from retained turn 5 must preserve logical turn_index 4: {ev_before_merge:?}"
     );
 
-    // Simulating core's rewind merge against retained surviving_turns must keep
+    // Simulating core's rewind merge against surviving_turns must keep
     // logical-index evidence for both evicted turn 0 and retained turn 4, while
-    // dropping rewound entries past max surviving index (turn 6).
+    // dropping rewound entries past max surviving index (turn 6) and dropping
+    // stale subagent entries whose prompt_id conflicts with an evicted turn.
     let (_, merged_after_rewind) = subscriber.merge_evidence_with_revision(|current, surviving| {
         assert_eq!(
             surviving.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(),
-            vec![3, 4, 5],
-            "surviving_turns must report stable logical turn indices after eviction"
+            vec![0, 1, 2, 3, 4, 5],
+            "surviving_turns must report stable logical turn indices for evicted and retained turns"
         );
+        let evicted_turn0_pid = surviving[0].1.clone();
         let mut persisted = current.to_vec();
+        persisted.push(pt_bridge::EvidenceEntry {
+            call_id: Some("sub-evicted-valid".to_string()),
+            prompt_id: evicted_turn0_pid,
+            turn_index: 0,
+            kind: pt_bridge::EvidenceKind::Edit,
+            abs_path: "/tmp/pt-evict-proj/sub/evicted-valid-sub.txt".to_string(),
+            diff_preview: None,
+            subagent_id: Some("sub-valid".to_string()),
+        });
+        persisted.push(pt_bridge::EvidenceEntry {
+            call_id: Some("sub-evicted-stale".to_string()),
+            prompt_id: Some("p0-from-rewound-branch".to_string()),
+            turn_index: 0,
+            kind: pt_bridge::EvidenceKind::Edit,
+            abs_path: "/tmp/pt-evict-proj/sub/evicted-stale-sub.txt".to_string(),
+            diff_preview: None,
+            subagent_id: Some("sub-stale".to_string()),
+        });
         persisted.push(pt_bridge::EvidenceEntry {
             call_id: Some("rewound-past-tail".to_string()),
             prompt_id: Some("p-rewound".to_string()),
@@ -2575,6 +2595,18 @@ async fn baseline_evicts_oldest_turns_on_memory_cap_preserving_cwd_evidence_and_
             .iter()
             .any(|e| e.abs_path.ends_with("/sub/a.txt") && e.turn_index == 0),
         "evicted turn 0 evidence must survive rewind merge: {merged_after_rewind:?}"
+    );
+    assert!(
+        merged_after_rewind
+            .iter()
+            .any(|e| e.abs_path.ends_with("/sub/evicted-valid-sub.txt") && e.turn_index == 0),
+        "matching subagent evidence on evicted turn 0 must survive merge: {merged_after_rewind:?}"
+    );
+    assert!(
+        !merged_after_rewind
+            .iter()
+            .any(|e| e.abs_path.ends_with("/sub/evicted-stale-sub.txt")),
+        "rewound subagent evidence with conflicting prompt_id on evicted turn 0 must be dropped: {merged_after_rewind:?}"
     );
     assert!(
         merged_after_rewind
