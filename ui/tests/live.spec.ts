@@ -1614,11 +1614,10 @@ test("diff +/- colors, single pinned FYI banner, external browser links, Option+
   await expect(p.locator('[data-popup-trigger="facet"]')).toHaveText("plan");
   await expect(composer).toBeFocused();
 
-  // Model via Meta+Shift+M -> ArrowRight enters Thinking effort flyout -> ArrowDown + Enter selects "low" -> re-open -> ArrowDown + Enter selects "openai/gpt-5.4" and returns focus to [data-composer].
+  // Model via Meta+Shift+M -> ArrowRight focuses inline "low" effort -> Enter selects "low" -> re-open -> ArrowDown + Enter selects "openai/gpt-5.4" and returns focus to [data-composer].
   await p.keyboard.press("Meta+Shift+KeyM");
   await expect(p.locator('[data-session-popup="model"]')).toBeVisible();
   await p.keyboard.press("ArrowRight");
-  await p.keyboard.press("ArrowDown");
   await p.keyboard.press("Enter");
   await expect(p.locator('[data-popup-trigger="model"]')).toContainText("low");
   await p.keyboard.press("Meta+Shift+KeyM");
@@ -5116,21 +5115,21 @@ test("REQ-015: timestamp tooltips, prompt cache pill, right sidebar grouping/tog
   });
   expect(anchorsAfterRevChange).toEqual([null, null]);
 
-  // 5. Model picker exposes reasoning effort cleanly via inline pills; both Enter and click preserve compatible effort and clear incompatible effort!
+  // 5. Model picker exposes reasoning effort cleanly via inline segmented strip; Enter selects model with its default_reasoning!
   await p.locator('[data-popup-trigger="model"]').click();
-  await expect(p.locator("[data-effort-section]")).toBeVisible();
+  await expect(p.locator("[data-effort-strip]").first()).toBeVisible();
   await expect(
-    p.locator('[data-effort-section] [aria-checked="true"]'),
-  ).toHaveText("medium");
-  // Filter "claude-4" and press Enter -> preserves compatible "medium" effort!
+    p.locator('[data-effort-strip] [aria-checked="true"]'),
+  ).toHaveAttribute("data-effort-option", "medium");
+  // Filter "claude-4" and press Enter -> selects claude-4 with its default_reasoning (null when unset on fixture).
   const modelFilter = p.locator('input[aria-label="Filter models"]');
   await modelFilter.fill("claude-4");
   await modelFilter.press("Enter");
-  const enterCompatibleCall = calls.filter((c) => c.type === "set_model").at(-1);
-  expect(enterCompatibleCall?.model).toBe("anthropic/claude-4");
-  expect(enterCompatibleCall?.reasoning_effort).toBe("medium");
+  const enterCall = calls.filter((c) => c.type === "set_model").at(-1);
+  expect(enterCall?.model).toBe("anthropic/claude-4");
+  expect(enterCall?.reasoning_effort).toBeNull();
 
-  // Switch to "o3-mini" (which only supports "low", lacking "medium") via Enter -> resets effort to null!
+  // Switch to "o3-mini" via Enter -> selects o3-mini with null default_reasoning!
   await p.locator('[data-popup-trigger="model"]').click();
   await p.locator('input[aria-label="Filter models"]').fill("o3-mini");
   await p.locator('input[aria-label="Filter models"]').press("Enter");
@@ -8189,15 +8188,13 @@ test("Slice 5 (#9): new draft shows Project default on unknown destination and o
   await page.goto("/?pt_token=test");
   await expect(page.locator("[data-composer]")).toBeVisible();
 
-  // Open new draft in alpha (catalog is cached, but no settings are explicitly chosen -> Project default).
+  // Open new draft in alpha (catalog is cached -> pre-selects alpha's resolved defaults for display).
   await page.getByRole("button", { name: "New session in alpha" }).click();
   await expect(page.locator("[data-composer-project]")).toHaveText("alpha");
   await expect(page.locator('[data-popup-trigger="model"]')).toContainText(
-    "Project default",
+    "anthropic/claude-opus-4-6",
   );
-  await expect(page.locator('[data-popup-trigger="facet"]')).toHaveText(
-    "Project default",
-  );
+  await expect(page.locator('[data-popup-trigger="facet"]')).toHaveText("plan");
 
   // Retarget to /work/beta (unknown catalog) -> must NOT seed alpha's catalog or model/facet.
   await page.locator("[data-composer-project]").click();
@@ -8205,15 +8202,18 @@ test("Slice 5 (#9): new draft shows Project default on unknown destination and o
   await page.keyboard.press("Enter");
   await expect(page.locator("[data-composer-project]")).toHaveText("beta");
   await expect(page.locator('[data-popup-trigger="model"]')).toContainText(
-    "Project default",
+    "Model",
   );
   await expect(page.locator('[data-popup-trigger="facet"]')).toHaveText(
-    "Project default",
+    "Facet",
   );
 
-  // Opening model popup on unknown destination shows Project default fallback (no models from alpha).
+  // Opening model popup on unknown destination shows empty-project fallback (no models from alpha, no "Project default").
   await page.locator('[data-popup-trigger="model"]').click();
   await expect(page.locator('[data-session-popup="model"]')).toContainText(
+    "Start a session in this project to load available models.",
+  );
+  await expect(page.locator('[data-session-popup="model"]')).not.toContainText(
     "Project default",
   );
   await expect(page.locator('[data-session-popup="model"]')).not.toContainText(

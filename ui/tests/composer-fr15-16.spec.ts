@@ -36,12 +36,14 @@ async function setupComposerMock(page: Page) {
       provider: "anthropic",
       family: "claude-4",
       reasoning_efforts: ["low", "medium", "high"],
+      default_reasoning: "medium",
     },
     {
       locator: "openai/gpt-5.4",
       provider: "openai",
       family: "gpt-5",
       reasoning_efforts: ["low", "medium", "high", "max"],
+      default_reasoning: "high",
     },
     {
       locator: "google/gemini-flash",
@@ -248,17 +250,32 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     // Project selector is absent on an active session.
     await expect(page.locator("[data-composer-project]")).toHaveCount(0);
 
-    // Open a new-session draft (Cmd+N): project selector renders ABOVE .compose!
+    // Open a new-session draft (Cmd+N): project selector renders ABOVE .compose,
+    // Permission mode is omitted, and [+], [Facet], [Model & Effort] stay pinned at the exact same x positions!
+    const activePositions = {
+      attach: (await attachBtn.boundingBox())!.x,
+      facet: (await facetBtn.boundingBox())!.x,
+      model: (await modelBtn.boundingBox())!.x,
+    };
     await editor.click();
     await page.keyboard.press("Meta+KeyN");
     const projectBtn = page.locator("[data-composer-project]");
     await expect(projectBtn).toBeVisible();
+    await expect(compose.locator('[data-popup-trigger="permissions"]')).toHaveCount(0);
+    const draftPositions = {
+      attach: (await attachBtn.boundingBox())!.x,
+      facet: (await facetBtn.boundingBox())!.x,
+      model: (await modelBtn.boundingBox())!.x,
+    };
+    expect(Math.abs(draftPositions.attach - activePositions.attach)).toBeLessThanOrEqual(1);
+    expect(Math.abs(draftPositions.facet - activePositions.facet)).toBeLessThanOrEqual(1);
+    expect(Math.abs(draftPositions.model - activePositions.model)).toBeLessThanOrEqual(1);
     const projectBox = (await projectBtn.boundingBox())!;
     const composeBox = (await compose.boundingBox())!;
     expect(projectBox.y + projectBox.height).toBeLessThanOrEqual(composeBox.y + 2);
   });
 
-  test("model picker shows inline Thinking effort pills without legacy flyout and selects model + effort", async ({
+  test("model picker shows same-line progressive segmented effort control without vertical jumping", async ({
     page,
   }) => {
     page.on("pageerror", (err) => {
@@ -276,34 +293,67 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     const modelPop = page.locator('[data-session-popup="model"]');
     await expect(modelPop).toBeVisible();
 
-    // Legacy portal side-flyout is completely gone.
+    // Legacy portal side-flyout and expanding drawer are completely gone.
     await expect(page.locator("[data-effort-flyout]")).toHaveCount(0);
+    await expect(modelPop.locator("[data-effort-section]")).toHaveCount(0);
+    await expect(modelPop.locator('[data-effort-option="default"]')).toHaveCount(0);
 
-    // Inline Thinking effort pills render inside the Model popover with active "medium".
-    const effortSection = modelPop.locator("[data-effort-section]");
-    await expect(effortSection).toBeVisible();
-    await expect(effortSection).toContainText("Thinking effort");
-    await expect(effortSection.locator('[aria-checked="true"]')).toHaveText("medium");
+    const claudeRow = modelPop.locator('[data-model-locator="anthropic/claude-4"]');
+    const gptRow = modelPop.locator('[data-model-locator="openai/gpt-5.4"]');
+    const geminiRow = modelPop.locator('[data-model-locator="google/gemini-flash"]');
 
-    // Hovering openai/gpt-5.4 updates the inline effort pills to gpt-5.4's effort levels (including "max").
-    await modelPop.locator(".pop-item", { hasText: "openai/gpt-5.4" }).hover();
-    await expect(effortSection).toHaveAttribute("data-effort-model", "openai/gpt-5.4");
-    await expect(effortSection.locator('[data-effort-option="max"]')).toBeVisible();
+    // Active model row always displays its same-line segmented effort strip with "Med" active.
+    const claudeStrip = claudeRow.locator("[data-effort-strip]");
+    await expect(claudeStrip).toBeVisible();
+    await expect(claudeStrip.locator('[aria-checked="true"]')).toHaveAttribute(
+      "data-effort-option",
+      "medium",
+    );
+    await expect(claudeStrip.locator('[aria-checked="true"]')).toHaveText("Med");
 
-    // Hovering a model with no reasoning efforts hides the inline effort section.
-    await modelPop.locator(".pop-item", { hasText: "google/gemini-flash" }).hover();
-    await expect(effortSection).toHaveCount(0);
+    // Inactive model row with efforts shows quiet hint (signal bars + default effort short label) at rest.
+    await expect(gptRow.locator("[data-effort-hint]")).toBeVisible();
+    await expect(gptRow.locator("[data-effort-hint]")).toContainText("High");
+    await expect(gptRow.locator("[data-effort-strip]")).toHaveCount(0);
 
-    // Hovering back to openai/gpt-5.4 and clicking "high" sends set_model with openai/gpt-5.4 + high.
-    await modelPop.locator(".pop-item", { hasText: "openai/gpt-5.4" }).hover();
-    await effortSection.locator('[data-effort-option="high"]').click();
+    // Inactive model without reasoning_efforts shows muted provider name.
+    await expect(geminiRow.locator(".model-row-provider")).toHaveText("google");
+
+    // Measure row y-positions before hover to verify zero vertical list jumping!
+    const geminiBeforeY = (await geminiRow.boundingBox())!.y;
+
+    // Hovering openai/gpt-5.4 swaps its quiet hint in-place for its segmented strip with default_reasoning ("high") softly pre-highlighted.
+    await gptRow.hover();
+    const gptStrip = gptRow.locator("[data-effort-strip]");
+    await expect(gptStrip).toBeVisible();
+    await expect(gptStrip.locator('[data-effort-option="max"]')).toBeVisible();
+    await expect(gptStrip.locator('[data-effort-option="high"]')).toHaveClass(/default-hint/);
+    // Active model row STILL displays its own strip while another row is hovered.
+    await expect(claudeStrip).toBeVisible();
+    // Zero vertical list jumping!
+    const geminiAfterY = (await geminiRow.boundingBox())!.y;
+    expect(Math.abs(geminiAfterY - geminiBeforeY)).toBeLessThanOrEqual(1);
+
+    // Clicking the model name (left side) selects openai/gpt-5.4 with its default_reasoning ("high").
+    await gptRow.locator(".model-row-main").click();
+    await expect(modelPop).toHaveCount(0);
+    const clickModelCall = rpcCalls.filter((c) => c.type === "set_model").at(-1);
+    expect(clickModelCall?.model).toBe("openai/gpt-5.4");
+    expect(clickModelCall?.reasoning_effort).toBe("high");
+
+    // Reopen and click a specific effort segment ("max") on openai/gpt-5.4 in 1 click.
+    await modelBtn.click();
+    await expect(modelPop).toBeVisible();
+    await modelPop
+      .locator('[data-model-locator="openai/gpt-5.4"] [data-effort-option="max"]')
+      .click();
     await expect(modelPop).toHaveCount(0);
 
     const setModelCall = rpcCalls.filter((c) => c.type === "set_model").at(-1);
     expect(setModelCall?.model).toBe("openai/gpt-5.4");
-    expect(setModelCall?.reasoning_effort).toBe("high");
+    expect(setModelCall?.reasoning_effort).toBe("max");
     await expect(modelBtn).toContainText("openai/gpt-5.4");
-    await expect(modelBtn).toContainText("high");
+    await expect(modelBtn).toContainText("max");
   });
 
   test("FR #16: multi-line composer grows past 200px up to ~40dvh while transcript stays scrollable", async ({
@@ -370,9 +420,9 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     // Open the model popup from the embedded compose bar inside the floating composer.
     await floating.locator('[data-popup-trigger="model"]').click();
     const modelPop = page.locator('[data-session-popup="model"]');
-    const effortSection = modelPop.locator("[data-effort-section]");
+    const effortStrip = modelPop.locator("[data-effort-strip]").first();
     await expect(modelPop).toBeVisible();
-    await expect(effortSection).toBeVisible();
+    await expect(effortStrip).toBeVisible();
     await expect(page.locator("[data-effort-flyout]")).toHaveCount(0);
 
     const geom = await page.evaluate(() => {
@@ -382,7 +432,7 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
       const pop = document.querySelector<HTMLElement>(
         '[data-session-popup="model"]',
       )!;
-      const eff = pop.querySelector<HTMLElement>("[data-effort-section]")!;
+      const eff = pop.querySelector<HTMLElement>("[data-effort-strip]")!;
       const flRect = fl.getBoundingClientRect();
       const popRect = pop.getBoundingClientRect();
       const effRect = eff.getBoundingClientRect();
@@ -404,7 +454,7 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     // Popup extends above the compact floating composer and is actually hit-testable (not clipped).
     expect(geom.popTop).toBeLessThan(geom.flTop);
     expect(geom.popHeight).toBeGreaterThan(100);
-    expect(geom.effHeight).toBeGreaterThan(36);
+    expect(geom.effHeight).toBeGreaterThan(18);
     expect(geom.topProbeInsidePopup).toBe(true);
   });
 
@@ -480,17 +530,19 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     const modelBtn = page.locator('[data-popup-trigger="model"]');
     await modelBtn.click();
     const modelPop = page.locator('[data-session-popup="model"]');
-    const effortSection = modelPop.locator("[data-effort-section]");
+    const claudeStrip = modelPop.locator(
+      '[data-model-locator="anthropic/claude-4"] [data-effort-strip]',
+    );
     await expect(modelPop).toBeVisible();
-    await expect(effortSection).toBeVisible();
+    await expect(claudeStrip).toBeVisible();
 
     // Active model is anthropic/claude-4 with effort "medium".
     // ArrowRight focuses "medium", ArrowRight advances focus to "high", Enter submits "high".
     await page.keyboard.press("ArrowRight");
-    await expect(effortSection.locator('[data-effort-option="medium"]')).toBeFocused();
+    await expect(claudeStrip.locator('[data-effort-option="medium"]')).toBeFocused();
 
     await page.keyboard.press("ArrowRight");
-    await expect(effortSection.locator('[data-effort-option="high"]')).toBeFocused();
+    await expect(claudeStrip.locator('[data-effort-option="high"]')).toBeFocused();
 
     await page.keyboard.press("Enter");
     await expect(modelPop).toHaveCount(0);
@@ -499,6 +551,24 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     expect(setModelCall?.model).toBe("anthropic/claude-4");
     expect(setModelCall?.reasoning_effort).toBe("high");
     await expect(modelBtn).toContainText("high");
+
+    // Keyboard ArrowDown -> ArrowRight -> ArrowRight -> Enter switches to openai/gpt-5.4 + max.
+    await modelBtn.click();
+    await expect(modelPop).toBeVisible();
+    await page.keyboard.press("ArrowDown");
+    const gptStrip = modelPop.locator(
+      '[data-model-locator="openai/gpt-5.4"] [data-effort-strip]',
+    );
+    await expect(gptStrip).toBeVisible();
+    await page.keyboard.press("ArrowRight");
+    await expect(gptStrip.locator('[data-effort-option="high"]')).toBeFocused();
+    await page.keyboard.press("ArrowRight");
+    await expect(gptStrip.locator('[data-effort-option="max"]')).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(modelPop).toHaveCount(0);
+    const kbdSwitchCall = rpcCalls.filter((c) => c.type === "set_model").at(-1);
+    expect(kbdSwitchCall?.model).toBe("openai/gpt-5.4");
+    expect(kbdSwitchCall?.reasoning_effort).toBe("max");
 
     // Narrow 420px viewport (split-pane width): compose-bar stays strictly single-row via @container queries.
     await page.getByRole("button", { name: "Hide sidebar" }).click();
@@ -520,17 +590,18 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     expect(barMetrics.barHeight).toBeLessThanOrEqual(44);
     expect(Math.abs(barMetrics.attachY - barMetrics.sendY)).toBeLessThanOrEqual(4);
 
-    // Inline effort pills remain fully inside the model popover at narrow width.
+    // Inline effort strip remains fully inside the model popover at narrow width.
     await modelBtn.click();
     await expect(modelPop).toBeVisible();
-    await expect(effortSection).toBeVisible();
+    const activeStrip = modelPop.locator("[data-effort-strip]").first();
+    await expect(activeStrip).toBeVisible();
     const popBox = (await modelPop.boundingBox())!;
-    const effBox = (await effortSection.boundingBox())!;
+    const effBox = (await activeStrip.boundingBox())!;
     expect(effBox.x).toBeGreaterThanOrEqual(popBox.x);
     expect(effBox.x + effBox.width).toBeLessThanOrEqual(popBox.x + popBox.width + 1);
   });
 
-  test("effort pills render directly beneath the targeted model row so moving pointer straight down never switches models, cache-pill is non-interactive, and MCP rows show status dots", async ({
+  test("effort strip renders inline on the same row as the targeted model, cache-pill is non-interactive, and MCP rows show status dots", async ({
     page,
   }) => {
     page.on("pageerror", (err) => {
@@ -560,30 +631,28 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     const modelPop = page.locator('[data-session-popup="model"]');
     await expect(modelPop).toBeVisible();
 
-    const firstRow = modelPop.locator(".pop-item", { hasText: "anthropic/claude-4" });
-    const secondRow = modelPop.locator(".pop-item", { hasText: "openai/gpt-5.4" });
-    const effortSection = modelPop.locator("[data-effort-section]");
-    const highPill = effortSection.locator('[data-effort-option="high"]');
+    const firstRow = modelPop.locator('[data-model-locator="anthropic/claude-4"]');
+    const effortStrip = firstRow.locator("[data-effort-strip]");
+    const highSeg = effortStrip.locator('[data-effort-option="high"]');
 
-    await expect(effortSection).toHaveAttribute("data-effort-model", "anthropic/claude-4");
+    await expect(effortStrip).toHaveAttribute("data-effort-model", "anthropic/claude-4");
 
-    // Verify geometry: effort section sits directly beneath firstRow and ABOVE secondRow.
+    // Verify geometry: effort strip sits on the SAME line as firstRow (to the right of the model name).
     const firstBox = (await firstRow.boundingBox())!;
-    const effBox = (await effortSection.boundingBox())!;
-    const secondBox = (await secondRow.boundingBox())!;
-    const pillBox = (await highPill.boundingBox())!;
+    const effBox = (await effortStrip.boundingBox())!;
+    const segBox = (await highSeg.boundingBox())!;
 
-    expect(effBox.y).toBeGreaterThanOrEqual(firstBox.y + firstBox.height - 1);
-    expect(effBox.y + effBox.height).toBeLessThanOrEqual(secondBox.y + 1);
+    expect(effBox.y).toBeGreaterThanOrEqual(firstBox.y - 2);
+    expect(effBox.y + effBox.height).toBeLessThanOrEqual(firstBox.y + firstBox.height + 2);
 
-    // Move pointer in small steps from firstRow down to highPill: target model never switches.
-    await page.mouse.move(firstBox.x + firstBox.width / 2, firstBox.y + firstBox.height / 2);
-    await page.mouse.move(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2, {
+    // Move pointer horizontally from model name to high segment: target model never switches.
+    await page.mouse.move(firstBox.x + 24, firstBox.y + firstBox.height / 2);
+    await page.mouse.move(segBox.x + segBox.width / 2, segBox.y + segBox.height / 2, {
       steps: 10,
     });
-    await expect(effortSection).toHaveAttribute("data-effort-model", "anthropic/claude-4");
+    await expect(effortStrip).toHaveAttribute("data-effort-model", "anthropic/claude-4");
 
-    await page.mouse.click(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2);
+    await page.mouse.click(segBox.x + segBox.width / 2, segBox.y + segBox.height / 2);
     await expect(modelPop).toHaveCount(0);
 
     const setModelCall = rpcCalls.filter((c) => c.type === "set_model").at(-1);

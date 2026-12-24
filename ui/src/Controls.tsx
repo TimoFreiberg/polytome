@@ -13,6 +13,7 @@ import { Portal } from "solid-js/web";
 import { Check, ChevronDown, X, Zap } from "lucide-solid";
 import type {
   BridgeRequest,
+  CatalogModelEntry,
   ContextUsageGauge,
   SessionViewSnapshot,
   WarmCacheStatus,
@@ -49,6 +50,72 @@ const PERMISSION_MODES = [
 function permissionLabel(mode: string): string {
   if (!mode || mode === "unknown") return "Unknown";
   return PERMISSION_MODES.find((m) => m.id === mode)?.label ?? mode;
+}
+
+function shortEffortLabel(level: string): string {
+  const lower = level.toLowerCase();
+  switch (lower) {
+    case "none":
+    case "off":
+      return "Off";
+    case "minimal":
+    case "min":
+      return "Min";
+    case "low":
+      return "Low";
+    case "medium":
+    case "med":
+      return "Med";
+    case "high":
+      return "High";
+    case "max":
+      return "Max";
+    case "xhigh":
+      return "XHigh";
+    default:
+      return level.charAt(0).toUpperCase() + level.slice(1);
+  }
+}
+
+function modelDefaultEffort(m: CatalogModelEntry): string | null {
+  const efforts = m.reasoning_efforts ?? [];
+  if (!efforts.length) return null;
+  if (m.default_reasoning && efforts.includes(m.default_reasoning)) {
+    return m.default_reasoning;
+  }
+  return null;
+}
+
+function EffortSignalBars(p: { filled: number; total: number }) {
+  const bars = () => Math.min(4, Math.max(2, p.total));
+  return (
+    <svg
+      class="effort-signal-bars"
+      viewBox="0 0 14 11"
+      width="14"
+      height="11"
+      aria-hidden="true"
+    >
+      <For each={Array.from({ length: bars() }, (_, i) => i)}>
+        {(i) => {
+          const h = 3 + Math.round(((i + 1) / bars()) * 7);
+          const x = i * 3.5;
+          const active = i < p.filled;
+          return (
+            <rect
+              x={x}
+              y={11 - h}
+              width="2.2"
+              height={h}
+              rx="0.8"
+              fill="currentColor"
+              opacity={active ? "0.85" : "0.24"}
+            />
+          );
+        }}
+      </For>
+    </svg>
+  );
 }
 
 function fmtTokens(n: number): string {
@@ -200,6 +267,15 @@ export function SessionFooter(p: {
   const [err, setErr] = createSignal<string | null>(null);
   const [modelQuery, setModelQuery] = createSignal("");
   const [activeModelIdx, setActiveModelIdx] = createSignal(0);
+  const [activeEffortIdx, setActiveEffortIdx] = createSignal<number | null>(
+    null,
+  );
+  const [hoveredFacet, setHoveredFacet] = createSignal<{
+    name: string;
+    description: string;
+    top: number;
+    left: number;
+  } | null>(null);
   const modelHover = createPointerHoverGuard();
   const [kbdIdx, setKbdIdx] = createSignal(0);
   const [goalDraft, setGoalDraft] = createSignal("");
@@ -237,7 +313,7 @@ export function SessionFooter(p: {
       ? widePopEl.getBoundingClientRect().width
       : 0;
     const width =
-      measuredW > 0 ? measuredW : Math.min(390, Math.max(220, vw - pad * 2));
+      measuredW > 0 ? measuredW : Math.min(440, Math.max(220, vw - pad * 2));
     const rawLeft = anchor.left;
     const left = Math.round(
       Math.max(pad, Math.min(rawLeft, vw - width - pad)),
@@ -277,6 +353,7 @@ export function SessionFooter(p: {
 
   function focusComposer() {
     requestAnimationFrame(() => {
+      if (popup()) return;
       document.querySelector<HTMLElement>("[data-composer]")?.focus();
     });
   }
@@ -339,11 +416,48 @@ export function SessionFooter(p: {
     setArmedClear(false);
   }
 
+  createEffect(() => {
+    if (popup() !== "facet") {
+      setHoveredFacet(null);
+    }
+    if (popup() === "permissions" && isDraft()) {
+      setPopup("");
+    }
+  });
+
+  function showFacetDesc(
+    name: string,
+    description: string | undefined,
+    rowEl: HTMLElement,
+  ) {
+    if (!description) {
+      setHoveredFacet(null);
+      return;
+    }
+    const popRect = rowEl.closest(".foot-pop")?.getBoundingClientRect();
+    const rowRect = rowEl.getBoundingClientRect();
+    const cardW = 240;
+    const gap = 8;
+    const vw = window.innerWidth;
+    let left: number;
+    if (popRect && popRect.right + gap + cardW <= vw - 8) {
+      left = Math.round(popRect.right + gap);
+    } else if (popRect && popRect.left - gap - cardW >= 8) {
+      left = Math.round(popRect.left - gap - cardW);
+    } else {
+      left = Math.round(Math.max(8, vw - cardW - 8));
+    }
+    const top = Math.round(
+      Math.max(8, Math.min(rowRect.top, window.innerHeight - 80)),
+    );
+    setHoveredFacet({ name, description, top, left });
+  }
+
   function focusPopupInitial(next: SessionPopupKind) {
     if (hasOpenModal()) return;
     const popEl = getActivePopEl();
     if (!popEl) return;
-    if (isDraft() && (next === "permissions" || next === "context")) {
+    if (isDraft() && next === "context") {
       popEl.focus();
       return;
     }
@@ -355,7 +469,10 @@ export function SessionFooter(p: {
       if (modelFilterEl) {
         modelFilterEl.focus();
       } else {
-        const items = getPopupControls(popEl, ".pop-item:not([disabled])");
+        const items = getPopupControls(
+          popEl,
+          ".model-row-main:not([disabled])",
+        );
         applyKbdHighlight(popEl, items, activeModelIdx());
       }
       return;
@@ -377,9 +494,11 @@ export function SessionFooter(p: {
   }
 
   function openPopup(next: SessionPopupKind, returnFocusToComposer = false) {
+    if (next === "permissions" && isDraft()) return;
     popupInstanceSeq += 1;
     setPopupSeq(popupInstanceSeq);
     disarmContext();
+    setHoveredFacet(null);
     setErr(null);
     if (!next) {
       setPopup("");
@@ -392,6 +511,7 @@ export function SessionFooter(p: {
       setModelQuery("");
       const idx = c().models.findIndex((m) => isModelActive(m));
       setActiveModelIdx(Math.max(0, idx));
+      setActiveEffortIdx(null);
       modelHover.reset();
     }
     setPopup(next);
@@ -543,11 +663,16 @@ export function SessionFooter(p: {
 
       if (kind === "model") {
         const list = filteredModels();
-        const effortButtons = Array.from(
-          popEl.querySelectorAll<HTMLButtonElement>(
-            "[data-effort-option]:not([disabled])",
-          ),
+        const targetRow = popEl.querySelector<HTMLElement>(
+          `[data-model-idx="${activeModelIdx()}"]`,
         );
+        const effortButtons = targetRow
+          ? Array.from(
+              targetRow.querySelectorAll<HTMLButtonElement>(
+                "[data-effort-option]:not([disabled])",
+              ),
+            )
+          : [];
         const focusedEffortIdx =
           document.activeElement instanceof HTMLButtonElement
             ? effortButtons.indexOf(document.activeElement)
@@ -560,19 +685,17 @@ export function SessionFooter(p: {
           const next = (activeModelIdx() + delta + list.length) % list.length;
           modelHover.reset();
           setActiveModelIdx(next);
-          const group = popEl.querySelector<HTMLElement>(
-            `[data-model-group="${next}"]`,
-          );
+          setActiveEffortIdx(null);
           const row = popEl.querySelector<HTMLElement>(
             `[data-model-idx="${next}"]`,
           );
-          (group ?? row)?.scrollIntoView({ block: "nearest" });
+          row?.scrollIntoView({ block: "nearest" });
           if (
             document.activeElement instanceof HTMLButtonElement &&
-            (document.activeElement.classList.contains("pop-item") ||
+            (document.activeElement.classList.contains("model-row-main") ||
               focusedEffortIdx >= 0)
           ) {
-            row?.focus();
+            row?.querySelector<HTMLButtonElement>(".model-row-main")?.focus();
           }
           return;
         }
@@ -587,27 +710,32 @@ export function SessionFooter(p: {
             const next =
               (focusedEffortIdx + delta + effortButtons.length) %
               effortButtons.length;
+            setActiveEffortIdx(next);
             effortButtons[next]?.focus();
             return;
           }
           if (
-            e.key === "ArrowRight" &&
-            (e.altKey ||
-              document.activeElement !== modelFilterEl ||
-              modelQuery().length === 0)
+            e.altKey ||
+            document.activeElement !== modelFilterEl ||
+            modelQuery().length === 0
           ) {
-            const target = effortTargetModel();
-            if (target) {
+            const target = list[activeModelIdx()];
+            const efforts = target?.reasoning_efforts ?? [];
+            if (target && efforts.length > 0) {
               e.preventDefault();
               e.stopPropagation();
-              const levels: Array<string | null> = [
-                null,
-                ...(target.reasoning_efforts ?? []),
-              ];
-              const curIdx = isModelActive(target)
-                ? Math.max(0, levels.indexOf(h().reasoning_effort ?? null))
-                : 0;
-              effortButtons[curIdx]?.focus();
+              const activeEff = isModelActive(target)
+                ? resolvedEffort()
+                : modelDefaultEffort(target);
+              const matchedIdx = activeEff ? efforts.indexOf(activeEff) : -1;
+              const startIdx =
+                matchedIdx >= 0
+                  ? matchedIdx
+                  : e.key === "ArrowRight"
+                    ? 0
+                    : efforts.length - 1;
+              setActiveEffortIdx(startIdx);
+              effortButtons[startIdx]?.focus();
               return;
             }
           }
@@ -626,7 +754,14 @@ export function SessionFooter(p: {
           if (!target || off()) return;
           e.preventDefault();
           e.stopPropagation();
-          selectModel(target);
+          const effIdx = activeEffortIdx();
+          const steppedEffort =
+            effIdx !== null ? target.reasoning_efforts?.[effIdx] : undefined;
+          if (steppedEffort) {
+            selectModelEffort(target, steppedEffort);
+          } else {
+            selectModel(target);
+          }
           return;
         }
         if (e.key === "Tab") {
@@ -693,10 +828,14 @@ export function SessionFooter(p: {
       }
     }
   };
-  const isModelActive = (
-    m: SessionViewSnapshot["catalog"]["models"][number],
-  ) => {
-    const cur = (h().active_model || "").trim();
+  const resolvedFacet = createMemo(
+    () => (h().active_facet || "").trim() || c().facets[0]?.name || "",
+  );
+  const resolvedModel = createMemo(
+    () => (h().active_model || "").trim() || c().models[0]?.locator || "",
+  );
+  const isModelActive = (m: CatalogModelEntry) => {
+    const cur = resolvedModel();
     if (!cur) return false;
     return (
       m.locator === cur ||
@@ -705,27 +844,28 @@ export function SessionFooter(p: {
       (!!m.family && m.family.toLowerCase() === cur.toLowerCase())
     );
   };
-  const selectModel = (
-    m: SessionViewSnapshot["catalog"]["models"][number],
-  ) => {
-    const curEffort = h().reasoning_effort ?? null;
-    const keptEffort =
-      curEffort && m.reasoning_efforts?.includes(curEffort) ? curEffort : null;
+  const resolvedModelEntry = createMemo(() =>
+    c().models.find((m) => isModelActive(m)),
+  );
+  const resolvedEffort = createMemo(() => {
+    const explicit = h().reasoning_effort;
+    if (explicit) return explicit;
+    const entry = resolvedModelEntry();
+    return entry ? modelDefaultEffort(entry) : null;
+  });
+  const selectModel = (m: CatalogModelEntry) => {
     void run(
       "model",
       {
         type: "set_model",
         session_key: key(),
         model: m.locator,
-        reasoning_effort: keptEffort,
+        reasoning_effort: modelDefaultEffort(m),
       },
       true,
     );
   };
-  const selectModelEffort = (
-    m: SessionViewSnapshot["catalog"]["models"][number],
-    level: string | null,
-  ) => {
+  const selectModelEffort = (m: CatalogModelEntry, level: string) => {
     void run(
       "effort",
       {
@@ -746,23 +886,12 @@ export function SessionFooter(p: {
         .includes(q),
     );
   });
-  const effortTargetModel = createMemo(() => {
-    const m = filteredModels()[activeModelIdx()];
-    return m && (m.reasoning_efforts?.length ?? 0) > 0 ? m : null;
-  });
-  const effortOptions = createMemo(() => {
-    const m = effortTargetModel();
-    if (!m?.reasoning_efforts?.length) return [];
-    return [
-      { value: null as string | null, label: "default" },
-      ...m.reasoning_efforts.map((l) => ({ value: l, label: l })),
-    ];
-  });
   createEffect(() => {
     const list = filteredModels();
     const cur = activeModelIdx();
     if (cur >= list.length) {
       setActiveModelIdx(Math.max(0, list.length - 1));
+      setActiveEffortIdx(null);
     }
   });
   const usageMetrics = createMemo(() => computeUsageMetrics(h().context_usage));
@@ -835,47 +964,22 @@ export function SessionFooter(p: {
         >
           <div class="pop-head row">
             <span class="fill">Facet</span>
-            <small class="muted">Resets context on next prompt</small>
-          </div>
-          <Show when={isDraft() && c().facets.length > 0}>
             <button
               type="button"
-              class="pop-item"
-              classList={{ chosen: !h().active_facet }}
-              disabled={off()}
-              onClick={() => {
-                if (!h().active_facet) {
-                  openPopup("", true);
-                  return;
-                }
-                void run(
-                  "facet",
-                  {
-                    type: "set_facet",
-                    session_key: key(),
-                    facet: "",
-                  },
-                  true,
-                );
-              }}
+              class="pop-help-btn"
+              data-facet-help
+              aria-label="Facet context reset info"
+              title="Sending a prompt after changing the facet resets conversation context."
             >
-              <div class="fill truncate">
-                <div>Project default</div>
-                <small class="muted truncate">
-                  Use the project&apos;s configured default facet
-                </small>
-              </div>
-              <Show when={!h().active_facet}>
-                <Check />
-              </Show>
+              ?
             </button>
-          </Show>
+          </div>
           <For
             each={c().facets}
             fallback={
               <div class="muted">
                 {isDraft()
-                  ? "Project default — start a session in this project to load available facets."
+                  ? "Start a session in this project to load available facets."
                   : "No facets reported."}
               </div>
             }
@@ -884,10 +988,23 @@ export function SessionFooter(p: {
               <button
                 type="button"
                 class="pop-item"
-                classList={{ chosen: f.name === h().active_facet }}
+                classList={{ chosen: f.name === resolvedFacet() }}
+                data-facet-item={f.name}
                 disabled={off()}
+                onMouseEnter={(e) =>
+                  showFacetDesc(f.name, f.description, e.currentTarget)
+                }
+                onMouseLeave={() =>
+                  setHoveredFacet((cur) => (cur?.name === f.name ? null : cur))
+                }
+                onFocus={(e) =>
+                  showFacetDesc(f.name, f.description, e.currentTarget)
+                }
+                onBlur={() =>
+                  setHoveredFacet((cur) => (cur?.name === f.name ? null : cur))
+                }
                 onClick={() => {
-                  if (f.name === h().active_facet) {
+                  if (f.name === resolvedFacet()) {
                     openPopup("", true);
                     return;
                   }
@@ -902,13 +1019,8 @@ export function SessionFooter(p: {
                   );
                 }}
               >
-                <div class="fill truncate">
-                  <div>{f.name}</div>
-                  <Show when={f.description}>
-                    <small class="muted truncate">{f.description}</small>
-                  </Show>
-                </div>
-                <Show when={f.name === h().active_facet}>
+                <span class="fill truncate">{f.name}</span>
+                <Show when={f.name === resolvedFacet()}>
                   <Check />
                 </Show>
               </button>
@@ -916,6 +1028,24 @@ export function SessionFooter(p: {
           </For>
           <Show when={err()}>{(m) => <div class="error">{m()}</div>}</Show>
         </div>
+        <Show when={hoveredFacet()}>
+          {(info) => (
+            <Portal mount={widePopMount()}>
+              <div
+                class="facet-desc-card"
+                role="tooltip"
+                data-facet-desc-card={info().name}
+                style={{
+                  top: `${info().top}px`,
+                  left: `${info().left}px`,
+                }}
+              >
+                <div class="facet-desc-name">{info().name}</div>
+                <div class="facet-desc-body">{info().description}</div>
+              </div>
+            </Portal>
+          )}
+        </Show>
       </Show>
 
       <Show when={popup() === "model"}>
@@ -938,26 +1068,6 @@ export function SessionFooter(p: {
           >
             <div class="pop-head row">
               <span class="fill">Model</span>
-              <Show when={isDraft() && !!h().active_model}>
-                <button
-                  type="button"
-                  disabled={off()}
-                  onClick={() =>
-                    void run(
-                      "model",
-                      {
-                        type: "set_model",
-                        session_key: key(),
-                        model: "",
-                        reasoning_effort: null,
-                      },
-                      true,
-                    )
-                  }
-                >
-                  Project default
-                </button>
-              </Show>
               <button
                 type="button"
                 title="Close"
@@ -967,139 +1077,189 @@ export function SessionFooter(p: {
                 <X />
               </button>
             </div>
-          <input
-            ref={modelFilterEl}
-            type="text"
-            aria-label="Filter models"
-            placeholder="Filter models…"
-            value={modelQuery()}
-            onInput={(e) => {
-              setModelQuery(e.currentTarget.value);
-              modelHover.reset();
-              setActiveModelIdx(0);
-            }}
-          />
-          <div class="pop-list scroll">
-            <For
-              each={filteredModels()}
-              fallback={
-                <div class="muted">
-                  {isDraft() && !modelQuery().trim()
-                    ? "Project default — start a session in this project to load available models."
-                    : "No matching models."}
-                </div>
-              }
-            >
-              {(m, idx) => {
-                const isActive = () => isModelActive(m);
-                const isTargeted = () => idx() === activeModelIdx();
-                const showEffort = () =>
-                  isTargeted() && (m.reasoning_efforts?.length ?? 0) > 0;
-                const activateRow = () => {
-                  setActiveModelIdx(idx());
-                };
-                return (
-                  <div class="model-row-group" data-model-group={idx()}>
-                    <button
-                      type="button"
-                      class="pop-item"
+            <input
+              ref={modelFilterEl}
+              type="text"
+              aria-label="Filter models"
+              placeholder="Filter models…"
+              value={modelQuery()}
+              onInput={(e) => {
+                setModelQuery(e.currentTarget.value);
+                modelHover.reset();
+                setActiveModelIdx(0);
+                setActiveEffortIdx(null);
+              }}
+            />
+            <div class="pop-list scroll">
+              <For
+                each={filteredModels()}
+                fallback={
+                  <div class="muted">
+                    {isDraft() && !modelQuery().trim()
+                      ? "Start a session in this project to load available models."
+                      : "No matching models."}
+                  </div>
+                }
+              >
+                {(m, idx) => {
+                  const isActive = () => isModelActive(m);
+                  const isTargeted = () => idx() === activeModelIdx();
+                  const efforts = () => m.reasoning_efforts ?? [];
+                  const hasEfforts = () => efforts().length > 0;
+                  const defaultEff = () => modelDefaultEffort(m);
+                  const showSegmented = () =>
+                    hasEfforts() && (isActive() || isTargeted());
+                  const hintBarCount = () => {
+                    const list = efforts();
+                    const def = defaultEff();
+                    if (def) {
+                      const pos = list.indexOf(def);
+                      if (pos >= 0) return pos + 1;
+                    }
+                    return Math.max(1, Math.ceil(list.length / 2));
+                  };
+                  const activateRow = () => {
+                    if (activeModelIdx() !== idx()) {
+                      setActiveModelIdx(idx());
+                      setActiveEffortIdx(null);
+                    }
+                  };
+                  return (
+                    <div
+                      class="pop-item model-row"
                       data-model-idx={idx()}
+                      data-model-locator={m.locator}
                       classList={{
                         chosen: isActive(),
                         "kbd-active": isTargeted(),
                       }}
-                      disabled={off()}
-                      onFocus={() => {
-                        modelHover.reset();
-                        activateRow();
-                      }}
                       onMouseMove={(e) => modelHover.onMove(e, activateRow)}
-                      onClick={() => selectModel(m)}
                     >
-                      <span class="fill truncate">{m.locator}</span>
-                      <Show when={m.provider && !isActive()}>
-                        <small class="muted">{m.provider}</small>
-                      </Show>
-                      <Show when={isActive()}>
-                        <Check />
-                      </Show>
-                    </button>
-                    <Show when={showEffort()}>
-                      <div
-                        class="model-effort-section"
-                        data-effort-section
-                        data-effort-model={m.locator}
-                        role="radiogroup"
-                        aria-label="Thinking effort"
+                      <button
+                        type="button"
+                        class="model-row-main fill truncate"
+                        disabled={off()}
+                        onFocus={() => {
+                          modelHover.reset();
+                          activateRow();
+                        }}
+                        onClick={() => selectModel(m)}
                       >
-                        <div class="model-effort-head row">
-                          <span class="model-effort-title">Thinking effort</span>
-                        </div>
-                        <div class="model-effort-pills">
-                          <For each={effortOptions()}>
-                            {(opt, oidx) => {
-                              const isCurrent = () =>
-                                isActive() &&
-                                (opt.value === null
-                                  ? !h().reasoning_effort
-                                  : h().reasoning_effort === opt.value);
-                              return (
-                                <button
-                                  type="button"
-                                  class="effort-pill"
-                                  role="radio"
-                                  aria-checked={isCurrent()}
-                                  data-effort-idx={oidx()}
-                                  data-effort-option={opt.value ?? "default"}
-                                  classList={{ chosen: isCurrent() }}
-                                  disabled={off()}
-                                  onClick={() => selectModelEffort(m, opt.value)}
-                                >
-                                  {opt.label}
-                                </button>
-                              );
-                            }}
-                          </For>
-                        </div>
+                        <Show when={isActive()}>
+                          <Check class="model-row-check" />
+                        </Show>
+                        <span class="truncate">{m.locator}</span>
+                      </button>
+                      <div class="model-row-right">
+                        <Show
+                          when={hasEfforts()}
+                          fallback={
+                            <Show when={m.provider}>
+                              <small class="muted model-row-provider">
+                                {m.provider}
+                              </small>
+                            </Show>
+                          }
+                        >
+                          <Show
+                            when={showSegmented()}
+                            fallback={
+                              <span
+                                class="model-effort-hint muted"
+                                data-effort-hint
+                              >
+                                <EffortSignalBars
+                                  filled={hintBarCount()}
+                                  total={efforts().length}
+                                />
+                                <Show when={defaultEff()}>
+                                  {(eff) => (
+                                    <span>{shortEffortLabel(eff())}</span>
+                                  )}
+                                </Show>
+                              </span>
+                            }
+                          >
+                            <div
+                              class="model-effort-strip"
+                              data-effort-strip
+                              data-effort-model={m.locator}
+                              role="radiogroup"
+                              aria-label={`Thinking effort for ${m.locator}`}
+                            >
+                              <For each={efforts()}>
+                                {(level, oidx) => {
+                                  const isCurrent = () =>
+                                    isActive() && resolvedEffort() === level;
+                                  const isDefaultHint = () =>
+                                    !isActive() && defaultEff() === level;
+                                  const isKbdSeg = () =>
+                                    isTargeted() &&
+                                    activeEffortIdx() === oidx();
+                                  return (
+                                    <button
+                                      type="button"
+                                      class="effort-seg"
+                                      role="radio"
+                                      aria-checked={isCurrent()}
+                                      aria-label={level}
+                                      title={level}
+                                      data-effort-idx={oidx()}
+                                      data-effort-option={level}
+                                      classList={{
+                                        chosen: isCurrent(),
+                                        "default-hint": isDefaultHint(),
+                                        "kbd-seg": isKbdSeg(),
+                                      }}
+                                      disabled={off()}
+                                      onFocus={() => {
+                                        setActiveModelIdx(idx());
+                                        setActiveEffortIdx(oidx());
+                                      }}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        selectModelEffort(m, level);
+                                      }}
+                                    >
+                                      {shortEffortLabel(level)}
+                                    </button>
+                                  );
+                                }}
+                              </For>
+                            </div>
+                          </Show>
+                        </Show>
                       </div>
-                    </Show>
-                  </div>
-                );
-              }}
-            </For>
-          </div>
-          <Show when={err()}>{(m) => <div class="error">{m()}</div>}</Show>
+                    </div>
+                  );
+                }}
+              </For>
+            </div>
+            <Show when={err()}>{(m) => <div class="error">{m()}</div>}</Show>
           </div>
         </Portal>
       </Show>
 
-      <Show when={popup() === "permissions"}>
+      <Show when={popup() === "permissions" && !isDraft()}>
         <div
           class="foot-pop left"
           role="dialog"
           aria-label="Permission mode"
           data-session-popup="permissions"
           id={`${popupId}-permissions`}
-          aria-describedby={isDraft() ? `${popupId}-permissions-note` : undefined}
           tabIndex={-1}
         >
           <div class="pop-head row">
             <span class="fill">Permission mode</span>
           </div>
-          <Show when={isDraft()}>
-            <div class="muted" id={`${popupId}-permissions-note`}>
-              Send the first message to change permission mode.
-            </div>
-          </Show>
           <For each={PERMISSION_MODES}>
             {(opt) => (
               <button
                 type="button"
                 class="pop-item"
                 classList={{ chosen: h().permission_monitor === opt.id }}
-                disabled={off() || isDraft()}
+                disabled={off()}
                 onClick={() => {
-                  if (isDraft()) return;
                   if (h().permission_monitor === opt.id) {
                     openPopup("", true);
                     return;
@@ -1358,18 +1518,18 @@ export function SessionFooter(p: {
           class="foot-pill compose-facet-pill"
           classList={{
             chosen: popup() === "facet",
-            gold: h().active_facet === "plan",
-            muted: isDraft() && !h().active_facet,
+            gold: resolvedFacet() === "plan",
+            muted: !resolvedFacet(),
           }}
           data-popup-trigger="facet"
           aria-haspopup="dialog"
           aria-expanded={popup() === "facet"}
           aria-controls={`${popupId}-facet`}
-          aria-label={`Facet: ${h().active_facet || "Default facet"}`}
+          aria-label={`Facet: ${resolvedFacet() || "Facet"}`}
           title={shortcutTitle("Switch facet", pretty(binding("facetMenu")))}
           onClick={() => togglePopup("facet")}
         >
-          {h().active_facet || "Default facet"}
+          {resolvedFacet() || "Facet"}
         </button>
 
         <button
@@ -1377,13 +1537,13 @@ export function SessionFooter(p: {
           class="foot-pill compose-model-btn truncate"
           classList={{
             chosen: popup() === "model",
-            muted: isDraft() && !h().active_model,
+            muted: !resolvedModel(),
           }}
           data-popup-trigger="model"
           aria-haspopup="dialog"
           aria-expanded={popup() === "model"}
           aria-controls={`${popupId}-model`}
-          aria-label={`Model: ${h().active_model || "Default model"}${h().reasoning_effort ? ", " + h().reasoning_effort : ""}`}
+          aria-label={`Model: ${resolvedModel() || "Model"}${resolvedEffort() ? ", " + resolvedEffort() : ""}`}
           title={shortcutTitle(
             "Switch model & effort",
             pretty(binding("modelMenu")),
@@ -1391,33 +1551,35 @@ export function SessionFooter(p: {
           onClick={() => togglePopup("model")}
         >
           <span class="compose-model-name truncate">
-            {h().active_model || "Default model"}
+            {resolvedModel() || "Model"}
           </span>
-          <Show when={h().reasoning_effort}>
-            <span class="compose-model-effort">{h().reasoning_effort}</span>
+          <Show when={resolvedEffort()}>
+            <span class="compose-model-effort">{resolvedEffort()}</span>
           </Show>
           <ChevronDown class="compose-model-chevron" />
         </button>
 
-        <button
-          type="button"
-          class="foot-pill"
-          classList={{
-            chosen: popup() === "permissions",
-            gold:
-              h().permission_monitor !== "standard" &&
-              h().permission_monitor !== "unknown",
-          }}
-          data-popup-trigger="permissions"
-          aria-haspopup="dialog"
-          aria-expanded={popup() === "permissions"}
-          aria-controls={`${popupId}-permissions`}
-          aria-label={`Permission mode: ${permissionLabel(h().permission_monitor)}`}
-          title="Switch permission mode"
-          onClick={() => togglePopup("permissions")}
-        >
-          {permissionLabel(h().permission_monitor)}
-        </button>
+        <Show when={!isDraft()}>
+          <button
+            type="button"
+            class="foot-pill"
+            classList={{
+              chosen: popup() === "permissions",
+              gold:
+                h().permission_monitor !== "standard" &&
+                h().permission_monitor !== "unknown",
+            }}
+            data-popup-trigger="permissions"
+            aria-haspopup="dialog"
+            aria-expanded={popup() === "permissions"}
+            aria-controls={`${popupId}-permissions`}
+            aria-label={`Permission mode: ${permissionLabel(h().permission_monitor)}`}
+            title="Switch permission mode"
+            onClick={() => togglePopup("permissions")}
+          >
+            {permissionLabel(h().permission_monitor)}
+          </button>
+        </Show>
       </div>
 
       <div class="compose-bar-right row">

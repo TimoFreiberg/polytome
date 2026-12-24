@@ -228,6 +228,15 @@ export interface SessionHeaderState {
   reload_status?: SessionReloadStatus | null;
 }
 
+export interface CatalogModelEntry {
+  locator: string;
+  provider?: string;
+  family?: string;
+  reasoning_efforts?: string[];
+  default_reasoning?: string | null;
+  request_options?: unknown;
+}
+
 export interface SessionCatalogState {
   catalog_revision: string;
   context_clear_disabled: boolean;
@@ -236,14 +245,7 @@ export interface SessionCatalogState {
     description?: string;
     pinned_model?: string | null;
   }>;
-  models: Array<{
-    locator: string;
-    provider?: string;
-    family?: string;
-    reasoning_efforts?: string[];
-    default_reasoning?: string | null;
-    request_options?: unknown;
-  }>;
+  models: CatalogModelEntry[];
   model_groups: Array<{ name: string; members?: string[] }>;
   skills: Array<{ name: string; description?: string }>;
   subagents: Array<{ name: string; description?: string }>;

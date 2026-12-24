@@ -269,22 +269,24 @@ test("unbound shortcuts omit trailing () in Controls tooltips and .session-unsno
   await expect(customTooltip).toContainText(/unsnooze/i);
 });
 
-test("draft popups announce their state and only allow supported settings", async ({
+test("draft popups pre-select project defaults, omit permissions button, and expose facet help and description cards", async ({
   page,
 }) => {
   const { rpcCalls } = await setupHarness(page);
   await page.getByRole("button", { name: "New session in polytome" }).click();
-  const facet = page.getByRole("button", { name: "Facet: Default facet" });
-  const model = page.getByRole("button", { name: "Model: Default model" });
-  const permissions = page.getByRole("button", {
-    name: "Permission mode: Standard",
+  const facet = page.getByRole("button", { name: "Facet: execute" });
+  const model = page.getByRole("button", {
+    name: "Model: anthropic/claude-4, medium",
   });
   const context = page.getByRole("button", { name: "Context window" });
-  await expect(facet).toHaveText("Default facet");
-  await expect(model).toContainText("Default model");
-  // Cache pill is hidden when cache state is unknown / no turns yet.
+  await expect(facet).toHaveText("execute");
+  await expect(model).toContainText("anthropic/claude-4");
+  await expect(model).toContainText("medium");
+  // Permission mode button is omitted in draft view; cache pill is hidden when cache state is unknown.
+  await expect(page.locator('[data-popup-trigger="permissions"]')).toHaveCount(0);
   await expect(page.locator("[data-cache-status]")).toHaveCount(0);
-  for (const trigger of [facet, model, permissions, context]) {
+
+  for (const trigger of [facet, model, context]) {
     await expect(trigger).toHaveAttribute("aria-expanded", "false");
     await expect(trigger).toHaveAttribute("aria-haspopup", "dialog");
     const id = await trigger.getAttribute("aria-controls");
@@ -293,7 +295,7 @@ test("draft popups announce their state and only allow supported settings", asyn
     await expect(trigger).toHaveAttribute("aria-expanded", "true");
     const dialog = page.locator('[data-session-popup][role="dialog"]');
     await expect(dialog).toHaveId(id!);
-    if (trigger === permissions || trigger === context) {
+    if (trigger === context) {
       await expect(dialog).toBeFocused();
       await expect(dialog).toHaveAccessibleDescription(
         /Send the first message/,
@@ -301,47 +303,53 @@ test("draft popups announce their state and only allow supported settings", asyn
       await expect(dialog.locator("button:enabled, input:enabled")).toHaveCount(
         0,
       );
-      if (trigger === context) {
-        await expect(dialog.getByLabel("Compact instructions")).toBeDisabled();
-        await expect(
-          dialog.getByText("Compact", { exact: true }),
-        ).toBeDisabled();
-      } else {
-        await expect(
-          dialog.getByRole("button", { name: /^Bypass / }).first(),
-        ).toBeDisabled();
-        await page.keyboard.press("Enter");
-        await expect(dialog.locator(".error")).toHaveCount(0);
-      }
+      await expect(dialog.getByLabel("Compact instructions")).toBeDisabled();
+      await expect(
+        dialog.getByText("Compact", { exact: true }),
+      ).toBeDisabled();
     }
     await page.keyboard.press("Escape");
     await expect(trigger).toHaveAttribute("aria-expanded", "false");
     await expect(trigger).toHaveAttribute("aria-controls", id!);
   }
 
-  // Read-only draft permissions popup must not trap Tab or Shift+Tab.
-  await permissions.click();
-  const permDialog = page.locator('[data-session-popup="permissions"]');
-  await expect(permDialog).toBeFocused();
-  await page.keyboard.press("Tab");
-  await expect(permDialog).toHaveCount(0);
-  await expect(context).toBeFocused();
-
-  await permissions.click();
-  await expect(permDialog).toBeFocused();
-  await page.keyboard.press("Shift+Tab");
-  await expect(permDialog).toHaveCount(0);
-  await expect(model).toBeFocused();
-
+  // Facet popup: no "Project default", compact "?" help tooltip, single-line rows, and floating description on hover/focus.
   await facet.click();
-  await page
-    .locator('[data-session-popup="facet"] .pop-item')
-    .filter({ hasText: "Plan only" })
-    .click();
+  const facetPop = page.locator('[data-session-popup="facet"]');
+  await expect(facetPop).not.toContainText("Project default");
+  await expect(facetPop).not.toContainText("Resets context on next prompt");
+  await expect(facetPop.locator(".pop-item")).toHaveCount(2);
+  await expect(facetPop.locator('[data-facet-item="plan"]')).toHaveText("plan");
+
+  const helpBtn = facetPop.locator("[data-facet-help]");
+  await expect(helpBtn).toBeVisible();
+  await helpBtn.hover();
+  const helpTooltip = page.locator("[data-pt-tooltip]");
+  await expect(helpTooltip).toBeVisible({ timeout: 2_000 });
+  await expect(helpTooltip).toContainText(
+    "Sending a prompt after changing the facet resets conversation context.",
+  );
+
+  // Hovering "plan" reveals its description in a floating card without changing row height.
+  const planItem = facetPop.locator('[data-facet-item="plan"]');
+  const beforeBox = (await planItem.boundingBox())!;
+  await planItem.hover();
+  const descCard = page.locator('[data-facet-desc-card="plan"]');
+  await expect(descCard).toBeVisible();
+  await expect(descCard).toContainText("Plan only");
+  const afterBox = (await planItem.boundingBox())!;
+  expect(Math.abs(afterBox.height - beforeBox.height)).toBeLessThanOrEqual(1);
+
+  await planItem.click();
   await expect(page.locator('[data-popup-trigger="facet"]')).toHaveText("plan");
+
+  // Model popup: no "Project default", no "default" effort option, inline effort strip works.
   await model.click();
-  await expect(page.locator("[data-model-idx]")).toBeEnabled();
-  await page.locator('[data-effort-option="high"]').click();
+  const modelPop = page.locator('[data-session-popup="model"]');
+  await expect(modelPop).not.toContainText("Project default");
+  await expect(modelPop.locator('[data-effort-option="default"]')).toHaveCount(0);
+  await expect(modelPop.locator("[data-model-idx] .model-row-main")).toBeEnabled();
+  await modelPop.locator('[data-effort-option="high"]').click();
   await expect(
     page.locator('[data-popup-trigger="model"]'),
   ).toHaveAccessibleName(/claude-4, high/);

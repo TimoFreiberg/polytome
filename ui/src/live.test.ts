@@ -763,13 +763,14 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       });
 
       const dv = client.view(draftId);
-      // Catalog is cached for exact (local, /work/proj-a), but no settings are pre-selected!
+      // Catalog is cached for exact (local, /work/proj-a): draftView pre-selects the project's
+      // resolved defaults for display, while launchDraft still omits unset explicit settings.
       expect(dv?.catalog.models.map((m) => m.locator)).toEqual([
         "anthropic/claude-opus-4-6",
       ]);
-      expect(dv?.header.active_model).toBe("");
-      expect(dv?.header.active_facet).toBe("");
-      expect(dv?.header.reasoning_effort).toBeNull();
+      expect(dv?.header.active_model).toBe("anthropic/claude-opus-4-6");
+      expect(dv?.header.active_facet).toBe("plan");
+      expect(dv?.header.reasoning_effort).toBe("high");
 
       rpcCallMock.mockClear();
       await client.launchDraft(draftId, {
@@ -1073,12 +1074,15 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
         }),
       ).toBe(true);
 
-      // Draft content preserved; model kept; unsupported effort & facet cleared!
+      // Draft content preserved; model kept; unsupported effort & facet cleared (display falls back to project B's default facet).
       expect(getPromptDraft(draftId)?.parts).toEqual(["Keep this draft text"]);
       const viewInB = client.view(draftId);
       expect(viewInB?.header.active_model).toBe("anthropic/claude-opus-4-6");
       expect(viewInB?.header.reasoning_effort).toBeNull();
-      expect(viewInB?.header.active_facet).toBe("");
+      expect(viewInB?.header.active_facet).toBe("execute");
+      const persistedInB = getStoredDraftSessions().find((d) => d.id === draftId);
+      expect(persistedInB?.explicitFacet).toBeUndefined();
+      expect(persistedInB?.explicitEffort).toBeUndefined();
 
       // 2. Choose an effort ("medium") and facet ("plan") supported in /work/b, then retarget to unknown /work/c.
       client.setDraftControl(draftId, {
@@ -1121,10 +1125,90 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
         projectName: "b",
       });
       const viewInBAgain = client.view(draftId);
-      expect(viewInBAgain?.header.active_model).toBe("");
+      expect(viewInBAgain?.header.active_model).toBe("anthropic/claude-opus-4-6");
       expect(viewInBAgain?.header.reasoning_effort).toBeNull();
       expect(viewInBAgain?.header.active_facet).toBe("plan");
+      expect(
+        getStoredDraftSessions().find((d) => d.id === draftId)?.explicitModel,
+      ).toBeUndefined();
       expect(getPromptDraft(draftId)?.parts).toEqual(["Keep this draft text"]);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("draftView resolves default facet, model, and default_reasoning reactively when project catalog arrives asynchronously", async () => {
+    const sessA = makeSessionSummary("local:s-async", "local", "/work/async", "async");
+    const snapA = makeSnapshot("local:s-async", {
+      cwd: "/work/async",
+      project_cwd: "/work/async",
+      active_model: "",
+      active_facet: "",
+      reasoning_effort: null,
+    });
+    snapA.catalog = {
+      ...snapA.catalog,
+      facets: [
+        { name: "execute", description: "Execute changes" },
+        { name: "plan", description: "Plan only" },
+      ],
+      models: [
+        {
+          locator: "anthropic/claude-sonnet-4-6",
+          provider: "anthropic",
+          reasoning_efforts: ["low", "medium", "high"],
+          default_reasoning: "medium",
+        },
+      ],
+    };
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [sessA],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "subscribe_session") {
+        return snapA;
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      // Create draft BEFORE any session in /work/async has loaded its catalog.
+      const draftId = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/async",
+        projectName: "async",
+      });
+      expect(client.view(draftId)?.header.active_facet).toBe("");
+      expect(client.view(draftId)?.header.active_model).toBe("");
+      expect(client.view(draftId)?.header.reasoning_effort).toBeNull();
+
+      // Now load the project's session snapshot asynchronously; draftView resolves defaults cleanly.
+      const unsub = client.subscribe("local:s-async");
+      await vi.waitFor(() => {
+        expect(client.view(draftId)?.header.active_facet).toBe("execute");
+        expect(client.view(draftId)?.header.active_model).toBe(
+          "anthropic/claude-sonnet-4-6",
+        );
+        expect(client.view(draftId)?.header.reasoning_effort).toBe("medium");
+      });
+      unsub();
     } finally {
       client.dispose();
     }
