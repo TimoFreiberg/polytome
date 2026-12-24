@@ -997,6 +997,8 @@ details.unknown-wire-card > pre {
   padding: 10px 16px 14px;
   background: transparent;
   overflow-x: auto;
+  white-space: pre;
+  overflow-wrap: normal;
 }
 .code-block.code-wrapped > pre {
   white-space: pre-wrap;

@@ -180,7 +180,7 @@ export function mountMermaidBlock(pre: HTMLPreElement, source: string): HTMLDivE
   copyBtn.setAttribute("data-ui-control", "true");
   copyBtn.setAttribute("data-copy-code", "true");
   copyBtn.setAttribute("aria-label", "Copy Mermaid source");
-  copyBtn.title = "Copy code";
+  copyBtn.title = "Copy Mermaid source";
   copyBtn.innerHTML = COPY_SVG;
 
   let copyTimer: number | undefined;
@@ -190,11 +190,13 @@ export function mountMermaidBlock(pre: HTMLPreElement, source: string): HTMLDivE
     const ok = await copyTextWithNotice(source.replace(/\n$/, ""));
     if (!ok) return;
     clearTimeout(copyTimer);
+    copyBtn.classList.add("copied");
     copyBtn.innerHTML = CHECK_SVG;
     copyBtn.title = "Copied";
     copyTimer = window.setTimeout(() => {
+      copyBtn.classList.remove("copied");
       copyBtn.innerHTML = COPY_SVG;
-      copyBtn.title = "Copy code";
+      copyBtn.title = "Copy Mermaid source";
     }, 1400);
   });
 

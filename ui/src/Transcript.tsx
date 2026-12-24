@@ -1727,10 +1727,12 @@ function ToolRow(p: {
                     }
                     fallback={<Json value={{ attachment: x.attachment_id }} />}
                   >
-                    <img
-                      class="md-img"
-                      alt={t().tool_name}
-                      src={"data:" + x.media_type + ";base64," + x.data_base64}
+                    <button
+                      type="button"
+                      class="prompt-image-thumb"
+                      data-tool-image-thumb
+                      title="Preview image"
+                      aria-label={`Preview ${t().tool_name || "tool"} image ${idx() + 1}`}
                       onClick={(ev) => {
                         if (!p.onOpenLightbox) return;
                         const src =
@@ -1747,7 +1749,12 @@ function ToolRow(p: {
                           ev.currentTarget,
                         );
                       }}
-                    />
+                    >
+                      <img
+                        alt={t().tool_name || `Tool image ${idx() + 1}`}
+                        src={"data:" + x.media_type + ";base64," + x.data_base64}
+                      />
+                    </button>
                   </Show>
                 )}
               </For>
@@ -2089,6 +2096,17 @@ function Group(p: {
         const isThinking = () =>
           grp().items.length > 0 &&
           grp().items.every((i) => i.tool_name === "thinking");
+        const thinkingStepIndices = createMemo(() => {
+          const out: number[] = [];
+          const items = grp().items;
+          for (let i = 0; i < items.length; i++) {
+            const text = items[i].output_text;
+            if (text && text.trim().length > 0) {
+              out.push(i);
+            }
+          }
+          return out;
+        });
         const toolIds = createMemo(() => grp().items.map((i) => i.tool_use_id));
         return (
           <details ref={detailsEl} class="group" data-origin={grp().label}>
@@ -2126,9 +2144,33 @@ function Group(p: {
                 </For>
               }
             >
-              <Show when={grp().items[0]?.output_text}>
-                <pre>{grp().items[0].output_text}</pre>
-              </Show>
+              <For each={thinkingStepIndices()}>
+                {(stepIdx, visibleIdx) => {
+                  const item = () => grp().items[stepIdx];
+                  return (
+                    <>
+                      <Show when={visibleIdx() > 0}>
+                        <hr
+                          class="thinking-step-divider"
+                          style={{
+                            border: "none",
+                            "border-top": "1px solid var(--divider)",
+                            margin: "4px 14px",
+                          }}
+                        />
+                      </Show>
+                      <pre
+                        class="thinking-step"
+                        data-thinking-step={
+                          item()?.tool_use_id || String(stepIdx)
+                        }
+                      >
+                        {item()?.output_text}
+                      </pre>
+                    </>
+                  );
+                }}
+              </For>
             </Show>
           </details>
         );
@@ -4292,12 +4334,15 @@ export function Transcript(p: {
           const distFromBottom =
             el.scrollHeight - el.scrollTop - el.clientHeight;
           const scrolledDown = el.scrollTop > prevScrollTop;
+          const scrolledUp = el.scrollTop < prevScrollTop;
           if (!adjustingAnchor) {
-            if (distFromBottom <= FOLLOW_SNAP_PX) {
-              if (follow || scrolledDown) {
-                follow = true;
+            if (scrolledUp) {
+              if (distFromBottom > 1) {
+                follow = false;
               }
-            } else {
+            } else if (scrolledDown && distFromBottom <= FOLLOW_SNAP_PX) {
+              follow = true;
+            } else if (distFromBottom > FOLLOW_SNAP_PX) {
               follow = false;
             }
           }
