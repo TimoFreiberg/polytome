@@ -23,6 +23,7 @@ pub(crate) const GIT_ENV_OVERRIDES: &[&str] = &[
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_SYSTEM",
     "GIT_CONFIG_NOSYSTEM",
+    "GIT_TEMPLATE_DIR",
     "GIT_NAMESPACE",
     "GIT_SUPER_PREFIX",
     "GIT_PREFIX",
@@ -36,7 +37,7 @@ pub(crate) const GIT_ENV_OVERRIDES: &[&str] = &[
     "GIT_ICASE_PATHSPECS",
 ];
 
-pub(crate) const REMOTE_GIT_ENV_UNSET: &str = "unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_NAMESPACE GIT_SUPER_PREFIX GIT_PREFIX GIT_SHALLOW_FILE GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_NO_REPLACE_OBJECTS GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS; ";
+pub(crate) const REMOTE_GIT_ENV_UNSET: &str = "unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_TEMPLATE_DIR GIT_NAMESPACE GIT_SUPER_PREFIX GIT_PREFIX GIT_SHALLOW_FILE GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_NO_REPLACE_OBJECTS GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS; ";
 
 pub(crate) fn clear_inherited_git_env(cmd: &mut tokio::process::Command) {
     for var in GIT_ENV_OVERRIDES {
@@ -198,6 +199,7 @@ struct IsolatedLiveTree {
     temp: TempDiffDir,
     temp_git_dir: PathBuf,
     tmp_index: PathBuf,
+    empty_template_dir: PathBuf,
     attr_config: std::ffi::OsString,
     excludes_config: Option<std::ffi::OsString>,
     env_overrides: Vec<(String, String)>,
@@ -217,12 +219,16 @@ impl IsolatedLiveTree {
         for (k, v) in &self.env_overrides {
             cmd.env(k, v);
         }
+        let mut template_config = std::ffi::OsString::from("init.templateDir=");
+        template_config.push(self.empty_template_dir.as_os_str());
         cmd.arg("-c")
             .arg("core.hooksPath=/dev/null")
             .arg("-c")
             .arg("core.fsmonitor=false")
             .arg("-c")
             .arg("core.quotePath=false")
+            .arg("-c")
+            .arg(&template_config)
             .arg("-c")
             .arg(&self.attr_config);
         if let Some(excludes) = self.excludes_config.as_ref() {
@@ -234,6 +240,7 @@ impl IsolatedLiveTree {
             .env("GIT_INDEX_FILE", &self.tmp_index)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TEMPLATE_DIR", &self.empty_template_dir)
             .current_dir(repo_path);
         cmd
     }
@@ -258,12 +265,15 @@ async fn prepare_isolated_live_tree(
     let temp_info = temp_git_dir.join("info");
     let temp_refs = temp_git_dir.join("refs");
     let tmp_index = temp.path().join("index");
+    let empty_template_dir = temp.path().join("empty-template");
     std::fs::create_dir_all(&temp_objects_info)
         .map_err(|err| FleetError::Spawn(format!("create temp git objects/info dir: {err}")))?;
     std::fs::create_dir_all(&temp_info)
         .map_err(|err| FleetError::Spawn(format!("create temp git info dir: {err}")))?;
     std::fs::create_dir_all(&temp_refs)
         .map_err(|err| FleetError::Spawn(format!("create temp git refs dir: {err}")))?;
+    std::fs::create_dir_all(&empty_template_dir)
+        .map_err(|err| FleetError::Spawn(format!("create temp git empty template dir: {err}")))?;
 
     std::fs::write(temp_git_dir.join("HEAD"), "ref: refs/heads/main\n")
         .map_err(|err| FleetError::Spawn(format!("write temp git HEAD: {err}")))?;
@@ -320,6 +330,7 @@ async fn prepare_isolated_live_tree(
         temp,
         temp_git_dir,
         tmp_index,
+        empty_template_dir,
         attr_config,
         excludes_config,
         env_overrides: env_overrides.to_vec(),
@@ -1084,7 +1095,7 @@ set -eu
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
     GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
     GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT \
-    GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM \
+    GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_TEMPLATE_DIR \
     GIT_NAMESPACE GIT_SUPER_PREFIX GIT_PREFIX \
     GIT_SHALLOW_FILE GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_NO_REPLACE_OBJECTS \
     GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS
@@ -1339,10 +1350,13 @@ mod tests {
         let xdg_config = temp_root.join("fixture-xdg-config");
         let xdg_data = temp_root.join("fixture-xdg-data");
         let xdg_cache = temp_root.join("fixture-xdg-cache");
-        for dir in [&home, &xdg_config, &xdg_data, &xdg_cache] {
+        let empty_template = temp_root.join("fixture-empty-template");
+        for dir in [&home, &xdg_config, &xdg_data, &xdg_cache, &empty_template] {
             std::fs::create_dir_all(dir).expect("create isolated fixture dir");
         }
         let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let mut template_cfg = std::ffi::OsString::from("init.templateDir=");
+        template_cfg.push(empty_template.as_os_str());
 
         let mut cmd = tokio::process::Command::new("git");
         clear_inherited_git_env(&mut cmd);
@@ -1353,10 +1367,13 @@ mod tests {
             .env("XDG_CACHE_HOME", &xdg_cache)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", null_cfg)
+            .env("GIT_TEMPLATE_DIR", &empty_template)
             .env("GIT_AUTHOR_NAME", "Test")
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "Test")
             .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .arg("-c")
+            .arg(&template_cfg)
             .args(args);
         cmd
     }
@@ -1385,7 +1402,10 @@ mod tests {
             cmd.as_std().get_envs().collect();
 
         for var in GIT_ENV_OVERRIDES {
-            if matches!(*var, "GIT_CONFIG_NOSYSTEM" | "GIT_CONFIG_GLOBAL") {
+            if matches!(
+                *var,
+                "GIT_CONFIG_NOSYSTEM" | "GIT_CONFIG_GLOBAL" | "GIT_TEMPLATE_DIR"
+            ) {
                 continue;
             }
             assert_eq!(
@@ -1394,6 +1414,20 @@ mod tests {
                 "fixture_git_cmd must remove inherited {var}"
             );
         }
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_TEMPLATE_DIR"))
+                .copied()
+                .flatten(),
+            Some(temp.path().join("fixture-empty-template").as_os_str()),
+            "fixture_git_cmd must override GIT_TEMPLATE_DIR to an isolated empty dir"
+        );
+        assert!(
+            std::fs::read_dir(temp.path().join("fixture-empty-template"))
+                .expect("read fixture-empty-template")
+                .next()
+                .is_none(),
+            "fixture-empty-template must be empty"
+        );
         assert_eq!(
             envs.get(std::ffi::OsStr::new("GIT_CONFIG_NOSYSTEM"))
                 .copied()
@@ -1594,6 +1628,8 @@ mod tests {
         let temp = TempDiffDir::new().expect("temp dir");
         let temp_git_dir = temp.path().join("gitdir");
         let tmp_index = temp.path().join("index");
+        let empty_template_dir = temp.path().join("empty-template");
+        std::fs::create_dir_all(&empty_template_dir).expect("empty template dir");
         let repo_path = temp.path().join("repo");
         let fake_home = temp.path().join("fake-home");
         let fake_xdg = temp.path().join("fake-xdg");
@@ -1601,6 +1637,7 @@ mod tests {
             temp,
             temp_git_dir: temp_git_dir.clone(),
             tmp_index: tmp_index.clone(),
+            empty_template_dir: empty_template_dir.clone(),
             attr_config: std::ffi::OsString::from("core.attributesFile=/dev/null"),
             excludes_config: None,
             env_overrides: vec![
@@ -1612,6 +1649,10 @@ mod tests {
                 (
                     "GIT_CONFIG_GLOBAL".into(),
                     "/should/be/overridden/by/isolation".into(),
+                ),
+                (
+                    "GIT_TEMPLATE_DIR".into(),
+                    "/should/be/overridden/by/empty-template".into(),
                 ),
             ],
             wc_live_tree: String::new(),
@@ -1665,6 +1706,73 @@ mod tests {
                 .flatten(),
             Some(std::ffi::OsStr::new("1")),
             "build_git_cmd must keep GIT_CONFIG_NOSYSTEM=1"
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_TEMPLATE_DIR"))
+                .copied()
+                .flatten(),
+            Some(empty_template_dir.as_os_str()),
+            "build_git_cmd must override GIT_TEMPLATE_DIR to empty_template_dir even when env_overrides sets it"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fixture_git_init_and_commit_ignore_poisoned_template_dir_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDiffDir::new().expect("temp dir");
+        let poison_template = temp.path().join("poison-template");
+        let poison_hooks = poison_template.join("hooks");
+        std::fs::create_dir_all(&poison_hooks).expect("poison hooks dir");
+        let hook_marker = temp.path().join("hook-ran");
+        let hook_path = poison_hooks.join("pre-commit");
+        std::fs::write(
+            &hook_path,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", hook_marker.display()),
+        )
+        .expect("write poison pre-commit hook");
+        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod poison hook");
+
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+
+        // Verify clear_inherited_git_env removes GIT_TEMPLATE_DIR.
+        let mut raw_cmd = tokio::process::Command::new("git");
+        clear_inherited_git_env(&mut raw_cmd);
+        let removed: std::collections::HashSet<&std::ffi::OsStr> = raw_cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then_some(k))
+            .collect();
+        assert!(
+            removed.contains(std::ffi::OsStr::new("GIT_TEMPLATE_DIR")),
+            "clear_inherited_git_env must remove GIT_TEMPLATE_DIR"
+        );
+
+        // Even if a caller runs `git init` + `git commit` through fixture_git_cmd,
+        // GIT_TEMPLATE_DIR is overridden to an empty directory so no hooks are installed.
+        let init_out = fixture_git_cmd(temp.path(), &repo, &["init", "-b", "main"])
+            .output()
+            .await
+            .expect("fixture git init");
+        assert!(
+            init_out.status.success(),
+            "fixture git init failed: {}",
+            String::from_utf8_lossy(&init_out.stderr)
+        );
+        assert!(
+            !repo.join(".git/hooks/pre-commit").exists(),
+            "fixture git init must not copy hooks from any template dir"
+        );
+
+        std::fs::write(repo.join("file.txt"), "hello\n").expect("write file");
+        run_fixture_git(temp.path(), &repo, &["add", "file.txt"]).await;
+        run_fixture_git(temp.path(), &repo, &["commit", "-m", "init"]).await;
+        assert!(
+            !hook_marker.exists(),
+            "poisoned template pre-commit hook must never run"
         );
     }
 }

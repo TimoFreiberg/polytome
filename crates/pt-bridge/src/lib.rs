@@ -1933,7 +1933,10 @@ pub enum BridgeRequest {
     SetDirtyBufferCount {
         count: usize,
     },
-    AckQuitProbe,
+    AckQuitProbe {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        probe_gen: Option<u64>,
+    },
     ConfirmQuit {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         probe_gen: Option<u64>,
@@ -2043,6 +2046,8 @@ pub enum BridgeEvent {
     },
     MenuAction {
         action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        probe_gen: Option<u64>,
     },
     ConfigWatcherStatus {
         active: bool,

@@ -1165,6 +1165,7 @@ export type BridgeRequest =
     }
   | {
       type: "ack_quit_probe";
+      probe_gen?: number;
     }
   | {
       type: "confirm_quit";
@@ -1242,6 +1243,7 @@ export type BridgeEvent =
   | {
       type: "menu_action";
       action: string;
+      probe_gen?: number;
     }
   | {
       type: "config_watcher_status";

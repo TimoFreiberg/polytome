@@ -114,7 +114,9 @@ export interface Client {
   clearSessionNotifications?: (id: string) => Promise<void>;
   previewNotificationSound?: (sound: NotificationSound) => Promise<void>;
   setDirtyBufferCount?: (count: number) => Promise<void>;
-  ackQuitProbe?: () => Promise<{ acknowledged: boolean; probe_gen: number }>;
+  ackQuitProbe?: (
+    probeGen?: number,
+  ) => Promise<{ acknowledged: boolean; probe_gen: number }>;
   confirmQuit?: (opts?: {
     shouldAbort?: () => boolean;
     flushTimeoutMs?: number;
@@ -127,7 +129,7 @@ export interface Client {
   checkLocalPath?: (path: string) => Promise<boolean>;
   revealInFinder?: (path: string) => Promise<void>;
   onNotificationFocus?: (cb: (sessionId: string) => void) => void;
-  onMenuAction?: (cb: (action: string) => void) => void;
+  onMenuAction?: (cb: (action: string, probeGen?: number) => void) => void;
   history?: (query: string) => Promise<HistoricalSessionEntry[]>;
   fsCatalog?: (
     session: Session,

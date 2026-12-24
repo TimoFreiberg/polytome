@@ -15,7 +15,10 @@ mod themes;
 pub mod watcher;
 
 pub use config_watch::ConfigWatcherStatus;
-pub use core::{Core, CoreOptions, DesktopNotificationRequest};
+pub use core::{
+    Core, CoreOptions, DesktopNotificationRequest, QuitFallbackChoice, QuitFallbackOutcome,
+    QuitProbeStart,
+};
 pub use pt_bridge::{AppMode, BridgeEvent, StreamFrame};
 pub use pt_fleet::{maybe_run_env_probe_cli, resolve_polytoken_config_root};
 pub use pty::{PtyError, PtyManager};

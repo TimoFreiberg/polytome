@@ -663,6 +663,7 @@ export function Shell(p: {
     [quitPrompt, setQuitPrompt] = createSignal(false),
     [quitBusy, setQuitBusy] = createSignal(false),
     [quitError, setQuitError] = createSignal(""),
+    [quitPersistenceFailure, setQuitPersistenceFailure] = createSignal(false),
     [selected, setSelected] = createSignal<string[]>([]),
     [anchor, setAnchor] = createSignal(""),
     [ctxMenu, setCtxMenu] = createSignal<{
@@ -3494,6 +3495,7 @@ export function Shell(p: {
       allowUnloadWithoutPrompt = false;
       scheduleDirtyBufferSync(Math.max(initialDirty, 1), true);
       setQuitError("");
+      setQuitPersistenceFailure(false);
       setQuitPrompt(true);
       return;
     }
@@ -3515,6 +3517,7 @@ export function Shell(p: {
         allowUnloadWithoutPrompt = false;
         scheduleDirtyBufferSync(Math.max(remainingDirty, 1), true);
         setQuitError("");
+        setQuitPersistenceFailure(false);
         setQuitPrompt(true);
         return;
       }
@@ -3526,8 +3529,13 @@ export function Shell(p: {
         allowUnloadWithoutPrompt = false;
       }
       const detail = err instanceof Error ? err.message : String(err ?? "");
-      if (err instanceof Error && err.name === "QuitPersistenceError") {
+      if (
+        err instanceof Error &&
+        (err.name === "PersistenceQuitError" ||
+          err.name === "QuitPersistenceError")
+      ) {
         setQuitError(detail);
+        setQuitPersistenceFailure(true);
         setQuitPrompt(true);
       } else if (
         detail.includes("quit_cancelled") ||
@@ -3636,13 +3644,13 @@ export function Shell(p: {
       }
       go(targetId);
     });
-    c.onMenuAction?.((action) => {
+    c.onMenuAction?.((action, eventProbeGen) => {
       if (action === "requestQuit") {
         void (async () => {
-          let probeGen: number | undefined;
+          let probeGen: number | undefined = eventProbeGen;
           if (c.ackQuitProbe) {
             try {
-              const ack = await c.ackQuitProbe();
+              const ack = await c.ackQuitProbe(eventProbeGen);
               if (ack && ack.acknowledged === false) {
                 return;
               }
@@ -3654,10 +3662,17 @@ export function Shell(p: {
               // Proceed with quit handshake even if ack_quit_probe fails on a mock bridge.
             }
           }
+          if (probeGen !== undefined) {
+            activeQuitProbeGen = probeGen;
+          }
+          if (confirmingQuit() || quitPrompt()) {
+            return;
+          }
           const dirtyCount = getAllDirtyBuffers().length;
           if (hasAnyDirtyBuffers() || dirtyCount > 0) {
             scheduleDirtyBufferSync(Math.max(dirtyCount, 1), true);
             setQuitError("");
+            setQuitPersistenceFailure(false);
             setQuitPrompt(true);
           } else {
             await requestConfirmQuit({ probeGen });
@@ -6263,6 +6278,7 @@ export function Shell(p: {
             if (quitBusy()) return;
             setQuitBusy(true);
             setQuitError("");
+            setQuitPersistenceFailure(false);
             try {
               const result = await saveAllDirtyBuffers();
               if (result.failed.length > 0) {
@@ -6291,9 +6307,14 @@ export function Shell(p: {
           };
           const handleDiscardAndQuit = () => {
             if (quitBusy()) return;
+            const consentedToDiscardPersistence = quitPersistenceFailure();
             discardAllDirtyBuffers();
+            setQuitError("");
+            setQuitPersistenceFailure(false);
             setQuitPrompt(false);
-            void requestConfirmQuit({ ignorePersistenceFailures: true });
+            void requestConfirmQuit({
+              ignorePersistenceFailures: consentedToDiscardPersistence,
+            });
           };
           return (
             <Modal
@@ -6305,6 +6326,7 @@ export function Shell(p: {
               onClose={() => {
                 if (!quitBusy()) {
                   setQuitError("");
+                  setQuitPersistenceFailure(false);
                   setQuitPrompt(false);
                 }
               }}
@@ -6328,6 +6350,7 @@ export function Shell(p: {
                     disabled={quitBusy()}
                     onClick={() => {
                       setQuitError("");
+                      setQuitPersistenceFailure(false);
                       setQuitPrompt(false);
                     }}
                   >

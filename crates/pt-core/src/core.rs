@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
@@ -84,6 +84,50 @@ pub type ClearSessionNotificationsHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type PreviewNotificationSoundHandler = Arc<dyn Fn(String) -> bool + Send + Sync>;
 pub type HideWindowHandler = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type BadgeCountHandler = Arc<dyn Fn(usize) -> bool + Send + Sync>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuitProbeStart {
+    /// Started a fresh (or re-armed acked) quit probe with `(probe_gen, sync_seq_before)`.
+    Started { probe_gen: u64, sync_seq_before: u64 },
+    /// A quit probe is already awaiting ack or a fallback dialog is open; coalesced
+    /// without superseding or cancelling the active quit flow.
+    Coalesced { probe_gen: u64 },
+    /// Application is already committed to quitting.
+    AlreadyQuitting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuitFallbackChoice {
+    QuitAnyway,
+    Cancel,
+    DialogUnavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuitFallbackOutcome {
+    Skipped,
+    Cancelled,
+    ArmedForRepeatQuit,
+    ConfirmedQuit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveQuitProbe {
+    gen: u64,
+    sync_seq_before: u64,
+    acked: bool,
+}
+
+#[derive(Debug, Default)]
+struct QuitState {
+    dirty_buffer_count: usize,
+    dirty_buffer_sync_seq: u64,
+    next_probe_gen: u64,
+    active_probe: Option<ActiveQuitProbe>,
+    is_quitting: bool,
+    fallback_dialog_open: bool,
+    unresponsive_quit_armed_until: Option<std::time::Instant>,
+}
+
 pub type ConfirmQuitHandler = Arc<dyn Fn() + Send + Sync>;
 
 /// Options controlling how [`Core`] locates state, data and the Polytoken binary.
@@ -587,10 +631,7 @@ impl Core {
             on_badge_count_change: options.on_badge_count_change,
             on_confirm_quit: options.on_confirm_quit,
             current_badge_count: AtomicUsize::new(0),
-            dirty_buffer_count: AtomicUsize::new(0),
-            dirty_buffer_sync_seq: AtomicU64::new(0),
-            quit_probe_gen: AtomicU64::new(0),
-            quit_probe_cancelled: AtomicBool::new(false),
+            quit_state: StdMutex::new(QuitState::default()),
             last_badge_count: StdMutex::new(None),
             sleep_inhibitor: StdMutex::new(SleepInhibitor::new()),
             external_launcher: StdMutex::new(None),
@@ -730,60 +771,229 @@ impl Core {
 
     /// Routes a native desktop menu bar action back to the UI.
     pub fn trigger_menu_action(&self, action: impl Into<String>) {
+        self.trigger_menu_action_with_probe_gen(action, None);
+    }
+
+    /// Routes a native desktop menu bar action back to the UI, optionally
+    /// attaching a quit probe generation.
+    pub fn trigger_menu_action_with_probe_gen(
+        &self,
+        action: impl Into<String>,
+        probe_gen: Option<u64>,
+    ) {
         self.inner.emit_event(BridgeEvent::MenuAction {
             action: action.into(),
+            probe_gen,
         });
     }
 
     /// Returns the number of dirty editor buffers currently reported by the UI.
     pub fn dirty_buffer_count(&self) -> usize {
-        self.inner.dirty_buffer_count.load(AtomicOrdering::SeqCst)
+        self.inner
+            .quit_state
+            .lock()
+            .map(|s| s.dirty_buffer_count)
+            .unwrap_or(0)
     }
 
     /// Monotonically incremented whenever the UI reports dirty-buffer state,
     /// acknowledges a quit probe, or confirms quit.
     pub fn dirty_buffer_sync_seq(&self) -> u64 {
-        self.inner.dirty_buffer_sync_seq.load(AtomicOrdering::SeqCst)
-    }
-
-    /// Starts a new native quit probe, clearing any previous fallback-cancel flag
-    /// and returning `(probe_gen, sync_seq_before)`.
-    pub fn begin_quit_probe(&self) -> (u64, u64) {
         self.inner
-            .quit_probe_cancelled
-            .store(false, AtomicOrdering::SeqCst);
-        let probe_gen = self
-            .inner
-            .quit_probe_gen
-            .fetch_add(1, AtomicOrdering::SeqCst)
-            + 1;
-        let sync_seq = self.dirty_buffer_sync_seq();
-        (probe_gen, sync_seq)
+            .quit_state
+            .lock()
+            .map(|s| s.dirty_buffer_sync_seq)
+            .unwrap_or(0)
     }
 
-    /// Returns the current native quit probe generation counter.
+    /// Returns whether the application has atomically committed to quitting.
+    pub fn is_quitting(&self) -> bool {
+        self.inner
+            .quit_state
+            .lock()
+            .map(|s| s.is_quitting)
+            .unwrap_or(false)
+    }
+
+    /// Marks the application as quitting under the unified `QuitState` lock.
+    pub fn mark_quitting(&self) {
+        if let Ok(mut state) = self.inner.quit_state.lock() {
+            state.is_quitting = true;
+            state.active_probe = None;
+            state.unresponsive_quit_armed_until = None;
+        }
+    }
+
+    /// Returns whether a native quit fallback dialog is currently open.
+    pub fn is_fallback_dialog_open(&self) -> bool {
+        self.inner
+            .quit_state
+            .lock()
+            .map(|s| s.fallback_dialog_open)
+            .unwrap_or(false)
+    }
+
+    /// Starts or coalesces a native quit probe under the single `QuitState` mutex.
+    ///
+    /// - If already quitting, returns `AlreadyQuitting`.
+    /// - If an unacknowledged probe is already in flight or a fallback dialog is open,
+    ///   coalesces without cancelling/superseding the active probe.
+    /// - If an acknowledged probe is already active (e.g. renderer is draining writes,
+    ///   showing the quit modal, or cancelled the UI modal), re-arms with the SAME
+    ///   `probe_gen` so any in-flight `confirm_quit(probe_gen)` is not invalidated.
+    /// - Otherwise allocates a new monotonically increasing `probe_gen`.
+    pub fn begin_quit_probe(&self) -> QuitProbeStart {
+        let Ok(mut state) = self.inner.quit_state.lock() else {
+            return QuitProbeStart::AlreadyQuitting;
+        };
+        if state.is_quitting {
+            return QuitProbeStart::AlreadyQuitting;
+        }
+        if state.fallback_dialog_open {
+            let probe_gen = state
+                .active_probe
+                .map(|p| p.gen)
+                .unwrap_or(state.next_probe_gen);
+            return QuitProbeStart::Coalesced { probe_gen };
+        }
+        let sync_seq_now = state.dirty_buffer_sync_seq;
+        if let Some(ref mut probe) = state.active_probe {
+            if !probe.acked {
+                return QuitProbeStart::Coalesced {
+                    probe_gen: probe.gen,
+                };
+            }
+            probe.acked = false;
+            probe.sync_seq_before = sync_seq_now;
+            return QuitProbeStart::Started {
+                probe_gen: probe.gen,
+                sync_seq_before: probe.sync_seq_before,
+            };
+        }
+        state.next_probe_gen += 1;
+        let probe_gen = state.next_probe_gen;
+        let sync_seq_before = state.dirty_buffer_sync_seq;
+        state.active_probe = Some(ActiveQuitProbe {
+            gen: probe_gen,
+            sync_seq_before,
+            acked: false,
+        });
+        QuitProbeStart::Started {
+            probe_gen,
+            sync_seq_before,
+        }
+    }
+
+    /// Returns the latest allocated quit probe generation counter.
     pub fn quit_probe_gen(&self) -> u64 {
-        self.inner.quit_probe_gen.load(AtomicOrdering::SeqCst)
+        self.inner
+            .quit_state
+            .lock()
+            .map(|s| s.next_probe_gen)
+            .unwrap_or(0)
     }
 
-    /// Cancels `expected_probe_gen` if it is still the active probe, advancing the
-    /// generation counter and marking the probe cancelled so any late `confirm_quit`
-    /// from that probe is rejected.
+    /// Atomically checks whether the timed-out probe `(probe_gen, sync_seq_before)`
+    /// should open a native fallback dialog, and if so marks `fallback_dialog_open = true`
+    /// and returns `Some(dirty_buffer_count)`.
+    pub fn try_enter_quit_fallback_dialog(
+        &self,
+        probe_gen: u64,
+        sync_seq_before: u64,
+    ) -> Option<usize> {
+        let mut state = self.inner.quit_state.lock().ok()?;
+        if state.dirty_buffer_sync_seq != sync_seq_before {
+            state.unresponsive_quit_armed_until = None;
+            return None;
+        }
+        if state.is_quitting || state.fallback_dialog_open {
+            return None;
+        }
+        let active = state.active_probe?;
+        if active.gen != probe_gen || active.acked || active.sync_seq_before != sync_seq_before {
+            return None;
+        }
+        state.fallback_dialog_open = true;
+        Some(state.dirty_buffer_count)
+    }
+
+    /// Releases `fallback_dialog_open` if a fallback task exits abnormally before
+    /// calling `resolve_quit_fallback_choice`.
+    pub fn release_quit_fallback_dialog(&self) {
+        if let Ok(mut state) = self.inner.quit_state.lock() {
+            state.fallback_dialog_open = false;
+        }
+    }
+
+    /// Atomically revalidates `(probe_gen, sync_seq_before)`, clears `fallback_dialog_open`,
+    /// and applies the fallback dialog choice (including committing `is_quitting = true`
+    /// or cancelling/arming) under the single `QuitState` mutex.
+    pub fn resolve_quit_fallback_choice(
+        &self,
+        probe_gen: u64,
+        sync_seq_before: u64,
+        choice: QuitFallbackChoice,
+        now: std::time::Instant,
+        arm_window: std::time::Duration,
+    ) -> QuitFallbackOutcome {
+        let Ok(mut state) = self.inner.quit_state.lock() else {
+            return QuitFallbackOutcome::Skipped;
+        };
+        state.fallback_dialog_open = false;
+        if state.dirty_buffer_sync_seq != sync_seq_before {
+            state.unresponsive_quit_armed_until = None;
+            return QuitFallbackOutcome::Skipped;
+        }
+        if state.is_quitting {
+            return QuitFallbackOutcome::Skipped;
+        }
+        let Some(active) = state.active_probe else {
+            return QuitFallbackOutcome::Skipped;
+        };
+        if active.gen != probe_gen || active.acked || active.sync_seq_before != sync_seq_before {
+            return QuitFallbackOutcome::Skipped;
+        }
+
+        match choice {
+            QuitFallbackChoice::QuitAnyway => {
+                state.unresponsive_quit_armed_until = None;
+                state.is_quitting = true;
+                state.active_probe = None;
+                QuitFallbackOutcome::ConfirmedQuit
+            }
+            QuitFallbackChoice::Cancel => {
+                state.unresponsive_quit_armed_until = None;
+                state.active_probe = None;
+                state.next_probe_gen += 1;
+                QuitFallbackOutcome::Cancelled
+            }
+            QuitFallbackChoice::DialogUnavailable => {
+                if let Some(deadline) = state.unresponsive_quit_armed_until {
+                    if now <= deadline {
+                        state.unresponsive_quit_armed_until = None;
+                        state.is_quitting = true;
+                        state.active_probe = None;
+                        return QuitFallbackOutcome::ConfirmedQuit;
+                    }
+                }
+                state.unresponsive_quit_armed_until = Some(now + arm_window);
+                state.active_probe = None;
+                QuitFallbackOutcome::ArmedForRepeatQuit
+            }
+        }
+    }
+
+    /// Cancels `expected_probe_gen` if it is still the active probe, clearing the
+    /// active probe and advancing `next_probe_gen` so any late `ack_quit_probe` or
+    /// `confirm_quit` from that probe is rejected.
     pub fn cancel_quit_probe(&self, expected_probe_gen: u64) -> bool {
-        if self
-            .inner
-            .quit_probe_gen
-            .compare_exchange(
-                expected_probe_gen,
-                expected_probe_gen + 1,
-                AtomicOrdering::SeqCst,
-                AtomicOrdering::SeqCst,
-            )
-            .is_ok()
-        {
-            self.inner
-                .quit_probe_cancelled
-                .store(true, AtomicOrdering::SeqCst);
+        let Ok(mut state) = self.inner.quit_state.lock() else {
+            return false;
+        };
+        if !state.is_quitting && state.active_probe.is_some_and(|p| p.gen == expected_probe_gen) {
+            state.active_probe = None;
+            state.next_probe_gen += 1;
+            state.unresponsive_quit_armed_until = None;
             true
         } else {
             false
@@ -849,10 +1059,7 @@ pub(crate) struct Inner {
     on_badge_count_change: Option<BadgeCountHandler>,
     on_confirm_quit: Option<ConfirmQuitHandler>,
     current_badge_count: AtomicUsize,
-    dirty_buffer_count: AtomicUsize,
-    dirty_buffer_sync_seq: AtomicU64,
-    quit_probe_gen: AtomicU64,
-    quit_probe_cancelled: AtomicBool,
+    quit_state: StdMutex<QuitState>,
     last_badge_count: StdMutex<Option<usize>>,
     sleep_inhibitor: StdMutex<SleepInhibitor>,
     external_launcher: StdMutex<Option<ExternalLauncher>>,
@@ -5722,36 +5929,75 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             encode(PreviewNotificationSoundResponse { played })
         }
         BridgeRequest::SetDirtyBufferCount { count } => {
-            inner.dirty_buffer_count.store(count, AtomicOrdering::SeqCst);
-            inner
-                .dirty_buffer_sync_seq
-                .fetch_add(1, AtomicOrdering::SeqCst);
+            if let Ok(mut state) = inner.quit_state.lock() {
+                state.dirty_buffer_count = count;
+                state.dirty_buffer_sync_seq += 1;
+                state.unresponsive_quit_armed_until = None;
+            }
             encode(AckResponse::default())
         }
-        BridgeRequest::AckQuitProbe => {
-            inner
-                .dirty_buffer_sync_seq
-                .fetch_add(1, AtomicOrdering::SeqCst);
-            let cancelled = inner.quit_probe_cancelled.load(AtomicOrdering::SeqCst);
-            let probe_gen = inner.quit_probe_gen.load(AtomicOrdering::SeqCst);
-            encode(AckQuitProbeResponse {
-                acknowledged: !cancelled,
-                probe_gen,
-            })
+        BridgeRequest::AckQuitProbe { probe_gen } => {
+            let response = {
+                let mut state = inner
+                    .quit_state
+                    .lock()
+                    .map_err(|_| rpc_error("internal_error", "quit state lock poisoned"))?;
+                let req_gen = probe_gen.filter(|&g| g > 0);
+                if !state.is_quitting {
+                    if let (Some(req_gen), Some(active)) = (req_gen, state.active_probe.as_mut()) {
+                        if active.gen == req_gen {
+                            active.acked = true;
+                            state.dirty_buffer_sync_seq += 1;
+                            state.unresponsive_quit_armed_until = None;
+                            AckQuitProbeResponse {
+                                acknowledged: true,
+                                probe_gen: req_gen,
+                            }
+                        } else {
+                            AckQuitProbeResponse {
+                                acknowledged: false,
+                                probe_gen: active.gen,
+                            }
+                        }
+                    } else {
+                        AckQuitProbeResponse {
+                            acknowledged: false,
+                            probe_gen: state
+                                .active_probe
+                                .map(|p| p.gen)
+                                .unwrap_or(state.next_probe_gen),
+                        }
+                    }
+                } else {
+                    AckQuitProbeResponse {
+                        acknowledged: false,
+                        probe_gen: state.next_probe_gen,
+                    }
+                }
+            };
+            encode(response)
         }
         BridgeRequest::ConfirmQuit { probe_gen } => {
-            let cancelled = inner.quit_probe_cancelled.load(AtomicOrdering::SeqCst);
-            let current_gen = inner.quit_probe_gen.load(AtomicOrdering::SeqCst);
-            if cancelled || probe_gen.is_some_and(|gen| gen != current_gen) {
-                return Err(rpc_error(
-                    "quit_cancelled",
-                    "Quit request was cancelled or superseded.",
-                ));
+            {
+                let mut state = inner
+                    .quit_state
+                    .lock()
+                    .map_err(|_| rpc_error("internal_error", "quit state lock poisoned"))?;
+                let req_gen = probe_gen.filter(|&g| g > 0);
+                let authorized = !state.is_quitting
+                    && req_gen.is_some_and(|g| state.active_probe.is_some_and(|p| p.gen == g));
+                if !authorized {
+                    return Err(rpc_error(
+                        "quit_cancelled",
+                        "Quit request was cancelled or superseded.",
+                    ));
+                }
+                state.is_quitting = true;
+                state.active_probe = None;
+                state.dirty_buffer_count = 0;
+                state.dirty_buffer_sync_seq += 1;
+                state.unresponsive_quit_armed_until = None;
             }
-            inner.dirty_buffer_count.store(0, AtomicOrdering::SeqCst);
-            inner
-                .dirty_buffer_sync_seq
-                .fetch_add(1, AtomicOrdering::SeqCst);
             if let Some(handler) = inner.on_confirm_quit.clone() {
                 let _ = tokio::task::spawn_blocking(move || handler()).await;
             }
@@ -9205,5 +9451,200 @@ mod tests {
         assert_eq!(raw_text, None);
         assert_eq!(parsed.project_rel_path.as_deref(), Some("report.html"));
         assert!(!parsed.is_scratch);
+    }
+
+    #[tokio::test]
+    async fn quit_state_requires_matching_generation_on_ack_and_confirm() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-quit-gen-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create tempdir");
+
+        let confirm_calls = Arc::new(AtomicUsize::new(0));
+        let cc = Arc::clone(&confirm_calls);
+        let core = Core::with_options(CoreOptions {
+            state_dir_override: Some(tmp.join("state")),
+            polytoken_data_dir_override: Some(tmp.join("data")),
+            on_confirm_quit: Some(Arc::new(move || {
+                cc.fetch_add(1, AtomicOrdering::SeqCst);
+            })),
+            ..Default::default()
+        })
+        .await
+        .expect("core init");
+
+        // Without an active probe, missing/0/arbitrary ack and confirm are rejected cleanly.
+        let seq0 = core.dirty_buffer_sync_seq();
+        let ack_none = core.rpc(serde_json::json!({ "type": "ack_quit_probe" })).await;
+        assert_eq!(ack_none["ok"], serde_json::json!(true));
+        assert_eq!(ack_none["data"]["acknowledged"], serde_json::json!(false));
+        assert_eq!(core.dirty_buffer_sync_seq(), seq0);
+
+        let ack_zero = core
+            .rpc(serde_json::json!({ "type": "ack_quit_probe", "probe_gen": 0 }))
+            .await;
+        assert_eq!(ack_zero["data"]["acknowledged"], serde_json::json!(false));
+        assert_eq!(core.dirty_buffer_sync_seq(), seq0);
+
+        let confirm_none = core.rpc(serde_json::json!({ "type": "confirm_quit" })).await;
+        assert_eq!(confirm_none["ok"], serde_json::json!(false));
+        assert_eq!(confirm_none["error"]["code"], serde_json::json!("quit_cancelled"));
+
+        // Start probe 1, then cancel it; start probe 2.
+        let QuitProbeStart::Started { probe_gen: gen1, .. } = core.begin_quit_probe() else {
+            panic!("expected Started for probe 1");
+        };
+        assert_eq!(gen1, 1);
+        assert!(core.cancel_quit_probe(gen1));
+        let QuitProbeStart::Started { probe_gen: gen2, sync_seq_before: seq_before_2 } =
+            core.begin_quit_probe()
+        else {
+            panic!("expected Started for probe 2");
+        };
+        assert!(gen2 > gen1);
+
+        // Stale ack (gen1, 0, omitted) must NOT acknowledge or advance sync_seq for gen2.
+        for bad_req in [
+            serde_json::json!({ "type": "ack_quit_probe", "probe_gen": gen1 }),
+            serde_json::json!({ "type": "ack_quit_probe", "probe_gen": 0 }),
+            serde_json::json!({ "type": "ack_quit_probe" }),
+        ] {
+            let res = core.rpc(bad_req).await;
+            assert_eq!(res["data"]["acknowledged"], serde_json::json!(false));
+            assert_eq!(core.dirty_buffer_sync_seq(), seq_before_2);
+        }
+
+        // Stale confirm (gen1, 0, omitted) must be rejected without setting is_quitting.
+        for bad_req in [
+            serde_json::json!({ "type": "confirm_quit", "probe_gen": gen1 }),
+            serde_json::json!({ "type": "confirm_quit", "probe_gen": 0 }),
+            serde_json::json!({ "type": "confirm_quit" }),
+        ] {
+            let res = core.rpc(bad_req).await;
+            assert_eq!(res["ok"], serde_json::json!(false));
+            assert_eq!(res["error"]["code"], serde_json::json!("quit_cancelled"));
+            assert!(!core.is_quitting());
+            assert_eq!(confirm_calls.load(AtomicOrdering::SeqCst), 0);
+        }
+
+        // Matching gen2 ack succeeds and advances sync_seq.
+        let ack_ok = core
+            .rpc(serde_json::json!({ "type": "ack_quit_probe", "probe_gen": gen2 }))
+            .await;
+        assert_eq!(ack_ok["data"]["acknowledged"], serde_json::json!(true));
+        assert_eq!(ack_ok["data"]["probe_gen"], serde_json::json!(gen2));
+        assert!(core.dirty_buffer_sync_seq() > seq_before_2);
+
+        // Matching gen2 confirm succeeds and atomically sets is_quitting.
+        let confirm_ok = core
+            .rpc(serde_json::json!({ "type": "confirm_quit", "probe_gen": gen2 }))
+            .await;
+        assert_eq!(confirm_ok["ok"], serde_json::json!(true));
+        assert!(core.is_quitting());
+        assert_eq!(confirm_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Duplicate confirm after quitting is rejected.
+        let dup = core
+            .rpc(serde_json::json!({ "type": "confirm_quit", "probe_gen": gen2 }))
+            .await;
+        assert_eq!(dup["ok"], serde_json::json!(false));
+        assert_eq!(confirm_calls.load(AtomicOrdering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn quit_state_coalesces_probes_and_fallback_dialogs_and_commits_atomically() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-quit-coalesce-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create tempdir");
+
+        let core = Core::with_options(CoreOptions {
+            state_dir_override: Some(tmp.join("state")),
+            polytoken_data_dir_override: Some(tmp.join("data")),
+            ..Default::default()
+        })
+        .await
+        .expect("core init");
+
+        // 1. Concurrent unacked begin_quit_probe coalesces without superseding gen1.
+        let QuitProbeStart::Started { probe_gen: gen1, sync_seq_before: seq1 } =
+            core.begin_quit_probe()
+        else {
+            panic!("expected Started");
+        };
+        assert_eq!(
+            core.begin_quit_probe(),
+            QuitProbeStart::Coalesced { probe_gen: gen1 }
+        );
+        assert_eq!(core.quit_probe_gen(), gen1);
+
+        // 2. Fallback dialog open coalesces overlapping fallback entries and begin_quit_probe.
+        assert_eq!(core.try_enter_quit_fallback_dialog(gen1, seq1), Some(0));
+        assert!(core.is_fallback_dialog_open());
+        assert_eq!(core.try_enter_quit_fallback_dialog(gen1, seq1), None);
+        assert_eq!(
+            core.begin_quit_probe(),
+            QuitProbeStart::Coalesced { probe_gen: gen1 }
+        );
+
+        // Cancel fallback dialog releases fallback_dialog_open and retires gen1.
+        let outcome = core.resolve_quit_fallback_choice(
+            gen1,
+            seq1,
+            QuitFallbackChoice::Cancel,
+            std::time::Instant::now(),
+            Duration::from_secs(15),
+        );
+        assert_eq!(outcome, QuitFallbackOutcome::Cancelled);
+        assert!(!core.is_fallback_dialog_open());
+        assert!(!core.is_quitting());
+
+        // 3. Repeated Cmd+Q while an acked probe is active reuses the SAME probe_gen
+        // so an in-flight confirm_quit(gen2) is NOT cancelled!
+        let QuitProbeStart::Started { probe_gen: gen2, .. } = core.begin_quit_probe() else {
+            panic!("expected Started for gen2");
+        };
+        let ack = core
+            .rpc(serde_json::json!({ "type": "ack_quit_probe", "probe_gen": gen2 }))
+            .await;
+        assert_eq!(ack["data"]["acknowledged"], serde_json::json!(true));
+
+        let QuitProbeStart::Started { probe_gen: reused_gen, sync_seq_before: seq_reused } =
+            core.begin_quit_probe()
+        else {
+            panic!("expected Started reusing gen2");
+        };
+        assert_eq!(reused_gen, gen2);
+
+        // Fallback dialog opens for reused_gen, then confirm_quit(gen2) races and wins
+        // atomically; fallback resolution MUST observe is_quitting and return Skipped!
+        assert_eq!(
+            core.try_enter_quit_fallback_dialog(reused_gen, seq_reused),
+            Some(0)
+        );
+        let confirm = core
+            .rpc(serde_json::json!({ "type": "confirm_quit", "probe_gen": gen2 }))
+            .await;
+        assert_eq!(confirm["ok"], serde_json::json!(true));
+        assert!(core.is_quitting());
+
+        let stale_fallback = core.resolve_quit_fallback_choice(
+            reused_gen,
+            seq_reused,
+            QuitFallbackChoice::QuitAnyway,
+            std::time::Instant::now(),
+            Duration::from_secs(15),
+        );
+        assert_eq!(stale_fallback, QuitFallbackOutcome::Skipped);
+        assert!(!core.is_fallback_dialog_open());
+        assert_eq!(core.begin_quit_probe(), QuitProbeStart::AlreadyQuitting);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

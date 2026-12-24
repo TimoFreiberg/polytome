@@ -507,7 +507,7 @@ export async function live(): Promise<Live> {
     ssh_hosts: [],
   });
   let notificationFocusCb: ((sessionId: string) => void) | undefined;
-  let menuActionCb: ((action: string) => void) | undefined;
+  let menuActionCb: ((action: string, probeGen?: number) => void) | undefined;
   const MAX_NOTIFIED_TAGS = 1000;
   const notifiedTags = new Set<string>();
   const prevSessionActivity = new Map<
@@ -1259,7 +1259,7 @@ export async function live(): Promise<Live> {
       return;
     }
     if (e.type === "menu_action") {
-      menuActionCb?.(e.action);
+      menuActionCb?.(e.action, e.probe_gen);
       return;
     }
     if (e.type === "prompt_acknowledged") {
@@ -2213,67 +2213,74 @@ export async function live(): Promise<Live> {
     setDirtyBufferCount: async (count) => {
       await call({ type: "set_dirty_buffer_count", count });
     },
-    ackQuitProbe: async () => {
-      return await call({ type: "ack_quit_probe" });
+    ackQuitProbe: async (probeGen) => {
+      return await call({
+        type: "ack_quit_probe",
+        ...(probeGen !== undefined ? { probe_gen: probeGen } : {}),
+      });
     },
     confirmQuit: async (opts) => {
-      flushPendingDraftWrites();
-      const timeoutMs = opts?.flushTimeoutMs ?? 5000;
-      const deadline = Date.now() + timeoutMs;
-      while (true) {
+      const ignorePersistence = Boolean(opts?.ignorePersistenceFailures);
+      if (!ignorePersistence) {
         flushPendingDraftWrites();
-        const pending: Promise<void>[] = [
-          prefWriteTail,
-          ...storeWriteTails.values(),
-        ];
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-          throw new Error(
-            "Timed out waiting for pending settings and draft writes to finish.",
+        const timeoutMs = opts?.flushTimeoutMs ?? 5000;
+        const deadline = Date.now() + timeoutMs;
+        while (true) {
+          flushPendingDraftWrites();
+          const pending: Promise<void>[] = [
+            prefWriteTail,
+            ...storeWriteTails.values(),
+          ];
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
+            const err = new Error(
+              "Timed out waiting for pending settings and draft writes to finish.",
+            );
+            err.name = "PersistenceQuitError";
+            throw err;
+          }
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const timeoutPromise = new Promise<"timeout">((resolve) => {
+            timer = setTimeout(() => resolve("timeout"), remaining);
+          });
+          const settled = await Promise.race([
+            Promise.all(pending).then(() => "drained" as const),
+            timeoutPromise,
+          ]);
+          if (timer !== undefined) clearTimeout(timer);
+          if (settled === "timeout") {
+            const err = new Error(
+              "Timed out waiting for pending settings and draft writes to finish.",
+            );
+            err.name = "PersistenceQuitError";
+            throw err;
+          }
+          flushPendingDraftWrites();
+          const nextPending: Promise<void>[] = [
+            prefWriteTail,
+            ...storeWriteTails.values(),
+          ];
+          if (
+            nextPending.length === pending.length &&
+            nextPending.every((p, idx) => p === pending[idx])
+          ) {
+            break;
+          }
+        }
+        if (prefWriteFailures.size > 0 || storeWriteFailures.size > 0) {
+          const reasons = [
+            ...prefWriteFailures.values(),
+            ...storeWriteFailures.values(),
+          ];
+          const first = reasons[0] ?? "Persistence failed";
+          const extra =
+            reasons.length > 1 ? ` (+${reasons.length - 1} more)` : "";
+          const err = new Error(
+            `Failed to save settings or drafts before quitting: ${first}${extra}`,
           );
+          err.name = "PersistenceQuitError";
+          throw err;
         }
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const timeoutPromise = new Promise<"timeout">((resolve) => {
-          timer = setTimeout(() => resolve("timeout"), remaining);
-        });
-        const settled = await Promise.race([
-          Promise.all(pending).then(() => "drained" as const),
-          timeoutPromise,
-        ]);
-        if (timer !== undefined) clearTimeout(timer);
-        if (settled === "timeout") {
-          throw new Error(
-            "Timed out waiting for pending settings and draft writes to finish.",
-          );
-        }
-        flushPendingDraftWrites();
-        const nextPending: Promise<void>[] = [
-          prefWriteTail,
-          ...storeWriteTails.values(),
-        ];
-        if (
-          nextPending.length === pending.length &&
-          nextPending.every((p, idx) => p === pending[idx])
-        ) {
-          break;
-        }
-      }
-      if (opts?.ignorePersistenceFailures) {
-        prefWriteFailures.clear();
-        storeWriteFailures.clear();
-      } else if (prefWriteFailures.size > 0 || storeWriteFailures.size > 0) {
-        const reasons = [
-          ...prefWriteFailures.values(),
-          ...storeWriteFailures.values(),
-        ];
-        const first = reasons[0] ?? "Persistence failed";
-        const extra =
-          reasons.length > 1 ? ` (+${reasons.length - 1} more)` : "";
-        const err = new Error(
-          `Failed to save settings or drafts before quitting: ${first}${extra}`,
-        );
-        err.name = "QuitPersistenceError";
-        throw err;
       }
       if (opts?.shouldAbort?.()) {
         return;
@@ -2282,6 +2289,10 @@ export async function live(): Promise<Live> {
         type: "confirm_quit",
         ...(opts?.probeGen !== undefined ? { probe_gen: opts.probeGen } : {}),
       });
+      if (ignorePersistence) {
+        prefWriteFailures.clear();
+        storeWriteFailures.clear();
+      }
     },
     hideWindow: async () => {
       await call({ type: "hide_window" });
