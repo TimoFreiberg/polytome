@@ -734,6 +734,8 @@ small svg.lucide {
 }
 .sidebar > .scroll {
   margin-bottom: 10px;
+  margin-right: -10px;
+  padding-right: 18px;
 }
 .project,
 .result {

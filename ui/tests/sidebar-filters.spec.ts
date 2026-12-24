@@ -714,4 +714,73 @@ test.describe("N4 sidebar pinning and activity filters", () => {
     await expect(p.locator("[data-snoozed-section]")).toHaveCount(0);
     await expect(p.locator('[data-session-id="b"]')).toBeVisible();
   });
+
+  test("sidebar scroll container keeps >= 16px right clearance for expanded hover scrollbar without horizontal overflow", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1340, height: 870 });
+    await p.goto("/?demo");
+    await expect(p.locator(".operator")).toContainText("startup");
+    await expect(p.locator('[data-session-id="a"]')).toBeVisible();
+
+    // Snooze one session so `.sidebar-snoozed-count` is also rendered inside `.sidebar > .scroll`.
+    await p.locator('[data-session-id="b"]').click({ button: "right" });
+    await p.locator("[data-ctx-snooze-1h]").click();
+    await expect(p.locator("[data-snoozed-count]")).toBeVisible();
+
+    const measureClearance = async () => {
+      await p.locator('[data-session-id="a"]').hover();
+      return p.evaluate(() => {
+        const sidebar = document.querySelector<HTMLElement>(".sidebar");
+        const scroll = document.querySelector<HTMLElement>(".sidebar > .scroll");
+        if (!sidebar || !scroll) {
+          throw new Error("Missing .sidebar or .sidebar > .scroll");
+        }
+        const sidebarRect = sidebar.getBoundingClientRect();
+        const scrollRect = scroll.getBoundingClientRect();
+        const clearanceOf = (selector: string) => {
+          const el = scroll.querySelector<HTMLElement>(selector);
+          if (!el) throw new Error(`Missing ${selector}`);
+          return scrollRect.right - el.getBoundingClientRect().right;
+        };
+        return {
+          sidebarOverflow: sidebar.scrollWidth - sidebar.clientWidth,
+          scrollOverflow: scroll.scrollWidth - scroll.clientWidth,
+          scrollRightDelta: Math.abs(scrollRect.right - sidebarRect.right),
+          sessionTimeClearance: clearanceOf('[data-session-id="a"] .session-time'),
+          archiveClearance: clearanceOf('[data-session-id="a"] .archive'),
+          pinClearance: clearanceOf('[data-session-id="a"] .session-pin'),
+          projectActionsClearance: clearanceOf(
+            '[data-project-group="local:atlas"] .project-actions',
+          ),
+          snoozedCountClearance: clearanceOf(".sidebar-snoozed-count"),
+        };
+      });
+    };
+
+    const desktop = await measureClearance();
+    expect(desktop.sidebarOverflow).toBeLessThanOrEqual(0);
+    expect(desktop.scrollOverflow).toBeLessThanOrEqual(0);
+    expect(desktop.scrollRightDelta).toBeLessThanOrEqual(1);
+    expect(desktop.sessionTimeClearance).toBeGreaterThanOrEqual(16);
+    expect(desktop.archiveClearance).toBeGreaterThanOrEqual(16);
+    expect(desktop.pinClearance).toBeGreaterThanOrEqual(16);
+    expect(desktop.projectActionsClearance).toBeGreaterThanOrEqual(16);
+    expect(desktop.snoozedCountClearance).toBeGreaterThanOrEqual(16);
+
+    // Narrow viewport preserves clearance without horizontal overflow.
+    await p.setViewportSize({ width: 760, height: 520 });
+    const narrow = await measureClearance();
+    expect(narrow.sidebarOverflow).toBeLessThanOrEqual(0);
+    expect(narrow.scrollOverflow).toBeLessThanOrEqual(0);
+    expect(narrow.scrollRightDelta).toBeLessThanOrEqual(1);
+    expect(narrow.sessionTimeClearance).toBeGreaterThanOrEqual(16);
+    expect(narrow.archiveClearance).toBeGreaterThanOrEqual(16);
+    expect(narrow.pinClearance).toBeGreaterThanOrEqual(16);
+    expect(narrow.projectActionsClearance).toBeGreaterThanOrEqual(16);
+    expect(narrow.snoozedCountClearance).toBeGreaterThanOrEqual(16);
+  });
 });
