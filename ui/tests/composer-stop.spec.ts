@@ -48,7 +48,9 @@ async function setupStopHarness(
       image_count?: number;
     }>;
     holdTypes?: string[];
+    holdStoreKeys?: string[];
     failNext?: Record<string, string>;
+    failStoreKeys?: Record<string, string>;
     secondSession?: boolean;
     clientStore?: {
       prompt_drafts?: Record<string, unknown>;
@@ -58,7 +60,9 @@ async function setupStopHarness(
   const rpcCalls: Array<Record<string, unknown>> = [];
   const heldRpcs: DeferredRpc[] = [];
   const holdSet = new Set(opts?.holdTypes ?? []);
+  const holdStoreKeySet = new Set(opts?.holdStoreKeys ?? []);
   const failNext = { ...(opts?.failNext ?? {}) };
+  const failStoreKeys = { ...(opts?.failStoreKeys ?? {}) };
   const promptDraftsStore: Record<string, unknown> = {
     ...(opts?.clientStore?.prompt_drafts ?? {}),
   };
@@ -217,11 +221,30 @@ async function setupStopHarness(
         req.namespace === "prompt_drafts" &&
         typeof req.key === "string"
       ) {
-        if (req.value === null) {
-          delete promptDraftsStore[req.key];
-        } else {
-          promptDraftsStore[req.key] = req.value;
+        const storeKey = req.key;
+        if (failStoreKeys[storeKey]) {
+          respondErr(failStoreKeys[storeKey]);
+          return;
         }
+        const applyStoreWrite = () => {
+          if (req.value === null) {
+            delete promptDraftsStore[storeKey];
+          } else {
+            promptDraftsStore[storeKey] = req.value;
+          }
+        };
+        if (holdStoreKeySet.has(storeKey)) {
+          heldRpcs.push({
+            req,
+            resolve: (data) => {
+              applyStoreWrite();
+              respondOk(data ?? { applied: true });
+            },
+            reject: (error) => respondErr(error),
+          });
+          return;
+        }
+        applyStoreWrite();
         respondOk({ applied: true });
         return;
       }
@@ -261,11 +284,32 @@ async function setupStopHarness(
     );
   };
 
+  const pushQueueUpdate = (
+    queuedInputs: Array<{
+      id: string;
+      preview: string;
+      queue_revision: number;
+      image_count?: number;
+    }>,
+  ) => {
+    if (!socket) throw new Error("WebSocket not connected");
+    socket.send(
+      JSON.stringify({
+        event: {
+          type: "session_queue_updated",
+          session_key: sessionKey,
+          queued_inputs: queuedInputs,
+        },
+      }),
+    );
+  };
+
   return {
     rpcCalls,
     heldRpcs,
     promptDraftsStore,
     pushTurnState,
+    pushQueueUpdate,
     callsOf: (type: string) => rpcCalls.filter((c) => c.type === type),
   };
 }
@@ -901,4 +945,176 @@ test("multi-item recall persists incremental recovery before deleting cached que
   expect(promptDraftsStore["local:stop-1"]).toMatchObject({
     parts: ["Full rich Q2 prompt"],
   });
+});
+
+test("early QueueItemRemoved before dequeue response and during delayed recovery write does not prune cached queued payload", async ({
+  page,
+}) => {
+  const cachedQ2Payload = {
+    parts: ["Full rich Q2 prompt"],
+    images: [
+      { media_type: "image/png", data_base64: ONE_PX_PNG.toString("base64") },
+    ],
+  };
+  const cachedQ1Payload = {
+    parts: ["Full rich Q1 prompt"],
+    images: [],
+  };
+  const q1 = { id: "q1", preview: "First queued", queue_revision: 8 };
+
+  const { heldRpcs, rpcCalls, promptDraftsStore, pushQueueUpdate } =
+    await setupStopHarness(page, {
+      queue: [q1, queued],
+      holdTypes: ["dequeue_newest_prompt"],
+      holdStoreKeys: ["__recall_recovery__:local:stop-1"],
+      clientStore: {
+        prompt_drafts: {
+          "__queued__:local:stop-1": {
+            q1: { payload: cachedQ1Payload, seen_in_queue: true, saved_at_ms: 1 },
+            q2: { payload: cachedQ2Payload, seen_in_queue: true, saved_at_ms: 2 },
+          },
+        },
+      },
+    });
+
+  await page.getByLabel("Edit queued prompt").click();
+  await expect.poll(() => heldRpcs.length).toBe(1);
+  expect(heldRpcs[0].req).toMatchObject({
+    type: "dequeue_newest_prompt",
+    expected_item_id: "q2",
+  });
+
+  // QueueItemRemoved arrives BEFORE dequeue_newest_prompt resolves!
+  pushQueueUpdate([q1]);
+  await expect(page.locator("[data-queued-tray]")).not.toContainText(
+    queued.preview,
+  );
+  await page.waitForTimeout(80);
+
+  // Reactive pruning must NOT have deleted q2 from the durable queued payload cache.
+  expect(
+    (promptDraftsStore["__queued__:local:stop-1"] as Record<string, unknown>)
+      ?.q2,
+  ).toBeDefined();
+  expect(
+    rpcCalls.filter(
+      (c) =>
+        c.type === "put_client_store_entry" &&
+        c.key === "__queued__:local:stop-1",
+    ),
+  ).toHaveLength(0);
+
+  // Resolve q2 dequeue; saveRecallRecoveryPayload is now held in flight.
+  heldRpcs[0].resolve({ applied: true, dequeued_item: removed });
+  await expect.poll(() => heldRpcs.length).toBe(2);
+  expect(heldRpcs[1].req).toMatchObject({
+    type: "put_client_store_entry",
+    key: "__recall_recovery__:local:stop-1",
+  });
+
+  // Even if another queue update arrives while recovery write is pending, q2 stays intact.
+  pushQueueUpdate([q1]);
+  await page.waitForTimeout(80);
+  expect(
+    (promptDraftsStore["__queued__:local:stop-1"] as Record<string, unknown>)
+      ?.q2,
+  ).toBeDefined();
+  expect(
+    rpcCalls.filter(
+      (c) =>
+        c.type === "put_client_store_entry" &&
+        c.key === "__queued__:local:stop-1",
+    ),
+  ).toHaveLength(0);
+
+  // Once the recovery write is durably acknowledged, q2 is removed from __queued__
+  // and recall proceeds to q1.
+  heldRpcs[1].resolve({ applied: true });
+  await expect
+    .poll(
+      () =>
+        (
+          promptDraftsStore["__queued__:local:stop-1"] as
+            | Record<string, unknown>
+            | undefined
+        )?.q2,
+    )
+    .toBeUndefined();
+  expect(
+    (promptDraftsStore["__queued__:local:stop-1"] as Record<string, unknown>)
+      ?.q1,
+  ).toBeDefined();
+  await expect.poll(() => heldRpcs.length).toBe(3);
+  expect(heldRpcs[2].req).toMatchObject({
+    type: "dequeue_newest_prompt",
+    expected_item_id: "q1",
+  });
+});
+
+test("failed recovery and draft writes keep cached queued payload protected from reactive pruning after QueueItemRemoved", async ({
+  page,
+}) => {
+  const cachedQ2Payload = {
+    parts: ["Full rich Q2 prompt"],
+    images: [
+      { media_type: "image/png", data_base64: ONE_PX_PNG.toString("base64") },
+    ],
+  };
+
+  const { heldRpcs, rpcCalls, promptDraftsStore, pushQueueUpdate } =
+    await setupStopHarness(page, {
+      queue: [queued],
+      holdTypes: ["dequeue_newest_prompt"],
+      failStoreKeys: {
+        "__recall_recovery__:local:stop-1": "recovery write failed",
+        "local:stop-1": "draft write failed",
+      },
+      clientStore: {
+        prompt_drafts: {
+          "__queued__:local:stop-1": {
+            q2: { payload: cachedQ2Payload, seen_in_queue: true, saved_at_ms: 2 },
+          },
+        },
+      },
+    });
+
+  await page.getByLabel("Edit queued prompt").click();
+  await expect.poll(() => heldRpcs.length).toBe(1);
+
+  // QueueItemRemoved arrives before dequeue response.
+  pushQueueUpdate([]);
+  await expect(page.locator("[data-queued-tray]")).toHaveCount(0);
+
+  // Resolve dequeue; both recovery write and draft write will fail.
+  heldRpcs[0].resolve({ applied: true, dequeued_item: removed });
+  await expect(page.locator("[data-composer]")).toHaveText(
+    "Full rich Q2 prompt",
+  );
+  await expect
+    .poll(
+      () =>
+        rpcCalls.filter(
+          (c) =>
+            c.type === "put_client_store_entry" && c.key === "local:stop-1",
+        ).length,
+    )
+    .toBeGreaterThanOrEqual(1);
+
+  // Push another empty queue update after recall finishes with failed persistence.
+  pushQueueUpdate([]);
+  await page.waitForTimeout(80);
+
+  // Because neither recovery nor draft persistence succeeded, q2 must remain intact
+  // in __queued__:local:stop-1 instead of being pruned.
+  expect(
+    (promptDraftsStore["__queued__:local:stop-1"] as Record<string, unknown>)
+      ?.q2,
+  ).toBeDefined();
+  expect(
+    rpcCalls.filter(
+      (c) =>
+        c.type === "put_client_store_entry" &&
+        c.key === "__queued__:local:stop-1",
+    ),
+  ).toHaveLength(0);
 });

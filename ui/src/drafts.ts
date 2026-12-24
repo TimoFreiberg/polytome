@@ -441,6 +441,10 @@ const [unsentDraftMap, setUnsentDraftMap] = createSignal<
 const [draftWriteFailureMap, setDraftWriteFailureMap] = createSignal<
   Record<string, DraftWriteFailure>
 >({});
+const EMPTY_PROTECTED_QUEUE_IDS: ReadonlySet<string> = new Set();
+const [recallProtectedQueueMap, setRecallProtectedQueueMap] = createSignal<
+  Record<string, ReadonlySet<string>>
+>({});
 
 type PendingLegacyCleanup = {
   storageKey: string;
@@ -973,15 +977,74 @@ export function clearRecallRecoveryPayload(
   );
 }
 
+export function getRecallProtectedQueueIds(
+  sessionKey: string,
+): ReadonlySet<string> {
+  return recallProtectedQueueMap()[sessionKey] ?? EMPTY_PROTECTED_QUEUE_IDS;
+}
+
+export function protectRecallQueueItems(
+  sessionKey: string,
+  queueItemIds: Iterable<string>,
+): void {
+  const toAdd = Array.from(queueItemIds).filter(Boolean);
+  if (toAdd.length === 0) return;
+  setRecallProtectedQueueMap((cur) => {
+    const prev = cur[sessionKey];
+    let changed = !prev;
+    const next = new Set(prev ?? []);
+    for (const id of toAdd) {
+      if (!next.has(id)) {
+        next.add(id);
+        changed = true;
+      }
+    }
+    if (!changed) return cur;
+    return { ...cur, [sessionKey]: next };
+  });
+}
+
+export function unprotectRecallQueueItems(
+  sessionKey: string,
+  queueItemIds: Iterable<string>,
+): void {
+  const toRemove = Array.from(queueItemIds).filter(Boolean);
+  if (toRemove.length === 0) return;
+  setRecallProtectedQueueMap((cur) => {
+    const prev = cur[sessionKey];
+    if (!prev || prev.size === 0) return cur;
+    let changed = false;
+    const next = new Set(prev);
+    for (const id of toRemove) {
+      if (next.delete(id)) {
+        changed = true;
+      }
+    }
+    if (!changed) return cur;
+    const copy = { ...cur };
+    if (next.size === 0) {
+      delete copy[sessionKey];
+    } else {
+      copy[sessionKey] = next;
+    }
+    return copy;
+  });
+}
+
 export function pruneQueuedItemPayloads(
   sessionKey: string,
   activeQueueIds: string[],
   writeStore?: DraftStoreWriter,
+  protectedQueueIds?: Iterable<string>,
 ): void {
   const map = readQueuedMap(sessionKey);
   const keys = Object.keys(map);
   if (keys.length === 0) return;
   const activeSet = new Set(activeQueueIds);
+  const sessionProtected = getRecallProtectedQueueIds(sessionKey);
+  const extraProtected = protectedQueueIds
+    ? new Set(protectedQueueIds)
+    : undefined;
   const now = Date.now();
   let changed = false;
   for (const id of keys) {
@@ -991,7 +1054,11 @@ export function pruneQueuedItemPayloads(
         map[id] = { ...entry, seen_in_queue: true };
         changed = true;
       }
-    } else if (entry.seen_in_queue || now - (entry.saved_at_ms || 0) > 15_000) {
+    } else if (
+      !sessionProtected.has(id) &&
+      !extraProtected?.has(id) &&
+      (entry.seen_in_queue || now - (entry.saved_at_ms || 0) > 15_000)
+    ) {
       delete map[id];
       changed = true;
     }
@@ -2472,5 +2539,6 @@ export function resetDraftRegistryForTest(): void {
   canonicalWriter = null;
   setUnsentDraftMap({});
   setDraftWriteFailureMap({});
+  setRecallProtectedQueueMap({});
   resetAllReferences();
 }

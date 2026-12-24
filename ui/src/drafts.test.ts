@@ -16,12 +16,15 @@ import {
   getPendingDraftWritePromises,
   getPromptDraft,
   getQueuedItemPayload,
+  getRecallProtectedQueueIds,
   getRecallRecoveryPayload,
   getSessionDraftWriteFailure,
   getStoredDraftSessions,
   hasUnsentDraft,
   hydrateDraftRegistry,
   interviewDraftStoreKey,
+  protectRecallQueueItems,
+  pruneQueuedItemPayloads,
   RECALL_RECOVERY_STORE_PREFIX,
   reconcileAcceptedDraft,
   reconcileLaunchedRecallStash,
@@ -39,6 +42,7 @@ import {
   saveRecallRecoveryPayload,
   saveStoredDraftSessions,
   swapStashedRecallDraft,
+  unprotectRecallQueueItems,
   type DraftNamespace,
   type DraftPayload,
   type PasteBlock,
@@ -1566,5 +1570,72 @@ describe("R50 durable draft retry, legacy conflict merging, and deferred legacy 
     expect(
       writes.some((w) => w.key === `${RECALL_RECOVERY_STORE_PREFIX}local:s3`),
     ).toBe(false);
+  });
+
+  it("protects recall-participating queued payloads from reactive pruning until unprotected", async () => {
+    const writes: Array<{ key: string; value: unknown | null }> = [];
+    const writeStore = vi.fn(async (key: string, value: unknown | null) => {
+      writes.push({ key, value });
+    });
+
+    const q1Payload = { parts: ["First queued ", sampleRef], images: [] };
+    const q2Payload = {
+      parts: ["Second queued"],
+      images: [{ media_type: "image/png", data_base64: "IMG2" }],
+    };
+
+    saveQueuedItemPayload("local:s1", "q1", q1Payload, writeStore);
+    saveQueuedItemPayload("local:s1", "q2", q2Payload, writeStore);
+    saveQueuedItemPayload("local:s2", "q2", q2Payload, writeStore);
+
+    // Mark all items as seen_in_queue.
+    pruneQueuedItemPayloads("local:s1", ["q1", "q2"], writeStore);
+    pruneQueuedItemPayloads("local:s2", ["q2"], writeStore);
+    await Promise.all(getPendingDraftWritePromises());
+    writes.length = 0;
+
+    // Protect q1 and q2 for local:s1 recall; q2 in local:s2 is NOT protected.
+    protectRecallQueueItems("local:s1", ["q1", "q2"]);
+    expect(Array.from(getRecallProtectedQueueIds("local:s1"))).toEqual([
+      "q1",
+      "q2",
+    ]);
+
+    // Simulate early QueueItemRemoved for q2 arriving before dequeue resolves.
+    pruneQueuedItemPayloads("local:s1", ["q1"], writeStore);
+    pruneQueuedItemPayloads("local:s2", [], writeStore);
+    await Promise.all(getPendingDraftWritePromises());
+
+    // local:s1 q2 is preserved and no store write was emitted for local:s1.
+    expect(getQueuedItemPayload("local:s1", "q2")).toEqual(q2Payload);
+    expect(getQueuedItemPayload("local:s1", "q1")).toEqual(q1Payload);
+    expect(
+      writes.some((w) => w.key === "__queued__:local:s1"),
+    ).toBe(false);
+
+    // Unprotected local:s2 q2 WAS pruned.
+    expect(getQueuedItemPayload("local:s2", "q2")).toBeNull();
+    expect(
+      writes.some((w) => w.key === "__queued__:local:s2" && w.value === null),
+    ).toBe(true);
+
+    // Explicit protectedQueueIds parameter also protects items independently.
+    writes.length = 0;
+    unprotectRecallQueueItems("local:s1", ["q2"]);
+    pruneQueuedItemPayloads("local:s1", ["q1"], writeStore, ["q2"]);
+    await Promise.all(getPendingDraftWritePromises());
+    expect(getQueuedItemPayload("local:s1", "q2")).toEqual(q2Payload);
+    expect(writes).toEqual([]);
+
+    // Once unprotected and not passed in protectedQueueIds, pruning removes q2.
+    pruneQueuedItemPayloads("local:s1", ["q1"], writeStore);
+    await Promise.all(getPendingDraftWritePromises());
+    expect(getQueuedItemPayload("local:s1", "q2")).toBeNull();
+    expect(getQueuedItemPayload("local:s1", "q1")).toEqual(q1Payload);
+    expect(writes.some((w) => w.key === "__queued__:local:s1")).toBe(true);
+
+    // resetDraftRegistryForTest clears protection state.
+    resetDraftRegistryForTest();
+    expect(getRecallProtectedQueueIds("local:s1").size).toBe(0);
   });
 });

@@ -83,11 +83,13 @@ import {
   finishPromptRecallPastNewest,
   getPromptDraft,
   getQueuedItemPayload,
+  getRecallProtectedQueueIds,
   getSessionDraftWriteFailure,
   isBaseDraftPayloadNonEmpty,
   isDraftPayloadNonEmpty,
   isMountedDraftEditorActive,
   isPasteBlock,
+  protectRecallQueueItems,
   pruneQueuedItemPayloads,
   reconcileAcceptedDraft,
   recordDraftEdit,
@@ -100,6 +102,7 @@ import {
   swapStashedRecallDraft,
   saveQueuedItemPayload,
   saveRecallRecoveryPayload,
+  unprotectRecallQueueItems,
   type DraftBasePayload,
   type DraftImage,
   type DraftPart,
@@ -2636,12 +2639,13 @@ export function Composer(p: {
   }
   createEffect(() => {
     const activeIds = p.view.queued_inputs.map((q) => q.id);
-    pruneQueuedItemPayloads(id, activeIds, writeDraftStore);
+    const protectedIds = getRecallProtectedQueueIds(id);
+    pruneQueuedItemPayloads(id, activeIds, writeDraftStore, protectedIds);
   });
   async function restoreQueuedPrompt(
     restored: DraftBasePayload,
     notice?: string,
-  ) {
+  ): Promise<boolean> {
     if (isMounted) {
       save();
     }
@@ -2653,6 +2657,7 @@ export function Composer(p: {
     if (persisted) {
       await clearRecallRecoveryPayload(id, writeDraftStore).catch(() => {});
     }
+    return persisted;
   }
 
   const queueBusy = () => recallingQueue() || sending() || cancelling();
@@ -2717,6 +2722,22 @@ export function Composer(p: {
     }
     let expectedRevision = newest.queue_revision;
     const withdrawnPayloads: DraftBasePayload[] = [];
+    const participatingIds = mode === "edit" ? items.map((item) => item.id) : [];
+    const unpersistedWithdrawnIds = new Set<string>();
+    const remainingProtectedIds = new Set<string>(participatingIds);
+    const releasePersistedWithdrawnIds = () => {
+      if (unpersistedWithdrawnIds.size === 0) return;
+      const released = Array.from(unpersistedWithdrawnIds);
+      for (const wid of released) {
+        removeQueuedItemPayload(id, wid, writeDraftStore);
+        remainingProtectedIds.delete(wid);
+      }
+      unpersistedWithdrawnIds.clear();
+      unprotectRecallQueueItems(id, released);
+    };
+    if (participatingIds.length > 0) {
+      protectRecallQueueItems(id, participatingIds);
+    }
     setRecallingQueue(true);
     info("");
     try {
@@ -2735,7 +2756,6 @@ export function Composer(p: {
           throw Error("Withdrawal unconfirmed. Check the queue.");
         }
         expectedRevision += 1;
-        let recoveryPersisted = true;
         if (mode === "edit") {
           const payload: DraftBasePayload = cached
             ? cloneDraftBasePayload(cached)
@@ -2744,7 +2764,8 @@ export function Composer(p: {
                 images: removed.images.map((img) => ({ ...img })),
               };
           withdrawnPayloads.unshift(payload);
-          recoveryPersisted = await saveRecallRecoveryPayload(
+          unpersistedWithdrawnIds.add(target.id);
+          const recoveryPersisted = await saveRecallRecoveryPayload(
             id,
             combineDraftPayloads(withdrawnPayloads),
             writeDraftStore,
@@ -2752,20 +2773,30 @@ export function Composer(p: {
             () => true,
             () => false,
           );
-        }
-        if (recoveryPersisted) {
+          if (recoveryPersisted) {
+            releasePersistedWithdrawnIds();
+          }
+        } else {
           removeQueuedItemPayload(id, target.id, writeDraftStore);
         }
       }
       if (mode === "edit" && withdrawnPayloads.length > 0) {
-        await restoreQueuedPrompt(combineDraftPayloads(withdrawnPayloads));
+        const draftPersisted = await restoreQueuedPrompt(
+          combineDraftPayloads(withdrawnPayloads),
+        );
+        if (draftPersisted) {
+          releasePersistedWithdrawnIds();
+        }
       }
     } catch (err) {
       if (mode === "edit" && withdrawnPayloads.length > 0) {
-        await restoreQueuedPrompt(
+        const draftPersisted = await restoreQueuedPrompt(
           combineDraftPayloads(withdrawnPayloads),
           "Could not withdraw all queued prompts. " + String(err),
         );
+        if (draftPersisted) {
+          releasePersistedWithdrawnIds();
+        }
       } else if (isMounted) {
         info(
           (mode === "cancel"
@@ -2774,6 +2805,15 @@ export function Composer(p: {
         );
       }
     } finally {
+      const toRelease: string[] = [];
+      for (const pid of remainingProtectedIds) {
+        if (!unpersistedWithdrawnIds.has(pid)) {
+          toRelease.push(pid);
+        }
+      }
+      if (toRelease.length > 0) {
+        unprotectRecallQueueItems(id, toRelease);
+      }
       if (isMounted) setRecallingQueue(false);
     }
   }
