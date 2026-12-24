@@ -6047,21 +6047,20 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     .menu_accel_sync_watermark
                     .lock()
                     .unwrap_or_else(|err| err.into_inner());
-                let incoming = match (epoch, generation) {
-                    (Some(client_epoch), Some(client_gen)) => (client_epoch, client_gen),
-                    (Some(client_epoch), None) => {
+                let client_epoch = epoch.unwrap_or(0);
+                let incoming = match generation {
+                    Some(client_gen) => (client_epoch, client_gen),
+                    None => {
                         if client_epoch < watermark.0 {
                             return encode(AckResponse::default());
                         }
                         let next_gen = if client_epoch == watermark.0 {
-                            watermark.1 + 1
+                            watermark.1.saturating_add(1)
                         } else {
                             1
                         };
                         (client_epoch, next_gen)
                     }
-                    (None, Some(client_gen)) => (watermark.0, client_gen),
-                    (None, None) => (watermark.0, watermark.1 + 1),
                 };
                 if incoming < *watermark {
                     return encode(AckResponse::default());

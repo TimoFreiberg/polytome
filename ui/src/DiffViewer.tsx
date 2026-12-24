@@ -42,7 +42,11 @@ import { RpcCallError } from "./transport";
 import { writeClipboard } from "./model";
 import { hasOpenModal } from "./Modal";
 import { isEditableTarget, isImeEvent, isRecordingShortcut } from "./keys";
-import { PANE_FIND_EVENT, type PaneFindEventDetail } from "./paneFind";
+import {
+  PANE_FIND_EVENT,
+  matchesPaneFindEvent,
+  type PaneFindEventDetail,
+} from "./paneFind";
 import {
   clearPaneScrollLock,
   usePaneScrollMemory,
@@ -3076,19 +3080,20 @@ export function DiffViewer(p: DocumentProps) {
 
     const onPaneFind = (ev: Event) => {
       const detail = (ev as CustomEvent<PaneFindEventDetail>).detail;
-      const targetSession = detail?.session_key ?? detail?.sessionKey;
-      if (targetSession && targetSession !== p.view.session_key) {
-        return;
-      }
-      const targetPaneId = detail?.pane_id ?? detail?.paneId;
-      if (targetPaneId) {
-        if (targetPaneId !== p.pane.id) return;
-      } else if (!isDiffNavScoped()) {
-        return;
-      }
       if (!rootEl?.isConnected || rootEl.offsetParent === null) return;
       const myPane = rootEl.closest("[data-pane]");
       if (myPane?.hasAttribute("hidden")) return;
+      if (
+        !matchesPaneFindEvent(ev, {
+          paneEl: myPane,
+          rootEl,
+          paneIds: [p.pane.id],
+          sessionKey: p.view.session_key,
+          matchesFallback: () => isDiffNavScoped(),
+        })
+      ) {
+        return;
+      }
       if (ev.cancelable) ev.preventDefault();
       openFindBar(detail?.query);
     };
@@ -3178,19 +3183,25 @@ export function DiffViewer(p: DocumentProps) {
     if (rawSlice.length === 0) return null;
 
     // Choose effectiveSide FIRST so quote, endpoints, and context come exclusively from that side.
-    const effectiveSide: "old" | "new" | "ctx" = splitCol
-      ? splitCol === "left"
-        ? "old"
-        : "new"
-      : rawSlice.length === 1
-        ? side
-        : rawSlice.every((l) => l.kind === "del" || l.wsCollapsed === "old")
-          ? "old"
-          : rawSlice.some((l) => l.kind === "add" || l.wsCollapsed === "new")
-            ? "new"
-            : rawSlice.some((l) => l.kind === "del" || l.wsCollapsed === "old")
-              ? "old"
-              : "ctx";
+    const effectiveSide: "old" | "new" | "ctx" = (() => {
+      if (splitCol) return splitCol === "left" ? "old" : "new";
+      if (rawSlice.length === 1) return side;
+      const hasRealAdd = rawSlice.some((l) => l.kind === "add");
+      const hasRealDel = rawSlice.some((l) => l.kind === "del");
+      if (hasRealDel && !hasRealAdd) return "old";
+      if (hasRealAdd) return "new";
+      const hasOnlyNewWs = rawSlice.some(
+        (l) => l.wsCollapsed === "new" && l.old_line == null,
+      );
+      const hasOnlyOldWs = rawSlice.some(
+        (l) => l.wsCollapsed === "old" && l.new_line == null,
+      );
+      if (hasOnlyOldWs && !hasOnlyNewWs) return "old";
+      if (hasOnlyNewWs) return "new";
+      if (rawSlice.some((l) => l.wsCollapsed === "new")) return "new";
+      if (rawSlice.some((l) => l.wsCollapsed === "old")) return "old";
+      return "ctx";
+    })();
 
     const picked: Array<{
       num: number | null;

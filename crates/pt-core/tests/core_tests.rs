@@ -3689,6 +3689,26 @@ async fn sync_menu_accelerators_accepts_webview_reload_epoch_and_rejects_stale_u
             .await,
     );
 
+    // Delayed epoch-less (legacy) requests are treated as epoch 0 and rejected
+    // once any epoch >= 1 snapshot has been accepted, even with a high generation.
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "sync_menu_accelerators",
+                "generation": 999,
+                "accelerators": { "find": "Meta+KeyL" }
+            }))
+            .await,
+    );
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "sync_menu_accelerators",
+                "accelerators": { "find": "Meta+KeyM" }
+            }))
+            .await,
+    );
+
     // Webview reloads: gets a higher client_epoch and restarts generation at 1.
     let boot2 = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
     let epoch2 = boot2["client_epoch"]

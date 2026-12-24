@@ -39,7 +39,7 @@ import {
 } from "./attachmentCache";
 import { Modal, hasOpenModal } from "./Modal";
 import { isImeEvent, registerCommandHandlers } from "./keys";
-import { PANE_FIND_EVENT, type PaneFindEventDetail } from "./paneFind";
+import { PANE_FIND_EVENT, matchesPaneFindEvent } from "./paneFind";
 import {
   ImageLightbox,
   normalizeSafeImageMime,
@@ -4027,48 +4027,27 @@ export function Transcript(p: {
     };
     window.addEventListener("pt-reveal-upload", onRevealUpload);
     const onPaneFind = (ev: Event) => {
-      const detail = (ev as CustomEvent<PaneFindEventDetail>).detail;
       const myPane = el.closest("[data-pane]");
       if (!myPane || myPane.hasAttribute("hidden")) return;
       if (myPane.getAttribute("data-pane") !== "chat") return;
-      const hasExplicitPane = !!(
-        detail?.pane ||
-        detail?.pane_id ||
-        detail?.paneId
-      );
-      if (detail?.pane) {
-        if (
-          typeof detail.pane === "string"
-            ? detail.pane !== "chat" && detail.pane !== "transcript"
-            : detail.pane !== myPane
-        ) {
-          return;
-        }
-      }
-      const targetPaneId = detail?.pane_id ?? detail?.paneId;
+      const isForeignPaneNode = (node: EventTarget | null) => {
+        if (!(node instanceof Element)) return false;
+        const pane = node.closest("[data-pane]");
+        if (pane && pane !== myPane) return true;
+        return !!node.closest(".right-sidebar");
+      };
       if (
-        targetPaneId &&
-        targetPaneId !== "chat" &&
-        targetPaneId !== "transcript"
+        !matchesPaneFindEvent(ev, {
+          paneEl: myPane,
+          rootEl: el,
+          paneIds: ["chat", "transcript"],
+          sessionKey: p.sessionKey,
+          matchesFallback: (event) =>
+            !isForeignPaneNode(event.target) &&
+            !isForeignPaneNode(document.activeElement),
+        })
       ) {
         return;
-      }
-      const targetSession = detail?.session_key ?? detail?.sessionKey;
-      if (targetSession && targetSession !== p.sessionKey) return;
-      if (!hasExplicitPane) {
-        const isForeignPaneNode = (node: EventTarget | null) => {
-          if (!(node instanceof Element)) return false;
-          const pane = node.closest("[data-pane]");
-          if (pane && pane !== myPane) return true;
-          return !!node.closest(".right-sidebar");
-        };
-        if (
-          isForeignPaneNode(detail?.target ?? null) ||
-          isForeignPaneNode(ev.target) ||
-          isForeignPaneNode(document.activeElement)
-        ) {
-          return;
-        }
       }
       openFindBar();
     };

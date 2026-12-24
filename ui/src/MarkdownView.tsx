@@ -9,7 +9,7 @@ import { decorateFencedCodeBlocks } from "./codeHighlight";
 import { mountMermaidBlock } from "./mermaidBlock";
 import { openExternalUrl } from "./transport";
 import { isImeEvent } from "./keys";
-import { PANE_FIND_EVENT, type PaneFindEventDetail } from "./paneFind";
+import { PANE_FIND_EVENT, matchesPaneFindEvent } from "./paneFind";
 
 export type MarkdownViewProps = {
   content: string;
@@ -381,19 +381,20 @@ export function MarkdownView(p: MarkdownViewProps) {
 
     const onPaneFind = (ev: Event) => {
       if (p.active === false) return;
-      const detail = (ev as CustomEvent<PaneFindEventDetail>).detail;
       const root = scopeRoot();
       if (!root) return;
-      const targetPaneId = detail?.paneId ?? detail?.pane_id;
-      const targetSession = detail?.sessionKey ?? detail?.session_key;
-      const matchesPane =
-        (targetPaneId &&
-          targetPaneId === p.paneId &&
-          (!targetSession || targetSession === p.view.session_key)) ||
-        (detail?.target instanceof Node && root.contains(detail.target)) ||
-        (!detail &&
+      const myPane = root.closest("[data-pane]");
+      if (myPane?.hasAttribute("hidden")) return;
+      const matchesPane = matchesPaneFindEvent(ev, {
+        paneEl: myPane,
+        rootEl: root,
+        paneIds: [p.paneId, "markdown"],
+        sessionKey: p.view.session_key,
+        matchesFallback: (_ev, detail) =>
+          !detail &&
           document.activeElement instanceof Node &&
-          root.contains(document.activeElement));
+          root.contains(document.activeElement),
+      });
       if (!matchesPane) return;
       ev.preventDefault();
       openFindBar();
