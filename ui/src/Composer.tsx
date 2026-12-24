@@ -4064,6 +4064,8 @@ export function Composer(p: {
         break;
       case "/mcp":
       case "/model-option":
+      case "/lsp":
+      case "/plugins":
         p.api().open(
           { id: "session_info", kind: "session_info", title: "Session Info" },
           { pin: true },
@@ -4082,18 +4084,6 @@ export function Composer(p: {
         if (p.view.attached.todos.length)
           p.api().open({ id: "todos", kind: "todos", title: "Todos" });
         else info("No todos");
-        break;
-      case "/lsp":
-        info(
-          JSON.stringify(
-            await call({ type: "lsp_status", session_key }),
-            null,
-            2,
-          ),
-        );
-        break;
-      case "/plugins":
-        info(JSON.stringify(p.view.catalog.plugins, null, 2));
         break;
       case "/refresh":
         await p.client.refresh(id);

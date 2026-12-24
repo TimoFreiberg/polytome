@@ -45,6 +45,16 @@ export function decodeStreamBytes(dataBase64: string): Uint8Array {
   }
   return bytes;
 }
+export function isDesktopHost(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+export function isMacDesktopOverlay(): boolean {
+  return (
+    isDesktopHost() &&
+    typeof navigator !== "undefined" &&
+    /Mac/i.test(navigator.platform || navigator.userAgent)
+  );
+}
 export function subscribeStream(
   stream: string,
   onFrame: (frame: StreamFrame) => void,
@@ -52,7 +62,7 @@ export function subscribeStream(
   if (activeStreamConnector) {
     return activeStreamConnector(stream, onFrame);
   }
-  if ("__TAURI_INTERNALS__" in window) {
+  if (isDesktopHost()) {
     return subscribeTauriStream(stream, onFrame);
   }
   throw new Error("Bridge stream transport not connected");
@@ -253,7 +263,7 @@ export async function connect(
   options?: ConnectOptions,
 ): Promise<BridgeConnection> {
   activeDispose?.();
-  if ("__TAURI_INTERNALS__" in window) {
+  if (isDesktopHost()) {
     let disposed = false;
     let unlisten: (() => void) | null = null;
     const tauriSubscriptions = new Set<StreamSubscription>();

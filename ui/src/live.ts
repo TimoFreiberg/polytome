@@ -16,6 +16,11 @@ import type {
 } from "./bridge-contract";
 import type { ArchiveSessionResponse } from "./responses";
 import {
+  PersistenceQuitError,
+  type PersistenceFailureCategory,
+  type PersistenceFailureItem,
+} from "./quitCoordinator";
+import {
   connect,
   isTransportDisconnectError,
   isRpcError,
@@ -211,6 +216,7 @@ export interface Live extends Client {
   ) => void;
   refresh: (id: string) => Promise<void>;
   loadOlderHistory: (id: string) => Promise<LoadOlderHistoryStatus>;
+  olderHistoryError: (id: string) => string;
   subscribe: (id: string) => () => void;
   failure: () => string;
   bridgeState: () => BridgeConnectionState;
@@ -679,7 +685,21 @@ export async function live(): Promise<Live> {
   const [transportFailure, setTransportFailure] = createSignal("");
   const [recoveryFailure, setRecoveryFailure] = createSignal("");
   const [bootstrapFailure, setBootstrapFailure] = createSignal("");
-  const [historyFailure, setHistoryFailure] = createSignal("");
+  const [historyPagingErrors, setHistoryPagingErrors] = createStore<
+    Record<string, { cursor: string; message: string } | undefined>
+  >({});
+  function clearHistoryPagingError(sessionKey: string) {
+    if (historyPagingErrors[sessionKey] !== undefined) {
+      setHistoryPagingErrors(sessionKey, undefined);
+    }
+  }
+  function clearAllHistoryPagingErrors() {
+    for (const key of Object.keys(historyPagingErrors)) {
+      if (historyPagingErrors[key] !== undefined) {
+        setHistoryPagingErrors(key, undefined);
+      }
+    }
+  }
   const [readySubscription, setReadySubscription] = createSignal<{
     id: string;
     gen: number;
@@ -819,7 +839,6 @@ export async function live(): Promise<Live> {
   const failure = () =>
     recoveryFailure() ||
     bootstrapFailure() ||
-    historyFailure() ||
     transportFailure();
   const [active, select] = createSignal("");
   const olderHistoryInFlight = new Map<
@@ -1578,8 +1597,8 @@ export async function live(): Promise<Live> {
         subHandle.lastCompletedEpoch = startEpoch;
         if (!lagRecoveryInFlight && lagRetryTimer === undefined) {
           setRecoveryFailure("");
-          setHistoryFailure("");
         }
+        clearHistoryPagingError(targetId);
       } finally {
         if (subHandle.inFlight?.promise === run) {
           subHandle.inFlight = null;
@@ -1893,7 +1912,7 @@ export async function live(): Promise<Live> {
           ) {
             lagRetryDelayMs = 200;
             setRecoveryFailure("");
-            setHistoryFailure("");
+            clearAllHistoryPagingErrors();
           }
         } catch (err) {
           if (disposed) {
@@ -2257,7 +2276,7 @@ export async function live(): Promise<Live> {
           lagRetryTimer = undefined;
           lagRetryDelayMs = 200;
           setRecoveryFailure("");
-          setHistoryFailure("");
+          clearHistoryPagingError(cur);
         }
       } catch (err) {
         if (
@@ -2699,6 +2718,183 @@ export async function live(): Promise<Live> {
       persistDraftSessions(next);
     } else {
       persistDraftSessions(drafts());
+    }
+  }
+  const PERSISTENCE_CATEGORY_LABEL: Record<PersistenceFailureCategory, string> = {
+    editorRecovery: "editor recovery state",
+    editorRecoveryDeletion: "discarded editor recovery state",
+    promptDrafts: "prompt drafts",
+    commentDrafts: "comment drafts",
+    interviewDrafts: "interview drafts",
+    preferences: "settings",
+    store: "workspace state",
+  };
+  function formatPersistenceCategories(
+    categories: PersistenceFailureCategory[],
+  ): string {
+    const labels = categories.map((c) => PERSISTENCE_CATEGORY_LABEL[c]);
+    if (labels.length === 0) return "pending changes";
+    if (labels.length === 1) return labels[0]!;
+    if (labels.length === 2) return `${labels[0]} and ${labels[1]}`;
+    return `${labels.slice(0, -1).join(", ")}, and ${labels[labels.length - 1]}`;
+  }
+  function buildTimeoutPersistenceError(): PersistenceQuitError {
+    const categories: PersistenceFailureCategory[] = [];
+    const items: PersistenceFailureItem[] = [];
+    if (pendingPrefWrites.size > 0) {
+      categories.push("preferences");
+      for (const k of pendingPrefWrites.keys()) {
+        items.push({ category: "preferences", key: k, error: "Timed out" });
+      }
+    }
+    if (storeWriteTails.size > 0) {
+      categories.push("store");
+      for (const k of storeWriteTails.keys()) {
+        items.push({ category: "store", key: k, error: "Timed out" });
+      }
+    }
+    if (getPendingDraftWritePromises().length > 0) {
+      categories.push("promptDrafts");
+      items.push({ category: "promptDrafts", error: "Timed out" });
+    }
+    if (getPendingRecoveryWritePromises().length > 0) {
+      categories.push("editorRecovery");
+      items.push({ category: "editorRecovery", error: "Timed out" });
+    }
+    const summary = formatPersistenceCategories(categories);
+    return new PersistenceQuitError(
+      `Timed out waiting for pending ${summary} to finish.`,
+      { timedOut: true, categories, items },
+    );
+  }
+  async function drainAllPendingPersistence(
+    timeoutMs: number,
+    retryFailedWrites: boolean,
+  ): Promise<void> {
+    flushPendingDraftWrites();
+    flushPendingRecoveryWrites();
+    if (retryFailedWrites) {
+      const prefPatch: Record<string, unknown> = {};
+      let hasPrefPatch = false;
+      let sshHostsRetry: { hosts: SshHostInput[]; writeId?: number } | null =
+        null;
+      for (const [k, failed] of prefWriteFailures) {
+        if (pendingPrefWrites.has(k)) continue;
+        if (failed.kind === "ssh_hosts") {
+          sshHostsRetry = { hosts: failed.hosts, writeId: failed.writeId };
+        } else {
+          prefPatch[k] = failed.value;
+          hasPrefPatch = true;
+        }
+      }
+      if (hasPrefPatch) {
+        void savePrefs(
+          prefPatch as Partial<ClientStoreSnapshot["preferences"]>,
+        ).catch(() => {});
+      }
+      if (sshHostsRetry !== null) {
+        void configureSshHosts(sshHostsRetry.hosts, {
+          writeId: sshHostsRetry.writeId,
+        }).catch(() => {});
+      }
+      for (const [queueKey, failed] of storeWriteFailures) {
+        if (latestStoreWriteSeq.get(queueKey) !== failed.seq) continue;
+        void enqueueStoreWrite(
+          failed.namespace,
+          failed.key,
+          failed.value,
+        ).catch(() => {});
+      }
+      void retryAllFailedDraftWrites();
+      void retryFailedRecoveryWrites();
+    }
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      flushPendingDraftWrites();
+      flushPendingRecoveryWrites();
+      const pending: Promise<void>[] = [
+        prefWriteTail,
+        ...storeWriteTails.values(),
+        ...getPendingDraftWritePromises(),
+        ...getPendingRecoveryWritePromises(),
+      ];
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw buildTimeoutPersistenceError();
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise = new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), remaining);
+      });
+      const settled = await Promise.race([
+        Promise.all(pending).then(() => "drained" as const),
+        timeoutPromise,
+      ]);
+      if (timer !== undefined) clearTimeout(timer);
+      if (settled === "timeout") {
+        throw buildTimeoutPersistenceError();
+      }
+      flushPendingDraftWrites();
+      flushPendingRecoveryWrites();
+      const nextPending: Promise<void>[] = [
+        prefWriteTail,
+        ...storeWriteTails.values(),
+        ...getPendingDraftWritePromises(),
+        ...getPendingRecoveryWritePromises(),
+      ];
+      if (
+        nextPending.length === pending.length &&
+        nextPending.every((p, idx) => p === pending[idx])
+      ) {
+        break;
+      }
+    }
+    const draftFailures = getAllDraftWriteFailures();
+    const recoveryFailures = getRecoveryWriteFailures();
+    if (
+      prefWriteFailures.size > 0 ||
+      storeWriteFailures.size > 0 ||
+      draftFailures.length > 0 ||
+      recoveryFailures.length > 0
+    ) {
+      const items: PersistenceFailureItem[] = [];
+      const categorySet = new Set<PersistenceFailureCategory>();
+      for (const [k, f] of prefWriteFailures) {
+        categorySet.add("preferences");
+        items.push({ category: "preferences", key: k, error: f.error });
+      }
+      for (const f of storeWriteFailures.values()) {
+        categorySet.add("store");
+        items.push({ category: "store", key: f.key, error: f.error });
+      }
+      for (const f of draftFailures) {
+        const cat: PersistenceFailureCategory =
+          f.namespace === "comment_drafts"
+            ? "commentDrafts"
+            : f.namespace === "interview_drafts"
+              ? "interviewDrafts"
+              : "promptDrafts";
+        categorySet.add(cat);
+        items.push({ category: cat, key: f.key, error: f.error });
+      }
+      for (const f of recoveryFailures) {
+        const cat: PersistenceFailureCategory =
+          f.snapshot === null ? "editorRecoveryDeletion" : "editorRecovery";
+        categorySet.add(cat);
+        items.push({
+          category: cat,
+          key: f.snapshot?.relPath || f.key,
+          error: f.error,
+        });
+      }
+      const categories = Array.from(categorySet);
+      const first = items[0]?.error ?? "Persistence failed";
+      const extra = items.length > 1 ? ` (+${items.length - 1} more)` : "";
+      const summary = formatPersistenceCategories(categories);
+      throw new PersistenceQuitError(
+        `Failed to save ${summary} before quitting: ${first}${extra}`,
+        { timedOut: false, categories, items },
+      );
     }
   }
   return {
@@ -3179,115 +3375,7 @@ export async function live(): Promise<Live> {
     },
     drainPersistenceForExit: async (opts) => {
       const timeoutMs = opts?.flushTimeoutMs ?? 5000;
-      flushPendingDraftWrites();
-      flushPendingRecoveryWrites();
-      if (opts?.retryFailedWrites) {
-        const prefPatch: Record<string, unknown> = {};
-        let hasPrefPatch = false;
-        let sshHostsRetry: { hosts: SshHostInput[]; writeId?: number } | null =
-          null;
-        for (const [k, failed] of prefWriteFailures) {
-          if (pendingPrefWrites.has(k)) continue;
-          if (failed.kind === "ssh_hosts") {
-            sshHostsRetry = { hosts: failed.hosts, writeId: failed.writeId };
-          } else {
-            prefPatch[k] = failed.value;
-            hasPrefPatch = true;
-          }
-        }
-        if (hasPrefPatch) {
-          void savePrefs(
-            prefPatch as Partial<ClientStoreSnapshot["preferences"]>,
-          ).catch(() => {});
-        }
-        if (sshHostsRetry !== null) {
-          void configureSshHosts(sshHostsRetry.hosts, {
-            writeId: sshHostsRetry.writeId,
-          }).catch(() => {});
-        }
-        for (const [queueKey, failed] of storeWriteFailures) {
-          if (latestStoreWriteSeq.get(queueKey) !== failed.seq) continue;
-          void enqueueStoreWrite(
-            failed.namespace,
-            failed.key,
-            failed.value,
-          ).catch(() => {});
-        }
-        void retryAllFailedDraftWrites();
-        void retryFailedRecoveryWrites();
-      }
-      const deadline = Date.now() + timeoutMs;
-      while (true) {
-        flushPendingDraftWrites();
-        flushPendingRecoveryWrites();
-        const pending: Promise<void>[] = [
-          prefWriteTail,
-          ...storeWriteTails.values(),
-          ...getPendingDraftWritePromises(),
-          ...getPendingRecoveryWritePromises(),
-        ];
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-          const err = new Error(
-            "Timed out waiting for pending settings, drafts, and recovery writes to finish.",
-          );
-          err.name = "PersistenceQuitError";
-          throw err;
-        }
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const timeoutPromise = new Promise<"timeout">((resolve) => {
-          timer = setTimeout(() => resolve("timeout"), remaining);
-        });
-        const settled = await Promise.race([
-          Promise.all(pending).then(() => "drained" as const),
-          timeoutPromise,
-        ]);
-        if (timer !== undefined) clearTimeout(timer);
-        if (settled === "timeout") {
-          const err = new Error(
-            "Timed out waiting for pending settings, drafts, and recovery writes to finish.",
-          );
-          err.name = "PersistenceQuitError";
-          throw err;
-        }
-        flushPendingDraftWrites();
-        flushPendingRecoveryWrites();
-        const nextPending: Promise<void>[] = [
-          prefWriteTail,
-          ...storeWriteTails.values(),
-          ...getPendingDraftWritePromises(),
-          ...getPendingRecoveryWritePromises(),
-        ];
-        if (
-          nextPending.length === pending.length &&
-          nextPending.every((p, idx) => p === pending[idx])
-        ) {
-          break;
-        }
-      }
-      const draftFailures = getAllDraftWriteFailures();
-      const recoveryFailures = getRecoveryWriteFailures();
-      if (
-        prefWriteFailures.size > 0 ||
-        storeWriteFailures.size > 0 ||
-        draftFailures.length > 0 ||
-        recoveryFailures.length > 0
-      ) {
-        const reasons = [
-          ...[...prefWriteFailures.values()].map((f) => f.error),
-          ...[...storeWriteFailures.values()].map((f) => f.error),
-          ...draftFailures.map((f) => f.error),
-          ...recoveryFailures.map((f) => f.error),
-        ];
-        const first = reasons[0] ?? "Persistence failed";
-        const extra =
-          reasons.length > 1 ? ` (+${reasons.length - 1} more)` : "";
-        const err = new Error(
-          `Failed to save settings, drafts, or editor recovery state before quitting: ${first}${extra}`,
-        );
-        err.name = "PersistenceQuitError";
-        throw err;
-      }
+      await drainAllPendingPersistence(timeoutMs, Boolean(opts?.retryFailedWrites));
     },
     updateState,
     getUpdateState: async () => {
@@ -3315,115 +3403,7 @@ export async function live(): Promise<Live> {
       const ignorePersistence = Boolean(opts?.ignorePersistenceFailures);
       const timeoutMs = opts?.flushTimeoutMs ?? 5000;
       if (!ignorePersistence) {
-        flushPendingDraftWrites();
-        flushPendingRecoveryWrites();
-        if (opts?.retryFailedWrites) {
-          const prefPatch: Record<string, unknown> = {};
-          let hasPrefPatch = false;
-          let sshHostsRetry: { hosts: SshHostInput[]; writeId?: number } | null =
-            null;
-          for (const [k, failed] of prefWriteFailures) {
-            if (pendingPrefWrites.has(k)) continue;
-            if (failed.kind === "ssh_hosts") {
-              sshHostsRetry = { hosts: failed.hosts, writeId: failed.writeId };
-            } else {
-              prefPatch[k] = failed.value;
-              hasPrefPatch = true;
-            }
-          }
-          if (hasPrefPatch) {
-            void savePrefs(
-              prefPatch as Partial<ClientStoreSnapshot["preferences"]>,
-            ).catch(() => {});
-          }
-          if (sshHostsRetry !== null) {
-            void configureSshHosts(sshHostsRetry.hosts, {
-              writeId: sshHostsRetry.writeId,
-            }).catch(() => {});
-          }
-          for (const [queueKey, failed] of storeWriteFailures) {
-            if (latestStoreWriteSeq.get(queueKey) !== failed.seq) continue;
-            void enqueueStoreWrite(
-              failed.namespace,
-              failed.key,
-              failed.value,
-            ).catch(() => {});
-          }
-          void retryAllFailedDraftWrites();
-          void retryFailedRecoveryWrites();
-        }
-        const deadline = Date.now() + timeoutMs;
-        while (true) {
-          flushPendingDraftWrites();
-          flushPendingRecoveryWrites();
-          const pending: Promise<void>[] = [
-            prefWriteTail,
-            ...storeWriteTails.values(),
-            ...getPendingDraftWritePromises(),
-            ...getPendingRecoveryWritePromises(),
-          ];
-          const remaining = deadline - Date.now();
-          if (remaining <= 0) {
-            const err = new Error(
-              "Timed out waiting for pending settings, drafts, and recovery writes to finish.",
-            );
-            err.name = "PersistenceQuitError";
-            throw err;
-          }
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          const timeoutPromise = new Promise<"timeout">((resolve) => {
-            timer = setTimeout(() => resolve("timeout"), remaining);
-          });
-          const settled = await Promise.race([
-            Promise.all(pending).then(() => "drained" as const),
-            timeoutPromise,
-          ]);
-          if (timer !== undefined) clearTimeout(timer);
-          if (settled === "timeout") {
-            const err = new Error(
-              "Timed out waiting for pending settings, drafts, and recovery writes to finish.",
-            );
-            err.name = "PersistenceQuitError";
-            throw err;
-          }
-          flushPendingDraftWrites();
-          flushPendingRecoveryWrites();
-          const nextPending: Promise<void>[] = [
-            prefWriteTail,
-            ...storeWriteTails.values(),
-            ...getPendingDraftWritePromises(),
-            ...getPendingRecoveryWritePromises(),
-          ];
-          if (
-            nextPending.length === pending.length &&
-            nextPending.every((p, idx) => p === pending[idx])
-          ) {
-            break;
-          }
-        }
-        const draftFailures = getAllDraftWriteFailures();
-        const recoveryFailures = getRecoveryWriteFailures();
-        if (
-          prefWriteFailures.size > 0 ||
-          storeWriteFailures.size > 0 ||
-          draftFailures.length > 0 ||
-          recoveryFailures.length > 0
-        ) {
-          const reasons = [
-            ...[...prefWriteFailures.values()].map((f) => f.error),
-            ...[...storeWriteFailures.values()].map((f) => f.error),
-            ...draftFailures.map((f) => f.error),
-            ...recoveryFailures.map((f) => f.error),
-          ];
-          const first = reasons[0] ?? "Persistence failed";
-          const extra =
-            reasons.length > 1 ? ` (+${reasons.length - 1} more)` : "";
-          const err = new Error(
-            `Failed to save settings, drafts, or editor recovery state before quitting: ${first}${extra}`,
-          );
-          err.name = "PersistenceQuitError";
-          throw err;
-        }
+        await drainAllPendingPersistence(timeoutMs, Boolean(opts?.retryFailedWrites));
       } else {
         // Even when bypassing prior persistence failures (e.g. Discard & quit),
         // drain newly scheduled recovery deletions so discarded edits cannot
@@ -3434,11 +3414,19 @@ export async function live(): Promise<Live> {
           if (pendingDeletions.length === 0) break;
           const remaining = deadline - Date.now();
           if (remaining <= 0) {
-            const err = new Error(
+            throw new PersistenceQuitError(
               "Timed out waiting for discarded editor recovery snapshots to be deleted before quitting.",
+              {
+                timedOut: true,
+                categories: ["editorRecoveryDeletion"],
+                items: [
+                  {
+                    category: "editorRecoveryDeletion",
+                    error: "Timed out deleting discarded editor recovery snapshots",
+                  },
+                ],
+              },
             );
-            err.name = "PersistenceQuitError";
-            throw err;
           }
           let timer: ReturnType<typeof setTimeout> | undefined;
           const timeoutPromise = new Promise<"timeout">((resolve) => {
@@ -3450,11 +3438,19 @@ export async function live(): Promise<Live> {
           ]);
           if (timer !== undefined) clearTimeout(timer);
           if (settled === "timeout") {
-            const err = new Error(
+            throw new PersistenceQuitError(
               "Timed out waiting for discarded editor recovery snapshots to be deleted before quitting.",
+              {
+                timedOut: true,
+                categories: ["editorRecoveryDeletion"],
+                items: [
+                  {
+                    category: "editorRecoveryDeletion",
+                    error: "Timed out deleting discarded editor recovery snapshots",
+                  },
+                ],
+              },
             );
-            err.name = "PersistenceQuitError";
-            throw err;
           }
           const nextPending = getPendingRecoveryDeletionPromises();
           if (
@@ -3473,11 +3469,18 @@ export async function live(): Promise<Live> {
             deletionFailures.length > 1
               ? ` (+${deletionFailures.length - 1} more)`
               : "";
-          const err = new Error(
+          throw new PersistenceQuitError(
             `Failed to clear discarded editor recovery state before quitting: ${first}${extra}`,
+            {
+              timedOut: false,
+              categories: ["editorRecoveryDeletion"],
+              items: deletionFailures.map((f) => ({
+                category: "editorRecoveryDeletion" as const,
+                key: f.key,
+                error: f.error,
+              })),
+            },
           );
-          err.name = "PersistenceQuitError";
-          throw err;
         }
       }
       if (opts?.shouldAbort?.()) {
@@ -3551,6 +3554,15 @@ export async function live(): Promise<Live> {
         curGen,
       );
     },
+    olderHistoryError: (id) => {
+      const err = historyPagingErrors[id];
+      if (!err) return "";
+      const curToken = views[id]?.oldest_history_token ?? "";
+      if (!views[id]?.has_older_history || (err.cursor && err.cursor !== curToken)) {
+        return "";
+      }
+      return err.message;
+    },
     async loadOlderHistory(id): Promise<LoadOlderHistoryStatus> {
       if (id.startsWith("new:")) return "exhausted";
       const v = views[id];
@@ -3560,6 +3572,7 @@ export async function live(): Promise<Live> {
       const flightKey = `${id}\0${beforeGen}\0${before_token}`;
       const existing = olderHistoryInFlight.get(flightKey);
       if (existing) return existing;
+      clearHistoryPagingError(id);
       const promise = (async (): Promise<LoadOlderHistoryStatus> => {
         try {
           const res = await call({
@@ -3580,7 +3593,7 @@ export async function live(): Promise<Live> {
             set(id, "has_older_history", res.has_older_history);
             set(id, "oldest_history_token", res.oldest_history_token);
           });
-          setHistoryFailure("");
+          clearHistoryPagingError(id);
           return res.prepended_items.length > 0 ? "loaded" : "exhausted";
         } catch (e) {
           const code =
@@ -3617,7 +3630,10 @@ export async function live(): Promise<Live> {
                 ) {
                   setRecoveryFailure(refreshMsg);
                 } else {
-                  setHistoryFailure(refreshMsg);
+                  setHistoryPagingErrors(id, {
+                    cursor: before_token,
+                    message: refreshMsg,
+                  });
                 }
                 return "error";
               }
@@ -3627,7 +3643,10 @@ export async function live(): Promise<Live> {
           if (bridgeState() !== "connected" || isTransportDisconnectError(e)) {
             setRecoveryFailure(msg);
           } else {
-            setHistoryFailure(msg);
+            setHistoryPagingErrors(id, {
+              cursor: before_token,
+              message: msg,
+            });
           }
           return "error";
         } finally {

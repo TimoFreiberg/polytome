@@ -2521,4 +2521,68 @@ describe("R50 durable draft retry, legacy conflict merging, and deferred legacy 
 
     unsub();
   });
+
+  it("R75 #1: migrateSessionCommentDrafts preserves durable destination reference and waits for both writes before clearing source tray draft", async () => {
+    const source = "new:tray-ref-src";
+    const destination = "local:tray-ref-dst";
+    const uid = "ref-tray-1";
+    const srcKey = trayCommentDraftKey(source, uid);
+    const dstKey = trayCommentDraftKey(destination, uid);
+
+    let failDestPrompt = true;
+    const store: Record<string, Record<string, unknown>> = {
+      prompt_drafts: {},
+      comment_drafts: {},
+    };
+    setCanonicalDraftWriter(async (ns, key, value) => {
+      if (ns === "prompt_drafts" && key === destination && failDestPrompt) {
+        throw Error("prompt draft write failed");
+      }
+      const bucket = (store[ns] ??= {});
+      if (value === null) delete bucket[key];
+      else bucket[key] = value;
+    });
+
+    addReference(source, {
+      uid,
+      source: "file",
+      title: "src/app.ts",
+      text: "const x = 1;",
+      note: "",
+      pane: "file:src/app.ts",
+    });
+    recordCommentDraftEdit(srcKey, "fix this line", { immediate: true });
+    await Promise.all(getPendingDraftWritePromises());
+
+    let settled = false;
+    const migrated = migrateSessionCommentDrafts(source, destination).then(() => {
+      settled = true;
+    });
+    await Promise.all(getPendingDraftWritePromises());
+
+    // Reference is in destination's store, but prompt_drafts write failed so source tray draft must remain.
+    expect(getSessionReferences(destination).map((r) => r.uid)).toEqual([uid]);
+    expect(getSessionReferences(destination)[0]?.sessionKey).toBe(destination);
+    expect(getCommentDraft(dstKey)).toBe("fix this line");
+    expect(getCommentDraft(srcKey)).toBe("fix this line");
+    expect(settled).toBe(false);
+
+    // Once destination prompt_drafts retry succeeds, migration completes and clears source tray draft.
+    failDestPrompt = false;
+    await retryAllFailedDraftWrites();
+    await migrated;
+    await Promise.all(getPendingDraftWritePromises());
+
+    expect(settled).toBe(true);
+    expect(getCommentDraft(srcKey)).toBe("");
+    expect(getCommentDraft(dstKey)).toBe("fix this line");
+    expect(store.comment_drafts[dstKey]).toEqual({ text: "fix this line" });
+    expect(store.prompt_drafts[destination]).toBeTruthy();
+    const persistedParts = (store.prompt_drafts[destination] as DraftPayload).parts;
+    expect(
+      persistedParts.some(
+        (p) => typeof p !== "string" && "uid" in p && p.uid === uid,
+      ),
+    ).toBe(true);
+  });
 });

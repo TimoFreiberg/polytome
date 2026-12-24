@@ -13,6 +13,7 @@ import {
 } from "./drafts";
 import {
   createQuitCoordinator,
+  PersistenceQuitError,
   type ConfirmQuitOptions,
   type QuitPhase,
 } from "./quitCoordinator";
@@ -588,5 +589,93 @@ describe("QuitCoordinator", () => {
     expect(events.indexOf("delete-done")).toBeLessThan(events.lastIndexOf("confirm_quit"));
 
     quit.dispose();
+  });
+
+  it("Astra UI M1: preserves structured persistence failure categories, supports retryQuit without disk save, and preserves dirty buffers on non-recovery discard", async () => {
+    const buffers = createDocumentBuffers();
+    const saveSpy = vi.fn(async () => ({
+      rel_path: "src/main.ts",
+      content: "edited",
+      sha256: "sha-2",
+      size: 6,
+      seq: 1,
+    }));
+    buffers.setFileBuffer(fileStateKey("local:s1", "file:src/main.ts"), {
+      content: "edited",
+      baseSha256: "sha-1",
+      diskContent: "orig",
+      dirty: true,
+      relPath: "src/main.ts",
+      save: saveSpy,
+    });
+
+    const calls: ConfirmQuitOptions[] = [];
+    let failSettings = true;
+    const quit = createQuitCoordinator({
+      buffers,
+      ackQuitProbe: async () => ({ acknowledged: true, probe_gen: 9 }),
+      confirmQuit: async (opts) => {
+        calls.push(opts ?? {});
+        if (failSettings && !opts?.ignorePersistenceFailures) {
+          throw new PersistenceQuitError(
+            "Failed to save settings before quitting: disk full",
+            {
+              timedOut: false,
+              categories: ["preferences"],
+              items: [
+                { category: "preferences", key: "theme", error: "disk full" },
+              ],
+            },
+          );
+        }
+        opts?.onPersistenceDrained?.();
+      },
+    });
+
+    await quit.requestQuit(9);
+    expect(quit.phase()).toBe("awaiting_decision");
+    expect(quit.persistenceFailure()).toBe(true);
+    expect(quit.persistenceFailureDetails()).toEqual({
+      timedOut: false,
+      categories: ["preferences"],
+      items: [{ category: "preferences", key: "theme", error: "disk full" }],
+    });
+
+    // Retry quits by retrying failed persistence writes without forcing a disk save of unrelated dirty buffers.
+    failSettings = false;
+    await quit.retryQuit();
+    expect(saveSpy).not.toHaveBeenCalled();
+    expect(calls[1]?.retryFailedWrites).toBe(true);
+    expect(quit.phase()).toBe("completed");
+    expect(buffers.hasAnyDirtyBuffers()).toBe(true);
+
+    // Discard on a preferences-only failure must NOT discard unrelated dirty editor buffers.
+    failSettings = true;
+    const quit2 = createQuitCoordinator({
+      buffers,
+      ackQuitProbe: async () => ({ acknowledged: true, probe_gen: 10 }),
+      confirmQuit: async (opts) => {
+        if (failSettings && !opts?.ignorePersistenceFailures) {
+          throw new PersistenceQuitError(
+            "Failed to save settings before quitting: disk full",
+            {
+              timedOut: false,
+              categories: ["preferences"],
+              items: [
+                { category: "preferences", key: "theme", error: "disk full" },
+              ],
+            },
+          );
+        }
+        opts?.onPersistenceDrained?.();
+      },
+    });
+    await quit2.requestQuit(10);
+    await quit2.discardAndQuit();
+    expect(quit2.phase()).toBe("completed");
+    expect(buffers.hasAnyDirtyBuffers()).toBe(true);
+
+    quit.dispose();
+    quit2.dispose();
   });
 });

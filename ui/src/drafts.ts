@@ -1,10 +1,12 @@
 import { createSignal, untrack } from "solid-js";
 import {
   clearSessionReferences,
+  getReferenceByUid,
   onReferencesRemoved,
   onReferenceEdit,
   resetAllReferences,
   syncSessionReferencesFromDraft,
+  upsertSessionReference,
   type NewReferenceInput,
   type ReferenceItem,
 } from "./references";
@@ -2516,6 +2518,39 @@ function deleteCommentDraft(key: string): void {
   }
 }
 
+function waitForDraftWrite(
+  namespace: DraftNamespace,
+  key: string,
+  seq: number,
+): Promise<void> {
+  if (
+    !canonicalWriter ||
+    !seq ||
+    getConfirmedDraftWriteSeq(namespace, key) >= seq
+  ) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    onNextDraftWriteSuccess(namespace, key, resolve, seq);
+  });
+}
+
+function findSourceReferenceForTray(
+  source: string,
+  uid: string,
+): ReferenceItem | undefined {
+  const fromStore = getReferenceByUid(source, uid);
+  if (fromStore) return fromStore;
+  const sourceDraft = readCurrentDraft(source) ?? getPromptDraft(source);
+  if (!sourceDraft) return undefined;
+  for (const part of sourceDraft.parts) {
+    if (typeof part !== "string" && !isPasteBlock(part) && part.uid === uid) {
+      return part;
+    }
+  }
+  return undefined;
+}
+
 // A failed copy stays pending until a retry or a superseding edit succeeds.
 export async function migrateSessionCommentDrafts(
   source: string,
@@ -2526,9 +2561,17 @@ export async function migrateSessionCommentDrafts(
   for (const [key, text] of commentDrafts) {
     if (extractCommentDraftSessionKey(key) !== source) continue;
     let target: string;
+    let migratedRefSeq: number | undefined;
     if (key.startsWith("tray:")) {
       const uid = key.slice(key.lastIndexOf(":") + 1);
       target = trayCommentDraftKey(destination, uid);
+      if (uid && !getReferenceByUid(destination, uid)) {
+        const sourceRef = findSourceReferenceForTray(source, uid);
+        if (sourceRef) {
+          upsertSessionReference(destination, sourceRef);
+          migratedRefSeq = getLatestDraftWriteSeq("prompt_drafts", destination);
+        }
+      }
     } else {
       const prefix = key.slice(0, key.indexOf(":") + 1);
       const parts = JSON.parse(key.slice(prefix.length));
@@ -2546,17 +2589,15 @@ export async function migrateSessionCommentDrafts(
       continue;
     }
     const seq = getLatestDraftWriteSeq("comment_drafts", target);
+    const waits: Promise<void>[] = [
+      waitForDraftWrite("comment_drafts", target, seq),
+    ];
+    if (migratedRefSeq !== undefined) {
+      waits.push(waitForDraftWrite("prompt_drafts", destination, migratedRefSeq));
+    }
     copies.push(
-      new Promise<void>((resolve) => {
-        onNextDraftWriteSuccess(
-          "comment_drafts",
-          target,
-          () => {
-            clearCommentDraft(key);
-            resolve();
-          },
-          seq,
-        );
+      Promise.all(waits).then(() => {
+        clearCommentDraft(key);
       }),
     );
   }

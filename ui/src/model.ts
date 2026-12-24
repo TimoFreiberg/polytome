@@ -169,6 +169,7 @@ export interface Client {
   view?: (id: string) => SessionViewSnapshot | undefined;
   isSubscriptionReady?: (id: string) => boolean;
   loadOlderHistory?: (id: string) => Promise<LoadOlderHistoryStatus>;
+  olderHistoryError?: (id: string) => string;
   configWatcherStatus?: () => ConfigWatcherStatus | null;
   storeRecoveryWarnings?: () => StoreRecoveryWarning[];
   configure?: (

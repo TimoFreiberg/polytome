@@ -252,6 +252,37 @@ export function addReference(
   return item;
 }
 
+export function upsertSessionReference(
+  sessionKey: string,
+  item: ReferenceItem,
+): ReferenceItem {
+  if (!sessionKey) return item;
+  const existing = ensureHydrated(sessionKey);
+  const retargeted: ReferenceItem = {
+    ...item,
+    sessionKey,
+    diff: item.diff ? { ...item.diff } : undefined,
+    terminal: item.terminal
+      ? {
+          ...item.terminal,
+          sessionKey:
+            item.terminal.sessionKey === item.sessionKey
+              ? sessionKey
+              : item.terminal.sessionKey,
+        }
+      : undefined,
+  };
+  const next = [
+    ...existing.filter((r) => r.uid !== retargeted.uid),
+    retargeted,
+  ];
+  setStoreMap((prev) => ({ ...prev, [sessionKey]: next }));
+  for (const listener of editListeners) {
+    listener(sessionKey, retargeted.uid, retargeted);
+  }
+  return retargeted;
+}
+
 export function updateReference(
   sessionKey: string,
   uid: string,

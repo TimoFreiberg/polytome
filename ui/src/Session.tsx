@@ -785,18 +785,48 @@ export function SessionPane(p: {
                 <Show
                   when={v().has_older_history && v().oldest_history_token}
                 >
-                  <button
-                    onClick={() => {
-                      window.dispatchEvent(
-                        new CustomEvent("pt-prepare-history-prepend", {
-                          detail: { session_key },
-                        }),
-                      );
-                      void c.loadOlderHistory(session_key);
-                    }}
-                  >
-                    Load older history
-                  </button>
+                  <div class="row" style={{ gap: "8px", "align-items": "center" }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        window.dispatchEvent(
+                          new CustomEvent("pt-prepare-history-prepend", {
+                            detail: { session_key },
+                          }),
+                        );
+                        void c.loadOlderHistory(session_key);
+                      }}
+                    >
+                      Load older history
+                    </button>
+                    <Show when={c.olderHistoryError?.(session_key)}>
+                      {(errMsg) => (
+                        <>
+                          <span
+                            class="error"
+                            role="alert"
+                            data-older-history-error
+                          >
+                            {errMsg()}
+                          </span>
+                          <button
+                            type="button"
+                            data-retry-older-history
+                            onClick={() => {
+                              window.dispatchEvent(
+                                new CustomEvent("pt-prepare-history-prepend", {
+                                  detail: { session_key },
+                                }),
+                              );
+                              void c.loadOlderHistory(session_key);
+                            }}
+                          >
+                            Retry
+                          </button>
+                        </>
+                      )}
+                    </Show>
+                  </div>
                 </Show>
               </Transcript>
               <TodoBar

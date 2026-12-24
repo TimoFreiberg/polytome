@@ -52,6 +52,52 @@ export interface QuitCoordinatorDeps {
   dirtySyncMaxRetryMs?: number;
 }
 
+export type PersistenceFailureCategory =
+  | "editorRecovery"
+  | "editorRecoveryDeletion"
+  | "promptDrafts"
+  | "commentDrafts"
+  | "interviewDrafts"
+  | "preferences"
+  | "store";
+
+export interface PersistenceFailureItem {
+  category: PersistenceFailureCategory;
+  key?: string;
+  error: string;
+}
+
+export interface PersistenceFailureDetails {
+  timedOut: boolean;
+  categories: PersistenceFailureCategory[];
+  items: PersistenceFailureItem[];
+}
+
+export class PersistenceQuitError extends Error {
+  readonly details: PersistenceFailureDetails;
+  constructor(message: string, details: PersistenceFailureDetails) {
+    super(message);
+    this.name = "PersistenceQuitError";
+    this.details = details;
+  }
+}
+
+export function getPersistenceFailureDetails(
+  err: unknown,
+): PersistenceFailureDetails | null {
+  if (
+    err instanceof PersistenceQuitError ||
+    (err instanceof Error &&
+      "details" in err &&
+      err.details &&
+      typeof err.details === "object" &&
+      Array.isArray((err.details as PersistenceFailureDetails).categories))
+  ) {
+    return (err as PersistenceQuitError).details;
+  }
+  return null;
+}
+
 export interface QuitCoordinator {
   phase: () => QuitPhase;
   promptOpen: () => boolean;
@@ -59,6 +105,7 @@ export interface QuitCoordinator {
   confirming: () => boolean;
   error: () => string;
   persistenceFailure: () => boolean;
+  persistenceFailureDetails: () => PersistenceFailureDetails | null;
   activeProbeGen: () => number | undefined;
   shouldPreventUnload: () => boolean;
   syncDirtyCount: (count: number, force?: boolean) => void;
@@ -69,9 +116,13 @@ export interface QuitCoordinator {
     retryFailedWrites?: boolean;
   }) => Promise<void>;
   saveAllAndQuit: () => Promise<void>;
+  retryQuit: () => Promise<void>;
   discardAndQuit: () => Promise<void>;
   cancelQuit: () => void;
-  openPersistenceFailure: (detail: string) => void;
+  openPersistenceFailure: (
+    detail: string,
+    details?: PersistenceFailureDetails | null,
+  ) => void;
   dispose: () => void;
 }
 
@@ -96,6 +147,8 @@ export function createQuitCoordinator(
   const [phase, setPhase] = createSignal<QuitPhase>("idle");
   const [error, setError] = createSignal("");
   const [persistenceFailure, setPersistenceFailure] = createSignal(false);
+  const [persistenceFailureDetails, setPersistenceFailureDetails] =
+    createSignal<PersistenceFailureDetails | null>(null);
 
   let ackedDirtyCount: number | null = null;
   let desiredDirtyCount = 0;
@@ -205,9 +258,11 @@ export function createQuitCoordinator(
   function openDecisionPrompt(
     nextError = "",
     isPersistenceError = false,
+    details: PersistenceFailureDetails | null = null,
   ): void {
     setError(nextError);
     setPersistenceFailure(isPersistenceError);
+    setPersistenceFailureDetails(isPersistenceError ? details : null);
     setPhase("awaiting_decision");
   }
 
@@ -258,11 +313,18 @@ export function createQuitCoordinator(
       }
       const detail = err instanceof Error ? err.message : String(err ?? "");
       if (isPersistenceQuitError(err)) {
-        const dirtyCount = deps.buffers.getAllDirtyBuffers().length;
-        if (deps.buffers.hasAnyDirtyBuffers() || dirtyCount > 0) {
-          scheduleDirtyBufferSync(Math.max(dirtyCount, 1), true);
+        const details = getPersistenceFailureDetails(err);
+        const includesEditorRecovery =
+          !details ||
+          details.categories.includes("editorRecovery") ||
+          details.categories.includes("editorRecoveryDeletion");
+        if (includesEditorRecovery) {
+          const dirtyCount = deps.buffers.getAllDirtyBuffers().length;
+          if (deps.buffers.hasAnyDirtyBuffers() || dirtyCount > 0) {
+            scheduleDirtyBufferSync(Math.max(dirtyCount, 1), true);
+          }
         }
-        openDecisionPrompt(detail, true);
+        openDecisionPrompt(detail, true, details);
       } else if (isQuitCancelledError(err)) {
         // Fallback dialog already cancelled or superseded this quit request.
         if (seq === confirmQuitSeq) {
@@ -345,6 +407,7 @@ export function createQuitCoordinator(
     setPhase("saving_documents");
     setError("");
     setPersistenceFailure(false);
+    setPersistenceFailureDetails(null);
 
     const result = await deps.buffers.saveAllDirtyBuffers();
     if (disposed) return;
@@ -386,11 +449,19 @@ export function createQuitCoordinator(
       if (pending.length === 0) break;
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
-        const err = new Error(
+        throw new PersistenceQuitError(
           "Timed out waiting for discarded editor recovery snapshots to be deleted before quitting.",
+          {
+            timedOut: true,
+            categories: ["editorRecoveryDeletion"],
+            items: [
+              {
+                category: "editorRecoveryDeletion",
+                error: "Timed out deleting discarded editor recovery snapshots",
+              },
+            ],
+          },
         );
-        err.name = "PersistenceQuitError";
-        throw err;
       }
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timeoutPromise = new Promise<"timeout">((resolve) => {
@@ -402,11 +473,19 @@ export function createQuitCoordinator(
       ]);
       if (timer !== undefined) clearTimeout(timer);
       if (settled === "timeout") {
-        const err = new Error(
+        throw new PersistenceQuitError(
           "Timed out waiting for discarded editor recovery snapshots to be deleted before quitting.",
+          {
+            timedOut: true,
+            categories: ["editorRecoveryDeletion"],
+            items: [
+              {
+                category: "editorRecoveryDeletion",
+                error: "Timed out deleting discarded editor recovery snapshots",
+              },
+            ],
+          },
         );
-        err.name = "PersistenceQuitError";
-        throw err;
       }
       const nextPending = deps.buffers.getPendingRecoveryDeletionPromises();
       if (
@@ -425,20 +504,48 @@ export function createQuitCoordinator(
         deletionFailures.length > 1
           ? ` (+${deletionFailures.length - 1} more)`
           : "";
-      const err = new Error(
+      throw new PersistenceQuitError(
         `Failed to clear discarded editor recovery state before quitting: ${first}${extra}`,
+        {
+          timedOut: false,
+          categories: ["editorRecoveryDeletion"],
+          items: deletionFailures.map((f) => ({
+            category: "editorRecoveryDeletion" as const,
+            key: f.key,
+            error: f.error,
+          })),
+        },
       );
-      err.name = "PersistenceQuitError";
-      throw err;
     }
+  }
+
+  async function retryQuit(): Promise<void> {
+    if (disposed || busy()) return;
+    setError("");
+    setPersistenceFailure(false);
+    setPersistenceFailureDetails(null);
+    if (!deps.confirmQuit) {
+      setPhase("idle");
+      return;
+    }
+    await requestConfirmQuit({ retryFailedWrites: true });
   }
 
   async function discardAndQuit(): Promise<void> {
     if (disposed || busy()) return;
     const consentedToDiscardPersistence = persistenceFailure();
-    deps.buffers.discardAllDirtyBuffers();
+    const details = persistenceFailureDetails();
+    const includesEditorRecovery =
+      !consentedToDiscardPersistence ||
+      !details ||
+      details.categories.includes("editorRecovery") ||
+      details.categories.includes("editorRecoveryDeletion");
+    if (includesEditorRecovery) {
+      deps.buffers.discardAllDirtyBuffers();
+    }
     setError("");
     setPersistenceFailure(false);
+    setPersistenceFailureDetails(null);
     if (!deps.confirmQuit) {
       setPhase("idle");
       return;
@@ -452,16 +559,26 @@ export function createQuitCoordinator(
     if (busy()) return;
     setError("");
     setPersistenceFailure(false);
+    setPersistenceFailureDetails(null);
     setPhase("idle");
   }
 
-  function openPersistenceFailure(detail: string): void {
+  function openPersistenceFailure(
+    detail: string,
+    details: PersistenceFailureDetails | null = null,
+  ): void {
     if (disposed) return;
-    const dirtyCount = deps.buffers.getAllDirtyBuffers().length;
-    if (deps.buffers.hasAnyDirtyBuffers() || dirtyCount > 0) {
-      scheduleDirtyBufferSync(Math.max(dirtyCount, 1), true);
+    const includesEditorRecovery =
+      !details ||
+      details.categories.includes("editorRecovery") ||
+      details.categories.includes("editorRecoveryDeletion");
+    if (includesEditorRecovery) {
+      const dirtyCount = deps.buffers.getAllDirtyBuffers().length;
+      if (deps.buffers.hasAnyDirtyBuffers() || dirtyCount > 0) {
+        scheduleDirtyBufferSync(Math.max(dirtyCount, 1), true);
+      }
     }
-    openDecisionPrompt(detail, true);
+    openDecisionPrompt(detail, true, details);
   }
 
   function shouldPreventUnload(): boolean {
@@ -487,12 +604,14 @@ export function createQuitCoordinator(
     confirming,
     error,
     persistenceFailure,
+    persistenceFailureDetails,
     activeProbeGen: () => activeQuitProbeGen,
     shouldPreventUnload,
     syncDirtyCount,
     requestQuit,
     requestConfirmQuit,
     saveAllAndQuit,
+    retryQuit,
     discardAndQuit,
     cancelQuit,
     openPersistenceFailure,

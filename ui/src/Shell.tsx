@@ -133,7 +133,13 @@ import {
   getDirtyFilesForSession,
   hasSessionDirtyOrSavingBuffers,
 } from "./documentBuffers";
-import { createQuitCoordinator, isPersistenceQuitError } from "./quitCoordinator";
+import {
+  createQuitCoordinator,
+  getPersistenceFailureDetails,
+  isPersistenceQuitError,
+  type PersistenceFailureCategory,
+} from "./quitCoordinator";
+import { isMacDesktopOverlay } from "./transport";
 import { Workbench, type StripActions } from "./Workbench";
 import { CommandPalette, type PaletteExtraAction } from "./CommandPalette";
 import {
@@ -1823,10 +1829,7 @@ export function Shell(p: {
   const canBack = createMemo(() => navTargetIndex(-1) >= 0),
     canForward = createMemo(() => navTargetIndex(1) >= 0);
   // The macOS overlay title bar draws its traffic lights over the webview.
-  const macOverlay =
-    typeof window !== "undefined" &&
-    "__TAURI_INTERNALS__" in window &&
-    /Mac/i.test(navigator.platform || navigator.userAgent);
+  const macOverlay = isMacDesktopOverlay();
   let toastOwnerId = "";
   function clear() {
     clearTimeout(timer);
@@ -1842,13 +1845,18 @@ export function Shell(p: {
     timer = window.setTimeout(clear, ms);
   }
   let skipRestore = false;
+  let preserveSettingsTabFocus = false;
   const settings = () =>
     modal() === "Appearance" ||
     modal() === "Notifications" ||
     modal() === "Shortcuts" ||
     modal() === "SSH Hosts" ||
     modal() === "Updates";
-  function dialog(t = "", restoreFocus = true) {
+  function dialog(
+    t = "",
+    restoreFocus = true,
+    opts?: { preserveTabFocus?: boolean },
+  ) {
     if (t === "Search sessions") {
       stashTerminalSelectionForPalette(current()?.id);
       window.dispatchEvent(
@@ -1867,6 +1875,7 @@ export function Shell(p: {
     }
     clearSshHostForm();
     skipRestore = !restoreFocus;
+    preserveSettingsTabFocus = Boolean(opts?.preserveTabFocus);
     setModal(t);
     if (t !== "Search sessions") setPaletteInitialQuery("");
     setRecordingAction(undefined);
@@ -1881,6 +1890,15 @@ export function Shell(p: {
     clear();
     if (t === "Archive") fetchHistory("");
     if (t === "Open project") loadProjectsForPicker();
+    if (t === "Shortcuts" && !preserveSettingsTabFocus) {
+      queueMicrotask(() => {
+        if (modal() === "Shortcuts" && !preserveSettingsTabFocus) {
+          shellEl
+            ?.querySelector<HTMLElement>(".modal [data-shortcut-search]")
+            ?.focus();
+        }
+      });
+    }
   }
   async function archiveBatch(targetIds: string[]) {
     setCtxMenu(null);
@@ -2644,7 +2662,7 @@ export function Shell(p: {
       } else {
         nextIdx = (nextIdx - 1 + SETTINGS_TABS.length) % SETTINGS_TABS.length;
       }
-      dialog(SETTINGS_TABS[nextIdx]!.id);
+      dialog(SETTINGS_TABS[nextIdx]!.id, true, { preserveTabFocus: true });
       shellEl?.querySelector<HTMLElement>(".settings-tabs [aria-selected=true]")?.focus();
       return;
     }
@@ -2804,10 +2822,9 @@ export function Shell(p: {
       insertCharIntoComposer(composer, e.key);
     }
   }
-  function shouldTypeAnywhereToComposer(e: KeyboardEvent): HTMLElement | null {
-    if (e.defaultPrevented || isImeEvent(e) || e.isComposing) return null;
-    if (e.metaKey || e.ctrlKey || e.altKey) return null;
-    if (e.key.length !== 1 || e.key === " ") return null;
+  function availableComposerForAutoFocus(
+    target: EventTarget | null,
+  ): HTMLElement | null {
     if (
       modal() ||
       hasOpenModal() ||
@@ -2819,12 +2836,12 @@ export function Shell(p: {
       return null;
     }
     if (document.body.classList.contains("pointing")) return null;
-    if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) {
+    if (isEditableTarget(target) || isEditableTarget(document.activeElement)) {
       return null;
     }
     const blockedSelector =
       '[role="menu"], [role="listbox"], [role="dialog"], .context-menu, .pt-select-menu, .foot-pop, .overview-popover, .pin, .interview, [data-interview-expanded], [data-interview-collapsed], .xterm, .terminal-pane, .cm-editor, .cm-content, .diff-viewer';
-    const targetEl = e.target instanceof Element ? e.target : null;
+    const targetEl = target instanceof Element ? target : null;
     const activeEl =
       document.activeElement instanceof Element ? document.activeElement : null;
     if (
@@ -2851,6 +2868,62 @@ export function Shell(p: {
     const rect = composer.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
     return composer;
+  }
+  function shouldTypeAnywhereToComposer(e: KeyboardEvent): HTMLElement | null {
+    if (e.defaultPrevented || isImeEvent(e) || e.isComposing) return null;
+    if (e.metaKey || e.ctrlKey || e.altKey) return null;
+    if (e.key.length !== 1 || e.key === " ") return null;
+    return availableComposerForAutoFocus(e.target);
+  }
+  function onStrayPaste(e: ClipboardEvent) {
+    if (e.defaultPrevented || quitCoordinator.confirming()) return;
+    const composer = availableComposerForAutoFocus(e.target);
+    if (!composer) return;
+    if (e.target instanceof Node && composer.contains(e.target)) return;
+    const clipboardData = e.clipboardData;
+    if (!clipboardData) return;
+    const hasFiles = clipboardData.files && clipboardData.files.length > 0;
+    const text = clipboardData.getData("text/plain") || "";
+    if (!hasFiles && !text) return;
+    e.preventDefault();
+    composer.focus();
+    if (composer.isContentEditable) {
+      const sel = getSelection();
+      if (
+        !sel ||
+        sel.rangeCount === 0 ||
+        !composer.contains(sel.getRangeAt(0).startContainer)
+      ) {
+        const r = document.createRange();
+        r.selectNodeContents(composer);
+        r.collapse(false);
+        sel?.removeAllRanges();
+        sel?.addRange(r);
+      }
+    }
+    let forwardedWithData = false;
+    if (typeof ClipboardEvent === "function") {
+      try {
+        const forwarded = new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData,
+        });
+        const carriesFiles =
+          hasFiles && (forwarded.clipboardData?.files.length ?? 0) > 0;
+        const carriesText =
+          !!text && forwarded.clipboardData?.getData("text/plain") === text;
+        if (carriesFiles || carriesText) {
+          composer.dispatchEvent(forwarded);
+          forwardedWithData = true;
+        }
+      } catch {
+        // Fall through to plain-text insertion fallback.
+      }
+    }
+    if (!forwardedWithData && text) {
+      insertCharIntoComposer(composer, text);
+    }
   }
   function insertCharIntoComposer(composer: HTMLElement, ch: string) {
     composer.focus();
@@ -3537,7 +3610,10 @@ export function Shell(p: {
         setLocalUpdateStarting(false);
         const detail = err instanceof Error ? err.message : String(err ?? "");
         if (isPersistenceQuitError(err)) {
-          quitCoordinator.openPersistenceFailure(detail);
+          quitCoordinator.openPersistenceFailure(
+            detail,
+            getPersistenceFailureDetails(err),
+          );
           return;
         }
         setLocalUpdateError(detail || "Failed to save state before updating.");
@@ -3562,6 +3638,26 @@ export function Shell(p: {
     quitCoordinator.syncDirtyCount(count);
   });
   let lastScrolledActiveId = "";
+  let lastAutoFocusedSessionId = "";
+  createEffect(() => {
+    const id = current()?.id ?? "";
+    if (!id || id === lastAutoFocusedSessionId) return;
+    lastAutoFocusedSessionId = id;
+    queueMicrotask(() => {
+      const tryFocus = () => {
+        if (current()?.id !== id) return false;
+        const target = availableComposerForAutoFocus(null);
+        if (!target) return false;
+        focusActiveComposer();
+        return true;
+      };
+      if (!tryFocus()) {
+        requestAnimationFrame(() => {
+          tryFocus();
+        });
+      }
+    });
+  });
   createEffect(() => {
     const activeId = current()?.id;
     if (!activeId || !side()) {
@@ -3947,6 +4043,7 @@ export function Shell(p: {
       window.addEventListener(evName, onConfirmingQuitBlockEvent, true);
     }
     window.addEventListener("keydown", key);
+    window.addEventListener("paste", onStrayPaste);
     window.addEventListener("blur", blur);
     window.addEventListener("resize", onWindowResize);
     window.addEventListener("focus", onWindowFocusOrVisible);
@@ -3981,6 +4078,7 @@ export function Shell(p: {
     dismissHoverPreview();
     stopLeftResizeDrag?.();
     window.removeEventListener("keydown", key);
+    window.removeEventListener("paste", onStrayPaste);
     window.removeEventListener("blur", blur);
     window.removeEventListener("pointerdown", closeMenu);
   });
@@ -5127,7 +5225,9 @@ export function Shell(p: {
           }
           ariaLabel={settings() ? "Settings" : modal()}
           initialFocus={() => shellEl?.querySelector<HTMLElement>(
-            ".modal [data-modal-primary], .settings-tabs [aria-selected=true], .modal [data-host-select-form] input",
+            preserveSettingsTabFocus
+              ? ".settings-tabs [aria-selected=true], .modal [data-modal-primary], .modal [data-host-select-form] input"
+              : ".modal [data-modal-primary], .modal [data-shortcut-search], .settings-tabs [aria-selected=true], .modal [data-host-select-form] input",
           )}
           skipRestore={() => skipRestore}
           onClose={closeShellModal}
@@ -6511,14 +6611,65 @@ export function Shell(p: {
       <Show when={quitCoordinator.promptOpen()}>
         {(() => {
           const dirtyList = () => getAllDirtyBuffers();
+          const details = () => quitCoordinator.persistenceFailureDetails();
+          const hasEditorRecoveryFailure = () => {
+            const d = details();
+            if (!d) return true;
+            return (
+              d.categories.includes("editorRecovery") ||
+              d.categories.includes("editorRecoveryDeletion")
+            );
+          };
+          const nonRecoveryCategories = () => {
+            const d = details();
+            if (!d) return [] as PersistenceFailureCategory[];
+            return d.categories.filter(
+              (cat) =>
+                cat !== "editorRecovery" && cat !== "editorRecoveryDeletion",
+            );
+          };
+          const formatQuitCategoryList = (
+            cats: PersistenceFailureCategory[],
+          ): string => {
+            const labelOf: Record<PersistenceFailureCategory, string> = {
+              editorRecovery: "editor recovery snapshots",
+              editorRecoveryDeletion: "discarded editor recovery cleanup",
+              promptDrafts: "prompt drafts",
+              commentDrafts: "comment drafts",
+              interviewDrafts: "interview drafts",
+              preferences: "settings",
+              store: "workspace state",
+            };
+            const labels = cats.map((cat) => labelOf[cat]);
+            if (labels.length === 0) return "pending changes";
+            if (labels.length === 1) return labels[0]!;
+            if (labels.length === 2) return `${labels[0]} and ${labels[1]}`;
+            return `${labels.slice(0, -1).join(", ")}, and ${labels[labels.length - 1]}`;
+          };
+          const heading = () =>
+            quitCoordinator.persistenceFailure() && !hasEditorRecoveryFailure()
+              ? "Could not save before quitting"
+              : "Unsaved changes";
           const summary = () => {
             const list = dirtyList();
             if (quitCoordinator.persistenceFailure()) {
+              const d = details();
+              const otherCats = nonRecoveryCategories();
+              if (d && !hasEditorRecoveryFailure()) {
+                const failedText = formatQuitCategoryList(otherCats);
+                return `Could not save pending ${failedText} before quitting. Retry to save again, or Discard & quit to exit without saving those changes.`;
+              }
+              const extraClause =
+                otherCats.length > 0
+                  ? ` Pending ${formatQuitCategoryList(otherCats)} also could not be saved.`
+                  : "";
               if (list.length === 0) {
-                return "Could not persist pending drafts or settings before quitting.";
+                return otherCats.length > 0
+                  ? `Could not save pending ${formatQuitCategoryList(otherCats)} before quitting. Retry to save again, or Discard & quit to exit without saving those changes.`
+                  : "Could not persist pending drafts or settings before quitting.";
               }
               if (list.length === 1) {
-                return `Could not save a recovery copy of ${list[0].title}. Save it to disk or discard changes before quitting.`;
+                return `Could not save a recovery copy of ${list[0].title}.${extraClause} Save it to disk, retry recovery, or discard changes before quitting.`;
               }
               const preview = list
                 .slice(0, 3)
@@ -6526,7 +6677,7 @@ export function Shell(p: {
                 .join(", ");
               const more =
                 list.length > 3 ? ` and ${list.length - 3} more` : "";
-              return `Could not save recovery copies for ${list.length} files (${preview}${more}). Save them to disk or discard changes before quitting.`;
+              return `Could not save recovery copies for ${list.length} files (${preview}${more}).${extraClause} Save them to disk, retry recovery, or discard changes before quitting.`;
             }
             if (list.length === 0) {
               return quitCoordinator.error()
@@ -6543,18 +6694,21 @@ export function Shell(p: {
             const more = list.length > 3 ? ` and ${list.length - 3} more` : "";
             return `You have ${list.length} unsaved files: ${preview}${more}.`;
           };
+          const showSaveToDisk = () =>
+            !quitCoordinator.persistenceFailure() ||
+            (hasEditorRecoveryFailure() && dirtyList().length > 0);
           return (
             <Modal
               mount={shellEl}
               backdropClass="overlay"
               dialogClass="modal"
-              ariaLabel="Unsaved changes"
+              ariaLabel={heading()}
               initialFocus={() => quitSaveBtnEl}
               onClose={() => quitCoordinator.cancelQuit()}
             >
               <div data-quit-confirm-modal style={{ padding: "18px 20px", "max-width": "440px" }}>
                 <h2 style={{ margin: "0 0 8px", "font-size": "calc(15px * var(--pt-font-scale, 1))" }}>
-                  Unsaved changes
+                  {heading()}
                 </h2>
                 <p class="muted" style={{ margin: "0 0 14px", "line-height": "1.45" }}>
                   {summary()}
@@ -6582,16 +6736,32 @@ export function Shell(p: {
                   >
                     Discard &amp; quit
                   </button>
-                  <button
-                    ref={quitSaveBtnEl}
-                    type="button"
-                    class="primary"
-                    data-quit-save
-                    disabled={quitCoordinator.busy()}
-                    onClick={() => void quitCoordinator.saveAllAndQuit()}
-                  >
-                    {quitCoordinator.busy() ? "Saving…" : "Save all & quit"}
-                  </button>
+                  <Show when={quitCoordinator.persistenceFailure()}>
+                    <button
+                      ref={(el) => {
+                        if (!showSaveToDisk()) quitSaveBtnEl = el;
+                      }}
+                      type="button"
+                      class={showSaveToDisk() ? undefined : "primary"}
+                      data-quit-retry
+                      disabled={quitCoordinator.busy()}
+                      onClick={() => void quitCoordinator.retryQuit()}
+                    >
+                      {showSaveToDisk() ? "Retry" : "Retry & quit"}
+                    </button>
+                  </Show>
+                  <Show when={showSaveToDisk()}>
+                    <button
+                      ref={quitSaveBtnEl}
+                      type="button"
+                      class="primary"
+                      data-quit-save
+                      disabled={quitCoordinator.busy()}
+                      onClick={() => void quitCoordinator.saveAllAndQuit()}
+                    >
+                      {quitCoordinator.busy() ? "Saving…" : "Save all & quit"}
+                    </button>
+                  </Show>
                 </div>
               </div>
             </Modal>

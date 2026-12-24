@@ -105,6 +105,12 @@ import {
   retryFailedRecoveryWrites,
   setFileBuffer,
 } from "./documentBuffers";
+import {
+  addReference,
+  getReferenceByUid,
+  resetAllReferences,
+} from "./references";
+import { getPersistenceFailureDetails, isPersistenceQuitError } from "./quitCoordinator";
 
 function makeSnapshot(
   sessionKey: string,
@@ -4517,6 +4523,223 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
         },
       });
       expect(getRecallProtectedQueueIds(sessionId).has("q1")).toBe(false);
+
+      unsub();
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("R75 #1: launchDraft preserves a durable destination reference for promoted tray comments across cleanup and restart", async () => {
+    resetAllReferences();
+    const real = "local:promoted-tray-ref";
+    const refUid = "ref-tray-promoted-1";
+    const promptDraftsStore: Record<string, unknown> = {};
+    const commentDraftsStore: Record<string, unknown> = {};
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: { ...promptDraftsStore },
+            comment_drafts: { ...commentDraftsStore },
+          },
+        };
+      }
+      if (req.type === "create_session") {
+        return {
+          session: makeSessionSummary(real, "local", "/tmp/proj", "proj"),
+        };
+      }
+      if (req.type === "send_prompt") {
+        return { client_draft_id: req.client_draft_id, disposition: "accepted" };
+      }
+      if (req.type === "put_client_store_entry") {
+        const key = String(req.key);
+        const bucket =
+          req.namespace === "prompt_drafts"
+            ? promptDraftsStore
+            : req.namespace === "comment_drafts"
+              ? commentDraftsStore
+              : null;
+        if (bucket) {
+          if (req.value === null) delete bucket[key];
+          else bucket[key] = req.value;
+        }
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const draftId = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/tmp/proj",
+        projectName: "proj",
+      });
+      addReference(draftId, {
+        uid: refUid,
+        source: "file",
+        title: "src/index.ts",
+        text: "export const a = 1;",
+        note: "initial note",
+        pane: "file:src/index.ts",
+      });
+      recordCommentDraftEdit(trayCommentDraftKey(draftId, refUid), "edited tray comment", {
+        immediate: true,
+      });
+      await Promise.all(getPendingDraftWritePromises());
+
+      // Accepted first prompt without post-submit edits.
+      await client.launchDraft(draftId, {
+        client_draft_id: "cd-tray-ref",
+        text: "hello",
+        images: [],
+      });
+      await vi.waitFor(() => {
+        expect(getReferenceByUid(draftId, refUid)).toBeUndefined();
+      });
+      await Promise.all(getPendingDraftWritePromises());
+
+      // Source is cleaned up, destination keeps both the reference and the tray comment draft.
+      expect(getReferenceByUid(draftId, refUid)).toBeUndefined();
+      expect(getReferenceByUid(real, refUid)).toMatchObject({
+        uid: refUid,
+        sessionKey: real,
+        title: "src/index.ts",
+      });
+      expect(getCommentDraft(trayCommentDraftKey(real, refUid))).toBe(
+        "edited tray comment",
+      );
+      expect(getCommentDraft(trayCommentDraftKey(draftId, refUid))).toBe("");
+    } finally {
+      client.dispose();
+    }
+
+    // Across restart, both the reference and tray comment draft hydrate on the destination session.
+    resetAllReferences();
+    resetDraftRegistryForTest();
+    const restarted = await live();
+    try {
+      expect(getReferenceByUid(real, refUid)).toMatchObject({
+        uid: refUid,
+        sessionKey: real,
+        title: "src/index.ts",
+      });
+      expect(getCommentDraft(trayCommentDraftKey(real, refUid))).toBe(
+        "edited tray comment",
+      );
+    } finally {
+      restarted.dispose();
+    }
+  });
+
+  it("Astra UI M1: confirmQuit throws structured PersistenceQuitError with exact failed categories", async () => {
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: { preferences: {} },
+        };
+      }
+      if (req.type === "save_preferences") {
+        throw Error("prefs disk full");
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      await client.savePrefs({ theme_id: "dark" }).catch(() => {});
+      let caught: unknown;
+      try {
+        await client.confirmQuit!();
+      } catch (e) {
+        caught = e;
+      }
+      expect(isPersistenceQuitError(caught)).toBe(true);
+      const details = getPersistenceFailureDetails(caught);
+      expect(details).toEqual({
+        timedOut: false,
+        categories: ["preferences"],
+        items: [
+          {
+            category: "preferences",
+            key: "theme_id",
+            error: "prefs disk full",
+          },
+        ],
+      });
+      expect((caught as Error).message).toContain("settings");
+      expect((caught as Error).message).not.toContain("editor recovery");
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("Astra UI M3: loadOlderHistory errors stay per-session and do not trigger global bridge outage failure", async () => {
+    const s1 = "local:hist-err-1";
+    let failHistory = true;
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [makeSessionSummary(s1, "local", "/tmp/proj", "proj")],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: { preferences: {} },
+        };
+      }
+      if (req.type === "subscribe_session") {
+        return {
+          ...makeSnapshot(s1),
+          has_older_history: true,
+          oldest_history_token: "tok-1",
+        };
+      }
+      if (req.type === "load_older_history") {
+        if (failHistory) throw Error("archive backend timeout");
+        return {
+          prepended_items: [],
+          has_older_history: false,
+          oldest_history_token: null,
+        };
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const unsub = client.subscribe(s1);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const status1 = await client.loadOlderHistory(s1);
+      expect(status1).toBe("error");
+      expect(client.failure()).toBe("");
+      expect(client.olderHistoryError(s1)).toContain("archive backend timeout");
+      expect(client.olderHistoryError("local:other")).toBe("");
+
+      failHistory = false;
+      const status2 = await client.loadOlderHistory(s1);
+      expect(status2).toBe("exhausted");
+      expect(client.olderHistoryError(s1)).toBe("");
+      expect(client.failure()).toBe("");
 
       unsub();
     } finally {
