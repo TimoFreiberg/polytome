@@ -3800,6 +3800,9 @@ article img {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.notice.notice-error {
+  color: var(--error);
+}
 .notice button {
   float: right;
 }

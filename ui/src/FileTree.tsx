@@ -8,6 +8,7 @@ import type { FsWatchEvent, SessionViewSnapshot } from "./bridge-contract";
 import type { FsEntry } from "./responses";
 import type { Live } from "./live";
 import { copyTextWithNotice } from "./model";
+import { formatError } from "./formatError";
 import { isImageRelPath, isUnsupportedRemoteError } from "./ImageViewer";
 import { subscribeStream, type BridgeConnectionState, type StreamSubscription } from "./transport";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
@@ -271,7 +272,7 @@ function formatFolderError(raw: string): string {
   return "Couldn't read folder";
 }
 function formatActionError(action: string, err: unknown): string {
-  const detail = err instanceof Error && err.message ? err.message : String(err);
+  const detail = formatError(err, "");
   return detail ? `${action}: ${detail}` : action;
 }
 
@@ -478,11 +479,11 @@ export function FileTree(p: {
     } catch (err) {
       if (!isCurrent()) return null;
       if (isUnsupportedRemoteError(err)) setRemoteUnsupported(true);
-      else if (relPath === "") setRootError(String(err));
+      else if (relPath === "") setRootError(formatError(err));
       else {
         setDirErrors((prev) => {
           const next = new Map(prev);
-          next.set(relPath, String(err));
+          next.set(relPath, formatError(err));
           return next;
         });
       }
@@ -946,7 +947,7 @@ export function FileTree(p: {
         }
         if (disposed || streamClosed) return;
         if (!isUnsupportedRemoteError(err)) {
-          setWatchPausedReason(err instanceof Error ? err.message : String(err ?? ""));
+          setWatchPausedReason(formatError(err, ""));
           setWatchPaused(true);
         }
       }
@@ -973,7 +974,7 @@ export function FileTree(p: {
       if (cancelled) return;
       console.warn("fs_watch_update failed:", err);
       if (!isUnsupportedRemoteError(err)) {
-        setWatchPausedReason(err instanceof Error ? err.message : String(err ?? ""));
+        setWatchPausedReason(formatError(err, ""));
         setWatchPaused(true);
       }
     });

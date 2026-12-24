@@ -29,6 +29,7 @@ import {
   X,
 } from "lucide-solid";
 import { requestDaemonReload, type Live } from "./live";
+import { formatError } from "./formatError";
 import type {
   BridgeRequest,
   SessionViewSnapshot,
@@ -447,7 +448,8 @@ export function Composer(p: {
     [reverseSearchQuery, setReverseSearchQuery] = createSignal(""),
     [reverseSearchIdx, setReverseSearchIdx] = createSignal(0),
     [historyNotice, setHistoryNotice] = createSignal<string | null>(null),
-    [status, info] = createSignal(""),
+    [status, setStatus] = createSignal(""),
+    [statusTone, setStatusTone] = createSignal<"info" | "error">("info"),
     [sending, wait] = createSignal(false),
     [cancelling, setCancelling] = createSignal(false),
     [suggestions, suggest] = createSignal<SuggestionItem[]>([]),
@@ -644,6 +646,10 @@ export function Composer(p: {
       prompt_id: target.prompt_id,
     });
   }
+  function info(message: string, tone: "info" | "error" = "info") {
+    setStatus(message);
+    setStatusTone(message ? tone : "info");
+  }
   async function cancelActiveTurn(): Promise<boolean> {
     const target = cancellableTurn();
     if (!target || cancelling() || recallingQueue()) return false;
@@ -652,7 +658,7 @@ export function Composer(p: {
       await cancelTarget(target);
       return true;
     } catch (err) {
-      info(String(err));
+      info(formatError(err), "error");
       return false;
     } finally {
       setCancelling(false);
@@ -2300,7 +2306,7 @@ export function Composer(p: {
           img = await prepareImageAttachment(f);
         } catch (err) {
           if (!isDraftGenerationActive(gen)) return [];
-          const msg = err instanceof Error ? err.message : String(err);
+          const msg = formatError(err);
           if (msg && !errors.includes(msg)) errors.push(msg);
           continue;
         } finally {
@@ -2331,7 +2337,7 @@ export function Composer(p: {
         save(gen);
       }
       if (errors.length && !opts?.suppressNotice) {
-        info(errors.join(" "));
+        info(errors.join(" "), "error");
       }
       return errors;
     } finally {
@@ -2896,7 +2902,7 @@ export function Composer(p: {
         const { persisted: draftPersisted, writeSeq } =
           await restoreQueuedPrompt(
             combineDraftPayloads(withdrawnPayloads),
-            "Could not withdraw all queued prompts. " + String(err),
+            "Could not withdraw all queued prompts. " + formatError(err),
           );
         if (writeSeq > 0) lastDraftWriteSeq = writeSeq;
         lastDraftPersisted = draftPersisted;
@@ -2907,7 +2913,8 @@ export function Composer(p: {
         info(
           (mode === "cancel"
             ? "Could not cancel queued prompt. "
-            : "Could not withdraw queued prompt. ") + String(err),
+            : "Could not withdraw queued prompt. ") + formatError(err),
+          "error",
         );
       }
     } finally {
@@ -2986,7 +2993,9 @@ export function Composer(p: {
         prompt_id: target.prompt_id,
       });
     } catch (err) {
-      if (isMounted) info("Could not submit queued prompt. " + String(err));
+      if (isMounted) {
+        info("Could not submit queued prompt. " + formatError(err), "error");
+      }
     } finally {
       if (isMounted) setCancelling(false);
     }
@@ -3622,7 +3631,7 @@ export function Composer(p: {
               updateSuggestions([], { preserveSelection: false });
             }
           }
-          info(String(e));
+          info(formatError(e), "error");
         });
     };
     if (delayMs > 0) {
@@ -4245,9 +4254,7 @@ export function Composer(p: {
         return;
       }
       setDialogPending(false);
-      setDialogError(
-        err instanceof Error && err.message ? err.message : String(err),
-      );
+      setDialogError(formatError(err));
     }
   }
   async function send() {
@@ -4353,7 +4360,7 @@ export function Composer(p: {
       reconcileAcceptedDraft(id, draft, writeDraftStore);
     } catch (e) {
       cancelDraftSubmission(id, draft);
-      info(String(e));
+      info(formatError(e), "error");
     } finally {
       wait(false);
     }
@@ -4780,7 +4787,11 @@ export function Composer(p: {
         )}
       </Show>
       <Show when={status()}>
-        <div class="notice">
+        <div
+          class="notice"
+          classList={{ "notice-error": statusTone() === "error" }}
+          role={statusTone() === "error" ? "alert" : undefined}
+        >
           <button
             type="button"
             title="Dismiss message"

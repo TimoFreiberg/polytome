@@ -12,6 +12,7 @@ import {
   untrack,
 } from "solid-js";
 import type { Live } from "./live";
+import { formatError } from "./formatError";
 import { writeClipboard, type Pane } from "./model";
 import type { WorkbenchActions } from "./Workbench";
 import type {
@@ -1035,7 +1036,7 @@ function Job(p: DocumentProps) {
                     await call({ type: "cancel_job", session_key, handle });
                     fail("");
                   } catch (e) {
-                    fail(String(e));
+                    fail(formatError(e));
                   }
                   ask(false);
                 }}
@@ -1374,8 +1375,8 @@ function Artifact(
         }
         retireWatch();
         if (!isUnsupportedRemoteError(err)) {
-          const reason = err instanceof Error ? err.message : String(err ?? "");
-          setWatchPauseReason(reason.trim() || null);
+          const reason = formatError(err, "");
+          setWatchPauseReason(reason || null);
           setWatchPaused(true);
         }
         if (shouldRefreshAfterReady) {
@@ -1733,17 +1734,14 @@ function isFileTooLargeError(err: unknown): boolean {
 }
 
 function formatFileReadError(err: unknown, relPath: string): string {
-  const msg = String(err ?? "");
-  if (msg.includes("binary_file")) {
+  const raw = String(err ?? "");
+  if (raw.includes("binary_file")) {
     return `Binary file cannot be displayed as text: ${relPath}`;
   }
-  if (msg.includes("not_found")) {
+  if (raw.includes("not_found")) {
     return `File not found: ${relPath}`;
   }
-  if (msg.includes("file_too_large")) {
-    return msg.replace(/^Error:\s*file_too_large\s*·\s*/, "");
-  }
-  return msg;
+  return formatError(err);
 }
 
 function fsTargetIdentity(
@@ -1993,7 +1991,7 @@ function FileViewer(
         ...(line && line > 0 ? { line } : {}),
       });
     } catch (err) {
-      setSaveError(String(err));
+      setSaveError(formatError(err));
     }
   }
 
@@ -2709,8 +2707,8 @@ function FileViewer(
         }
         retireWatch();
         if (!isUnsupportedRemoteError(err)) {
-          const reason = err instanceof Error ? err.message : String(err ?? "");
-          setWatchPauseReason(reason.trim() || null);
+          const reason = formatError(err, "");
+          setWatchPauseReason(reason || null);
           setWatchPaused(true);
         }
         if (shouldCheckFreshness) {
