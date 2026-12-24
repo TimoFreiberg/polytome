@@ -439,6 +439,11 @@ export function SessionPane(p: {
     }
   }
 
+  let sessionDisposed = false;
+  onCleanup(() => {
+    sessionDisposed = true;
+  });
+
   async function resumeStopped() {
     const summary = c.summary(session_key);
     if (!summary || !c.resume || resuming()) return;
@@ -454,9 +459,9 @@ export function SessionPane(p: {
       try {
         await existing;
       } catch (e) {
-        setResumeError(String(e));
+        if (!sessionDisposed) setResumeError(String(e));
       } finally {
-        setResuming(false);
+        if (!sessionDisposed) setResuming(false);
       }
       return;
     }
@@ -470,12 +475,12 @@ export function SessionPane(p: {
     try {
       await op;
     } catch (e) {
-      setResumeError(String(e));
+      if (!sessionDisposed) setResumeError(String(e));
     } finally {
       if (clientMap.get(session_key) === op) {
         clientMap.delete(session_key);
       }
-      setResuming(false);
+      if (!sessionDisposed) setResuming(false);
     }
   }
 

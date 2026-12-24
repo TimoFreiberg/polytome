@@ -5,6 +5,7 @@ import {
   clearInterviewDraft,
   finishPromptRecallPastNewest,
   flushPendingDraftWrites,
+  getAllDraftWriteFailures,
   getInterviewDraft,
   getInterviewDraftWriteFailure,
   getPendingDraftWritePromises,
@@ -21,6 +22,7 @@ import {
   recordInterviewDraftEdit,
   resetDraftRegistryForTest,
   restoreRejectedFirstPromptPayload,
+  retryAllFailedDraftWrites,
   retryDraftWrite,
   retrySessionDraftWrite,
   saveQueuedItemPayload,
@@ -626,5 +628,206 @@ describe("Lossless recalled prompt rules (#8)", () => {
     expect(explicit?.explicitModel).toBe("openai/gpt-5.4");
     expect(explicit?.explicitEffort).toBe("medium");
     expect(explicit?.explicitFacet).toBe("review");
+  });
+});
+
+describe("R50 durable draft retry, legacy conflict merging, and deferred legacy cleanup", () => {
+  beforeEach(() => {
+    resetDraftRegistryForTest();
+    localStorage.clear();
+  });
+
+  it("Fix 5: invalidates a failed write immediately when a newer write is enqueued so retries never overwrite newer drafts", async () => {
+    const written: string[] = [];
+    let releaseNewer!: () => void;
+    const newerGate = new Promise<void>((r) => {
+      releaseNewer = r;
+    });
+    let failFirst = true;
+
+    const writer = vi.fn(
+      async (_ns: DraftNamespace, _key: string, value: unknown | null) => {
+        const text = String((value as DraftPayload | null)?.parts?.[0] ?? "null");
+        if (failFirst && text === "stale-v1") {
+          failFirst = false;
+          throw new Error("transient failure");
+        }
+        if (text === "newer-v2") {
+          await newerGate;
+        }
+        written.push(text);
+      },
+    );
+
+    await Promise.all(hydrateDraftRegistry(emptyStoreSnapshot(), writer));
+
+    recordDraftEdit("local:race", { parts: ["stale-v1"], images: [] }, undefined, {
+      immediate: true,
+    });
+    await Promise.all(getPendingDraftWritePromises());
+    expect(getSessionDraftWriteFailure("local:race")?.error).toBe(
+      "transient failure",
+    );
+
+    recordDraftEdit("local:race", { parts: ["newer-v2"], images: [] }, undefined, {
+      immediate: true,
+    });
+
+    expect(getSessionDraftWriteFailure("local:race")).toBeNull();
+    expect(getAllDraftWriteFailures()).toEqual([]);
+
+    await retrySessionDraftWrite("local:race");
+    await retryAllFailedDraftWrites();
+
+    releaseNewer();
+    await Promise.all(getPendingDraftWritePromises());
+    expect(written).toEqual(["newer-v2"]);
+    expect(getPromptDraft("local:race")?.parts).toEqual(["newer-v2"]);
+  });
+
+  it("Fix 8: preserves legacy recall_stash and failed_prompt on conflict merge and retains conflicting legacy interview drafts", async () => {
+    const written: Array<{ ns: DraftNamespace; key: string; value: unknown }> =
+      [];
+    const writer = vi.fn(
+      async (ns: DraftNamespace, key: string, value: unknown | null) => {
+        written.push({ ns, key, value });
+      },
+    );
+
+    localStorage.setItem(
+      "pt:draft:local:rich-conflict",
+      JSON.stringify({
+        parts: ["Same main text"],
+        images: [],
+        recall_stash: { parts: ["Legacy stashed draft"], images: [] },
+        failed_prompt: {
+          payload: { parts: ["Legacy failed prompt"], images: [] },
+          error: "Legacy send error",
+        },
+      }),
+    );
+
+    const ivKeyLossless = interviewDraftStoreKey("local:iv-lossless", "req-1");
+    localStorage.setItem(
+      "pt:interview:local:iv-lossless:req-1",
+      JSON.stringify({
+        fingerprint: "fp-1",
+        index: 0,
+        answers: [
+          { question_id: "q1", selected_option_ids: ["a"], free_text: null },
+          { question_id: "q2", selected_option_ids: ["b"], free_text: "extra" },
+        ],
+        feedback: "Legacy feedback",
+      }),
+    );
+
+    const ivKeyConflict = interviewDraftStoreKey("local:iv-conflict", "req-2");
+    localStorage.setItem(
+      "pt:interview:local:iv-conflict:req-2",
+      JSON.stringify({
+        fingerprint: "fp-2",
+        index: 0,
+        answers: [
+          { question_id: "q1", selected_option_ids: ["legacy-opt"], free_text: null },
+        ],
+        feedback: "",
+      }),
+    );
+
+    const store = emptyStoreSnapshot({
+      prompt_drafts: {
+        "local:rich-conflict": {
+          parts: ["Same main text"],
+          images: [],
+          recall_stash: null,
+          failed_prompt: null,
+        },
+      },
+      interview_drafts: {
+        [ivKeyLossless]: {
+          fingerprint: "fp-1",
+          index: 0,
+          answers: [
+            { question_id: "q1", selected_option_ids: ["a"], free_text: null },
+            { question_id: "q2", selected_option_ids: [], free_text: null },
+          ],
+          feedback: "",
+        },
+        [ivKeyConflict]: {
+          fingerprint: "fp-2",
+          index: 0,
+          answers: [
+            { question_id: "q1", selected_option_ids: ["rust-opt"], free_text: null },
+          ],
+          feedback: "",
+        },
+      },
+    });
+
+    await Promise.all(hydrateDraftRegistry(store, writer));
+
+    const mergedDraft = getPromptDraft("local:rich-conflict");
+    expect(mergedDraft?.parts).toEqual(["Same main text"]);
+    expect(mergedDraft?.recall_stash?.parts).toEqual(["Legacy stashed draft"]);
+    expect(mergedDraft?.failed_prompt?.payload.parts).toEqual([
+      "Legacy failed prompt",
+    ]);
+    expect(mergedDraft?.failed_prompt?.error).toBe("Legacy send error");
+    expect(localStorage.getItem("pt:draft:local:rich-conflict")).toBeNull();
+
+    expect(
+      localStorage.getItem("pt:interview:local:iv-lossless:req-1"),
+    ).toBeNull();
+    const writtenLossless = written.find(
+      (w) => w.ns === "interview_drafts" && w.key === ivKeyLossless,
+    );
+    expect(writtenLossless?.value).toMatchObject({
+      feedback: "Legacy feedback",
+      answers: [
+        { question_id: "q1", selected_option_ids: ["a"], free_text: null },
+        { question_id: "q2", selected_option_ids: ["b"], free_text: "extra" },
+      ],
+    });
+
+    expect(
+      localStorage.getItem("pt:interview:local:iv-conflict:req-2"),
+    ).not.toBeNull();
+  });
+
+  it("Fix 9: deletes legacy localStorage key after an initial import failure when a later retry OR superseding save succeeds", async () => {
+    let failImports = true;
+    const writer = vi.fn(async () => {
+      if (failImports) throw new Error("initial write failed");
+    });
+
+    localStorage.setItem(
+      "pt:draft:local:retry-clean",
+      JSON.stringify({ parts: ["Legacy retry text"], images: [] }),
+    );
+    localStorage.setItem(
+      "pt:draft:local:supersede-clean",
+      JSON.stringify({ parts: ["Legacy supersede text"], images: [] }),
+    );
+
+    await Promise.all(hydrateDraftRegistry(emptyStoreSnapshot(), writer));
+
+    expect(localStorage.getItem("pt:draft:local:retry-clean")).not.toBeNull();
+    expect(
+      localStorage.getItem("pt:draft:local:supersede-clean"),
+    ).not.toBeNull();
+
+    failImports = false;
+
+    expect(await retrySessionDraftWrite("local:retry-clean")).toBe(true);
+    expect(localStorage.getItem("pt:draft:local:retry-clean")).toBeNull();
+
+    recordDraftEdit(
+      "local:supersede-clean",
+      { parts: ["Newer superseding draft"], images: [] },
+      undefined,
+      { immediate: true },
+    );
+    await Promise.all(getPendingDraftWritePromises());
+    expect(localStorage.getItem("pt:draft:local:supersede-clean")).toBeNull();
   });
 });

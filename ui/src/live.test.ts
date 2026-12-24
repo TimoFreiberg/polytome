@@ -35,7 +35,13 @@ const { disposeSessionTerminalMock, rpcCallMock, connectMock, reconcileSpy } =
     return {
       disposeSessionTerminalMock: vi.fn(),
       rpcCallMock: rpc,
-      connectMock: vi.fn(() => rpc),
+      connectMock: vi.fn(
+        (
+          _events?: unknown,
+          _setTransportFailure?: unknown,
+          _hooks?: unknown,
+        ) => rpc,
+      ),
       reconcileSpy: vi.fn(),
     };
   });
@@ -66,7 +72,16 @@ vi.mock("./transport", () => ({
 
 import { createSessionViewsStore, live } from "./live";
 import { local, persist } from "./model";
-import { getPromptDraft, recordDraftEdit, type DraftPayload } from "./drafts";
+import {
+  getPromptDraft,
+  getSessionDraftWriteFailure,
+  getStoredDraftSessions,
+  recordDraftEdit,
+  registerMountedDraftEditor,
+  resetDraftRegistryForTest,
+  retrySessionDraftWrite,
+  type DraftPayload,
+} from "./drafts";
 
 function makeSnapshot(
   sessionKey: string,
@@ -1019,6 +1034,522 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       expect(viewInBAgain?.header.reasoning_effort).toBeNull();
       expect(viewInBAgain?.header.active_facet).toBe("plan");
       expect(getPromptDraft(draftId)?.parts).toEqual(["Keep this draft text"]);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("Fix 1 & 2: stale subscription cleanup preserves newer active selection and stale refresh skips replay without leaking owners", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      sent.push(req);
+      if (req.type === "get_bootstrap") {
+        return {
+          backend_incarnation_id: "inc-A",
+          client_epoch: 5,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "subscribe_session") {
+        return makeSnapshot(String(req.session_key));
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const cleanupA = client.subscribe("local:sess-a");
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(client.isSubscriptionReady("local:sess-a")).toBe(true);
+
+      // Switch to sess-b BEFORE cleaning up sess-a.
+      const cleanupB = client.subscribe("local:sess-b");
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(client.isSubscriptionReady("local:sess-b")).toBe(true);
+
+      // Stale cleanup for sess-a MUST NOT drop sess-b readiness or active selection,
+      // while still sending unsubscribe_session for sess-a's original owner.
+      cleanupA();
+      await Promise.resolve();
+      expect(client.isSubscriptionReady("local:sess-b")).toBe(true);
+
+      const unsubA = sent.find(
+        (r) => r.type === "unsubscribe_session" && r.session_key === "local:sess-a",
+      );
+      expect(unsubA).toEqual({
+        type: "unsubscribe_session",
+        session_key: "local:sess-a",
+        client_epoch: 5,
+        generation: 1,
+      });
+
+      // Fix 2: Calling refresh() on the abandoned sess-a MUST skip replay completely (no orphan subscribe_session).
+      const beforeCount = sent.filter(
+        (r) => r.type === "subscribe_session" && r.session_key === "local:sess-a",
+      ).length;
+      await client.refresh("local:sess-a");
+      const afterCount = sent.filter(
+        (r) => r.type === "subscribe_session" && r.session_key === "local:sess-a",
+      ).length;
+      expect(afterCount).toBe(beforeCount);
+      expect(client.isSubscriptionReady("local:sess-b")).toBe(true);
+
+      cleanupB();
+      await Promise.resolve();
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("Fix 3 & 4: reconnect awaits fresh bootstrap ownership, resets epoch on backend_incarnation_id change, and allocates a distinct monotonic owner", async () => {
+    let hooksRef: { onReconnected?: () => void } | undefined;
+    connectMock.mockImplementationOnce((_ev, _fail, hooks) => {
+      hooksRef = hooks as { onReconnected?: () => void };
+      return rpcCallMock;
+    });
+
+    const callOrder: string[] = [];
+    let bootstrapCount = 0;
+    let releaseReconnectBoot!: () => void;
+    const reconnectBootGate = new Promise<void>((r) => {
+      releaseReconnectBoot = r;
+    });
+    const sent: Array<Record<string, unknown>> = [];
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      sent.push(req);
+      if (req.type === "get_bootstrap") {
+        bootstrapCount += 1;
+        if (bootstrapCount === 1) {
+          callOrder.push("boot-1");
+          return {
+            backend_incarnation_id: "inc-old",
+            client_epoch: 9,
+            sessions: [],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+            themes: [],
+            client_store: {
+              preferences: {},
+              prompt_drafts: {},
+              interview_drafts: {},
+              view_strips: {},
+              workbench_tabs: {},
+            },
+          };
+        }
+        if (bootstrapCount === 2) {
+          callOrder.push("boot-2-start");
+          await reconnectBootGate;
+          callOrder.push("boot-2-done");
+          // Backend restarted: new incarnation with lower client_epoch (1 < 9)!
+          return {
+            backend_incarnation_id: "inc-new",
+            client_epoch: 1,
+            sessions: [],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+            themes: [],
+            client_store: {
+              preferences: {},
+              prompt_drafts: {},
+              interview_drafts: {},
+              view_strips: {},
+              workbench_tabs: {},
+            },
+          };
+        }
+        // Third bootstrap: same incarnation and same epoch (1) on another reconnect.
+        callOrder.push("boot-3");
+        return {
+          backend_incarnation_id: "inc-new",
+          client_epoch: 1,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "subscribe_session") {
+        callOrder.push(
+          `sub:${req.client_epoch}:${req.generation}`,
+        );
+        return makeSnapshot(String(req.session_key));
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const cleanup = client.subscribe("local:recon-1");
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(callOrder).toEqual(["boot-1", "sub:9:1"]);
+
+      // Trigger reconnect: subscribe_session MUST wait for boot-2 to finish!
+      hooksRef?.onReconnected?.();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(callOrder).toEqual(["boot-1", "sub:9:1", "boot-2-start"]);
+
+      // Release boot-2 (new incarnation, lower epoch 1).
+      releaseReconnectBoot();
+      await new Promise((r) => setTimeout(r, 10));
+      expect(callOrder).toEqual([
+        "boot-1",
+        "sub:9:1",
+        "boot-2-start",
+        "boot-2-done",
+        "sub:1:1",
+      ]);
+
+      // Trigger another reconnect where incarnation & client_epoch stay 1:
+      // MUST still allocate a distinct monotonic generation (1:2, not 1:1)!
+      hooksRef?.onReconnected?.();
+      await new Promise((r) => setTimeout(r, 10));
+      expect(callOrder).toEqual([
+        "boot-1",
+        "sub:9:1",
+        "boot-2-start",
+        "boot-2-done",
+        "sub:1:1",
+        "boot-3",
+        "sub:1:2",
+      ]);
+
+      cleanup();
+      await Promise.resolve();
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("Fix 5 (quit consolidation): confirmQuit retries failed draft writes once via drafts.ts and blocks quit while draft failures remain", async () => {
+    resetDraftRegistryForTest();
+    let failDraftWrites = true;
+    let draftPutCalls = 0;
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          backend_incarnation_id: "inc-q",
+          client_epoch: 1,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "put_client_store_entry" && req.namespace === "prompt_drafts") {
+        draftPutCalls += 1;
+        if (failDraftWrites) {
+          throw new Error("disk offline");
+        }
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      recordDraftEdit(
+        "local:quit-draft",
+        { parts: ["unsaved draft"], images: [] },
+        undefined,
+        { immediate: true },
+      );
+      await new Promise((r) => setTimeout(r, 10));
+      expect(draftPutCalls).toBe(1);
+      expect(getSessionDraftWriteFailure("local:quit-draft")?.error).toBe(
+        "disk offline",
+      );
+
+      // Quit with retryFailedWrites while still failing -> retries ONCE (not twice!) and throws PersistenceQuitError.
+      await expect(
+        client.confirmQuit!({ retryFailedWrites: true }),
+      ).rejects.toMatchObject({ name: "PersistenceQuitError" });
+      expect(draftPutCalls).toBe(2);
+
+      // Now disk recovers -> quit with retryFailedWrites retries ONCE and succeeds!
+      failDraftWrites = false;
+      await client.confirmQuit!({ retryFailedWrites: true });
+      expect(draftPutCalls).toBe(3);
+      expect(getSessionDraftWriteFailure("local:quit-draft")).toBeNull();
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("Fix 6: launchDraft preserves newer edits made on realKey during send_prompt and reconciles recall_stash through the mounted editor", async () => {
+    resetDraftRegistryForTest();
+    let releaseSendPrompt!: () => void;
+    const sendPromptGate = new Promise<void>((r) => {
+      releaseSendPrompt = r;
+    });
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          backend_incarnation_id: "inc-6",
+          client_epoch: 1,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "create_session") {
+        return {
+          session: {
+            session_key: "local:real-fix6",
+            host_id: "local",
+            remote_host_label: null,
+            session_id: "real-fix6",
+            project_path: "/work/fix6",
+            project_name: "fix6",
+            title: "Fix6",
+            starred: false,
+            lifecycle: "live",
+            activity: {
+              turn_in_flight: false,
+              active_job_count: 0,
+              active_service_count: 0,
+              waiting_interrogative: null,
+              unread_completion: false,
+              discreet_error: null,
+            },
+            warm_cache: { state: "unknown_or_cold" },
+            archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+          },
+        };
+      }
+      if (req.type === "send_prompt") {
+        await sendPromptGate;
+        return {
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        };
+      }
+      if (req.type === "subscribe_session") {
+        return makeSnapshot(String(req.session_key));
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    const restoreCalls: Array<{
+      value: DraftPayload;
+      opts?: { notice?: string; preserveDom?: boolean };
+    }> = [];
+    let unregEditor: (() => void) | undefined;
+
+    client.onDraftPromoted!((_draftId, realKey) => {
+      unregEditor = registerMountedDraftEditor(
+        realKey,
+        () => {},
+        (value, opts) => {
+          restoreCalls.push({ value, opts });
+        },
+        () => getPromptDraft(realKey),
+      );
+      // Simulate operator typing a newer draft on realKey while send_prompt is awaiting ack.
+      recordDraftEdit(
+        realKey,
+        { parts: ["Typed during send_prompt"], images: [] },
+        undefined,
+        { immediate: true },
+      );
+    });
+
+    try {
+      const draftId = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/fix6",
+        projectName: "fix6",
+      });
+      recordDraftEdit(
+        draftId,
+        {
+          parts: ["First prompt"],
+          images: [],
+          recall_stash: { parts: ["Original stashed draft"], images: [] },
+          failed_prompt: null,
+        },
+        undefined,
+        { immediate: true },
+      );
+
+      const launchPromise = client.launchDraft(draftId, {
+        text: "First prompt",
+        images: [],
+        client_draft_id: "cid-fix6",
+      });
+
+      await new Promise((r) => setTimeout(r, 10));
+      releaseSendPrompt();
+      await launchPromise;
+
+      const finalDraft = getPromptDraft("local:real-fix6");
+      expect(finalDraft?.parts).toEqual(["Typed during send_prompt"]);
+      expect(finalDraft?.recall_stash?.parts).toEqual(["Original stashed draft"]);
+      expect(restoreCalls).toHaveLength(1);
+      expect(restoreCalls[0]?.opts?.preserveDom).toBe(true);
+      expect(restoreCalls[0]?.value.parts).toEqual(["Typed during send_prompt"]);
+      expect(restoreCalls[0]?.value.recall_stash?.parts).toEqual([
+        "Original stashed draft",
+      ]);
+    } finally {
+      unregEditor?.();
+      client.dispose();
+    }
+  });
+
+  it("Fix 7: launchDraft retains source draft when destination persistence fails and deletes source only after retry succeeds", async () => {
+    resetDraftRegistryForTest();
+    let failRealKeyWrite = true;
+    const persistedPromptDrafts = new Map<string, unknown>();
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          backend_incarnation_id: "inc-7",
+          client_epoch: 1,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "create_session") {
+        return {
+          session: {
+            session_key: "local:real-fix7",
+            host_id: "local",
+            remote_host_label: null,
+            session_id: "real-fix7",
+            project_path: "/work/fix7",
+            project_name: "fix7",
+            title: "Fix7",
+            starred: false,
+            lifecycle: "live",
+            activity: {
+              turn_in_flight: false,
+              active_job_count: 0,
+              active_service_count: 0,
+              waiting_interrogative: null,
+              unread_completion: false,
+              discreet_error: null,
+            },
+            warm_cache: { state: "unknown_or_cold" },
+            archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+          },
+          config_error: "invalid model",
+        };
+      }
+      if (req.type === "put_client_store_entry" && req.namespace === "prompt_drafts") {
+        const key = String(req.key);
+        if (key === "local:real-fix7" && failRealKeyWrite) {
+          throw new Error("dest write failed");
+        }
+        if (req.value === null) {
+          persistedPromptDrafts.delete(key);
+        } else {
+          persistedPromptDrafts.set(key, req.value);
+        }
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const draftId = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/fix7",
+        projectName: "fix7",
+      });
+      recordDraftEdit(
+        draftId,
+        { parts: ["Important unsent first prompt"], images: [] },
+        undefined,
+        { immediate: true },
+      );
+      await new Promise((r) => setTimeout(r, 10));
+      expect(persistedPromptDrafts.has(draftId)).toBe(true);
+
+      // launchDraft hits config_error and fails to persist onto local:real-fix7.
+      await expect(
+        client.launchDraft(draftId, {
+          text: "Important unsent first prompt",
+          images: [],
+          client_draft_id: "cid-fix7",
+        }),
+      ).rejects.toThrow("initial settings failed");
+
+      // Source draft MUST remain intact in durable storage & storedDraftSessions!
+      expect(persistedPromptDrafts.has(draftId)).toBe(true);
+      expect(getPromptDraft(draftId)?.parts).toEqual([
+        "Important unsent first prompt",
+      ]);
+      expect(getStoredDraftSessions().some((d) => d.id === draftId)).toBe(true);
+      expect(getSessionDraftWriteFailure("local:real-fix7")?.error).toBe(
+        "dest write failed",
+      );
+
+      // Once destination write recovers and retries, source draft is cleaned up!
+      failRealKeyWrite = false;
+      expect(await retrySessionDraftWrite("local:real-fix7")).toBe(true);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(persistedPromptDrafts.has("local:real-fix7")).toBe(true);
+      expect(persistedPromptDrafts.has(draftId)).toBe(false);
+      expect(getStoredDraftSessions().some((d) => d.id === draftId)).toBe(false);
     } finally {
       client.dispose();
     }

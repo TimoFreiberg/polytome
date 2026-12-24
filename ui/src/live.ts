@@ -34,10 +34,14 @@ import {
 } from "./documentBuffers";
 import { applyKeyOverrides, keyOverrides, setKeySync } from "./keys";
 import {
+  awaitDraftPersistence,
+  clearAllDraftWriteFailures,
   cloneDraftBasePayload,
   cloneDraftPayload,
   deletePromptDraft,
+  enqueueDraftStoreWrite,
   flushPendingDraftWrites,
+  getAllDraftWriteFailures,
   getDraftRevision,
   getPendingDraftWritePromises,
   getPromptDraft,
@@ -47,13 +51,16 @@ import {
   isBaseDraftPayloadNonEmpty,
   isDraftPayloadNonEmpty,
   isPasteBlock,
+  onNextDraftWriteSuccess,
   reconcileAcceptedDraft,
+  reconcileLaunchedRecallStash,
   recordDraftEdit,
   recordRejectedFirstPrompt,
   retryAllFailedDraftWrites,
   saveStoredDraftSessions,
   type DraftBasePayload,
   type DraftImage,
+  type DraftNamespace,
   type DraftPayload,
   type StoredDraftSession,
 } from "./drafts";
@@ -100,9 +107,30 @@ function cloneJsonValue<T>(value: T): T {
     return value;
   }
 }
+let menuAccelBackendIncarnationId: string | null = null;
 let menuAccelSyncEpoch = 0;
 let menuAccelSyncGen = 0;
-function adoptClientEpoch(epoch: number | undefined) {
+function adoptClientEpoch(
+  epoch: number | undefined,
+  incarnationId?: string | null,
+) {
+  const normalizedIncarnation =
+    typeof incarnationId === "string" && incarnationId.trim().length > 0
+      ? incarnationId.trim()
+      : null;
+  if (
+    normalizedIncarnation !== null &&
+    menuAccelBackendIncarnationId !== null &&
+    normalizedIncarnation !== menuAccelBackendIncarnationId
+  ) {
+    menuAccelBackendIncarnationId = normalizedIncarnation;
+    menuAccelSyncEpoch = typeof epoch === "number" ? epoch : 0;
+    menuAccelSyncGen = 0;
+    return;
+  }
+  if (normalizedIncarnation !== null) {
+    menuAccelBackendIncarnationId = normalizedIncarnation;
+  }
   if (typeof epoch === "number" && epoch > menuAccelSyncEpoch) {
     menuAccelSyncEpoch = epoch;
     menuAccelSyncGen = 0;
@@ -581,6 +609,8 @@ export async function live(): Promise<Live> {
   } | null>(null);
   let recoveryEpoch = 0;
   let generation = 0;
+  let backendIncarnationId: string | null = null;
+  let connectionSeq = 0;
   let subClientEpoch = 0;
   let subOwnerGen = 0;
   type SubscriptionOwner = { client_epoch: number; generation: number };
@@ -588,10 +618,32 @@ export async function live(): Promise<Live> {
     id: string;
     rev: number;
     owner: SubscriptionOwner;
+    incarnationId: string | null;
+    connectionSeq: number;
   };
   let currentSub: ActiveSubscriptionHandle | null = null;
-  function adoptInstanceClientEpoch(epoch: number | undefined) {
-    adoptClientEpoch(epoch);
+  function adoptInstanceClientEpoch(
+    epoch: number | undefined,
+    incarnationId?: string | null,
+  ) {
+    adoptClientEpoch(epoch, incarnationId);
+    const normalizedIncarnation =
+      typeof incarnationId === "string" && incarnationId.trim().length > 0
+        ? incarnationId.trim()
+        : null;
+    if (
+      normalizedIncarnation !== null &&
+      backendIncarnationId !== null &&
+      normalizedIncarnation !== backendIncarnationId
+    ) {
+      backendIncarnationId = normalizedIncarnation;
+      subClientEpoch = typeof epoch === "number" ? epoch : 0;
+      subOwnerGen = 0;
+      return;
+    }
+    if (normalizedIncarnation !== null) {
+      backendIncarnationId = normalizedIncarnation;
+    }
     if (typeof epoch === "number" && epoch > subClientEpoch) {
       subClientEpoch = epoch;
       subOwnerGen = 0;
@@ -605,15 +657,27 @@ export async function live(): Promise<Live> {
     targetId: string,
     targetGen: number,
     explicitOwner?: SubscriptionOwner,
-  ): SubscriptionOwner {
-    if (explicitOwner) return explicitOwner;
-    if (currentSub && currentSub.id === targetId && currentSub.rev === targetGen) {
-      if (currentSub.owner.client_epoch < subClientEpoch) {
-        currentSub.owner = nextSubscriptionOwner();
-      }
-      return currentSub.owner;
+  ): SubscriptionOwner | null {
+    if (
+      !currentSub ||
+      currentSub.id !== targetId ||
+      currentSub.rev !== targetGen
+    ) {
+      return null;
     }
-    return nextSubscriptionOwner();
+    if (explicitOwner) {
+      return explicitOwner;
+    }
+    if (
+      currentSub.owner.client_epoch !== subClientEpoch ||
+      currentSub.incarnationId !== backendIncarnationId ||
+      currentSub.connectionSeq !== connectionSeq
+    ) {
+      currentSub.owner = nextSubscriptionOwner();
+      currentSub.incarnationId = backendIncarnationId;
+      currentSub.connectionSeq = connectionSeq;
+    }
+    return currentSub.owner;
   }
   function invalidateReadiness(): number {
     recoveryEpoch += 1;
@@ -1160,16 +1224,37 @@ export async function live(): Promise<Live> {
   const latestStoreWriteSeq = new Map<string, number>();
   const storeWriteTails = new Map<string, Promise<void>>();
   const storeWriteFailures = new Map<string, FailedStoreWrite>();
+  const isDraftStoreNamespace = (
+    ns: ClientStoreNamespace,
+  ): ns is DraftNamespace =>
+    ns === "prompt_drafts" || ns === "interview_drafts";
+  const rawPutStoreEntry = (
+    namespace: ClientStoreNamespace,
+    key: string,
+    value: unknown | null,
+  ): Promise<void> => {
+    if (!rpcRef) return Promise.resolve();
+    return rpcRef({
+      type: "put_client_store_entry",
+      namespace,
+      key,
+      value,
+    }).then(() => undefined);
+  };
   const enqueueStoreWrite = (
     namespace: ClientStoreNamespace,
     key: string,
     value: unknown | null,
   ): Promise<void> => {
     if (!rpcRef) return Promise.resolve();
+    if (isDraftStoreNamespace(namespace)) {
+      return enqueueDraftStoreWrite(namespace, key, value);
+    }
     const callFn = rpcRef;
     const queueKey = `${namespace}\0${key}`;
     const seq = ++nextStoreWriteSeq;
     latestStoreWriteSeq.set(queueKey, seq);
+    storeWriteFailures.delete(queueKey);
     const prev = storeWriteTails.get(queueKey) ?? Promise.resolve();
     const dispatch = () =>
       callFn({
@@ -1179,20 +1264,24 @@ export async function live(): Promise<Live> {
         value,
       }).then(
         () => {
-          storeWriteFailures.delete(queueKey);
+          if (latestStoreWriteSeq.get(queueKey) === seq) {
+            storeWriteFailures.delete(queueKey);
+          }
         },
         (err) => {
           const detail =
             err instanceof Error
               ? err.message
               : String(err ?? "Store write failed");
-          storeWriteFailures.set(queueKey, {
-            namespace,
-            key,
-            value,
-            error: detail,
-            seq,
-          });
+          if (latestStoreWriteSeq.get(queueKey) === seq) {
+            storeWriteFailures.set(queueKey, {
+              namespace,
+              key,
+              value,
+              error: detail,
+              seq,
+            });
+          }
           throw err;
         },
       );
@@ -1210,7 +1299,7 @@ export async function live(): Promise<Live> {
     return run;
   };
   const writeDraftStore = (key: string, value: unknown | null) =>
-    enqueueStoreWrite("prompt_drafts", key, value);
+    rawPutStoreEntry("prompt_drafts", key, value);
   let fleetEventEpoch = 0;
   const [configWatcherStatus, setConfigWatcherStatus] =
     createSignal<ConfigWatcherStatus | null>(null);
@@ -1232,6 +1321,7 @@ export async function live(): Promise<Live> {
   ): Promise<void> {
     if (disposed || !rpcRef || !targetId || targetId.startsWith("new:")) return;
     const owner = ownerForReplay(targetId, targetGen, explicitOwner);
+    if (!owner) return;
     const startEpoch = recoveryEpoch;
     const buffer: BridgeEvent[] = [];
     let setForId = inFlightSnapshotBuffers.get(targetId);
@@ -1287,8 +1377,10 @@ export async function live(): Promise<Live> {
   let bootstrapNeededEpoch = 0;
   let bootstrapSyncedEpoch = 0;
   let bootstrapRefreshInFlight = false;
+  let bootstrapRefreshPromise: Promise<void> | null = null;
   let bootstrapRetryTimer: number | undefined;
   let bootstrapRetryDelayMs = 200;
+  let pendingBootstrapBeforeRecoveryEpoch = 0;
 
   function scheduleBootstrapRetry(message: string) {
     if (disposed) return;
@@ -1303,20 +1395,29 @@ export async function live(): Promise<Live> {
         bootstrapSyncedEpoch < bootstrapNeededEpoch &&
         !bootstrapRefreshInFlight
       ) {
-        void runBootstrapRefreshLoop();
+        void startBootstrapRefreshLoop();
       }
     }, delay);
   }
 
-  function requestBootstrapRefresh() {
-    if (disposed) return;
+  function startBootstrapRefreshLoop(): Promise<void> {
+    if (bootstrapRefreshPromise) return bootstrapRefreshPromise;
+    const p = runBootstrapRefreshLoop().finally(() => {
+      if (bootstrapRefreshPromise === p) {
+        bootstrapRefreshPromise = null;
+      }
+    });
+    bootstrapRefreshPromise = p;
+    return p;
+  }
+
+  function requestBootstrapRefresh(): number {
+    if (disposed) return bootstrapNeededEpoch;
     bootstrapNeededEpoch += 1;
     clearTimeout(bootstrapRetryTimer);
     bootstrapRetryTimer = undefined;
-    if (bootstrapRefreshInFlight) {
-      return;
-    }
-    void runBootstrapRefreshLoop();
+    void startBootstrapRefreshLoop();
+    return bootstrapNeededEpoch;
   }
 
   async function runBootstrapRefreshLoop() {
@@ -1333,7 +1434,7 @@ export async function live(): Promise<Live> {
           if (disposed) {
             break;
           }
-          adoptInstanceClientEpoch(res.client_epoch);
+          adoptInstanceClientEpoch(res.client_epoch, res.backend_incarnation_id);
           if (targetEpoch < bootstrapNeededEpoch) {
             continue;
           }
@@ -1374,6 +1475,13 @@ export async function live(): Promise<Live> {
           ) {
             bootstrapRetryDelayMs = 200;
             setBootstrapFailure("");
+          }
+          if (
+            pendingBootstrapBeforeRecoveryEpoch > 0 &&
+            bootstrapSyncedEpoch >= pendingBootstrapBeforeRecoveryEpoch &&
+            lagRetryTimer !== undefined
+          ) {
+            triggerSessionRecovery();
           }
         } catch (err) {
           if (disposed) {
@@ -1450,6 +1558,17 @@ export async function live(): Promise<Live> {
     triggerSessionRecovery();
   }
 
+  function triggerReconnectRecovery() {
+    if (disposed) return;
+    connectionSeq += 1;
+    const bootTarget = requestBootstrapRefresh();
+    pendingBootstrapBeforeRecoveryEpoch = Math.max(
+      pendingBootstrapBeforeRecoveryEpoch,
+      bootTarget,
+    );
+    triggerSessionRecovery();
+  }
+
   async function runLagRecoveryLoop() {
     if (disposed || !rpcRef) return;
     lagRecoveryInFlight = true;
@@ -1458,6 +1577,28 @@ export async function live(): Promise<Live> {
         if (disposed) break;
         lagRerunRequestedEpoch = 0;
         let iterEpoch = invalidateReadiness();
+
+        if (bootstrapSyncedEpoch < pendingBootstrapBeforeRecoveryEpoch) {
+          if (bootstrapRefreshPromise) {
+            await bootstrapRefreshPromise;
+          } else if (bootstrapSyncedEpoch < bootstrapNeededEpoch) {
+            await startBootstrapRefreshLoop();
+          }
+          if (disposed) break;
+          if (hasPendingLagRerun()) {
+            continue;
+          }
+          if (bootstrapSyncedEpoch < pendingBootstrapBeforeRecoveryEpoch) {
+            if (iterEpoch === recoveryEpoch) {
+              scheduleRecoveryRetry(
+                "Waiting for fresh session ownership after reconnect…",
+                iterEpoch,
+              );
+            }
+            break;
+          }
+        }
+
         const target = active();
         const targetGen = generation;
 
@@ -1604,7 +1745,7 @@ export async function live(): Promise<Live> {
     },
     onReconnected: () => {
       if (disposed) return;
-      void triggerLagRecovery();
+      void triggerReconnectRecovery();
       void reconcileTerminalsOnReconnect(call);
     },
     onDisposed: dispose,
@@ -1886,7 +2027,7 @@ export async function live(): Promise<Live> {
   if (disposed) {
     throw new Error("Live client disposed during bootstrap");
   }
-  adoptInstanceClientEpoch(boot.client_epoch);
+  adoptInstanceClientEpoch(boot.client_epoch, boot.backend_incarnation_id);
   setExternalOpener(async (url) => {
     await call({ type: "open_external_url", url });
   });
@@ -1925,7 +2066,7 @@ export async function live(): Promise<Live> {
   });
   hydrateClientStore(boot.client_store);
   hydrateDraftRegistry(boot.client_store, (namespace, key, value) =>
-    enqueueStoreWrite(namespace, key, value),
+    rawPutStoreEntry(namespace, key, value),
   );
   const putStore: Live["putStore"] = (namespace, key, value) =>
     enqueueStoreWrite(namespace, key, value);
@@ -2017,8 +2158,17 @@ export async function live(): Promise<Live> {
     ArchivedLocalDraft[]
   >([]);
   readDraftIds = () => drafts().map((d) => d.id);
+  const pendingMigrationSources = new Map<string, RuntimeDraftSession>();
   function persistDraftSessions(list: RuntimeDraftSession[] = drafts()) {
-    const clean: StoredDraftSession[] = list
+    const combined = [...list];
+    const seenIds = new Set(combined.map((d) => d.id));
+    for (const retained of pendingMigrationSources.values()) {
+      if (!seenIds.has(retained.id)) {
+        combined.push(retained);
+        seenIds.add(retained.id);
+      }
+    }
+    const clean: StoredDraftSession[] = combined
       .filter((d) => draftPayloadHasContent(d.id).nonEmpty || !!d.explicitTitle)
       .map((d) => ({
         id: d.id,
@@ -2033,6 +2183,38 @@ export async function live(): Promise<Live> {
         ...(d.explicitFacet ? { explicitFacet: d.explicitFacet } : {}),
       }));
     saveStoredDraftSessions(clean, writeDraftStore);
+  }
+  async function finalizeDraftMigrationSource(
+    draftId: string,
+    realKey: string,
+    sourceEntry: RuntimeDraftSession,
+    requiresDestPersistence: boolean,
+  ) {
+    if (!requiresDestPersistence) {
+      removeDraftStorage(draftId);
+      persistDraftSessions(drafts());
+      return;
+    }
+    const persisted = await awaitDraftPersistence(realKey);
+    if (persisted) {
+      if (pendingMigrationSources.get(realKey)?.id === draftId) {
+        pendingMigrationSources.delete(realKey);
+      }
+      removeDraftStorage(draftId);
+      persistDraftSessions(drafts());
+      return;
+    }
+    // Destination write failed: retain source draft intact in durable storage & storedDraftSessions
+    // until a subsequent retry or superseding save on realKey succeeds.
+    pendingMigrationSources.set(realKey, { ...sourceEntry, launching: false });
+    persistDraftSessions(drafts());
+    onNextDraftWriteSuccess("prompt_drafts", realKey, () => {
+      if (pendingMigrationSources.get(realKey)?.id === draftId) {
+        pendingMigrationSources.delete(realKey);
+        removeDraftStorage(draftId);
+        persistDraftSessions(drafts());
+      }
+    });
   }
   function removeDraftStorage(draftId: string) {
     deletePromptDraft(draftId, writeDraftStore);
@@ -2421,6 +2603,10 @@ export async function live(): Promise<Live> {
         }
       }
 
+      // Capture realKey's draft revision BEFORE mounting/promoting its editor and awaiting send_prompt,
+      // so any edit made on realKey during promotion or while send_prompt awaits ack is preserved.
+      const preSendRealRev = getDraftRevision(realKey);
+
       // Remove the lazy draft row from live drafts() and notify Shell (only transitions active view if still viewing draftId!).
       migrateSessionBuffers(draftId, realKey);
       setDrafts((prev) => prev.filter((d) => d.id !== draftId));
@@ -2438,8 +2624,7 @@ export async function live(): Promise<Live> {
           writeDraftStore,
           preservedRecallStash,
         );
-        removeDraftStorage(draftId);
-        persistDraftSessions(drafts());
+        await finalizeDraftMigrationSource(draftId, realKey, cur, true);
         throw Error(msg);
       }
 
@@ -2472,26 +2657,27 @@ export async function live(): Promise<Live> {
           writeDraftStore,
           preservedRecallStash,
         );
-        removeDraftStorage(draftId);
-        persistDraftSessions(drafts());
+        await finalizeDraftMigrationSource(draftId, realKey, cur, true);
         throw e;
       }
 
-      // Prompt is authoritatively accepted/queued — promote recall_stash onto realKey if present.
+      // Prompt is authoritatively accepted/queued — reconcile recall_stash onto realKey
+      // without overwriting edits made on realKey while send_prompt awaited ack.
+      const editedDuringSend = getDraftRevision(realKey) !== preSendRealRev;
       if (!migratedPostEdit && preservedRecallStash) {
-        recordDraftEdit(
+        reconcileLaunchedRecallStash(
           realKey,
-          {
-            ...preservedRecallStash,
-            recall_stash: null,
-            failed_prompt: null,
-          },
+          preservedRecallStash,
+          editedDuringSend,
           writeDraftStore,
-          { immediate: true },
         );
       }
-      removeDraftStorage(draftId);
-      persistDraftSessions(drafts());
+      await finalizeDraftMigrationSource(
+        draftId,
+        realKey,
+        cur,
+        migratedPostEdit || Boolean(preservedRecallStash),
+      );
       if (active() === realKey) {
         const curGen = generation;
         try {
@@ -2696,10 +2882,16 @@ export async function live(): Promise<Live> {
             break;
           }
         }
-        if (prefWriteFailures.size > 0 || storeWriteFailures.size > 0) {
+        const draftFailures = getAllDraftWriteFailures();
+        if (
+          prefWriteFailures.size > 0 ||
+          storeWriteFailures.size > 0 ||
+          draftFailures.length > 0
+        ) {
           const reasons = [
             ...[...prefWriteFailures.values()].map((f) => f.error),
             ...[...storeWriteFailures.values()].map((f) => f.error),
+            ...draftFailures.map((f) => f.error),
           ];
           const first = reasons[0] ?? "Persistence failed";
           const extra =
@@ -2722,6 +2914,7 @@ export async function live(): Promise<Live> {
       if (ignorePersistence) {
         prefWriteFailures.clear();
         storeWriteFailures.clear();
+        clearAllDraftWriteFailures();
       }
     },
     hideWindow: async () => {
@@ -2766,10 +2959,16 @@ export async function live(): Promise<Live> {
     },
     async refresh(id) {
       if (id.startsWith("new:")) return;
-      const curGen = generation;
+      if (!currentSub || currentSub.id !== id) return;
+      const curGen = currentSub.rev;
       await subscribeWithEventReplay(
         id,
-        () => id === active() && curGen === generation,
+        () =>
+          currentSub !== null &&
+          currentSub.id === id &&
+          currentSub.rev === curGen &&
+          id === active() &&
+          curGen === generation,
         curGen,
       );
     },
@@ -2820,8 +3019,10 @@ export async function live(): Promise<Live> {
         setReadySubscription(null);
         select(id);
         return () => {
-          if (active() === id) select("");
-          setReadySubscription(null);
+          if (active() === id) {
+            select("");
+            setReadySubscription(null);
+          }
           pruneEmptyDraft(id);
         };
       }
@@ -2831,6 +3032,8 @@ export async function live(): Promise<Live> {
         id,
         rev,
         owner: nextSubscriptionOwner(),
+        incarnationId: backendIncarnationId,
+        connectionSeq,
       };
       currentSub = subHandle;
       setReadySubscription(null);
@@ -2848,19 +3051,21 @@ export async function live(): Promise<Live> {
         }
       });
       return () => {
-        const cleanupGen = ++generation;
-        if (currentSub === subHandle) {
+        const isCurrent = currentSub === subHandle;
+        let cleanupGen: number | undefined;
+        if (isCurrent) {
+          cleanupGen = ++generation;
           currentSub = null;
+          setReadySubscription(null);
+          select("");
         }
-        setReadySubscription(null);
-        select("");
         void call({
           type: "unsubscribe_session",
           session_key: id,
           client_epoch: subHandle.owner.client_epoch,
           generation: subHandle.owner.generation,
         }).catch((e) => {
-          if (cleanupGen === generation && active() === "") {
+          if (isCurrent && cleanupGen === generation && active() === "") {
             setRecoveryFailure(String(e));
           }
         });

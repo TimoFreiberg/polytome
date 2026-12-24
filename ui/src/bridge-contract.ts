@@ -35,6 +35,7 @@ export interface StoreRecoveryWarning {
 export interface BootstrapSnapshot {
   app_mode: "desktop" | "headless_dev";
   polytoken_binary_version: string;
+  backend_incarnation_id?: string;
   client_epoch?: number;
   hosts: HostSummary[];
   sessions: SessionSummary[];
