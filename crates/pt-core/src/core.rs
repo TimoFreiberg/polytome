@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -49,8 +50,8 @@ use pt_fleet::{
     SshRunner, SystemSshRunner,
 };
 use pt_wire::{
-    DaemonEvent, InterrogativeType, PromptImagePart, PublicHistoryBodyV1, SessionStateSnapshot,
-    SessionSyncSnapshotV1, SyncSummaryV1,
+    DaemonEvent, InterrogativeType, PromptImagePart, PublicHistoryBodyV1, PublicHistoryItemV1,
+    SessionStateSnapshot, SessionSyncSnapshotV1, SyncSummaryV1,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -1288,8 +1289,39 @@ struct BackgroundTracker {
     history_scan_epoch: Option<String>,
     /// Original `total_items` of the active checkpoint scan, used to detect history rewinds.
     history_scan_total_items: Option<u64>,
+    /// Compact per-index fingerprints of previously processed history items in the current
+    /// epoch, used to detect same-epoch rewinds followed by equal- or greater-length
+    /// replacement history.
+    processed_item_fingerprints: BTreeMap<u64, u64>,
     activity: SessionActivityMachine,
     last_summary_fp: Option<SummaryFingerprint>,
+}
+
+fn history_item_fingerprint(item: &PublicHistoryItemV1) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    item.raw_index.hash(&mut hasher);
+    item.lineage.hash(&mut hasher);
+    item.prompt_id.hash(&mut hasher);
+    item.emitted_at.hash(&mut hasher);
+    item.body.wire_type().hash(&mut hasher);
+    match &item.body {
+        PublicHistoryBodyV1::UserMessage(body) => {
+            body.content.text.hash(&mut hasher);
+            body.kind.hash(&mut hasher);
+        }
+        PublicHistoryBodyV1::TurnOutcomeV1(body) => {
+            body.prompt_id.hash(&mut hasher);
+            body.outcome.hash(&mut hasher);
+            body.ended_at.hash(&mut hasher);
+            body.superseded_by.hash(&mut hasher);
+        }
+        _ => {
+            if let Ok(encoded) = serde_json::to_vec(&item.body) {
+                encoded.hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
 }
 
 impl BackgroundTracker {
@@ -1313,6 +1345,31 @@ impl BackgroundTracker {
             .max(raw_water);
     }
 
+    fn record_item_fingerprint(&mut self, item: &PublicHistoryItemV1) {
+        self.processed_item_fingerprints
+            .insert(item.raw_index, history_item_fingerprint(item));
+    }
+
+    fn first_prefix_mismatch_index<'a>(
+        &self,
+        items: impl IntoIterator<Item = &'a PublicHistoryItemV1>,
+    ) -> Option<u64> {
+        if self.processed_item_fingerprints.is_empty() {
+            return None;
+        }
+        let mut earliest_mismatch: Option<u64> = None;
+        for item in items {
+            if let Some(&expected_fp) = self.processed_item_fingerprints.get(&item.raw_index) {
+                if history_item_fingerprint(item) != expected_fp {
+                    earliest_mismatch = Some(
+                        earliest_mismatch.map_or(item.raw_index, |cur| cur.min(item.raw_index)),
+                    );
+                }
+            }
+        }
+        earliest_mismatch
+    }
+
     fn clear_history_continuation(&mut self) {
         self.history_next_page = None;
         self.history_scan_offset = 0;
@@ -1330,6 +1387,7 @@ impl BackgroundTracker {
         self.initial_baseline_total_items = None;
         self.history_tail_incomplete = false;
         self.clear_history_continuation();
+        self.processed_item_fingerprints.clear();
         self.last_summary_fp = None;
         self.activity = SessionActivityMachine::new();
     }
@@ -2674,6 +2732,16 @@ fn apply_polled_activity_snapshot(
     );
     if history_rewound_in_tail {
         tracker.reset_history_progress();
+    } else if let Some(Ok(tail)) = history_tail {
+        if let Some(diverge_index) = tracker.first_prefix_mismatch_index(tail.items()) {
+            tracker.reset_history_progress();
+            tracker.initial_baseline_total_items = Some(diverge_index);
+            tracker.last_daemon_epoch = Some(sync.daemon_epoch.clone());
+            if initial_offset > 0 && !tail.restarted_from_fresh {
+                tracker.history_tail_incomplete = true;
+                return;
+            }
+        }
     }
 
     if !tracker.initialized {
@@ -2697,6 +2765,7 @@ fn apply_polled_activity_snapshot(
                 let mut post_baseline_items = Vec::new();
 
                 for item in tail.items() {
+                    tracker.record_item_fingerprint(item);
                     max_raw = Some(max_raw.map_or(item.raw_index, |cur| cur.max(item.raw_index)));
                     if let Some(ms) = item
                         .emitted_at
@@ -2974,6 +3043,11 @@ fn apply_polled_activity_snapshot(
                 // and `last_cursor` advancement until a fresh scan catches up.
                 tracker.history_offset = next_offset;
                 tracker.last_raw_index = next_raw;
+                for item in tail.items() {
+                    if next_raw.is_some_and(|max_idx| item.raw_index <= max_idx) {
+                        tracker.record_item_fingerprint(item);
+                    }
+                }
                 tracker.record_processed_high_water(next_offset, next_raw);
                 tracker.history_tail_incomplete = true;
                 if !tail.is_complete() && !continuation_invalidated {
@@ -3012,6 +3086,11 @@ fn apply_polled_activity_snapshot(
             if !tracker.activity.is_outcome_pending() {
                 tracker.history_offset = next_offset;
                 tracker.last_raw_index = next_raw;
+                for item in tail.items() {
+                    if next_raw.is_some_and(|max_idx| item.raw_index <= max_idx) {
+                        tracker.record_item_fingerprint(item);
+                    }
+                }
                 tracker.record_processed_high_water(next_offset, next_raw);
                 tracker.last_cursor = sync.cursor.clone();
             }
@@ -3066,6 +3145,8 @@ fn apply_polled_activity_snapshot(
 struct PolledHistoryFetch {
     result: Option<Result<HistoryTail, String>>,
     first_observed_total_items: Option<u64>,
+    min_observed_total_items: Option<u64>,
+    observed_rewind: bool,
     effective_initial_offset: u64,
     invalidate_continuation: bool,
 }
@@ -3081,10 +3162,27 @@ impl PolledHistoryFetch {
         if self.invalidate_continuation {
             tracker.clear_history_continuation();
         }
-        // Keep the first checkpoint's boundary even if expiry discarded its pages.
-        // Include it in the high-water check so a shorter fresh tail resets it.
-        if !tracker.initialized && tracker.initial_baseline_total_items.is_none() {
-            tracker.initial_baseline_total_items = self.first_observed_total_items;
+        let observed_shorter_than_tracker = self
+            .min_observed_total_items
+            .is_some_and(|min_total| min_total < tracker.history_high_water_items());
+        if observed_shorter_than_tracker || self.observed_rewind {
+            // A shorter checkpoint was observed (below the tracker's high-water mark or
+            // across fresh restarts like 100 -> 98 -> 102): reset stale progress and anchor
+            // the baseline to the shortest observed checkpoint so replacement items beyond it
+            // are reconciled incrementally.
+            tracker.reset_history_progress();
+            if let Some(min_total) = self.min_observed_total_items {
+                tracker.initial_baseline_total_items = Some(min_total);
+                tracker.last_daemon_epoch = Some(sync.daemon_epoch.clone());
+            }
+        } else if !tracker.initialized && tracker.initial_baseline_total_items.is_none() {
+            // Keep the first checkpoint's boundary even if expiry discarded its pages,
+            // and bind it to the current daemon epoch so a subsequent epoch change
+            // resets it cleanly even when the fresh retry fails.
+            if let Some(total) = self.first_observed_total_items {
+                tracker.initial_baseline_total_items = Some(total);
+                tracker.last_daemon_epoch = Some(sync.daemon_epoch.clone());
+            }
         }
         apply_polled_activity_snapshot(
             tracker,
@@ -3125,6 +3223,9 @@ async fn fetch_polled_history_tail(
         0
     };
     let mut first_observed_total_items = None;
+    let mut min_observed_total_items: Option<u64> = None;
+    let mut max_observed_total_items: Option<u64> = None;
+    let mut observed_rewind = false;
     let mut combined: Option<HistoryTail> = None;
     let mut fetch_err: Option<String> = None;
     let mut invalidate_continuation = false;
@@ -3148,9 +3249,19 @@ async fn fetch_polled_history_tail(
         .await
         {
             Ok(Ok(page)) => {
-                first_observed_total_items.get_or_insert(page.value.total_items);
+                let page_total = page.value.total_items;
+                first_observed_total_items.get_or_insert(page_total);
+                if max_observed_total_items.is_some_and(|prev_max| page_total < prev_max) {
+                    observed_rewind = true;
+                }
+                max_observed_total_items = Some(
+                    max_observed_total_items.map_or(page_total, |cur| cur.max(page_total)),
+                );
+                min_observed_total_items = Some(
+                    min_observed_total_items.map_or(page_total, |cur| cur.min(page_total)),
+                );
                 let fetched_count = page.value.items.len() as u64;
-                let total_items = Some(page.value.total_items);
+                let total_items = Some(page_total);
                 let continuation = page.value.next_page.clone();
                 // A successful page fetch (including a fresh restart after 410) supersedes
                 // any previously expired continuation token.
@@ -3223,6 +3334,8 @@ async fn fetch_polled_history_tail(
     PolledHistoryFetch {
         result,
         first_observed_total_items,
+        min_observed_total_items,
+        observed_rewind,
         effective_initial_offset,
         invalidate_continuation,
     }
@@ -3448,6 +3561,8 @@ async fn poll_single_unsubscribed_session(
         PolledHistoryFetch {
             result: None,
             first_observed_total_items: None,
+            min_observed_total_items: None,
+            observed_rewind: false,
             effective_initial_offset: 0,
             invalidate_continuation: false,
         }
@@ -4227,6 +4342,7 @@ fn stop_entry_returning_seed(entry: SubscriptionEntry) -> BackgroundTracker {
         history_scan_offset: 0,
         history_scan_epoch: None,
         history_scan_total_items: None,
+        processed_item_fingerprints: BTreeMap::new(),
         activity,
         last_summary_fp: None,
     }
@@ -19585,6 +19701,427 @@ mod tests {
             tail_rewind_tracker.activity.unread_completion(),
             "replacement outcome at index 61 (< old 99) after fresh-tail rewind must produce unread completion"
         );
+    }
+
+    #[tokio::test]
+    async fn polled_history_failed_fresh_retry_binds_initial_baseline_to_daemon_epoch() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let items_ep1: Vec<Value> = (0..50u64)
+            .flat_map(|i| {
+                let tid = format!("ep1-t{i}");
+                [
+                    user_history_item(i * 2, &tid),
+                    outcome_history_item(i * 2 + 1, &tid, "succeeded"),
+                ]
+            })
+            .collect();
+        let first_page = json!({
+            "checkpoint_id": "ep1-cp",
+            "expires_at": "2099-01-01T00:00:00Z",
+            "total_items": 100,
+            "truncated": false,
+            "items": &items_ep1[..40],
+            "next_page": "expired",
+        });
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let handler = move |uri: axum::http::Uri| {
+            let response = match (count.fetch_add(1, Ordering::SeqCst), uri.query()) {
+                (0, Some("checkpoint=fresh")) => (StatusCode::OK, Json(first_page.clone())),
+                (1, Some("checkpoint=expired")) => (
+                    StatusCode::GONE,
+                    Json(json!({"code": "checkpoint_expired", "message": "expired"})),
+                ),
+                (2, Some("checkpoint=fresh")) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"code": "unavailable", "message": "retry failed"})),
+                ),
+                request => panic!("unexpected history request: {request:?}"),
+            };
+            async move { response }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = DaemonClient::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            pt_client::ZeroizingToken::new("test".to_string()),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().fallback(get(handler)))
+                .await
+                .unwrap();
+        });
+
+        let fetched = fetch_polled_history_tail(
+            &client,
+            None,
+            0,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        server.abort();
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        assert_eq!(fetched.first_observed_total_items, Some(100));
+        assert!(matches!(fetched.result, Some(Err(_))));
+
+        let state = make_polled_state(false, Value::Null);
+        let mut sync_ep1 = make_polled_sync("c1", None, 0);
+        sync_ep1.daemon_epoch = "ep-1".to_string();
+        sync_ep1.history.total_items = 100;
+
+        let mut tracker = BackgroundTracker::default();
+        fetched.apply_to(&mut tracker, &sync_ep1, &state, &mut None);
+        assert!(!tracker.initialized);
+        assert_eq!(tracker.initial_baseline_total_items, Some(100));
+        assert_eq!(
+            tracker.last_daemon_epoch.as_deref(),
+            Some("ep-1"),
+            "installing initial_baseline_total_items on a failed fresh retry must bind daemon_epoch"
+        );
+
+        // Sub-case A: Subsequent poll against a DIFFERENT daemon epoch with equal-or-greater
+        // history (104 items) must reset the obsolete baseline so ep-2 historical outcomes are
+        // not surfaced as new unread activity.
+        let mut new_epoch_tracker = tracker.clone();
+        let mut sync_ep2 = make_polled_sync("c-ep2", None, 0);
+        sync_ep2.daemon_epoch = "ep-2".to_string();
+        sync_ep2.history.total_items = 104;
+        assert!(
+            reconcile_tracker_for_sync_boundary(&mut new_epoch_tracker, &sync_ep2),
+            "epoch change after failed fresh retry must reset obsolete initial_baseline_total_items"
+        );
+        assert_eq!(new_epoch_tracker.initial_baseline_total_items, None);
+        assert_eq!(new_epoch_tracker.last_daemon_epoch, None);
+
+        let items_ep2: Vec<Value> = (0..52u64)
+            .flat_map(|i| {
+                let tid = format!("ep2-t{i}");
+                [
+                    user_history_item(i * 2, &tid),
+                    outcome_history_item(i * 2 + 1, &tid, "failed"),
+                ]
+            })
+            .collect();
+        let tail_ep2 = make_history_tail(items_ep2, 104);
+        apply_polled_activity_snapshot(
+            &mut new_epoch_tracker,
+            &sync_ep2,
+            &state,
+            0,
+            false,
+            Some(Ok(&tail_ep2)),
+            &mut None,
+        );
+        assert!(new_epoch_tracker.initialized);
+        assert!(
+            !new_epoch_tracker.activity.unread_error(),
+            "ep-2 historical failures must be seeded as baseline, not reported as unread"
+        );
+
+        // Sub-case B: Subsequent poll against the SAME daemon epoch preserves the 100-item
+        // baseline boundary and reconciles post-baseline items 100..104 as new activity.
+        let mut same_epoch_tracker = tracker;
+        let mut sync_ep1_grown = make_polled_sync("c2", None, 0);
+        sync_ep1_grown.daemon_epoch = "ep-1".to_string();
+        sync_ep1_grown.history.total_items = 104;
+        assert!(!reconcile_tracker_for_sync_boundary(
+            &mut same_epoch_tracker,
+            &sync_ep1_grown
+        ));
+        let mut grown_ep1 = items_ep1;
+        grown_ep1.push(user_history_item(100, "ep1-new-1"));
+        grown_ep1.push(outcome_history_item(101, "ep1-new-1", "succeeded"));
+        grown_ep1.push(user_history_item(102, "ep1-new-2"));
+        grown_ep1.push(outcome_history_item(103, "ep1-new-2", "failed"));
+        let tail_ep1_grown = make_history_tail(grown_ep1, 104);
+        apply_polled_activity_snapshot(
+            &mut same_epoch_tracker,
+            &sync_ep1_grown,
+            &state,
+            0,
+            false,
+            Some(Ok(&tail_ep1_grown)),
+            &mut None,
+        );
+        assert!(same_epoch_tracker.initialized);
+        assert!(same_epoch_tracker.activity.is_turn_finalized("ep1-new-2"));
+        assert!(same_epoch_tracker.activity.unread_error());
+    }
+
+    #[tokio::test]
+    async fn polled_history_multiple_checkpoint_expiries_preserve_observed_rewind() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Exercise 100 -> expired -> 98 -> expired -> 100 (replacement at 98..100)
+        // and 100 -> expired -> 98 -> expired -> 102 (replacement at 98..102).
+        for (final_total, final_outcome) in [(100u64, "failed"), (102u64, "succeeded")] {
+            let mut base_items: Vec<Value> = (0..49u64)
+                .flat_map(|i| {
+                    let tid = format!("base-t{i}");
+                    [
+                        user_history_item(i * 2, &tid),
+                        outcome_history_item(i * 2 + 1, &tid, "succeeded"),
+                    ]
+                })
+                .collect();
+            let mut initial_100 = base_items.clone();
+            initial_100.push(user_history_item(98, "old-98"));
+            initial_100.push(outcome_history_item(99, "old-98", "succeeded"));
+
+            let mut final_items = base_items.clone();
+            final_items.push(user_history_item(98, "rep-98"));
+            final_items.push(outcome_history_item(
+                99,
+                "rep-98",
+                if final_total == 100 {
+                    final_outcome
+                } else {
+                    "succeeded"
+                },
+            ));
+            if final_total == 102 {
+                final_items.push(user_history_item(100, "rep-100"));
+                final_items.push(outcome_history_item(101, "rep-100", final_outcome));
+            }
+
+            let page_100 = json!({
+                "checkpoint_id": "cp-100",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "total_items": 100,
+                "truncated": false,
+                "items": &initial_100[..40],
+                "next_page": "expired-1",
+            });
+            let page_98 = json!({
+                "checkpoint_id": "cp-98",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "total_items": 98,
+                "truncated": false,
+                "items": &base_items[..40],
+                "next_page": "expired-2",
+            });
+            let page_final = json!({
+                "checkpoint_id": "cp-final",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "total_items": final_total,
+                "truncated": false,
+                "items": &final_items,
+                "next_page": Value::Null,
+            });
+
+            let requests = Arc::new(AtomicUsize::new(0));
+            let count = requests.clone();
+            let handler = move |uri: axum::http::Uri| {
+                let response = match (count.fetch_add(1, Ordering::SeqCst), uri.query()) {
+                    (0, Some("checkpoint=fresh")) => (StatusCode::OK, Json(page_100.clone())),
+                    (1, Some("checkpoint=expired-1")) => (
+                        StatusCode::GONE,
+                        Json(json!({"code": "checkpoint_expired", "message": "expired 1"})),
+                    ),
+                    (2, Some("checkpoint=fresh")) => (StatusCode::OK, Json(page_98.clone())),
+                    (3, Some("checkpoint=expired-2")) => (
+                        StatusCode::GONE,
+                        Json(json!({"code": "checkpoint_expired", "message": "expired 2"})),
+                    ),
+                    (4, Some("checkpoint=fresh")) => (StatusCode::OK, Json(page_final.clone())),
+                    request => panic!("unexpected history request: {request:?}"),
+                };
+                async move { response }
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = DaemonClient::new(
+                format!("http://{}", listener.local_addr().unwrap()),
+                pt_client::ZeroizingToken::new("test".to_string()),
+            );
+            let server = tokio::spawn(async move {
+                axum::serve(listener, Router::new().fallback(get(handler)))
+                    .await
+                    .unwrap();
+            });
+
+            let fetched = fetch_polled_history_tail(
+                &client,
+                None,
+                0,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+            server.abort();
+            assert_eq!(requests.load(Ordering::SeqCst), 5);
+            assert_eq!(fetched.first_observed_total_items, Some(100));
+            assert_eq!(fetched.min_observed_total_items, Some(98));
+            assert!(fetched.observed_rewind);
+
+            let state = make_polled_state(false, Value::Null);
+            let mut sync = make_polled_sync("c-final", None, 0);
+            sync.daemon_epoch = "ep-1".to_string();
+            sync.history.total_items = final_total;
+
+            let mut tracker = BackgroundTracker::default();
+            fetched.apply_to(&mut tracker, &sync, &state, &mut None);
+            assert!(tracker.initialized);
+            assert_eq!(tracker.initial_baseline_total_items, None);
+            assert_eq!(tracker.last_raw_index, Some(final_total - 1));
+            assert!(
+                tracker.activity.is_turn_finalized("rep-98"),
+                "replacement turn at 98..100 must be reconciled after 100 -> 98 -> {final_total}"
+            );
+            assert_eq!(
+                tracker.activity.unread_completion(),
+                final_outcome == "succeeded"
+            );
+            assert_eq!(tracker.activity.unread_error(), final_outcome == "failed");
+            // Ensure base_items isn't flagged unused if final_items was cloned.
+            base_items.clear();
+        }
+    }
+
+    #[test]
+    fn polled_history_same_epoch_equal_length_replacement_resets_and_reconciles() {
+        let make_sync = |cursor: &str, total_items: u64| {
+            let mut sync = make_polled_sync(cursor, None, 0);
+            sync.daemon_epoch = "ep-1".to_string();
+            sync.history.total_items = total_items;
+            sync
+        };
+        let state = make_polled_state(false, Value::Null);
+        let mut last_active = None;
+
+        // 1. Poll a completed session through raw index 99 (50 turns: old-t0..old-t49).
+        let original_items: Vec<Value> = (0..50u64)
+            .flat_map(|i| {
+                let tid = format!("old-t{i}");
+                [
+                    user_history_item(i * 2, &tid),
+                    outcome_history_item(i * 2 + 1, &tid, "succeeded"),
+                ]
+            })
+            .collect();
+        let mut tracker = BackgroundTracker::default();
+        let init_tail = make_history_tail(original_items.clone(), 100);
+        apply_polled_activity_snapshot(
+            &mut tracker,
+            &make_sync("c1", 100),
+            &state,
+            0,
+            false,
+            Some(Ok(&init_tail)),
+            &mut last_active,
+        );
+        assert!(tracker.initialized);
+        assert_eq!(tracker.last_raw_index, Some(99));
+        assert!(tracker.activity.is_turn_finalized("old-t49"));
+        assert!(!tracker.activity.unread_completion());
+
+        // 2. Rewind to index 90 WITHOUT restarting the daemon (same epoch "ep-1") and produce
+        // 10 replacement items at indices 90..100 (total 100 again), ending with a failed turn.
+        let mut replaced_items = original_items[..90].to_vec();
+        for i in 45..50u64 {
+            let tid = format!("rep-t{i}");
+            replaced_items.push(user_history_item(i * 2, &tid));
+            let result = if i == 49 { "failed" } else { "succeeded" };
+            replaced_items.push(outcome_history_item(i * 2 + 1, &tid, result));
+        }
+        assert_eq!(replaced_items.len(), 100);
+
+        // Case A: Single-page fresh poll detects mismatch at index 90 and reconciles 90..100.
+        let mut single_page_tracker = tracker.clone();
+        let sync_c2 = make_sync("c2", 100);
+        assert!(
+            !reconcile_tracker_for_sync_boundary(&mut single_page_tracker, &sync_c2),
+            "same-epoch equal-length replacement does not trigger sync boundary reset"
+        );
+        let replaced_tail = make_history_tail(replaced_items.clone(), 100);
+        apply_polled_activity_snapshot(
+            &mut single_page_tracker,
+            &sync_c2,
+            &state,
+            0,
+            false,
+            Some(Ok(&replaced_tail)),
+            &mut last_active,
+        );
+        assert!(single_page_tracker.initialized);
+        assert_eq!(single_page_tracker.last_raw_index, Some(99));
+        assert_eq!(single_page_tracker.last_cursor, "c2");
+        assert!(single_page_tracker.activity.is_turn_finalized("old-t0"));
+        assert!(single_page_tracker.activity.is_turn_finalized("old-t44"));
+        assert!(
+            !single_page_tracker.activity.is_turn_finalized("old-t45"),
+            "evicted pre-rewind turns must be cleared"
+        );
+        assert!(single_page_tracker.activity.is_turn_finalized("rep-t45"));
+        assert!(single_page_tracker.activity.is_turn_finalized("rep-t49"));
+        assert!(
+            single_page_tracker.activity.unread_error(),
+            "replacement failure at index 99 must surface unread_error"
+        );
+
+        // A subsequent identical poll must NOT re-trigger a mismatch once replacement
+        // fingerprints are recorded.
+        single_page_tracker
+            .activity
+            .apply(ActivityTransition::ClearNotifications);
+        apply_polled_activity_snapshot(
+            &mut single_page_tracker,
+            &make_sync("c3", 100),
+            &state,
+            0,
+            false,
+            Some(Ok(&replaced_tail)),
+            &mut last_active,
+        );
+        assert!(!single_page_tracker.activity.unread_error());
+        assert!(!single_page_tracker.activity.unread_completion());
+
+        // Case B: Multi-page scan where page 1 (0..80) matches the intact prefix and page 2
+        // (80..100, initial_offset = 80) encounters the mismatch at index 90.
+        let mut paged_tracker = tracker;
+        let mut page1 = make_history_tail(replaced_items[..80].to_vec(), 100);
+        page1.next_page = Some("cp-page-2".to_string());
+        apply_polled_activity_snapshot(
+            &mut paged_tracker,
+            &sync_c2,
+            &state,
+            0,
+            false,
+            Some(Ok(&page1)),
+            &mut last_active,
+        );
+        assert!(paged_tracker.initialized);
+        assert_eq!(paged_tracker.history_next_page.as_deref(), Some("cp-page-2"));
+
+        let page2 = make_history_tail(replaced_items[80..100].to_vec(), 100);
+        apply_polled_activity_snapshot(
+            &mut paged_tracker,
+            &sync_c2,
+            &state,
+            80,
+            false,
+            Some(Ok(&page2)),
+            &mut last_active,
+        );
+        assert!(!paged_tracker.initialized);
+        assert!(paged_tracker.history_tail_incomplete);
+        assert!(paged_tracker.history_next_page.is_none());
+        assert_eq!(paged_tracker.initial_baseline_total_items, Some(90));
+
+        // Next poll fetches fresh 0..100 and reconciles replacement items 90..100.
+        apply_polled_activity_snapshot(
+            &mut paged_tracker,
+            &sync_c2,
+            &state,
+            0,
+            false,
+            Some(Ok(&replaced_tail)),
+            &mut last_active,
+        );
+        assert!(paged_tracker.initialized);
+        assert!(!paged_tracker.history_tail_incomplete);
+        assert!(paged_tracker.activity.is_turn_finalized("rep-t49"));
+        assert!(paged_tracker.activity.unread_error());
     }
 
     #[tokio::test]
