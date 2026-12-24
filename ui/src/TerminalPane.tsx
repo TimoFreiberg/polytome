@@ -432,11 +432,70 @@ export async function reconcileTerminalsOnReconnect(rpc: Rpc): Promise<void> {
         ) {
           return;
         }
-        const stillAlive = listed.terminals.some(
+        const existing = listed.terminals.find(
           (t) => t.terminal_id === expectedTid && t.alive,
         );
-        if (!stillAlive) {
+        if (!existing) {
           handleTerminalExit(entry, expectedTid, expectedGen);
+          return;
+        }
+        const reattachGen = ++entry.generation;
+        entry.streamSub?.unsubscribe();
+        entry.streamSub = null;
+        try {
+          const res = await attachTerminalStream(entry, existing, reattachGen, {
+            focus: false,
+            rpc,
+          });
+          if (res.status === "attached" || res.status === "stale") return;
+          if (
+            sessionTerminals.get(sessionKey) !== entry ||
+            entry.generation !== reattachGen
+          ) {
+            return;
+          }
+          entry.handle.clear();
+          if (res.scrollbackBase64) {
+            entry.handle.write(decodeStreamBytes(res.scrollbackBase64));
+          }
+          entry.setTerminalId(res.terminal.terminal_id);
+          entry.setResolvedCwd(res.terminal.cwd);
+          entry.setCols(res.terminal.cols);
+          entry.setRows(res.terminal.rows);
+          handleTerminalExit(
+            entry,
+            res.terminal.terminal_id,
+            reattachGen,
+            res.closedReason,
+          );
+        } catch (attachErr) {
+          if (
+            sessionTerminals.get(sessionKey) !== entry ||
+            entry.generation !== reattachGen
+          ) {
+            return;
+          }
+          if (!isAuthoritativeTerminalGoneError(attachErr)) {
+            const msg =
+              attachErr instanceof Error
+                ? attachErr.message
+                : String(attachErr);
+            entry.pendingReattach = true;
+            entry.pendingReattachTerminalId = existing.terminal_id;
+            entry.setTerminalId(null);
+            entry.setStatus("error");
+            entry.setErrorDetail(msg);
+            return;
+          }
+          const msg =
+            attachErr instanceof Error ? attachErr.message : String(attachErr);
+          if (msg.startsWith("session_archived")) {
+            const client = entry.client;
+            disposeSessionTerminal(sessionKey);
+            notifyTerminalExited(sessionKey, client);
+            return;
+          }
+          handleTerminalExit(entry, expectedTid, reattachGen);
         }
       } catch {
         // Ignore transient reconnect errors; authoritative state will be rechecked on next reconnect or attach.
@@ -480,7 +539,9 @@ async function attachTerminalStream(
   entry: SessionTerminalEntry,
   target: { terminal_id: string; stream_name: string },
   gen: number,
+  opts?: { focus?: boolean; rpc?: Rpc },
 ): Promise<AttachTerminalResult> {
+  const call = opts?.rpc ?? entry.client.call;
   let buffering = true;
   let minLiveSeq = 0;
   const buffered: StreamFrame[] = [];
@@ -517,7 +578,7 @@ async function attachTerminalStream(
         return { status: "stale" };
       }
     }
-    const attached = await entry.client.call({
+    const attached = await call({
       type: "terminal_attach",
       terminal_id: target.terminal_id,
     });
@@ -570,7 +631,9 @@ async function attachTerminalStream(
         attached.terminal.cols,
         attached.terminal.rows,
       );
-      entry.handle.focus();
+      if (opts?.focus !== false) {
+        entry.handle.focus();
+      }
     }
     return { status: "attached" };
   } catch (err) {

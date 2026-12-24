@@ -9,7 +9,7 @@ import type { FsEntry } from "./responses";
 import type { Live } from "./live";
 import { copyTextWithNotice } from "./model";
 import { isImageRelPath, isUnsupportedRemoteError } from "./ImageViewer";
-import { subscribeStream, type StreamSubscription } from "./transport";
+import { subscribeStream, type BridgeConnectionState, type StreamSubscription } from "./transport";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 
 export type FsRpcTarget = { session_key?: string; host_id?: string; project_root?: string };
@@ -336,6 +336,7 @@ export function FileTree(p: {
   let treeEl: HTMLDivElement | undefined;
   let filterInputEl: HTMLInputElement | undefined;
   let loadSeq = 0;
+  let pendingRootRestore: { seq: number; restoreScroll: boolean } | null = null;
   const dirFetchGen = new Map<string, number>();
   let vcsSeq = 0;
   let filterSeq = 0;
@@ -442,6 +443,7 @@ export function FileTree(p: {
     try {
       const res = await p.client.call({ type: "fs_list", ...targetSig().target, rel_path: relPath });
       if (!isCurrent()) return null;
+      if (relPath === "") setRootError("");
       const liveChildDirs = new Set(
         res.entries.filter((e) => e.kind === "dir").map((e) => e.rel_path),
       );
@@ -657,9 +659,38 @@ export function FileTree(p: {
     }, FILTER_SEARCH_DEBOUNCE_MS);
   }
 
+  async function reconcileAfterRootFetch(rootEntries: FsEntry[], seq: number) {
+    if (seq !== loadSeq) return;
+    const wsDir = rootEntries.find((e) => e.name === ".workspaces" && e.kind === "dir");
+    setHasWorkspaces(!!wsDir);
+    const restore = pendingRootRestore?.seq === seq ? pendingRootRestore : null;
+    if (restore) pendingRootRestore = null;
+    const exp = untrack(() => expanded());
+    const existingEntries = untrack(() => entriesByDir());
+    const loading = untrack(() => loadingDirs());
+    const subLoads: Promise<unknown>[] = [];
+    if (wsDir && exp.get(WORKSPACES_KEY) !== false) {
+      subLoads.push(fetchDir(".workspaces", seq));
+    }
+    for (const [key, isOpen] of exp.entries()) {
+      if (!isOpen || key === WORKSPACES_KEY || key === ".workspaces") continue;
+      if (restore || (!existingEntries.has(key) && !loading.has(key))) {
+        subLoads.push(fetchDir(key, seq));
+      }
+    }
+    if (subLoads.length > 0) {
+      await Promise.all(subLoads);
+    }
+    if (seq !== loadSeq) return;
+    if (restore?.restoreScroll && pendingRestoreScrollTop !== null) {
+      restoreSavedScrollTop(pendingRestoreScrollTop, seq);
+    }
+  }
+
   async function loadRoot(preserveExpanded = false) {
     const seq = ++loadSeq;
     dirFetchGen.clear();
+    pendingRootRestore = { seq, restoreScroll: !preserveExpanded };
     const sig = targetSig().sig;
     const saved = savedTreeState.get(sig);
     const nextExpanded = preserveExpanded
@@ -691,24 +722,7 @@ export function FileTree(p: {
     runCoalescedVcsRefresh();
     const rootEntries = await fetchDir("", seq);
     if (seq !== loadSeq || !rootEntries) return;
-    const wsDir = rootEntries.find((e) => e.name === ".workspaces" && e.kind === "dir");
-    setHasWorkspaces(!!wsDir);
-    const subLoads: Promise<unknown>[] = [];
-    if (wsDir && nextExpanded.get(WORKSPACES_KEY) !== false) {
-      subLoads.push(fetchDir(".workspaces", seq));
-    }
-    for (const [key, isOpen] of nextExpanded.entries()) {
-      if (isOpen && key !== WORKSPACES_KEY && key !== ".workspaces") {
-        subLoads.push(fetchDir(key, seq));
-      }
-    }
-    if (subLoads.length > 0) {
-      await Promise.all(subLoads);
-    }
-    if (seq !== loadSeq) return;
-    if (!preserveExpanded && pendingRestoreScrollTop !== null) {
-      restoreSavedScrollTop(pendingRestoreScrollTop, seq);
-    }
+    await reconcileAfterRootFetch(rootEntries, seq);
   }
 
   createEffect(() => {
@@ -810,11 +824,20 @@ export function FileTree(p: {
     const entries = await fetchDir(dir, seq);
     if (seq !== loadSeq || !entries) return;
     if (dir === "") {
-      const wsDir = entries.find((e) => e.name === ".workspaces" && e.kind === "dir");
-      setHasWorkspaces(!!wsDir);
-      if (wsDir && untrack(() => expanded()).get(WORKSPACES_KEY) !== false) void fetchDir(".workspaces", seq);
+      await reconcileAfterRootFetch(entries, seq);
     }
   }
+
+  let prevBridgeState: BridgeConnectionState | undefined;
+  createEffect(() => {
+    const state = p.client.bridgeState?.();
+    if (!state) return;
+    if (prevBridgeState && prevBridgeState !== "connected" && state === "connected") {
+      setWatchRetrySeq((n) => n + 1);
+      void loadRoot(true);
+    }
+    prevBridgeState = state;
+  });
 
   createEffect(() => {
     const info = targetSig();
@@ -823,14 +846,19 @@ export function FileTree(p: {
     setWatchPausedReason("");
     if (remoteUnsupported() || !info.projectRoot) { setWatchId(null); return; }
     let disposed = false, activeId: string | null = null, sub: StreamSubscription | null = null;
-    void p.client.call({ type: "fs_watch_start", ...info.target, paths: untrack(watchedPaths) })
-      .then((res) => {
-        if (disposed) { void p.client.call({ type: "fs_watch_stop", watch_id: res.watch_id }).catch(() => {}); return; }
+    void (async () => {
+      let streamClosed = false;
+      try {
+        const res = await p.client.call({
+          type: "fs_watch_start",
+          ...info.target,
+          paths: untrack(watchedPaths),
+        });
+        if (disposed) {
+          void p.client.call({ type: "fs_watch_stop", watch_id: res.watch_id }).catch(() => {});
+          return;
+        }
         activeId = res.watch_id;
-        setWatchId(res.watch_id);
-        setWatchPaused(false);
-        setWatchPausedReason("");
-        let streamClosed = false;
         const nextSub = subscribeStream(res.stream_name, (frame) => {
           if (disposed || streamClosed) return;
           if (frame.kind === "closed") {
@@ -868,17 +896,48 @@ export function FileTree(p: {
         });
         if (streamClosed) {
           nextSub.unsubscribe();
-        } else {
-          sub = nextSub;
+          return;
         }
-      })
-      .catch((err) => {
-        if (disposed) return;
+        sub = nextSub;
+        if (nextSub.ready) {
+          await nextSub.ready;
+          if (disposed) {
+            nextSub.unsubscribe();
+            if (sub === nextSub) sub = null;
+            const cleanupId = activeId;
+            activeId = null;
+            if (cleanupId) {
+              setWatchId((cur) => (cur === cleanupId ? null : cur));
+              void p.client.call({ type: "fs_watch_stop", watch_id: cleanupId }).catch(() => {});
+            }
+            return;
+          }
+          if (streamClosed) {
+            nextSub.unsubscribe();
+            if (sub === nextSub) sub = null;
+            return;
+          }
+        }
+        setWatchId(res.watch_id);
+        setWatchPaused(false);
+        setWatchPausedReason("");
+      } catch (err) {
+        const activeSub = sub;
+        sub = null;
+        activeSub?.unsubscribe();
+        const failedId = activeId;
+        activeId = null;
+        if (failedId) {
+          setWatchId((cur) => (cur === failedId ? null : cur));
+          void p.client.call({ type: "fs_watch_stop", watch_id: failedId }).catch(() => {});
+        }
+        if (disposed || streamClosed) return;
         if (!isUnsupportedRemoteError(err)) {
           setWatchPausedReason(err instanceof Error ? err.message : String(err ?? ""));
           setWatchPaused(true);
         }
-      });
+      }
+    })();
     onCleanup(() => {
       disposed = true;
       sub?.unsubscribe();

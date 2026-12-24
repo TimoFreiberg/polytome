@@ -2600,3 +2600,220 @@ test("Stream subscription setup failure preserves live PTY without calling termi
   expect(statsAfterRetry.closeCalls).toHaveLength(0);
   expect(pageErrors).toEqual([]);
 });
+
+test("UI2 #7: running terminal reconnect reattaches via scrollback replay and dedupes without closing PTY", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  let connectionCount = 0;
+  let activeWs: { send: (data: string) => void; close: () => void } | null = null;
+  const createCalls: Array<Record<string, unknown>> = [];
+  const attachCalls: Array<Record<string, unknown>> = [];
+  const closeCalls: Array<Record<string, unknown>> = [];
+  const activeStreamSubs = new Map<string, number>();
+  let scrollbackText = "INITIAL_PROMPT$\r\n";
+  let scrollbackSeq = 1;
+  let terminalAlive = false;
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    connectionCount += 1;
+    const connNum = connectionCount;
+    activeWs = ws;
+    activeStreamSubs.clear();
+
+    ws.onMessage((raw) => {
+      const parsed = JSON.parse(String(raw));
+      if (parsed.stream_sub) {
+        activeStreamSubs.set(String(parsed.stream_sub.stream), Number(parsed.stream_sub.id));
+        return;
+      }
+      if (parsed.stream_unsub) {
+        for (const [name, id] of activeStreamSubs.entries()) {
+          if (id === parsed.stream_unsub.id) activeStreamSubs.delete(name);
+        }
+        return;
+      }
+      const { req, id } = parsed;
+      if (!req || typeof req.type !== "string") return;
+
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:sess-reconnect-replay",
+              host_id: "local",
+              session_id: "sess-reconnect-replay",
+              title: "Terminal Reconnect Replay",
+              project_path: "/tmp/reconnect-proj",
+              lifecycle: "live",
+              activity: "idle",
+              active_model: "Model",
+              active_facet: "execute",
+              updated_at: "2026-12-24T00:00:00Z",
+              unread: false,
+              pinned: false,
+              pending_interrogatives: 0,
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          header: {
+            active_model: "Model",
+            permission_monitor: "ask",
+            active_facet: "execute",
+            project_cwd: "/tmp/reconnect-proj",
+            cwd: "/tmp/reconnect-proj",
+          },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "terminal_list") {
+        data = {
+          terminals: terminalAlive
+            ? [
+                {
+                  terminal_id: "term-reconnect-1",
+                  stream_name: "term-stream-reconnect-1",
+                  cwd: "/tmp/reconnect-proj",
+                  cols: 80,
+                  rows: 24,
+                  alive: true,
+                },
+              ]
+            : [],
+        };
+      } else if (req.type === "terminal_create") {
+        createCalls.push(req);
+        terminalAlive = true;
+        data = {
+          terminal_id: "term-reconnect-1",
+          stream_name: "term-stream-reconnect-1",
+          cwd: "/tmp/reconnect-proj",
+          cols: req.cols ?? 80,
+          rows: req.rows ?? 24,
+          alive: true,
+        };
+      } else if (req.type === "terminal_attach") {
+        attachCalls.push({ ...req, connNum });
+        if (connNum >= 2) {
+          const sid = activeStreamSubs.get("term-stream-reconnect-1");
+          expect(sid).toBeDefined();
+          // Emit an overlapping frame (seq <= scrollbackSeq) and a fresh live frame (seq > scrollbackSeq)
+          // while terminal_attach is in flight to verify dedupe on reconnect.
+          ws.send(
+            JSON.stringify({
+              stream_id: sid,
+              frame: {
+                kind: "bytes",
+                seq: scrollbackSeq,
+                data_base64: Buffer.from("MISSED_WHILE_DISCONNECTED\r\n", "utf8").toString("base64"),
+              },
+            }),
+          );
+          ws.send(
+            JSON.stringify({
+              stream_id: sid,
+              frame: {
+                kind: "bytes",
+                seq: scrollbackSeq + 1,
+                data_base64: Buffer.from("LIVE_AFTER_RECONNECT\r\n", "utf8").toString("base64"),
+              },
+            }),
+          );
+        }
+        data = {
+          terminal: {
+            terminal_id: "term-reconnect-1",
+            stream_name: "term-stream-reconnect-1",
+            cwd: "/tmp/reconnect-proj",
+            cols: 80,
+            rows: 24,
+            alive: true,
+          },
+          scrollback_base64: Buffer.from(scrollbackText, "utf8").toString("base64"),
+          scrollback_seq: scrollbackSeq,
+        };
+      } else if (req.type === "terminal_close") {
+        closeCalls.push(req);
+        terminalAlive = false;
+        data = { ok: true };
+      } else if (req.type === "terminal_resize" || req.type === "terminal_write") {
+        data = { ok: true };
+      } else if (req.type === "put_client_store_entry") {
+        data = { saved: true };
+      } else if (req.type === "get_prompt_history") {
+        data = { entries: [] };
+      }
+
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.setViewportSize({ width: 1340, height: 870 });
+  await page.goto("/?pt_token=test");
+  const row = page.locator(".session", { hasText: "Terminal Reconnect Replay" });
+  await expect(row).toBeVisible({ timeout: 10_000 });
+  await row.locator("button.fill").click();
+
+  await page.keyboard.press("Meta+j");
+  const pane = page.locator("[data-terminal-pane]");
+  await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 10_000 });
+  await expect(pane).toHaveAttribute("data-terminal-id", "term-reconnect-1");
+  await expect.poll(() => terminalText(page), { timeout: 5_000 }).toContain("INITIAL_PROMPT$");
+  expect(createCalls).toHaveLength(1);
+  expect(attachCalls).toHaveLength(1);
+  expect(closeCalls).toHaveLength(0);
+
+  // Backend produces output while bridge is disconnected.
+  scrollbackText += "MISSED_WHILE_DISCONNECTED\r\n";
+  scrollbackSeq = 2;
+
+  // Drop the bridge WebSocket and trigger immediate reconnect.
+  activeWs!.close();
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const h = (window as unknown as { __ptHeadlessStreamTest?: { getConnectionState: () => string } })
+            .__ptHeadlessStreamTest;
+          return h?.getConnectionState();
+        }),
+      { timeout: 5_000 },
+    )
+    .toBe("reconnecting");
+
+  await page.evaluate(() => {
+    (window as unknown as { __ptHeadlessStreamTest?: { reconnectNow: () => void } })
+      .__ptHeadlessStreamTest?.reconnectNow();
+  });
+
+  await expect.poll(() => connectionCount, { timeout: 5_000 }).toBe(2);
+  await expect.poll(() => attachCalls.length, { timeout: 5_000 }).toBe(2);
+  await expect(pane).toHaveAttribute("data-terminal-status", "running");
+  await expect(pane).toHaveAttribute("data-terminal-id", "term-reconnect-1");
+
+  await expect.poll(() => terminalText(page), { timeout: 5_000 }).toContain("LIVE_AFTER_RECONNECT");
+  const text = await terminalText(page);
+  expect(text).toContain("INITIAL_PROMPT$");
+  expect(text).toContain("MISSED_WHILE_DISCONNECTED");
+  expect(text.match(/INITIAL_PROMPT\$/g)?.length ?? 0).toBe(1);
+  expect(text.match(/MISSED_WHILE_DISCONNECTED/g)?.length ?? 0).toBe(1);
+  expect(text.match(/LIVE_AFTER_RECONNECT/g)?.length ?? 0).toBe(1);
+
+  expect(createCalls).toHaveLength(1);
+  expect(closeCalls).toHaveLength(0);
+  expect(pageErrors).toEqual([]);
+});
