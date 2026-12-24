@@ -741,6 +741,10 @@ export interface ClientStoreSnapshot {
   prompt_drafts: Record<string, unknown>;
   /** Keyed by "<session_key>:<interrogative_id>" -> partial interview answers */
   interview_drafts: Record<string, unknown>;
+  /** Keyed by "<session_key>\0<pane_id>" -> dirty editor buffer recovery snapshots */
+  dirty_buffers?: Record<string, unknown>;
+  /** Keyed by comment draft key -> in-progress point-and-refer / diff comment text */
+  comment_drafts?: Record<string, unknown>;
   /** Keyed by session_key -> open horizontal view strip descriptors & scroll anchors */
   view_strips: Record<string, unknown>;
   /** Keyed by session_key -> right-sidebar tabbed workbench state & scroll anchors */
@@ -1048,7 +1052,13 @@ export type BridgeRequest =
     }
   | {
       type: "put_client_store_entry";
-      namespace: "prompt_drafts" | "interview_drafts" | "view_strips" | "workbench_tabs";
+      namespace:
+        | "prompt_drafts"
+        | "interview_drafts"
+        | "dirty_buffers"
+        | "comment_drafts"
+        | "view_strips"
+        | "workbench_tabs";
       key: string;
       value: unknown | null;
     }

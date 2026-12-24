@@ -1500,6 +1500,10 @@ pub struct ClientStoreSnapshot {
     #[serde(default)]
     pub interview_drafts: BTreeMap<String, Value>,
     #[serde(default)]
+    pub dirty_buffers: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub comment_drafts: BTreeMap<String, Value>,
+    #[serde(default)]
     pub view_strips: BTreeMap<String, Value>,
     #[serde(default)]
     pub workbench_tabs: BTreeMap<String, Value>,
@@ -1582,6 +1586,8 @@ pub enum ArtifactTicketTarget {
 pub enum ClientStoreNamespace {
     PromptDrafts,
     InterviewDrafts,
+    DirtyBuffers,
+    CommentDrafts,
     ViewStrips,
     WorkbenchTabs,
 }

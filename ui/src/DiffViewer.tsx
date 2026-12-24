@@ -63,6 +63,11 @@ import {
 import { Select, type SelectOption } from "./Select";
 import { CommentEditor } from "./CommentEditor";
 import {
+  clearCommentDraft,
+  getCommentDraft,
+  recordCommentDraftEdit,
+} from "./drafts";
+import {
   addReference,
   buildDiffReferenceLabels,
   diffComparisonScopeKey,
@@ -342,7 +347,8 @@ function diffCommentDraftKey(draft: {
 }
 
 function getDiffDraftNote(key: string): string {
-  return diffDraftNotes()[key] ?? "";
+  const local = diffDraftNotes()[key];
+  return local !== undefined ? local : getCommentDraft("diff:" + key);
 }
 
 function setDiffDraftNote(key: string, value: string) {
@@ -355,6 +361,7 @@ function setDiffDraftNote(key: string, value: string) {
     if (prev[key] === value) return prev;
     return { ...prev, [key]: value };
   });
+  recordCommentDraftEdit("diff:" + key, value);
 }
 
 function clearDiffDraftNote(key: string) {
@@ -363,6 +370,7 @@ function clearDiffDraftNote(key: string) {
     const { [key]: _, ...rest } = prev;
     return rest;
   });
+  clearCommentDraft("diff:" + key);
 }
 
 function lineNumForSide(
@@ -6282,9 +6290,12 @@ export function DiffViewer(p: DocumentProps) {
                           title="Edit comment"
                           aria-label="Edit comment"
                           onClick={() => {
+                            const draftKey = `tray:${p.view.session_key}:${item.uid}`;
                             setTrayEditFocusToken(++nextTrayEditFocusToken);
                             setEditingTrayUid(item.uid);
-                            setEditingTrayNote(item.note);
+                            setEditingTrayNote(
+                              getCommentDraft(draftKey) || item.note,
+                            );
                           }}
                         >
                           <Pencil />
@@ -6296,6 +6307,9 @@ export function DiffViewer(p: DocumentProps) {
                           title="Delete comment"
                           aria-label="Delete comment"
                           onClick={() => {
+                            clearCommentDraft(
+                              `tray:${p.view.session_key}:${item.uid}`,
+                            );
                             if (editingTrayUid() === item.uid) {
                               setEditingTrayUid(null);
                             }
@@ -6331,6 +6345,9 @@ export function DiffViewer(p: DocumentProps) {
                         class="diff-review-tray-edit-form row"
                         onSubmit={(ev) => {
                           ev.preventDefault();
+                          clearCommentDraft(
+                            `tray:${p.view.session_key}:${item.uid}`,
+                          );
                           updateReference(p.view.session_key, item.uid, {
                             note: editingTrayNote().trim(),
                           });
@@ -6342,8 +6359,17 @@ export function DiffViewer(p: DocumentProps) {
                           dataReviewTrayEditInput
                           ariaLabel="Edit review comment"
                           value={editingTrayNote()}
-                          onInput={(val) => setEditingTrayNote(val)}
+                          onInput={(val) => {
+                            setEditingTrayNote(val);
+                            recordCommentDraftEdit(
+                              `tray:${p.view.session_key}:${item.uid}`,
+                              val,
+                            );
+                          }}
                           onSubmit={() => {
+                            clearCommentDraft(
+                              `tray:${p.view.session_key}:${item.uid}`,
+                            );
                             updateReference(p.view.session_key, item.uid, {
                               note: editingTrayNote().trim(),
                             });
@@ -6351,6 +6377,9 @@ export function DiffViewer(p: DocumentProps) {
                             setTrayEditFocusToken(0);
                           }}
                           onCancel={() => {
+                            clearCommentDraft(
+                              `tray:${p.view.session_key}:${item.uid}`,
+                            );
                             const wasInRoot =
                               !!rootEl &&
                               document.activeElement instanceof Node &&
@@ -6384,7 +6413,12 @@ export function DiffViewer(p: DocumentProps) {
                         <button
                           type="button"
                           data-review-tray-cancel
-                          onClick={() => setEditingTrayUid(null)}
+                          onClick={() => {
+                            clearCommentDraft(
+                              `tray:${p.view.session_key}:${item.uid}`,
+                            );
+                            setEditingTrayUid(null);
+                          }}
                         >
                           Cancel
                         </button>

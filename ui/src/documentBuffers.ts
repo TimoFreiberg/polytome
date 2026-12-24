@@ -16,6 +16,33 @@ export type SaveConflictState = {
   deleted?: boolean;
 };
 
+export type DirtyBufferRecoverySnapshot = {
+  sessionKey: string;
+  paneId: string;
+  relPath: string;
+  targetKey?: string;
+  content: string;
+  baseSha256: string;
+};
+
+export type DirtyBufferRecoveryWriter = (
+  key: string,
+  snapshot: DirtyBufferRecoverySnapshot | null,
+) => Promise<void>;
+
+export type DirtyBufferRecoveryFailure = {
+  key: string;
+  snapshot: DirtyBufferRecoverySnapshot | null;
+  error: string;
+  seq: number;
+};
+
+export type CreateDocumentBuffersOptions = {
+  recoveryDebounceMs?: number;
+};
+
+export const DEFAULT_RECOVERY_DEBOUNCE_MS = 300;
+
 export type FileBufferEntry = {
   content: string;
   baseSha256: string;
@@ -24,6 +51,7 @@ export type FileBufferEntry = {
   relPath: string;
   targetKey?: string;
   editRev?: number;
+  hydrated?: boolean;
   conflict?: SaveConflictState;
   saveError?: string;
   save?: (
@@ -138,10 +166,69 @@ export interface DocumentBuffersService {
     opts?: QueuedSaveOpts,
   ) => Promise<SaveOutcome>;
   saveFileBuffer: (sessionKey: string, paneId: string) => Promise<SaveOutcome>;
+  setRecoveryWriter: (writer: DirtyBufferRecoveryWriter | null) => void;
+  hydrateDirtyBuffers: (records: Record<string, unknown> | undefined) => void;
+  flushPendingRecoveryWrites: () => number;
+  getPendingRecoveryWritePromises: () => Promise<void>[];
+  getRecoveryWriteFailures: () => DirtyBufferRecoveryFailure[];
+  hasRecoveryWriteFailures: () => boolean;
+  hasUnpersistedDirtyBuffers: () => boolean;
+  retryFailedRecoveryWrites: () => Promise<void>[];
+  clearRecoveryWriteFailures: () => void;
   reset: () => void;
 }
 
-export function createDocumentBuffers(): DocumentBuffersService {
+function normalizeRecoverySnapshot(
+  raw: unknown,
+): DirtyBufferRecoverySnapshot | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.sessionKey !== "string" ||
+    !obj.sessionKey ||
+    typeof obj.paneId !== "string" ||
+    !obj.paneId ||
+    typeof obj.relPath !== "string" ||
+    !obj.relPath ||
+    typeof obj.content !== "string" ||
+    typeof obj.baseSha256 !== "string"
+  ) {
+    return null;
+  }
+  const targetKey =
+    typeof obj.targetKey === "string" && obj.targetKey
+      ? obj.targetKey
+      : undefined;
+  return {
+    sessionKey: obj.sessionKey,
+    paneId: obj.paneId,
+    relPath: obj.relPath,
+    ...(targetKey ? { targetKey } : {}),
+    content: obj.content,
+    baseSha256: obj.baseSha256,
+  };
+}
+
+function snapshotEquals(
+  a: DirtyBufferRecoverySnapshot | undefined,
+  b: DirtyBufferRecoverySnapshot,
+): boolean {
+  if (!a) return false;
+  return (
+    a.sessionKey === b.sessionKey &&
+    a.paneId === b.paneId &&
+    a.relPath === b.relPath &&
+    (a.targetKey ?? undefined) === (b.targetKey ?? undefined) &&
+    a.content === b.content &&
+    a.baseSha256 === b.baseSha256
+  );
+}
+
+export function createDocumentBuffers(
+  opts?: CreateDocumentBuffersOptions,
+): DocumentBuffersService {
+  const recoveryDebounceMs =
+    opts?.recoveryDebounceMs ?? DEFAULT_RECOVERY_DEBOUNCE_MS;
   const [dirtyFiles, setDirtyFilesSignal] = createSignal<
     Record<string, boolean>
   >({});
@@ -164,6 +251,224 @@ export function createDocumentBuffers(): DocumentBuffersService {
   const dirtyCountListeners = new Set<(count: number) => void>();
   let lastNotifiedDirtyCount = 0;
   let nextSnapshotSeq = 0;
+
+  let recoveryWriter: DirtyBufferRecoveryWriter | null = null;
+  let nextRecoverySeq = 0;
+  const latestRecoverySeq = new Map<string, number>();
+  const recoveryTails = new Map<string, Promise<void>>();
+  const recoveryFailures = new Map<string, DirtyBufferRecoveryFailure>();
+  const lastScheduledSnapshots = new Map<string, DirtyBufferRecoverySnapshot>();
+  const persistedKeys = new Set<string>();
+  const pendingRecovery = new Map<
+    string,
+    {
+      timer: ReturnType<typeof setTimeout>;
+      flush: () => void;
+      snapshot: DirtyBufferRecoverySnapshot;
+    }
+  >();
+
+  function snapshotFromKeyAndEntry(
+    key: string,
+    entry: FileBufferEntry,
+  ): DirtyBufferRecoverySnapshot | null {
+    const sep = key.indexOf("\0");
+    if (sep <= 0) return null;
+    const sessionKey = key.slice(0, sep);
+    const paneId = key.slice(sep + 1);
+    const relPath = entry.relPath || paneId.replace(/^fs:/, "");
+    if (!sessionKey || !paneId || !relPath) return null;
+    return {
+      sessionKey,
+      paneId,
+      relPath,
+      ...(entry.targetKey ? { targetKey: entry.targetKey } : {}),
+      content: entry.content,
+      baseSha256: entry.baseSha256,
+    };
+  }
+
+  function enqueueRecoveryWrite(
+    key: string,
+    snapshot: DirtyBufferRecoverySnapshot | null,
+  ): Promise<void> {
+    const writer = recoveryWriter;
+    if (!writer) return Promise.resolve();
+    const seq = ++nextRecoverySeq;
+    latestRecoverySeq.set(key, seq);
+    recoveryFailures.delete(key);
+    const prev = recoveryTails.get(key) ?? Promise.resolve();
+    const dispatch = () =>
+      writer(key, snapshot).then(
+        () => {
+          if (latestRecoverySeq.get(key) === seq) {
+            recoveryFailures.delete(key);
+            if (snapshot !== null) {
+              persistedKeys.add(key);
+            } else {
+              persistedKeys.delete(key);
+            }
+          }
+        },
+        (err) => {
+          const detail =
+            err instanceof Error
+              ? err.message
+              : String(err ?? "Dirty buffer recovery write failed");
+          if (latestRecoverySeq.get(key) === seq) {
+            recoveryFailures.set(key, { key, snapshot, error: detail, seq });
+          }
+          throw err;
+        },
+      );
+    const run = prev.then(dispatch, dispatch);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    recoveryTails.set(key, tail);
+    void tail.finally(() => {
+      if (recoveryTails.get(key) === tail) {
+        recoveryTails.delete(key);
+      }
+    });
+    return run;
+  }
+
+  function clearRecoverySnapshot(key: string): void {
+    const pending = pendingRecovery.get(key);
+    if (pending) {
+      clearTimeout(pending.timer);
+      pendingRecovery.delete(key);
+    }
+    recoveryFailures.delete(key);
+    const hadSnapshot =
+      lastScheduledSnapshots.delete(key) || persistedKeys.delete(key);
+    if (hadSnapshot) {
+      void enqueueRecoveryWrite(key, null).catch(() => {});
+    }
+  }
+
+  function scheduleRecoveryPersist(
+    key: string,
+    entry: FileBufferEntry | undefined,
+    immediate = false,
+  ): void {
+    if (!entry || (!entry.dirty && !entry.conflict)) {
+      clearRecoverySnapshot(key);
+      return;
+    }
+    const snap = snapshotFromKeyAndEntry(key, entry);
+    if (!snap) return;
+    if (
+      !immediate &&
+      snapshotEquals(lastScheduledSnapshots.get(key), snap) &&
+      !recoveryFailures.has(key)
+    ) {
+      return;
+    }
+    lastScheduledSnapshots.set(key, snap);
+    const existingPending = pendingRecovery.get(key);
+    if (existingPending) {
+      clearTimeout(existingPending.timer);
+      pendingRecovery.delete(key);
+    }
+    const flush = () => {
+      pendingRecovery.delete(key);
+      void enqueueRecoveryWrite(key, snap).catch(() => {});
+    };
+    if (immediate) {
+      flush();
+    } else {
+      const timer = setTimeout(flush, recoveryDebounceMs);
+      pendingRecovery.set(key, { timer, flush, snapshot: snap });
+    }
+  }
+
+  function setRecoveryWriter(writer: DirtyBufferRecoveryWriter | null): void {
+    recoveryWriter = writer;
+  }
+
+  function hydrateDirtyBuffers(
+    records: Record<string, unknown> | undefined,
+  ): void {
+    if (!records) return;
+    const toInsert: Array<[string, FileBufferEntry, DirtyBufferRecoverySnapshot]> =
+      [];
+    const current = untrack(() => fileBuffers());
+    for (const raw of Object.values(records)) {
+      const snap = normalizeRecoverySnapshot(raw);
+      if (!snap) continue;
+      const key = fileStateKey(snap.sessionKey, snap.paneId);
+      if (current[key]) continue;
+      const entry: FileBufferEntry = {
+        content: snap.content,
+        baseSha256: snap.baseSha256,
+        diskContent: "",
+        dirty: true,
+        relPath: snap.relPath,
+        ...(snap.targetKey ? { targetKey: snap.targetKey } : {}),
+        hydrated: true,
+      };
+      toInsert.push([key, entry, snap]);
+    }
+    if (toInsert.length === 0) return;
+    setFileBuffers((prev) => {
+      const next = { ...prev };
+      for (const [key, entry, snap] of toInsert) {
+        if (next[key]) continue;
+        next[key] = entry;
+        lastScheduledSnapshots.set(key, snap);
+        persistedKeys.add(key);
+      }
+      return next;
+    });
+  }
+
+  function flushPendingRecoveryWrites(): number {
+    let flushed = 0;
+    for (const [key, pending] of Array.from(pendingRecovery.entries())) {
+      clearTimeout(pending.timer);
+      pendingRecovery.delete(key);
+      pending.flush();
+      flushed += 1;
+    }
+    return flushed;
+  }
+
+  function getPendingRecoveryWritePromises(): Promise<void>[] {
+    return Array.from(recoveryTails.values());
+  }
+
+  function getRecoveryWriteFailures(): DirtyBufferRecoveryFailure[] {
+    return Array.from(recoveryFailures.values());
+  }
+
+  function hasRecoveryWriteFailures(): boolean {
+    return recoveryFailures.size > 0;
+  }
+
+  function hasUnpersistedDirtyBuffers(): boolean {
+    return (
+      pendingRecovery.size > 0 ||
+      recoveryTails.size > 0 ||
+      recoveryFailures.size > 0
+    );
+  }
+
+  function retryFailedRecoveryWrites(): Promise<void>[] {
+    const promises: Promise<void>[] = [];
+    for (const [key, failed] of Array.from(recoveryFailures.entries())) {
+      if (latestRecoverySeq.get(key) !== failed.seq) continue;
+      const p = enqueueRecoveryWrite(key, failed.snapshot).catch(() => {});
+      promises.push(p);
+    }
+    return promises;
+  }
+
+  function clearRecoveryWriteFailures(): void {
+    recoveryFailures.clear();
+  }
 
   function canReleaseFileMetadata(key: string): boolean {
     if ((activeViewers.get(key)?.size ?? 0) > 0) return false;
@@ -368,23 +673,35 @@ export function createDocumentBuffers(): DocumentBuffersService {
   function setFileBuffer(key: string, entry: FileBufferEntry): void {
     releasePending.delete(key);
     setFileBuffers((prev) => ({ ...prev, [key]: entry }));
+    scheduleRecoveryPersist(key, entry);
   }
 
   function updateFileBuffer(
     key: string,
     updater: (cur: FileBufferEntry) => FileBufferEntry | null,
   ): void {
+    let updatedEntry: FileBufferEntry | null | undefined;
+    let didChange = false;
     setFileBuffers((prev) => {
       const cur = prev[key];
       if (!cur) return prev;
       const next = updater(cur);
       if (next === cur) return prev;
+      didChange = true;
+      updatedEntry = next;
       if (next === null) {
         const { [key]: _, ...rest } = prev;
         return rest;
       }
       return { ...prev, [key]: next };
     });
+    if (didChange) {
+      if (updatedEntry) {
+        scheduleRecoveryPersist(key, updatedEntry);
+      } else {
+        clearRecoverySnapshot(key);
+      }
+    }
   }
 
   function isFileDirty(key: string): boolean {
@@ -513,6 +830,7 @@ export function createDocumentBuffers(): DocumentBuffersService {
       const { [key]: _, ...rest } = prev;
       return rest;
     });
+    clearRecoverySnapshot(key);
     setFileDirty(key, false);
     if (paneId.startsWith("fs:")) {
       const rel = paneId.slice(3);
@@ -523,6 +841,22 @@ export function createDocumentBuffers(): DocumentBuffersService {
 
   function clearSessionFileBuffers(sessionKey: string): void {
     const prefix = `${sessionKey}\0`;
+    const keysToClear = new Set<string>();
+    for (const k of Object.keys(untrack(() => fileBuffers()))) {
+      if (k.startsWith(prefix)) keysToClear.add(k);
+    }
+    for (const k of lastScheduledSnapshots.keys()) {
+      if (k.startsWith(prefix)) keysToClear.add(k);
+    }
+    for (const k of persistedKeys) {
+      if (k.startsWith(prefix)) keysToClear.add(k);
+    }
+    for (const k of pendingRecovery.keys()) {
+      if (k.startsWith(prefix)) keysToClear.add(k);
+    }
+    for (const k of keysToClear) {
+      clearRecoverySnapshot(k);
+    }
     setFileBuffers((prev) => {
       let changed = false;
       const next: Record<string, FileBufferEntry> = {};
@@ -580,6 +914,7 @@ export function createDocumentBuffers(): DocumentBuffersService {
     const toPrefix = `${toSessionId}\0`;
     const remap = (k: string) => toPrefix + k.slice(fromPrefix.length);
 
+    const migratedEntries: Array<{ oldKey: string; newKey: string; entry: FileBufferEntry }> = [];
     batch(() => {
       setFileBuffers((prev) => {
         let changed = false;
@@ -588,7 +923,9 @@ export function createDocumentBuffers(): DocumentBuffersService {
           if (k.startsWith(fromPrefix)) {
             changed = true;
             const { targetKey: _oldTarget, ...rest } = v;
-            next[remap(k)] = rest;
+            const nk = remap(k);
+            next[nk] = rest;
+            migratedEntries.push({ oldKey: k, newKey: nk, entry: rest });
           } else {
             next[k] = v;
           }
@@ -697,9 +1034,22 @@ export function createDocumentBuffers(): DocumentBuffersService {
       releasePending.delete(k);
       releasePending.add(remap(k));
     }
+    for (const { oldKey, newKey, entry } of migratedEntries) {
+      clearRecoverySnapshot(oldKey);
+      scheduleRecoveryPersist(newKey, entry, true);
+    }
   }
 
   function discardAllDirtyBuffers(): void {
+    const keysToClear = new Set<string>([
+      ...Object.keys(untrack(() => fileBuffers())),
+      ...lastScheduledSnapshots.keys(),
+      ...persistedKeys,
+      ...pendingRecovery.keys(),
+    ]);
+    for (const k of keysToClear) {
+      clearRecoverySnapshot(k);
+    }
     activeSaves.clear();
     pendingWrites.clear();
     editRevs.clear();
@@ -722,20 +1072,26 @@ export function createDocumentBuffers(): DocumentBuffersService {
       clearFileBuffer(sessionKey, paneId);
       return;
     }
+    let updatedEntry: FileBufferEntry | undefined;
     setFileBuffers((prev) => {
       const live = prev[key];
       if (!live) return prev;
-      const { conflict: _c, saveError: _e, ...rest } = live;
+      const { conflict: _c, saveError: _e, hydrated: _h, ...rest } = live;
+      const next: FileBufferEntry = {
+        ...rest,
+        baseSha256: savedSha256,
+        diskContent: writtenContent,
+        dirty: live.content !== writtenContent,
+      };
+      updatedEntry = next;
       return {
         ...prev,
-        [key]: {
-          ...rest,
-          baseSha256: savedSha256,
-          diskContent: writtenContent,
-          dirty: live.content !== writtenContent,
-        },
+        [key]: next,
       };
     });
+    if (updatedEntry) {
+      scheduleRecoveryPersist(key, updatedEntry);
+    }
   }
 
   function runQueuedSave(
@@ -870,6 +1226,17 @@ export function createDocumentBuffers(): DocumentBuffersService {
           explicitExpected = null;
 
           if (!saveFn) {
+            if (entry?.hydrated && entry.dirty) {
+              const message = "Open the file tab to save recovered changes.";
+              setFileBuffers((prev) => {
+                const cur = prev[curKey];
+                if (!cur) return prev;
+                return { ...prev, [curKey]: { ...cur, saveError: message } };
+              });
+              passOnError?.(message);
+              lastOutcome = "error";
+              break;
+            }
             clearFileBuffer(curSessionKey, curPaneId);
             lastOutcome = "saved";
             break;
@@ -1112,7 +1479,25 @@ export function createDocumentBuffers(): DocumentBuffersService {
   }
 
   function reset(): void {
-    discardAllDirtyBuffers();
+    for (const pending of pendingRecovery.values()) {
+      clearTimeout(pending.timer);
+    }
+    pendingRecovery.clear();
+    recoveryTails.clear();
+    recoveryFailures.clear();
+    latestRecoverySeq.clear();
+    lastScheduledSnapshots.clear();
+    persistedKeys.clear();
+    nextRecoverySeq = 0;
+    recoveryWriter = null;
+    activeSaves.clear();
+    pendingWrites.clear();
+    editRevs.clear();
+    releasePending.clear();
+    setSavingFiles({});
+    setSavedSnapshots({});
+    setFileBuffers({});
+    setDirtyFiles({});
     activeViewers.clear();
     activeReads.clear();
     dirtyCountListeners.clear();
@@ -1150,6 +1535,15 @@ export function createDocumentBuffers(): DocumentBuffersService {
     releaseFileMetadataIfUnused,
     runQueuedSave,
     saveFileBuffer,
+    setRecoveryWriter,
+    hydrateDirtyBuffers,
+    flushPendingRecoveryWrites,
+    getPendingRecoveryWritePromises,
+    getRecoveryWriteFailures,
+    hasRecoveryWriteFailures,
+    hasUnpersistedDirtyBuffers,
+    retryFailedRecoveryWrites,
+    clearRecoveryWriteFailures,
     reset,
   };
 }
@@ -1187,4 +1581,18 @@ export const releaseFileMetadataIfUnused =
   documentBuffers.releaseFileMetadataIfUnused;
 export const runQueuedSave = documentBuffers.runQueuedSave;
 export const saveFileBuffer = documentBuffers.saveFileBuffer;
+export const setRecoveryWriter = documentBuffers.setRecoveryWriter;
+export const hydrateDirtyBuffers = documentBuffers.hydrateDirtyBuffers;
+export const flushPendingRecoveryWrites =
+  documentBuffers.flushPendingRecoveryWrites;
+export const getPendingRecoveryWritePromises =
+  documentBuffers.getPendingRecoveryWritePromises;
+export const getRecoveryWriteFailures = documentBuffers.getRecoveryWriteFailures;
+export const hasRecoveryWriteFailures = documentBuffers.hasRecoveryWriteFailures;
+export const hasUnpersistedDirtyBuffers =
+  documentBuffers.hasUnpersistedDirtyBuffers;
+export const retryFailedRecoveryWrites =
+  documentBuffers.retryFailedRecoveryWrites;
+export const clearRecoveryWriteFailures =
+  documentBuffers.clearRecoveryWriteFailures;
 export const resetDocumentBuffersForTests = documentBuffers.reset;

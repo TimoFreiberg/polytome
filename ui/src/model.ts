@@ -89,6 +89,8 @@ export type SshHostInput = {
 export type ClientStoreNamespace =
   | "prompt_drafts"
   | "interview_drafts"
+  | "dirty_buffers"
+  | "comment_drafts"
   | "view_strips"
   | "workbench_tabs";
 export type ArchiveOutcome = "stopping" | "stopped" | "restored";

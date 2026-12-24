@@ -1,6 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDocumentBuffers, fileStateKey } from "./documentBuffers";
 import {
+  flushPendingDraftWrites,
+  hydrateDraftRegistry,
+  recordCommentDraftEdit,
+  recordDraftEdit,
+  recordInterviewDraftEdit,
+  resetDraftRegistryForTest,
+  type DraftNamespace,
+} from "./drafts";
+import {
   createQuitCoordinator,
   type ConfirmQuitOptions,
   type QuitPhase,
@@ -118,11 +127,54 @@ describe("QuitCoordinator", () => {
     quit2.dispose();
   });
 
-  it("prompts on dirty buffers, handles save failure retry, and confirms once clean", async () => {
-    const buffers = createDocumentBuffers();
+  it("quits with zero popup when dirty buffers persist cleanly via hot exit", async () => {
+    vi.useFakeTimers();
+    const buffers = createDocumentBuffers({ recoveryDebounceMs: 300 });
+    const persisted: Array<{ key: string; content: string | null }> = [];
+    buffers.setRecoveryWriter(async (key, snap) => {
+      persisted.push({ key, content: snap ? snap.content : null });
+    });
+
+    const key = fileStateKey("local:s1", "fs:notes.md");
+    buffers.setFileBuffer(key, {
+      content: "unsaved hot-exit content",
+      baseSha256: "sha-0",
+      diskContent: "orig",
+      dirty: true,
+      relPath: "notes.md",
+    });
+
+    const confirmQuit = vi.fn(async (opts?: ConfirmQuitOptions) => {
+      await Promise.all(buffers.getPendingRecoveryWritePromises());
+      opts?.onPersistenceDrained?.();
+    });
+
+    const quit = createQuitCoordinator({
+      buffers,
+      ackQuitProbe: async () => ({ acknowledged: true, probe_gen: 11 }),
+      confirmQuit,
+    });
+
+    await quit.requestQuit(11);
+    expect(persisted).toEqual([{ key, content: "unsaved hot-exit content" }]);
+    expect(quit.promptOpen()).toBe(false);
+    expect(quit.phase()).toBe("completed");
+    expect(quit.shouldPreventUnload()).toBe(false);
+    expect(confirmQuit).toHaveBeenCalledWith(
+      expect.objectContaining({ probeGen: 11 }),
+    );
+    quit.dispose();
+  });
+
+  it("falls back to warning/save/discard modal only when recovery persistence fails", async () => {
+    const buffers = createDocumentBuffers({ recoveryDebounceMs: 300 });
+    let failRecovery = true;
+    buffers.setRecoveryWriter(async () => {
+      if (failRecovery) throw new Error("ENOSPC: disk full");
+    });
+
     const key = fileStateKey("local:s1", "fs:notes.md");
     let failSave = true;
-
     buffers.setFileBuffer(key, {
       content: "edited",
       baseSha256: "sha-0",
@@ -139,59 +191,111 @@ describe("QuitCoordinator", () => {
 
     const setDirtyBufferCount = vi.fn(async () => {});
     const confirmQuit = vi.fn(async (opts?: ConfirmQuitOptions) => {
+      buffers.flushPendingRecoveryWrites();
+      await Promise.all(buffers.getPendingRecoveryWritePromises());
+      if (
+        !opts?.ignorePersistenceFailures &&
+        buffers.hasRecoveryWriteFailures()
+      ) {
+        const err = new Error(
+          buffers.getRecoveryWriteFailures()[0]?.error ?? "Persistence failed",
+        );
+        err.name = "PersistenceQuitError";
+        throw err;
+      }
       opts?.onPersistenceDrained?.();
     });
 
     const quit = createQuitCoordinator({
       buffers,
       setDirtyBufferCount,
-      ackQuitProbe: async () => ({ acknowledged: true, probe_gen: 11 }),
+      ackQuitProbe: async () => ({ acknowledged: true, probe_gen: 12 }),
       confirmQuit,
     });
 
-    await quit.requestQuit(11);
+    await quit.requestQuit(12);
     expect(quit.phase()).toBe("awaiting_decision");
     expect(quit.promptOpen()).toBe(true);
+    expect(quit.persistenceFailure()).toBe(true);
+    expect(quit.error()).toContain("ENOSPC");
+    expect(quit.shouldPreventUnload()).toBe(true);
     expect(setDirtyBufferCount).toHaveBeenCalledWith(1);
-    expect(confirmQuit).not.toHaveBeenCalled();
 
     // First save-all fails -> stays in awaiting_decision with error.
     await quit.saveAllAndQuit();
     expect(quit.phase()).toBe("awaiting_decision");
     expect(quit.error()).toContain("notes.md");
-    expect(confirmQuit).not.toHaveBeenCalled();
 
-    // Retry succeeds -> drains persistence and confirms quit with probeGen 11.
+    // Retry save succeeds -> clears dirty buffer and confirms quit with probeGen 12.
     failSave = false;
+    failRecovery = false;
     await quit.saveAllAndQuit();
-    expect(confirmQuit).toHaveBeenCalledWith(
-      expect.objectContaining({ probeGen: 11, retryFailedWrites: true }),
+    expect(confirmQuit).toHaveBeenLastCalledWith(
+      expect.objectContaining({ probeGen: 12, retryFailedWrites: true }),
     );
     expect(quit.phase()).toBe("completed");
     quit.dispose();
   });
 
-  it("re-opens decision modal when a buffer becomes dirty during persistence drain", async () => {
-    const buffers = createDocumentBuffers();
-    const setDirtyBufferCount = vi.fn(async () => {});
-    const confirmQuit = vi.fn(async () => {
-      // Simulate buffer becoming dirty while confirmQuit is draining.
-      buffers.setFileDirty(fileStateKey("local:s1", "fs:late.txt"), true);
-    });
+  it("flushes debounced composer, comment, and interview drafts synchronously on quit", async () => {
+    vi.useFakeTimers();
+    resetDraftRegistryForTest();
+    try {
+      const writes: Array<{ ns: DraftNamespace; key: string; value: unknown }> =
+        [];
+      hydrateDraftRegistry(undefined, async (ns, key, value) => {
+        writes.push({ ns, key, value });
+      });
 
-    const quit = createQuitCoordinator({
-      buffers,
-      setDirtyBufferCount,
-      ackQuitProbe: async () => ({ acknowledged: true, probe_gen: 3 }),
-      confirmQuit,
-    });
+      recordDraftEdit("local:s1", { parts: ["composer text"], images: [] });
+      recordCommentDraftEdit("diff:key1", "inline diff comment");
+      recordInterviewDraftEdit("local:s1", "req-1", {
+        fingerprint: "fp-1",
+        index: 0,
+        answers: [
+          {
+            question_id: "q1",
+            selected_option_ids: [],
+            free_text: "my interview answer",
+          },
+        ],
+        feedback: "",
+      });
 
-    await quit.requestQuit(3);
-    expect(quit.phase()).toBe("awaiting_decision");
-    expect(quit.promptOpen()).toBe(true);
-    expect(quit.shouldPreventUnload()).toBe(true);
-    expect(setDirtyBufferCount).toHaveBeenCalledWith(1);
-    quit.dispose();
+      // None written yet while within the <1s debounce window.
+      expect(writes).toHaveLength(0);
+
+      const buffers = createDocumentBuffers();
+      const quit = createQuitCoordinator({
+        buffers,
+        flushPendingDraftWrites,
+        ackQuitProbe: async () => ({ acknowledged: true, probe_gen: 15 }),
+        confirmQuit: async (opts) => {
+          opts?.onPersistenceDrained?.();
+        },
+      });
+
+      await quit.requestQuit(15);
+      expect(quit.phase()).toBe("completed");
+      expect(writes).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ ns: "prompt_drafts", key: "local:s1" }),
+          expect.objectContaining({
+            ns: "comment_drafts",
+            key: "diff:key1",
+            value: { text: "inline diff comment" },
+          }),
+          expect.objectContaining({
+            ns: "interview_drafts",
+            key: JSON.stringify(["local:s1", "req-1"]),
+          }),
+        ]),
+      );
+      quit.dispose();
+    } finally {
+      resetDraftRegistryForTest();
+      vi.useRealTimers();
+    }
   });
 
   it("handles PersistenceQuitError with retry or explicit discard consent", async () => {

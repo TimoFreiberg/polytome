@@ -752,4 +752,185 @@ describe("DocumentBuffers service", () => {
       targetKey: "session:local:sess-m2",
     });
   });
+
+  it("debounces dirty buffer recovery writes under <1s and cleans up on save, discard, and revert", async () => {
+    vi.useFakeTimers();
+    try {
+      const svc = createDocumentBuffers({ recoveryDebounceMs: 300 });
+      const writes: Array<{ key: string; snapshot: unknown }> = [];
+      svc.setRecoveryWriter(async (key, snapshot) => {
+        writes.push({ key, snapshot });
+      });
+
+      const key = fileStateKey("local:s1", "fs:notes.md");
+      svc.setFileBuffer(key, {
+        content: "hello",
+        baseSha256: "sha-orig",
+        diskContent: "orig",
+        dirty: true,
+        relPath: "notes.md",
+        targetKey: "session:local:s1",
+        save: async () => ({ rel_path: "notes.md", sha256: "sha-new", size: 11 }),
+      });
+      // Rapid second keystroke coalesces into a single debounced write.
+      svc.updateFileBuffer(key, (cur) => ({ ...cur, content: "hello world" }));
+      expect(writes).toHaveLength(0);
+      expect(svc.hasUnpersistedDirtyBuffers()).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(299);
+      expect(writes).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(writes).toHaveLength(1);
+      expect(writes[0]).toEqual({
+        key,
+        snapshot: {
+          sessionKey: "local:s1",
+          paneId: "fs:notes.md",
+          relPath: "notes.md",
+          targetKey: "session:local:s1",
+          content: "hello world",
+          baseSha256: "sha-orig",
+        },
+      });
+      expect(svc.hasUnpersistedDirtyBuffers()).toBe(false);
+
+      // Saving to disk cleans up the recovery snapshot immediately.
+      expect(await svc.saveFileBuffer("local:s1", "fs:notes.md")).toBe("saved");
+      await Promise.all(svc.getPendingRecoveryWritePromises());
+      expect(writes).toHaveLength(2);
+      expect(writes[1]).toEqual({ key, snapshot: null });
+
+      // Explicit revert (clearFileBuffer) cleans up recovery snapshot.
+      svc.setFileBuffer(key, {
+        content: "temp edit",
+        baseSha256: "sha-new",
+        diskContent: "hello world",
+        dirty: true,
+        relPath: "notes.md",
+      });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(writes).toHaveLength(3);
+      svc.clearFileBuffer("local:s1", "fs:notes.md");
+      await Promise.all(svc.getPendingRecoveryWritePromises());
+      expect(writes).toHaveLength(4);
+      expect(writes[3]).toEqual({ key, snapshot: null });
+
+      // Explicit discardAllDirtyBuffers cleans up all recovery snapshots.
+      const k2 = fileStateKey("local:s1", "fs:other.md");
+      svc.setFileBuffer(k2, {
+        content: "unsaved 2",
+        baseSha256: "sha-o",
+        diskContent: "o",
+        dirty: true,
+        relPath: "other.md",
+      });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(writes).toHaveLength(5);
+      svc.discardAllDirtyBuffers();
+      await Promise.all(svc.getPendingRecoveryWritePromises());
+      expect(writes).toHaveLength(6);
+      expect(writes[5]).toEqual({ key: k2, snapshot: null });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("hydrates persisted dirty buffers with original baseSha256 intact and preserves CAS conflict protection", async () => {
+    const svc = createDocumentBuffers();
+    const writes: Array<{ key: string; snapshot: unknown }> = [];
+    svc.setRecoveryWriter(async (key, snapshot) => {
+      writes.push({ key, snapshot });
+    });
+
+    const key = fileStateKey("local:s1", "fs:plan.md");
+    svc.hydrateDirtyBuffers({
+      [key]: {
+        sessionKey: "local:s1",
+        paneId: "fs:plan.md",
+        relPath: "plan.md",
+        targetKey: "session:local:s1",
+        content: "recovered local edits",
+        baseSha256: "sha-before-close",
+      },
+    });
+
+    // Hydration must restore dirty state without issuing a redundant write back to Rust.
+    expect(writes).toHaveLength(0);
+    const hydrated = svc.getFileBuffer(key);
+    expect(hydrated).toMatchObject({
+      content: "recovered local edits",
+      baseSha256: "sha-before-close",
+      dirty: true,
+      relPath: "plan.md",
+      targetKey: "session:local:s1",
+      hydrated: true,
+    });
+    expect(svc.isTabDirty("local:s1", "fs:plan.md")).toBe(true);
+
+    // Saving against a file modified on disk while closed uses original baseSha256 and triggers CAS conflict!
+    let sentExpectedSha: string | null | undefined;
+    const outcome = await svc.runQueuedSave("local:s1", "fs:plan.md", {
+      expectedTargetKey: "session:local:s1",
+      fallbackHelpers: {
+        save: async (_content, expectedSha) => {
+          sentExpectedSha = expectedSha;
+          throw new RpcCallError({
+            code: "file_conflict",
+            message: "File changed on disk",
+            http_status: 409,
+          });
+        },
+        readLatest: async () => ({
+          rel_path: "plan.md",
+          content: "modified while closed",
+          sha256: "sha-on-disk-now",
+          size: 21,
+        }),
+      },
+    });
+
+    expect(sentExpectedSha).toBe("sha-before-close");
+    expect(outcome).toBe("conflict");
+    expect(svc.getFileBuffer(key)?.conflict).toEqual({
+      diskContent: "modified while closed",
+      currentHash: "sha-on-disk-now",
+      deleted: false,
+    });
+  });
+
+  it("flushes pending recovery writes synchronously and tracks/retries I/O failures", async () => {
+    vi.useFakeTimers();
+    try {
+      const svc = createDocumentBuffers({ recoveryDebounceMs: 400 });
+      let shouldFail = true;
+      const attempts: string[] = [];
+      svc.setRecoveryWriter(async (_key, snapshot) => {
+        attempts.push(snapshot ? snapshot.content : "DELETE");
+        if (shouldFail) throw new Error("ENOSPC: disk full");
+      });
+
+      const key = fileStateKey("local:s1", "fs:fail.txt");
+      svc.setFileBuffer(key, {
+        content: "must survive",
+        baseSha256: "sha-0",
+        diskContent: "orig",
+        dirty: true,
+        relPath: "fail.txt",
+      });
+
+      expect(svc.flushPendingRecoveryWrites()).toBe(1);
+      await Promise.all(svc.getPendingRecoveryWritePromises());
+      expect(attempts).toEqual(["must survive"]);
+      expect(svc.hasRecoveryWriteFailures()).toBe(true);
+      expect(svc.getRecoveryWriteFailures()[0]?.error).toContain("ENOSPC");
+
+      shouldFail = false;
+      await Promise.all(svc.retryFailedRecoveryWrites());
+      expect(attempts).toEqual(["must survive", "must survive"]);
+      expect(svc.hasRecoveryWriteFailures()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

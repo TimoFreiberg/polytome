@@ -89,7 +89,10 @@ export function normalizeStoredDraftSession(
   };
 }
 
-export type DraftNamespace = "prompt_drafts" | "interview_drafts";
+export type DraftNamespace =
+  | "prompt_drafts"
+  | "interview_drafts"
+  | "comment_drafts";
 
 export type DraftNamespaceWriter = (
   namespace: DraftNamespace,
@@ -433,6 +436,8 @@ const promptDrafts = new Map<string, DraftPayload>();
 const queuedPayloads = new Map<string, StoredQueuedMap>();
 const recallRecoveryPayloads = new Map<string, DraftBasePayload>();
 const interviewDrafts = new Map<string, unknown>();
+const commentDrafts = new Map<string, string>();
+const commentPending = new Map<string, { timer?: number; flush?: () => void }>();
 let storedDraftSessions: StoredDraftSession[] = [];
 
 const [unsentDraftMap, setUnsentDraftMap] = createSignal<
@@ -2158,6 +2163,62 @@ export function clearInterviewDraft(
   void enqueueDurableWrite("interview_drafts", storeKey, null).catch(() => {});
 }
 
+// ============================================================================
+// Point-and-Refer / Diff Comment Drafts (Canonical In-Memory + Rust Durable)
+// ============================================================================
+
+export function getCommentDraft(key: string): string {
+  return commentDrafts.get(key) ?? "";
+}
+
+export function recordCommentDraftEdit(
+  key: string,
+  value: string,
+  opts?: { immediate?: boolean },
+): void {
+  if (!key) return;
+  if (value === "") {
+    clearCommentDraft(key);
+    return;
+  }
+  commentDrafts.set(key, value);
+  clearFailureForQueueKey(writeQueueKey("comment_drafts", key));
+
+  const pending = commentPending.get(key) ?? {};
+  if (pending.timer !== undefined) {
+    clearTimeout(pending.timer);
+    pending.timer = undefined;
+  }
+  const flush = () => {
+    pending.timer = undefined;
+    pending.flush = undefined;
+    commentPending.delete(key);
+    void enqueueDurableWrite("comment_drafts", key, { text: value }).catch(
+      () => {},
+    );
+  };
+  if (opts?.immediate) {
+    flush();
+  } else {
+    pending.flush = flush;
+    pending.timer = window.setTimeout(flush, 200);
+    commentPending.set(key, pending);
+  }
+}
+
+export function clearCommentDraft(key: string): void {
+  if (!key) return;
+  const pending = commentPending.get(key);
+  if (pending?.timer !== undefined) {
+    clearTimeout(pending.timer);
+  }
+  commentPending.delete(key);
+  const hadDraft = commentDrafts.delete(key);
+  if (hadDraft || pending) {
+    void enqueueDurableWrite("comment_drafts", key, null).catch(() => {});
+  }
+}
+
 export function flushPendingDraftWrites(): number {
   let flushed = 0;
   for (const state of registry.values()) {
@@ -2181,6 +2242,19 @@ export function flushPendingDraftWrites(): number {
       const flush = pending.flush;
       pending.flush = undefined;
       interviewPending.delete(key);
+      flush();
+      flushed += 1;
+    }
+  }
+  for (const [key, pending] of Array.from(commentPending.entries())) {
+    if (pending.timer !== undefined) {
+      clearTimeout(pending.timer);
+      pending.timer = undefined;
+    }
+    if (pending.flush) {
+      const flush = pending.flush;
+      pending.flush = undefined;
+      commentPending.delete(key);
       flush();
       flushed += 1;
     }
@@ -2382,10 +2456,17 @@ export function hydrateDraftRegistry(
     }
   }
   interviewPending.clear();
+  for (const pending of commentPending.values()) {
+    if (pending.timer !== undefined) {
+      clearTimeout(pending.timer);
+    }
+  }
+  commentPending.clear();
   promptDrafts.clear();
   queuedPayloads.clear();
   recallRecoveryPayloads.clear();
   interviewDrafts.clear();
+  commentDrafts.clear();
   storedDraftSessions = [];
   confirmedWriteSeq.clear();
   pendingLegacyCleanupKeys.clear();
@@ -2441,6 +2522,19 @@ export function hydrateDraftRegistry(
       const normalizedKey = normalizeInterviewKey(rawKey);
       if (normalizedKey && isPlainObject(value)) {
         interviewDrafts.set(normalizedKey, value);
+      }
+    }
+
+    for (const [key, value] of Object.entries(store.comment_drafts ?? {})) {
+      if (!key) continue;
+      if (typeof value === "string" && value) {
+        commentDrafts.set(key, value);
+      } else if (
+        isPlainObject(value) &&
+        typeof value.text === "string" &&
+        value.text
+      ) {
+        commentDrafts.set(key, value.text);
       }
     }
   }
@@ -2781,10 +2875,17 @@ export function resetDraftRegistryForTest(): void {
     }
   }
   interviewPending.clear();
+  for (const pending of commentPending.values()) {
+    if (pending.timer !== undefined) {
+      clearTimeout(pending.timer);
+    }
+  }
+  commentPending.clear();
   promptDrafts.clear();
   queuedPayloads.clear();
   recallRecoveryPayloads.clear();
   interviewDrafts.clear();
+  commentDrafts.clear();
   storedDraftSessions = [];
   latestWriteSeq.clear();
   confirmedWriteSeq.clear();

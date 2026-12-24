@@ -1986,19 +1986,54 @@ function FileViewer(
     setSaveError("");
   });
 
-  // Rebind migrated draft buffers (which had targetKey cleared on promotion) to the current session target.
+  // Rebind migrated draft buffers (which had targetKey cleared on promotion)
+  // and hydrated hot-exit recovery buffers (which lack live RPC helpers) to the current target.
   createEffect(() => {
     const key = bufKey();
     const req = requestKey();
     if (!req) return;
     const curTarget = fsTargetIdentity(req);
     const entry = getFileBuffer(key);
-    if (!entry || entry.targetKey) return;
+    if (!entry) return;
+    if (entry.targetKey && entry.targetKey !== curTarget) return;
+    if (entry.targetKey && entry.save && entry.readLatest) return;
     const helpers = makeBufferHelpers();
     if (!helpers) return;
-    updateFileBuffer(key, (cur) =>
-      cur.targetKey ? cur : { ...cur, targetKey: curTarget, ...helpers },
-    );
+    updateFileBuffer(key, (cur) => {
+      if (cur.targetKey && cur.targetKey !== curTarget) return cur;
+      if (cur.targetKey && cur.save && cur.readLatest) return cur;
+      return {
+        ...cur,
+        targetKey: cur.targetKey || curTarget,
+        ...helpers,
+      };
+    });
+  });
+
+  // Reconcile hydrated hot-exit buffers against freshly loaded disk state while preserving baseSha256.
+  createEffect(() => {
+    const disk = loadedData();
+    const entry = buffer();
+    if (!disk || !entry?.hydrated) return;
+    const key = untrack(bufKey);
+    if (disk.sha256 === entry.baseSha256) {
+      updateFileBuffer(key, (cur) => {
+        if (!cur.hydrated) return cur;
+        const { hydrated: _h, ...rest } = cur;
+        return {
+          ...rest,
+          diskContent: disk.content,
+          dirty: cur.content !== disk.content || !!cur.conflict,
+        };
+      });
+    } else {
+      setExternalChange(true);
+      updateFileBuffer(key, (cur) => {
+        if (!cur.hydrated) return cur;
+        const { hydrated: _h, ...rest } = cur;
+        return rest;
+      });
+    }
   });
 
   createEffect(() => {
@@ -2151,8 +2186,14 @@ function FileViewer(
     const editRev = bumpEditRev(key);
     const existing = untrack(buffer);
     const baseSha256 = existing?.baseSha256 ?? disk.sha256;
-    const diskContent = existing?.diskContent ?? disk.content;
-    const dirty = nextText !== diskContent;
+    const diskContent =
+      existing && (!existing.hydrated || disk.sha256 !== existing.baseSha256)
+        ? existing.diskContent
+        : disk.content;
+    const dirty =
+      existing && existing.baseSha256 !== disk.sha256
+        ? true
+        : nextText !== diskContent;
     const inFlightSave = hasActiveSave(key);
     clearSaveError();
     if (!dirty && !existing?.conflict && !inFlightSave) {

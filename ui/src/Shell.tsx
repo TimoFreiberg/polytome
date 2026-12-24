@@ -3761,6 +3761,8 @@ export function Shell(p: {
       setViewportWidth(window.innerWidth);
     };
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      flushPendingDraftWrites();
+      documentBuffers.flushPendingRecoveryWrites();
       if (!quitCoordinator.shouldPreventUnload()) return;
       e.preventDefault();
       e.returnValue = "";
@@ -6219,6 +6221,21 @@ export function Shell(p: {
           const dirtyList = () => getAllDirtyBuffers();
           const summary = () => {
             const list = dirtyList();
+            if (quitCoordinator.persistenceFailure()) {
+              if (list.length === 0) {
+                return "Could not persist pending drafts or settings before quitting.";
+              }
+              if (list.length === 1) {
+                return `Could not save a recovery copy of ${list[0].title}. Save it to disk or discard changes before quitting.`;
+              }
+              const preview = list
+                .slice(0, 3)
+                .map((item) => item.title)
+                .join(", ");
+              const more =
+                list.length > 3 ? ` and ${list.length - 3} more` : "";
+              return `Could not save recovery copies for ${list.length} files (${preview}${more}). Save them to disk or discard changes before quitting.`;
+            }
             if (list.length === 0) {
               return quitCoordinator.error()
                 ? "Some settings or drafts could not be saved."

@@ -28,9 +28,16 @@ import {
   reconcileTerminalsOnReconnect,
 } from "./TerminalPane";
 import {
+  clearRecoveryWriteFailures,
   clearSessionFileBuffers,
+  flushPendingRecoveryWrites,
+  getPendingRecoveryWritePromises,
+  getRecoveryWriteFailures,
   hasSessionDirtyOrSavingBuffers,
+  hydrateDirtyBuffers,
   migrateSessionBuffers,
+  retryFailedRecoveryWrites,
+  setRecoveryWriter,
 } from "./documentBuffers";
 import { applyKeyOverrides, keyOverrides, setKeySync } from "./keys";
 import {
@@ -1335,7 +1342,9 @@ export async function live(): Promise<Live> {
   const isDraftStoreNamespace = (
     ns: ClientStoreNamespace,
   ): ns is DraftNamespace =>
-    ns === "prompt_drafts" || ns === "interview_drafts";
+    ns === "prompt_drafts" ||
+    ns === "interview_drafts" ||
+    ns === "comment_drafts";
   const rawPutStoreEntry = (
     namespace: ClientStoreNamespace,
     key: string,
@@ -2239,6 +2248,10 @@ export async function live(): Promise<Live> {
   hydrateDraftRegistry(boot.client_store, (namespace, key, value) =>
     rawPutStoreEntry(namespace, key, value),
   );
+  setRecoveryWriter((key, snapshot) =>
+    rawPutStoreEntry("dirty_buffers", key, snapshot),
+  );
+  hydrateDirtyBuffers(boot.client_store?.dirty_buffers);
   const putStore: Live["putStore"] = (namespace, key, value) =>
     enqueueStoreWrite(namespace, key, value);
   const savePrefs: Live["savePrefs"] = async (patch) => {
@@ -3045,6 +3058,7 @@ export async function live(): Promise<Live> {
       const ignorePersistence = Boolean(opts?.ignorePersistenceFailures);
       if (!ignorePersistence) {
         flushPendingDraftWrites();
+        flushPendingRecoveryWrites();
         if (opts?.retryFailedWrites) {
           const prefPatch: Record<string, unknown> = {};
           let hasPrefPatch = false;
@@ -3078,20 +3092,23 @@ export async function live(): Promise<Live> {
             ).catch(() => {});
           }
           void retryAllFailedDraftWrites();
+          void retryFailedRecoveryWrites();
         }
         const timeoutMs = opts?.flushTimeoutMs ?? 5000;
         const deadline = Date.now() + timeoutMs;
         while (true) {
           flushPendingDraftWrites();
+          flushPendingRecoveryWrites();
           const pending: Promise<void>[] = [
             prefWriteTail,
             ...storeWriteTails.values(),
             ...getPendingDraftWritePromises(),
+            ...getPendingRecoveryWritePromises(),
           ];
           const remaining = deadline - Date.now();
           if (remaining <= 0) {
             const err = new Error(
-              "Timed out waiting for pending settings and draft writes to finish.",
+              "Timed out waiting for pending settings, drafts, and recovery writes to finish.",
             );
             err.name = "PersistenceQuitError";
             throw err;
@@ -3107,16 +3124,18 @@ export async function live(): Promise<Live> {
           if (timer !== undefined) clearTimeout(timer);
           if (settled === "timeout") {
             const err = new Error(
-              "Timed out waiting for pending settings and draft writes to finish.",
+              "Timed out waiting for pending settings, drafts, and recovery writes to finish.",
             );
             err.name = "PersistenceQuitError";
             throw err;
           }
           flushPendingDraftWrites();
+          flushPendingRecoveryWrites();
           const nextPending: Promise<void>[] = [
             prefWriteTail,
             ...storeWriteTails.values(),
             ...getPendingDraftWritePromises(),
+            ...getPendingRecoveryWritePromises(),
           ];
           if (
             nextPending.length === pending.length &&
@@ -3126,21 +3145,24 @@ export async function live(): Promise<Live> {
           }
         }
         const draftFailures = getAllDraftWriteFailures();
+        const recoveryFailures = getRecoveryWriteFailures();
         if (
           prefWriteFailures.size > 0 ||
           storeWriteFailures.size > 0 ||
-          draftFailures.length > 0
+          draftFailures.length > 0 ||
+          recoveryFailures.length > 0
         ) {
           const reasons = [
             ...[...prefWriteFailures.values()].map((f) => f.error),
             ...[...storeWriteFailures.values()].map((f) => f.error),
             ...draftFailures.map((f) => f.error),
+            ...recoveryFailures.map((f) => f.error),
           ];
           const first = reasons[0] ?? "Persistence failed";
           const extra =
             reasons.length > 1 ? ` (+${reasons.length - 1} more)` : "";
           const err = new Error(
-            `Failed to save settings or drafts before quitting: ${first}${extra}`,
+            `Failed to save settings, drafts, or editor recovery state before quitting: ${first}${extra}`,
           );
           err.name = "PersistenceQuitError";
           throw err;
@@ -3158,6 +3180,7 @@ export async function live(): Promise<Live> {
         prefWriteFailures.clear();
         storeWriteFailures.clear();
         clearAllDraftWriteFailures();
+        clearRecoveryWriteFailures();
       }
     },
     hideWindow: async () => {

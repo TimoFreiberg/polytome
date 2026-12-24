@@ -13,6 +13,11 @@ import {
   type CommandContext,
 } from "./keys";
 import { CommentEditor } from "./CommentEditor";
+import {
+  clearCommentDraft,
+  getCommentDraft,
+  recordCommentDraftEdit,
+} from "./drafts";
 import type { Live } from "./live";
 import {
   addReference,
@@ -315,6 +320,18 @@ export function Point(p: { client: Live; sessionKey: string }) {
       note: "",
     };
   }
+  function pointCommentDraftKey(r: NewReferenceInput): string {
+    return (
+      "point:" +
+      JSON.stringify([
+        p.sessionKey,
+        r.source,
+        r.pane,
+        r.anchor ?? "",
+        r.title,
+      ])
+    );
+  }
   function pop(r: NewReferenceInput, x: number, y: number, editing: boolean) {
     if (editing && r.pane && r.pane !== "chat") {
       window.dispatchEvent(
@@ -323,7 +340,7 @@ export function Point(p: { client: Live; sessionKey: string }) {
         }),
       );
     }
-    edit("");
+    edit(editing ? getCommentDraft(pointCommentDraftKey(r)) || r.note || "" : "");
     set({
       r,
       x: Math.max(8, Math.min(x, innerWidth - (editing ? 340 : 110))),
@@ -362,7 +379,7 @@ export function Point(p: { client: Live; sessionKey: string }) {
       targetLeft + btnSize - 8 >= cardW ? "left" : "right";
     const placeY: "above" | "below" =
       targetTop + btnSize - 8 >= cardH ? "above" : "below";
-    edit("");
+    edit(getCommentDraft(pointCommentDraftKey(h.r)) || h.r.note || "");
     set({
       ...h,
       x: targetLeft,
@@ -386,6 +403,7 @@ export function Point(p: { client: Live; sessionKey: string }) {
     const h = hit();
     if (!h) return;
     cancelPendingSelect();
+    clearCommentDraft(pointCommentDraftKey(h.r));
     addReference(p.sessionKey, { ...h.r, note: note() });
     set();
     mode(false);
@@ -601,6 +619,8 @@ export function Point(p: { client: Live; sessionKey: string }) {
       e.shiftKey &&
       e.code === "KeyP";
     if (e.key === "Escape" && (hit() || enabled())) {
+      const h = hit();
+      if (h?.editing) clearCommentDraft(pointCommentDraftKey(h.r));
       set();
       mode(false);
       e.preventDefault();
@@ -720,9 +740,13 @@ export function Point(p: { client: Live; sessionKey: string }) {
                   }}
                   placeholder="Add a comment…"
                   value={note()}
-                  onInput={(val) => edit(val)}
+                  onInput={(val) => {
+                    edit(val);
+                    recordCommentDraftEdit(pointCommentDraftKey(h().r), val);
+                  }}
                   onSubmit={() => add()}
                   onCancel={() => {
+                    clearCommentDraft(pointCommentDraftKey(h().r));
                     mode(false);
                     set();
                   }}
@@ -735,6 +759,7 @@ export function Point(p: { client: Live; sessionKey: string }) {
                 <button
                   type="button"
                   onClick={() => {
+                    clearCommentDraft(pointCommentDraftKey(h().r));
                     mode(false);
                     set();
                   }}

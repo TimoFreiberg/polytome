@@ -3775,3 +3775,114 @@ async fn sync_menu_accelerators_accepts_webview_reload_epoch_and_rejects_stale_u
     assert_eq!((log[3].0, log[3].1), (epoch2, 2));
     assert_eq!(log[3].2.get("find").map(String::as_str), Some("Meta+KeyF"));
 }
+
+#[tokio::test]
+async fn dirty_buffer_and_comment_draft_recovery_rpc_roundtrips_across_restart() {
+    let temp = TempDir::new("hot-exit");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&state_dir).expect("state_dir");
+    std::fs::create_dir_all(&data_dir).expect("data_dir");
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("start core");
+
+    let buf_key = "local:sess-1\0fs:docs/plan.md";
+    let buf_val = json!({
+        "sessionKey": "local:sess-1",
+        "paneId": "fs:docs/plan.md",
+        "relPath": "docs/plan.md",
+        "targetKey": "session:local:sess-1",
+        "content": "# Plan\nUnsaved hot-exit edits\n",
+        "baseSha256": "deadbeef01"
+    });
+    let comment_key = "point:[\"local:sess-1\",\"diff\",\"diff\",\"L12\",\"src/lib.rs:12\"]";
+    let comment_val = json!({ "text": "handle edge case" });
+
+    assert_eq!(
+        expect_ok(
+            &core
+                .rpc(json!({
+                    "type": "put_client_store_entry",
+                    "namespace": "dirty_buffers",
+                    "key": buf_key,
+                    "value": buf_val,
+                }))
+                .await
+        )["saved"],
+        true
+    );
+    assert_eq!(
+        expect_ok(
+            &core
+                .rpc(json!({
+                    "type": "put_client_store_entry",
+                    "namespace": "comment_drafts",
+                    "key": comment_key,
+                    "value": comment_val,
+                }))
+                .await
+        )["saved"],
+        true
+    );
+
+    let boot1 = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    assert_eq!(boot1["client_store"]["dirty_buffers"][buf_key], buf_val);
+    assert_eq!(
+        boot1["client_store"]["comment_drafts"][comment_key],
+        comment_val
+    );
+    drop(core);
+
+    // Restart Core against the same state_dir and verify hydration via get_bootstrap.
+    let core2 = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("restart core");
+    let boot2 = expect_ok(&core2.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    assert_eq!(boot2["client_store"]["dirty_buffers"][buf_key], buf_val);
+    assert_eq!(
+        boot2["client_store"]["comment_drafts"][comment_key],
+        comment_val
+    );
+
+    // Delete both entries via null value and verify cleanup persists across restart.
+    assert_eq!(
+        expect_ok(
+            &core2
+                .rpc(json!({
+                    "type": "put_client_store_entry",
+                    "namespace": "dirty_buffers",
+                    "key": buf_key,
+                    "value": null,
+                }))
+                .await
+        )["saved"],
+        true
+    );
+    assert_eq!(
+        expect_ok(
+            &core2
+                .rpc(json!({
+                    "type": "put_client_store_entry",
+                    "namespace": "comment_drafts",
+                    "key": comment_key,
+                    "value": null,
+                }))
+                .await
+        )["saved"],
+        true
+    );
+    drop(core2);
+
+    let core3 = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("restart core after delete");
+    let boot3 = expect_ok(&core3.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    assert!(boot3["client_store"]["dirty_buffers"].get(buf_key).is_none());
+    assert!(
+        boot3["client_store"]["comment_drafts"]
+            .get(comment_key)
+            .is_none()
+    );
+}

@@ -192,6 +192,8 @@ fn is_valid_sha256_hex(s: &str) -> bool {
 enum DraftNamespace {
     Prompt,
     Interview,
+    DirtyBuffer,
+    Comment,
 }
 
 impl DraftNamespace {
@@ -199,6 +201,8 @@ impl DraftNamespace {
         match self {
             Self::Prompt => "prompt_drafts",
             Self::Interview => "interview_drafts",
+            Self::DirtyBuffer => "dirty_buffers",
+            Self::Comment => "comment_drafts",
         }
     }
 
@@ -206,6 +210,8 @@ impl DraftNamespace {
         match self {
             Self::Prompt => "prompt",
             Self::Interview => "interview",
+            Self::DirtyBuffer => "buffer",
+            Self::Comment => "comment",
         }
     }
 
@@ -213,8 +219,14 @@ impl DraftNamespace {
         match s {
             "prompt_drafts" => Some(Self::Prompt),
             "interview_drafts" => Some(Self::Interview),
+            "dirty_buffers" => Some(Self::DirtyBuffer),
+            "comment_drafts" => Some(Self::Comment),
             _ => None,
         }
+    }
+
+    fn uses_attachment_blobs(self) -> bool {
+        matches!(self, Self::Prompt | Self::Interview)
     }
 }
 
@@ -288,6 +300,8 @@ struct DraftRecordStore {
     attachments_dir: PathBuf,
     prompt_drafts: BTreeMap<String, Value>,
     interview_drafts: BTreeMap<String, Value>,
+    dirty_buffers: BTreeMap<String, Value>,
+    comment_drafts: BTreeMap<String, Value>,
     record_digests: BTreeMap<(DraftNamespace, String), BTreeSet<String>>,
 }
 
@@ -306,6 +320,8 @@ impl DraftRecordStore {
             attachments_dir: state_dir.join("draft-attachments"),
             prompt_drafts: BTreeMap::new(),
             interview_drafts: BTreeMap::new(),
+            dirty_buffers: BTreeMap::new(),
+            comment_drafts: BTreeMap::new(),
             record_digests: BTreeMap::new(),
         };
 
@@ -342,6 +358,8 @@ impl DraftRecordStore {
     {
         self.prompt_drafts.clear();
         self.interview_drafts.clear();
+        self.dirty_buffers.clear();
+        self.comment_drafts.clear();
         self.record_digests.clear();
 
         let mut paths = Vec::new();
@@ -419,28 +437,37 @@ impl DraftRecordStore {
                     return Ok(RecordLoadOutcome::Quarantined);
                 }
                 let mut digests = BTreeSet::new();
-                match self.hydrate_attachments(&record.value, &mut digests)? {
-                    Some(hydrated) => {
-                        match ns {
-                            DraftNamespace::Prompt => {
-                                self.prompt_drafts.insert(record.key.clone(), hydrated);
-                            }
-                            DraftNamespace::Interview => {
-                                self.interview_drafts.insert(record.key.clone(), hydrated);
-                            }
+                let hydrated = if ns.uses_attachment_blobs() {
+                    match self.hydrate_attachments(&record.value, &mut digests)? {
+                        Some(hydrated) => hydrated,
+                        None => {
+                            Self::quarantine_record(path, quarantine, recovery_warnings)?;
+                            return Ok(RecordLoadOutcome::Quarantined);
                         }
-                        if digests.is_empty() {
-                            self.record_digests.remove(&(ns, record.key));
-                        } else {
-                            self.record_digests.insert((ns, record.key), digests);
-                        }
-                        Ok(RecordLoadOutcome::Loaded)
                     }
-                    None => {
-                        Self::quarantine_record(path, quarantine, recovery_warnings)?;
-                        Ok(RecordLoadOutcome::Quarantined)
+                } else {
+                    record.value
+                };
+                match ns {
+                    DraftNamespace::Prompt => {
+                        self.prompt_drafts.insert(record.key.clone(), hydrated);
+                    }
+                    DraftNamespace::Interview => {
+                        self.interview_drafts.insert(record.key.clone(), hydrated);
+                    }
+                    DraftNamespace::DirtyBuffer => {
+                        self.dirty_buffers.insert(record.key.clone(), hydrated);
+                    }
+                    DraftNamespace::Comment => {
+                        self.comment_drafts.insert(record.key.clone(), hydrated);
                     }
                 }
+                if digests.is_empty() {
+                    self.record_digests.remove(&(ns, record.key));
+                } else {
+                    self.record_digests.insert((ns, record.key), digests);
+                }
+                Ok(RecordLoadOutcome::Loaded)
             }
         }
     }
@@ -459,11 +486,24 @@ impl DraftRecordStore {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("draft.json");
+        let (affected_data, message) = if file_name.starts_with("buffer-") {
+            (
+                "dirty_buffer".to_string(),
+                format!(
+                    "A saved dirty buffer recovery snapshot ({file_name}) was corrupted and quarantined at {quarantine_str}."
+                ),
+            )
+        } else {
+            (
+                "draft_record".to_string(),
+                format!(
+                    "A saved draft record ({file_name}) was corrupted and quarantined at {quarantine_str}."
+                ),
+            )
+        };
         recovery_warnings.push(StoreRecoveryWarning {
-            affected_data: "draft_record".to_string(),
-            message: format!(
-                "A saved draft record ({file_name}) was corrupted and quarantined at {quarantine_str}."
-            ),
+            affected_data,
+            message,
             quarantine_path: quarantine_str,
         });
         Ok(())
@@ -554,16 +594,20 @@ impl DraftRecordStore {
             Some(hydrated_val) => {
                 let mut new_digests = BTreeSet::new();
                 let mut created_blobs = BTreeSet::new();
-                let externalized = match self.externalize_attachments(
-                    &hydrated_val,
-                    &mut new_digests,
-                    &mut created_blobs,
-                ) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        self.rollback_created_blobs(lock, &created_blobs);
-                        return Err(err);
+                let externalized = if ns.uses_attachment_blobs() {
+                    match self.externalize_attachments(
+                        &hydrated_val,
+                        &mut new_digests,
+                        &mut created_blobs,
+                    ) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            self.rollback_created_blobs(lock, &created_blobs);
+                            return Err(err);
+                        }
                     }
+                } else {
+                    hydrated_val.clone()
                 };
                 let record = DraftRecordFile {
                     schema_version: CURRENT_STORE_SCHEMA_VERSION,
@@ -589,6 +633,12 @@ impl DraftRecordStore {
                     DraftNamespace::Interview => {
                         self.interview_drafts.insert(key.clone(), hydrated_val);
                     }
+                    DraftNamespace::DirtyBuffer => {
+                        self.dirty_buffers.insert(key.clone(), hydrated_val);
+                    }
+                    DraftNamespace::Comment => {
+                        self.comment_drafts.insert(key.clone(), hydrated_val);
+                    }
                 }
                 if new_digests.is_empty() {
                     self.record_digests.remove(&(ns, key));
@@ -612,6 +662,12 @@ impl DraftRecordStore {
                     }
                     DraftNamespace::Interview => {
                         self.interview_drafts.remove(&key);
+                    }
+                    DraftNamespace::DirtyBuffer => {
+                        self.dirty_buffers.remove(&key);
+                    }
+                    DraftNamespace::Comment => {
+                        self.comment_drafts.remove(&key);
                     }
                 }
                 self.record_digests.remove(&(ns, key));
@@ -1076,10 +1132,20 @@ impl ClientStore {
         ClientStoreSnapshot {
             prompt_drafts: self.drafts.prompt_drafts.clone(),
             interview_drafts: self.drafts.interview_drafts.clone(),
+            dirty_buffers: self.drafts.dirty_buffers.clone(),
+            comment_drafts: self.drafts.comment_drafts.clone(),
             view_strips: self.view_strips.clone(),
             workbench_tabs: self.workbench_tabs.clone(),
             preferences: self.preferences.clone(),
         }
+    }
+
+    pub fn dirty_buffers(&self) -> &BTreeMap<String, Value> {
+        &self.drafts.dirty_buffers
+    }
+
+    pub fn get_dirty_buffer(&self, key: &str) -> Option<&Value> {
+        self.drafts.dirty_buffers.get(key)
     }
 
     pub fn ssh_hosts(&self) -> Vec<SshHostConfig> {
@@ -1127,6 +1193,12 @@ impl ClientStore {
             }
             ClientStoreNamespace::InterviewDrafts => {
                 self.drafts.put(DraftNamespace::Interview, key, value)
+            }
+            ClientStoreNamespace::DirtyBuffers => {
+                self.drafts.put(DraftNamespace::DirtyBuffer, key, value)
+            }
+            ClientStoreNamespace::CommentDrafts => {
+                self.drafts.put(DraftNamespace::Comment, key, value)
             }
             ClientStoreNamespace::ViewStrips => {
                 let mut next = self.view_strips.clone();
@@ -4129,5 +4201,133 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn dirty_buffer_recovery_put_get_list_delete_and_0600_atomic_write() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-dirty-buffer-crud-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let mut store = ClientStore::load(&dir).expect("load empty store");
+
+        let key1 = "local:s1\0fs:src/app.ts".to_string();
+        let snap1 = json!({
+            "sessionKey": "local:s1",
+            "paneId": "fs:src/app.ts",
+            "relPath": "src/app.ts",
+            "targetKey": "session:local:s1",
+            "content": "export const x = 42;\n// {\"media_type\":\"image/png\",\"data_base64\":\"AAAA\"}",
+            "baseSha256": "aaa111"
+        });
+        let key2 = "local:s1\0fs:README.md".to_string();
+        let snap2 = json!({
+            "sessionKey": "local:s1",
+            "paneId": "fs:README.md",
+            "relPath": "README.md",
+            "content": "# Draft heading\n",
+            "baseSha256": "bbb222"
+        });
+
+        store
+            .put_entry(ClientStoreNamespace::DirtyBuffers, key1.clone(), Some(snap1.clone()))
+            .expect("put dirty buffer 1");
+        store
+            .put_entry(ClientStoreNamespace::DirtyBuffers, key2.clone(), Some(snap2.clone()))
+            .expect("put dirty buffer 2");
+        store
+            .put_entry(
+                ClientStoreNamespace::CommentDrafts,
+                "diff:[\"local:s1\",\"\",\"src/app.ts\",\"@\",\"new\",10,10]".to_string(),
+                Some(json!({ "text": "check nullability" })),
+            )
+            .expect("put comment draft");
+
+        assert_eq!(store.dirty_buffers().len(), 2);
+        assert_eq!(store.get_dirty_buffer(&key1), Some(&snap1));
+        assert_eq!(store.get_dirty_buffer(&key2), Some(&snap2));
+
+        // Verify per-buffer atomic 0600 files exist with no .tmp- leftovers and no attachment blobs created.
+        let drafts_dir = dir.join("drafts");
+        let buf1_path = drafts_dir.join(format!("buffer-{}.json", sha256_hex(key1.as_bytes())));
+        assert!(buf1_path.is_file(), "dirty buffer file must exist on disk");
+        #[cfg(unix)]
+        assert_mode_0600(&buf1_path);
+        for entry in std::fs::read_dir(&drafts_dir).expect("read drafts dir") {
+            let name = entry.expect("entry").file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".tmp-"), "leftover temp file: {name}");
+        }
+        assert!(
+            !dir.join("draft-attachments").exists(),
+            "dirty buffers must not externalize attachment blobs"
+        );
+
+        // Reload from disk and verify list + get + comment_drafts.
+        let mut reloaded = ClientStore::load(&dir).expect("reload store");
+        assert!(reloaded.recovery_warnings().is_empty());
+        assert_eq!(reloaded.dirty_buffers().len(), 2);
+        assert_eq!(reloaded.get_dirty_buffer(&key1), Some(&snap1));
+        assert_eq!(reloaded.get_dirty_buffer(&key2), Some(&snap2));
+        assert_eq!(
+            reloaded.snapshot().comment_drafts
+                ["diff:[\"local:s1\",\"\",\"src/app.ts\",\"@\",\"new\",10,10]"]["text"],
+            "check nullability"
+        );
+
+        // Delete key1 and verify file removal persists across reload.
+        reloaded
+            .put_entry(ClientStoreNamespace::DirtyBuffers, key1.clone(), None)
+            .expect("delete dirty buffer 1");
+        assert!(!buf1_path.exists(), "deleted dirty buffer file must be removed");
+        assert_eq!(reloaded.get_dirty_buffer(&key1), None);
+        assert_eq!(reloaded.dirty_buffers().len(), 1);
+
+        let reloaded2 = ClientStore::load(&dir).expect("reload after delete");
+        assert_eq!(reloaded2.dirty_buffers().len(), 1);
+        assert_eq!(reloaded2.get_dirty_buffer(&key2), Some(&snap2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_buffer_recovery_quarantines_corrupt_record_with_0600_and_warning() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-dirty-buffer-corrupt-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let mut store = ClientStore::load(&dir).expect("load empty store");
+
+        let valid_key = "local:s1\0fs:valid.ts".to_string();
+        let valid_snap = json!({
+            "sessionKey": "local:s1",
+            "paneId": "fs:valid.ts",
+            "relPath": "valid.ts",
+            "content": "const ok = true;",
+            "baseSha256": "sha-valid"
+        });
+        store
+            .put_entry(
+                ClientStoreNamespace::DirtyBuffers,
+                valid_key.clone(),
+                Some(valid_snap.clone()),
+            )
+            .expect("put valid dirty buffer");
+
+        let corrupt_path = dir.join("drafts").join("buffer-corrupt0000.json");
+        std::fs::write(&corrupt_path, b"{ truncated json").expect("write corrupt buffer");
+
+        let reloaded = ClientStore::load(&dir).expect("reload with corrupt dirty buffer");
+        assert_eq!(reloaded.get_dirty_buffer(&valid_key), Some(&valid_snap));
+        assert_eq!(reloaded.recovery_warnings().len(), 1);
+        assert_eq!(reloaded.recovery_warnings()[0].affected_data, "dirty_buffer");
+        assert!(!corrupt_path.exists(), "corrupt file must be quarantined");
+        let quarantine_path = PathBuf::from(&reloaded.recovery_warnings()[0].quarantine_path);
+        assert!(quarantine_path.is_file(), "quarantine file must exist");
+        #[cfg(unix)]
+        assert_mode_0600(&quarantine_path);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

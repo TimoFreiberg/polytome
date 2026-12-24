@@ -27,7 +27,15 @@ export interface QuitCoordinatorDeps {
     | "hasAnyDirtyBuffers"
     | "saveAllDirtyBuffers"
     | "discardAllDirtyBuffers"
-  >;
+  > &
+    Partial<
+      Pick<
+        DocumentBuffersService,
+        | "flushPendingRecoveryWrites"
+        | "hasRecoveryWriteFailures"
+        | "hasUnpersistedDirtyBuffers"
+      >
+    >;
   flushPendingDraftWrites?: () => void;
   setDirtyBufferCount?: (count: number) => Promise<void>;
   ackQuitProbe?: (
@@ -205,13 +213,7 @@ export function createQuitCoordinator(
   }): Promise<void> {
     if (disposed || !deps.confirmQuit || confirming()) return;
     deps.flushPendingDraftWrites?.();
-    const initialDirty = deps.buffers.getAllDirtyBuffers().length;
-    if (deps.buffers.hasAnyDirtyBuffers() || initialDirty > 0) {
-      allowUnloadWithoutPrompt = false;
-      scheduleDirtyBufferSync(Math.max(initialDirty, 1), true);
-      openDecisionPrompt("", false);
-      return;
-    }
+    deps.buffers.flushPendingRecoveryWrites?.();
 
     const seq = ++confirmQuitSeq;
     allowUnloadWithoutPrompt = false;
@@ -222,9 +224,6 @@ export function createQuitCoordinator(
 
     try {
       await deps.confirmQuit({
-        shouldAbort: () =>
-          deps.buffers.hasAnyDirtyBuffers() ||
-          deps.buffers.getAllDirtyBuffers().length > 0,
         probeGen: opts?.probeGen ?? activeQuitProbeGen,
         ignorePersistenceFailures: opts?.ignorePersistenceFailures,
         retryFailedWrites: opts?.retryFailedWrites,
@@ -235,13 +234,6 @@ export function createQuitCoordinator(
         },
       });
       if (disposed) return;
-      const remainingDirty = deps.buffers.getAllDirtyBuffers().length;
-      if (deps.buffers.hasAnyDirtyBuffers() || remainingDirty > 0) {
-        allowUnloadWithoutPrompt = false;
-        scheduleDirtyBufferSync(Math.max(remainingDirty, 1), true);
-        openDecisionPrompt("", false);
-        return;
-      }
       if (seq === confirmQuitSeq) {
         allowUnloadWithoutPrompt = true;
         setPhase("completed");
@@ -253,6 +245,10 @@ export function createQuitCoordinator(
       }
       const detail = err instanceof Error ? err.message : String(err ?? "");
       if (isPersistenceQuitError(err)) {
+        const dirtyCount = deps.buffers.getAllDirtyBuffers().length;
+        if (deps.buffers.hasAnyDirtyBuffers() || dirtyCount > 0) {
+          scheduleDirtyBufferSync(Math.max(dirtyCount, 1), true);
+        }
         openDecisionPrompt(detail, true);
       } else if (isQuitCancelledError(err)) {
         // Fallback dialog already cancelled or superseded this quit request.
@@ -321,12 +317,10 @@ export function createQuitCoordinator(
       return;
     }
 
-    const dirtyCount = deps.buffers.getAllDirtyBuffers().length;
-    if (deps.buffers.hasAnyDirtyBuffers() || dirtyCount > 0) {
-      allowUnloadWithoutPrompt = false;
-      scheduleDirtyBufferSync(Math.max(dirtyCount, 1), true);
-      openDecisionPrompt("", false);
-    } else if (deps.confirmQuit) {
+    // Hot exit: flush pending recovery/draft writes and quit without a modal
+    // whenever durable persistence succeeds. Only fall back to the decision
+    // modal if recovery persistence actually fails.
+    if (deps.confirmQuit) {
       await requestConfirmQuit({ probeGen });
     } else if (phase() === "probing") {
       setPhase("idle");
@@ -394,7 +388,11 @@ export function createQuitCoordinator(
   }
 
   function shouldPreventUnload(): boolean {
-    return !allowUnloadWithoutPrompt && deps.buffers.hasAnyDirtyBuffers();
+    return (
+      !allowUnloadWithoutPrompt &&
+      (persistenceFailure() ||
+        Boolean(deps.buffers.hasRecoveryWriteFailures?.()))
+    );
   }
 
   function dispose(): void {
