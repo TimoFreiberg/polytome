@@ -3067,4 +3067,261 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       client.dispose();
     }
   });
+
+  it("R60 Fix: persistDraftSessions retains migration sources holding only recall_stash or failed_prompt until destination persistence succeeds", async () => {
+    let failDestWrites = true;
+    let lastPersistedSessions: Array<{ id: string }> = [];
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 12,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "create_session") {
+        const suffix =
+          req.project_path === "/work/r60-recall" ? "r60-recall" : "r60-failed";
+        return {
+          session: {
+            session_key: `local:real-${suffix}`,
+            host_id: "local",
+            remote_host_label: null,
+            session_id: `real-${suffix}`,
+            project_path: req.project_path,
+            project_name: suffix,
+            title: suffix,
+            starred: false,
+            lifecycle: "live",
+            activity: {
+              turn_in_flight: false,
+              active_job_count: 0,
+              active_service_count: 0,
+              waiting_interrogative: null,
+              unread_completion: false,
+              discreet_error: null,
+            },
+            warm_cache: { state: "unknown_or_cold" },
+            archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+          },
+          config_error: null,
+        };
+      }
+      if (req.type === "send_prompt") {
+        return {
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        };
+      }
+      if (
+        req.type === "put_client_store_entry" &&
+        req.namespace === "prompt_drafts" &&
+        (req.key === "local:real-r60-recall" ||
+          req.key === "local:real-r60-failed")
+      ) {
+        if (failDestWrites) {
+          throw new Error("disk full");
+        }
+        return { ok: true };
+      }
+      if (
+        req.type === "put_client_store_entry" &&
+        req.namespace === "prompt_drafts" &&
+        req.key === "__draft_sessions__"
+      ) {
+        lastPersistedSessions = Array.isArray(req.value)
+          ? (req.value as Array<{ id: string }>)
+          : [];
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const recallDraft = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/r60-recall",
+        projectName: "r60-recall",
+      });
+      const failedDraft = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/r60-failed",
+        projectName: "r60-failed",
+      });
+
+      // Neither draft has primary parts/images or explicitTitle; only recovery fields.
+      recordDraftEdit(
+        recallDraft,
+        {
+          parts: [],
+          images: [],
+          recall_stash: { parts: ["Recovered stashed draft"], images: [] },
+          failed_prompt: null,
+        },
+        undefined,
+        { immediate: true },
+      );
+      recordDraftEdit(
+        failedDraft,
+        {
+          parts: [],
+          images: [],
+          recall_stash: null,
+          failed_prompt: {
+            payload: { parts: ["Recovered failed prompt"], images: [] },
+            error: "Previous prompt failed",
+          },
+        },
+        undefined,
+        { immediate: true },
+      );
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Launch both drafts while destination persistence fails: both sources must stay
+      // in persisted draft_sessions because they hold recovery content.
+      await client.launchDraft(recallDraft, {
+        text: "First prompt",
+        images: [],
+        client_draft_id: "cid-r60-recall",
+      });
+      await client.launchDraft(failedDraft, {
+        text: "First prompt",
+        images: [],
+        client_draft_id: "cid-r60-failed",
+      });
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(getStoredDraftSessions().some((d) => d.id === recallDraft)).toBe(
+        true,
+      );
+      expect(getStoredDraftSessions().some((d) => d.id === failedDraft)).toBe(
+        true,
+      );
+      expect(lastPersistedSessions.some((d) => d.id === recallDraft)).toBe(
+        true,
+      );
+      expect(lastPersistedSessions.some((d) => d.id === failedDraft)).toBe(
+        true,
+      );
+
+      // Once destination persistence succeeds on retry, both retained sources are cleaned up.
+      failDestWrites = false;
+      expect(await retrySessionDraftWrite("local:real-r60-recall")).toBe(true);
+      expect(await retrySessionDraftWrite("local:real-r60-failed")).toBe(true);
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(getStoredDraftSessions().some((d) => d.id === recallDraft)).toBe(
+        false,
+      );
+      expect(getStoredDraftSessions().some((d) => d.id === failedDraft)).toBe(
+        false,
+      );
+      expect(lastPersistedSessions.some((d) => d.id === recallDraft)).toBe(
+        false,
+      );
+      expect(lastPersistedSessions.some((d) => d.id === failedDraft)).toBe(
+        false,
+      );
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("R60 Fix: startup draft filtering preserves stored draft sessions holding only recall_stash or failed_prompt", async () => {
+    const recallDraftId = "new:r60-startup-recall";
+    const failedDraftId = "new:r60-startup-failed";
+    const emptyDraftId = "new:r60-startup-empty";
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 13,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {
+              __draft_sessions__: [
+                {
+                  id: recallDraftId,
+                  hostId: "local",
+                  hostLabel: "local",
+                  projectPath: "/work/r60-s1",
+                  projectName: "r60-s1",
+                  title: "New conversation",
+                },
+                {
+                  id: failedDraftId,
+                  hostId: "local",
+                  hostLabel: "local",
+                  projectPath: "/work/r60-s2",
+                  projectName: "r60-s2",
+                  title: "New conversation",
+                },
+                {
+                  id: emptyDraftId,
+                  hostId: "local",
+                  hostLabel: "local",
+                  projectPath: "/work/r60-s3",
+                  projectName: "r60-s3",
+                  title: "New conversation",
+                },
+              ],
+              [recallDraftId]: {
+                parts: [],
+                images: [],
+                recall_stash: { parts: ["Stashed on startup"], images: [] },
+                failed_prompt: null,
+              },
+              [failedDraftId]: {
+                parts: [],
+                images: [],
+                recall_stash: null,
+                failed_prompt: {
+                  payload: { parts: ["Failed on startup"], images: [] },
+                  error: "Launch failed",
+                },
+              },
+              [emptyDraftId]: {
+                parts: [],
+                images: [],
+                recall_stash: null,
+                failed_prompt: null,
+              },
+            },
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const ids = client.sessions().map((s) => s.id);
+      expect(ids).toContain(recallDraftId);
+      expect(ids).toContain(failedDraftId);
+      expect(ids).not.toContain(emptyDraftId);
+    } finally {
+      client.dispose();
+    }
+  });
 });

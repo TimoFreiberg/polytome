@@ -2304,7 +2304,7 @@ export async function live(): Promise<Live> {
       d &&
       typeof d.id === "string" &&
       d.id.startsWith("new:") &&
-      (draftPayloadHasContent(d.id).nonEmpty || !!d.explicitTitle),
+      (isDraftPayloadNonEmpty(getPromptDraft(d.id)) || !!d.explicitTitle),
   );
   const [drafts, setDrafts] = createSignal<RuntimeDraftSession[]>(initialDrafts);
   const [archivedDrafts, setArchivedDrafts] = createSignal<
@@ -2322,7 +2322,10 @@ export async function live(): Promise<Live> {
       }
     }
     const clean: StoredDraftSession[] = combined
-      .filter((d) => draftPayloadHasContent(d.id).nonEmpty || !!d.explicitTitle)
+      .filter(
+        (d) =>
+          isDraftPayloadNonEmpty(getPromptDraft(d.id)) || !!d.explicitTitle,
+      )
       .map((d) => ({
         id: d.id,
         hostId: d.hostId,
