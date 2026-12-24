@@ -88,6 +88,7 @@ import {
   cloneDraftBasePayload,
   combineDraftPayloads,
   finishPromptRecallPastNewest,
+  getLatestDraftWriteOpId,
   getLatestDraftWriteSeq,
   getPromptDraft,
   getQueuedItemPayload,
@@ -2762,8 +2763,9 @@ export function Composer(p: {
       participatingIds.length > 0
         ? protectRecallQueueItems(id, participatingIds)
         : undefined;
-    let lastRecoveryWriteSeq: number | undefined;
+    let lastRecoveryWriteOpId: number | undefined;
     let lastDraftWriteSeq: number | undefined;
+    let lastDraftPersisted = false;
     const releasePersistedWithdrawnIds = () => {
       if (unpersistedWithdrawnIds.size === 0) return;
       const released = Array.from(unpersistedWithdrawnIds);
@@ -2808,12 +2810,7 @@ export function Composer(p: {
         }
         if (removed?.id !== target.id) {
           if (mode === "edit") {
-            const stillInQueue = p.view.queued_inputs.some(
-              (item) => item.id === target.id,
-            );
-            if (!stillInQueue) {
-              ambiguousQueueIds.add(target.id);
-            }
+            ambiguousQueueIds.add(target.id);
           }
           throw Error("Withdrawal unconfirmed. Check the queue.");
         }
@@ -2832,11 +2829,11 @@ export function Composer(p: {
             combineDraftPayloads(withdrawnPayloads),
             writeDraftStore,
           );
-          const recSeq = getLatestDraftWriteSeq(
+          const recOpId = getLatestDraftWriteOpId(
             "prompt_drafts",
             RECALL_RECOVERY_STORE_PREFIX + id,
           );
-          if (recSeq > 0) lastRecoveryWriteSeq = recSeq;
+          if (recOpId > 0) lastRecoveryWriteOpId = recOpId;
           const recoveryPersisted = await recoveryPromise.then(
             () => true,
             () => false,
@@ -2852,6 +2849,7 @@ export function Composer(p: {
         const { persisted: draftPersisted, writeSeq } =
           await restoreQueuedPrompt(combineDraftPayloads(withdrawnPayloads));
         if (writeSeq > 0) lastDraftWriteSeq = writeSeq;
+        lastDraftPersisted = draftPersisted;
         if (draftPersisted) {
           releasePersistedWithdrawnIds();
         }
@@ -2864,6 +2862,7 @@ export function Composer(p: {
             "Could not withdraw all queued prompts. " + String(err),
           );
         if (writeSeq > 0) lastDraftWriteSeq = writeSeq;
+        lastDraftPersisted = draftPersisted;
         if (draftPersisted) {
           releasePersistedWithdrawnIds();
         }
@@ -2890,17 +2889,24 @@ export function Composer(p: {
         }
         if (ambiguousQueueIds.size > 0) {
           const ambToken = protectRecallQueueItems(id, ambiguousQueueIds);
-          markRecallProtectionAmbiguous(id, ambToken);
+          markRecallProtectionAmbiguous(id, ambToken, {
+            queueRevision: expectedRevision,
+          });
           unprotectRecallQueueItems(id, ambiguousQueueIds, protectionToken);
         }
-        if (unpersistedWithdrawnIds.size > 0) {
+        const needsRecoveryCleanup =
+          lastRecoveryWriteOpId !== undefined &&
+          lastDraftWriteSeq !== undefined &&
+          !lastDraftPersisted;
+        if (unpersistedWithdrawnIds.size > 0 || needsRecoveryCleanup) {
           registerPendingRecallCleanup(
             id,
             Array.from(unpersistedWithdrawnIds),
             {
-              ownerToken: protectionToken,
+              ownerToken:
+                unpersistedWithdrawnIds.size > 0 ? protectionToken : undefined,
               minDraftWriteSeq: lastDraftWriteSeq,
-              minRecoveryWriteSeq: lastRecoveryWriteSeq,
+              recoveryWriteOpId: lastRecoveryWriteOpId,
               writeStore: writeDraftStore,
             },
           );

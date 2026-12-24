@@ -111,6 +111,7 @@ export type DraftWriteFailure = {
   value: unknown | null;
   error: string;
   seq: number;
+  opId?: number;
 };
 
 export const DRAFT_SESSIONS_STORE_KEY = "__draft_sessions__";
@@ -450,8 +451,17 @@ const EMPTY_PROTECTED_QUEUE_IDS: ReadonlySet<string> = new Set();
 const [recallProtectedQueueMap, setRecallProtectedQueueMap] = createSignal<
   Record<string, ReadonlySet<string>>
 >({});
+type AmbiguousRecallClaim = {
+  markedAtTick: number;
+  queueRevision?: number;
+};
+
 const recallProtectionClaims = new Map<string, Map<symbol, Set<string>>>();
-const ambiguousRecallProtectionTokens = new Map<string, Set<symbol>>();
+const ambiguousRecallProtectionTokens = new Map<
+  string,
+  Map<symbol, AmbiguousRecallClaim>
+>();
+let recallAmbiguityTick = 0;
 const activeQueueRecallSessions = new Map<string, symbol>();
 const [recallingQueueSessions, setRecallingQueueSessions] = createSignal<
   Record<string, boolean>
@@ -460,9 +470,11 @@ const [recallingQueueSessions, setRecallingQueueSessions] = createSignal<
 type PendingRecallCleanup = {
   sessionKey: string;
   queueItemIds: string[];
-  ownerToken: symbol;
+  ownerToken?: symbol;
+  queuedCleanupDone: boolean;
   minDraftWriteSeq?: number;
-  minRecoveryWriteSeq?: number;
+  recoveryWriteOpId?: number;
+  needsRecoveryRecordCleanup: boolean;
   writeStore?: DraftStoreWriter;
 };
 
@@ -481,8 +493,11 @@ type PostWriteSuccessEntry = {
 
 let canonicalWriter: DraftNamespaceWriter | null = null;
 let nextWriteSeq = 0;
+let nextWriteOpId = 0;
 const latestWriteSeq = new Map<string, number>();
 const confirmedWriteSeq = new Map<string, number>();
+const latestWriteOpId = new Map<string, number>();
+const confirmedWriteOpId = new Map<string, number>();
 const writeTails = new Map<string, Promise<void>>();
 const inDurableDispatch = new Set<string>();
 const pendingLegacyCleanupKeys = new Map<string, PendingLegacyCleanup[]>();
@@ -603,6 +618,7 @@ function enqueueDurableWrite(
   value: unknown | null,
   writerOverride?: DraftStoreWriter,
   legacyCleanup?: string | { storageKey: string; rewriteValue?: unknown },
+  opIdOverride?: number,
 ): Promise<void> {
   const writerFn: (() => Promise<void>) | null =
     namespace === "prompt_drafts" && writerOverride
@@ -614,7 +630,9 @@ function enqueueDurableWrite(
 
   const queueKey = writeQueueKey(namespace, key);
   const seq = ++nextWriteSeq;
+  const opId = opIdOverride ?? ++nextWriteOpId;
   latestWriteSeq.set(queueKey, seq);
+  latestWriteOpId.set(queueKey, opId);
   if (legacyCleanup) {
     if (typeof legacyCleanup === "string") {
       registerPendingLegacyCleanup(namespace, key, legacyCleanup, seq);
@@ -648,11 +666,12 @@ function enqueueDurableWrite(
         if (seq > prevConfirmed) {
           confirmedWriteSeq.set(queueKey, seq);
         }
+        confirmedWriteOpId.set(queueKey, opId);
         flushPendingLegacyCleanup(queueKey, seq);
         if (latestWriteSeq.get(queueKey) === seq) {
           clearFailureForQueueKey(queueKey);
         }
-        flushPendingRecallCleanups(namespace, key, seq, value);
+        flushPendingRecallCleanups(namespace, key, seq, opId, value);
         flushPostWriteSuccessCallbacks(queueKey, seq);
       },
       (err) => {
@@ -669,6 +688,7 @@ function enqueueDurableWrite(
               value,
               error: detail,
               seq,
+              opId,
             },
           }));
         }
@@ -753,7 +773,14 @@ export async function retryDraftWrite(
     return true;
   }
   try {
-    await enqueueDurableWrite(namespace, key, failed.value, writerOverride);
+    await enqueueDurableWrite(
+      namespace,
+      key,
+      failed.value,
+      writerOverride,
+      undefined,
+      failed.opId,
+    );
     return true;
   } catch {
     return false;
@@ -776,7 +803,14 @@ export async function retryAllFailedDraftWrites(): Promise<void> {
         clearFailureForQueueKey(queueKey);
         return Promise.resolve();
       }
-      return enqueueDurableWrite(f.namespace, f.key, f.value);
+      return enqueueDurableWrite(
+        f.namespace,
+        f.key,
+        f.value,
+        undefined,
+        undefined,
+        f.opId,
+      );
     }),
   );
 }
@@ -790,6 +824,13 @@ export function getLatestDraftWriteSeq(
   key: string,
 ): number {
   return latestWriteSeq.get(writeQueueKey(namespace, key)) ?? 0;
+}
+
+export function getLatestDraftWriteOpId(
+  namespace: DraftNamespace,
+  key: string,
+): number {
+  return latestWriteOpId.get(writeQueueKey(namespace, key)) ?? 0;
 }
 
 export function getConfirmedDraftWriteSeq(
@@ -956,9 +997,9 @@ export function removeQueuedItemPayload(
   writeStore?: DraftStoreWriter,
 ): void {
   if (!queueItemId) return;
-  const ambSet = ambiguousRecallProtectionTokens.get(sessionKey);
-  if (ambSet && ambSet.size > 0) {
-    for (const token of Array.from(ambSet)) {
+  const ambMap = ambiguousRecallProtectionTokens.get(sessionKey);
+  if (ambMap && ambMap.size > 0) {
+    for (const token of Array.from(ambMap.keys())) {
       unprotectRecallQueueItems(sessionKey, [queueItemId], token);
     }
   }
@@ -1154,58 +1195,105 @@ export function unprotectRecallQueueItems(
   }
 }
 
+export function getRecallAmbiguityTick(): number {
+  return recallAmbiguityTick;
+}
+
 export function markRecallProtectionAmbiguous(
   sessionKey: string,
   ownerToken: symbol,
+  opts?: { queueRevision?: number | null },
 ): void {
   const claims = recallProtectionClaims.get(sessionKey);
   if (!claims?.has(ownerToken)) return;
-  let ambSet = ambiguousRecallProtectionTokens.get(sessionKey);
-  if (!ambSet) {
-    ambSet = new Set();
-    ambiguousRecallProtectionTokens.set(sessionKey, ambSet);
+  let ambMap = ambiguousRecallProtectionTokens.get(sessionKey);
+  if (!ambMap) {
+    ambMap = new Map();
+    ambiguousRecallProtectionTokens.set(sessionKey, ambMap);
   }
-  ambSet.add(ownerToken);
+  const markedAtTick = ++recallAmbiguityTick;
+  ambMap.set(ownerToken, {
+    markedAtTick,
+    queueRevision:
+      typeof opts?.queueRevision === "number" ? opts.queueRevision : undefined,
+  });
 }
 
 export function reconcileAmbiguousRecallQueueItems(
   sessionKey: string,
   activeQueueIds: Iterable<string>,
+  opts?: { snapshotStartTick?: number; queueRevision?: number | null },
 ): void {
-  const ambSet = ambiguousRecallProtectionTokens.get(sessionKey);
-  if (!ambSet || ambSet.size === 0) return;
+  const ambMap = ambiguousRecallProtectionTokens.get(sessionKey);
+  if (!ambMap || ambMap.size === 0) return;
   const active = Array.from(activeQueueIds).filter(Boolean);
   if (active.length === 0) return;
-  for (const token of Array.from(ambSet)) {
+  const snapRev =
+    typeof opts?.queueRevision === "number" ? opts.queueRevision : undefined;
+  for (const [token, claim] of Array.from(ambMap.entries())) {
+    const claimRev = claim.queueRevision;
+    if (
+      snapRev !== undefined &&
+      claimRev !== undefined &&
+      snapRev < claimRev
+    ) {
+      continue;
+    }
+    if (
+      opts?.snapshotStartTick !== undefined &&
+      opts.snapshotStartTick < claim.markedAtTick
+    ) {
+      if (
+        snapRev === undefined ||
+        claimRev === undefined ||
+        snapRev <= claimRev
+      ) {
+        continue;
+      }
+    }
     unprotectRecallQueueItems(sessionKey, active, token);
   }
 }
 
-function completePendingRecallCleanup(
-  entry: PendingRecallCleanup,
-  trigger: "draft" | "recovery",
-): void {
-  if (!pendingRecallCleanups.has(entry)) return;
-  pendingRecallCleanups.delete(entry);
+function cleanupPendingRecallQueuedPayloads(entry: PendingRecallCleanup): void {
+  if (entry.queuedCleanupDone) return;
+  entry.queuedCleanupDone = true;
   for (const qid of entry.queueItemIds) {
     removeQueuedItemPayload(entry.sessionKey, qid, entry.writeStore);
   }
-  unprotectRecallQueueItems(
-    entry.sessionKey,
-    entry.queueItemIds,
-    entry.ownerToken,
-  );
-  if (trigger === "draft" && recallRecoveryPayloads.has(entry.sessionKey)) {
-    void clearRecallRecoveryPayload(entry.sessionKey, entry.writeStore).catch(
-      () => {},
+  if (entry.ownerToken && entry.queueItemIds.length > 0) {
+    unprotectRecallQueueItems(
+      entry.sessionKey,
+      entry.queueItemIds,
+      entry.ownerToken,
     );
   }
+}
+
+function cleanupPendingRecallRecoveryRecord(entry: PendingRecallCleanup): void {
+  if (!entry.needsRecoveryRecordCleanup) return;
+  entry.needsRecoveryRecordCleanup = false;
+  if (!recallRecoveryPayloads.has(entry.sessionKey)) return;
+  const recoveryQueueKey = writeQueueKey(
+    "prompt_drafts",
+    RECALL_RECOVERY_STORE_PREFIX + entry.sessionKey,
+  );
+  if (
+    entry.recoveryWriteOpId !== undefined &&
+    latestWriteOpId.get(recoveryQueueKey) !== entry.recoveryWriteOpId
+  ) {
+    return;
+  }
+  void clearRecallRecoveryPayload(entry.sessionKey, entry.writeStore).catch(
+    () => {},
+  );
 }
 
 function flushPendingRecallCleanups(
   namespace: DraftNamespace,
   key: string,
   completedSeq: number,
+  completedOpId: number,
   writtenValue: unknown | null,
 ): void {
   if (namespace !== "prompt_drafts" || pendingRecallCleanups.size === 0) return;
@@ -1220,14 +1308,22 @@ function flushPendingRecallCleanups(
       entry.minDraftWriteSeq !== undefined &&
       completedSeq >= entry.minDraftWriteSeq
     ) {
-      completePendingRecallCleanup(entry, "draft");
+      cleanupPendingRecallQueuedPayloads(entry);
+      cleanupPendingRecallRecoveryRecord(entry);
+      pendingRecallCleanups.delete(entry);
     } else if (
       isRecoveryKey &&
       writtenValue !== null &&
-      entry.minRecoveryWriteSeq !== undefined &&
-      completedSeq >= entry.minRecoveryWriteSeq
+      entry.recoveryWriteOpId !== undefined &&
+      completedOpId === entry.recoveryWriteOpId
     ) {
-      completePendingRecallCleanup(entry, "recovery");
+      cleanupPendingRecallQueuedPayloads(entry);
+      if (
+        !entry.needsRecoveryRecordCleanup ||
+        entry.minDraftWriteSeq === undefined
+      ) {
+        pendingRecallCleanups.delete(entry);
+      }
     }
   }
 }
@@ -1236,14 +1332,18 @@ export function registerPendingRecallCleanup(
   sessionKey: string,
   queueItemIds: Iterable<string>,
   opts: {
-    ownerToken: symbol;
+    ownerToken?: symbol;
     minDraftWriteSeq?: number;
-    minRecoveryWriteSeq?: number;
+    recoveryWriteOpId?: number;
     writeStore?: DraftStoreWriter;
   },
 ): () => void {
   const ids = Array.from(queueItemIds).filter(Boolean);
-  if (ids.length === 0) return () => {};
+  const needsRecoveryRecordCleanup =
+    opts.minDraftWriteSeq !== undefined &&
+    (opts.recoveryWriteOpId !== undefined ||
+      recallRecoveryPayloads.has(sessionKey));
+  if (ids.length === 0 && !needsRecoveryRecordCleanup) return () => {};
 
   const draftQueueKey = writeQueueKey("prompt_drafts", sessionKey);
   const recoveryQueueKey = writeQueueKey(
@@ -1251,41 +1351,36 @@ export function registerPendingRecallCleanup(
     RECALL_RECOVERY_STORE_PREFIX + sessionKey,
   );
 
-  if (
-    opts.minDraftWriteSeq !== undefined &&
-    (confirmedWriteSeq.get(draftQueueKey) ?? 0) >= opts.minDraftWriteSeq
-  ) {
-    for (const qid of ids) {
-      removeQueuedItemPayload(sessionKey, qid, opts.writeStore);
-    }
-    unprotectRecallQueueItems(sessionKey, ids, opts.ownerToken);
-    if (recallRecoveryPayloads.has(sessionKey)) {
-      void clearRecallRecoveryPayload(sessionKey, opts.writeStore).catch(
-        () => {},
-      );
-    }
-    return () => {};
-  }
-  if (
-    opts.minRecoveryWriteSeq !== undefined &&
-    recallRecoveryPayloads.has(sessionKey) &&
-    (confirmedWriteSeq.get(recoveryQueueKey) ?? 0) >= opts.minRecoveryWriteSeq
-  ) {
-    for (const qid of ids) {
-      removeQueuedItemPayload(sessionKey, qid, opts.writeStore);
-    }
-    unprotectRecallQueueItems(sessionKey, ids, opts.ownerToken);
-    return () => {};
-  }
-
   const entry: PendingRecallCleanup = {
     sessionKey,
     queueItemIds: ids,
     ownerToken: opts.ownerToken,
+    queuedCleanupDone: ids.length === 0,
     minDraftWriteSeq: opts.minDraftWriteSeq,
-    minRecoveryWriteSeq: opts.minRecoveryWriteSeq,
+    recoveryWriteOpId: opts.recoveryWriteOpId,
+    needsRecoveryRecordCleanup,
     writeStore: opts.writeStore,
   };
+
+  if (
+    opts.minDraftWriteSeq !== undefined &&
+    (confirmedWriteSeq.get(draftQueueKey) ?? 0) >= opts.minDraftWriteSeq
+  ) {
+    cleanupPendingRecallQueuedPayloads(entry);
+    cleanupPendingRecallRecoveryRecord(entry);
+    return () => {};
+  }
+  if (
+    opts.recoveryWriteOpId !== undefined &&
+    recallRecoveryPayloads.has(sessionKey) &&
+    confirmedWriteOpId.get(recoveryQueueKey) === opts.recoveryWriteOpId
+  ) {
+    cleanupPendingRecallQueuedPayloads(entry);
+    if (!entry.needsRecoveryRecordCleanup) {
+      return () => {};
+    }
+  }
+
   pendingRecallCleanups.add(entry);
   return () => {
     pendingRecallCleanups.delete(entry);
@@ -2889,15 +2984,19 @@ export function resetDraftRegistryForTest(): void {
   storedDraftSessions = [];
   latestWriteSeq.clear();
   confirmedWriteSeq.clear();
+  latestWriteOpId.clear();
+  confirmedWriteOpId.clear();
   writeTails.clear();
   inDurableDispatch.clear();
   pendingLegacyCleanupKeys.clear();
   postWriteSuccessCallbacks.clear();
   recallProtectionClaims.clear();
   ambiguousRecallProtectionTokens.clear();
+  recallAmbiguityTick = 0;
   activeQueueRecallSessions.clear();
   pendingRecallCleanups.clear();
   nextWriteSeq = 0;
+  nextWriteOpId = 0;
   canonicalWriter = null;
   setUnsentDraftMap({});
   setDraftWriteFailureMap({});

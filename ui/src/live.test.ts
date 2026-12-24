@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createSignal } from "solid-js";
-import type { SessionViewSnapshot } from "./bridge-contract";
+import type { BridgeEvent, SessionViewSnapshot } from "./bridge-contract";
 
 const { disposeSessionTerminalMock, rpcCallMock, connectMock, reconcileSpy } =
   vi.hoisted(() => {
@@ -74,12 +74,18 @@ import { createSessionViewsStore, live } from "./live";
 import { local, persist } from "./model";
 import {
   getPromptDraft,
+  getQueuedItemPayload,
+  getRecallProtectedQueueIds,
   getSessionDraftWriteFailure,
   getStoredDraftSessions,
+  markRecallProtectionAmbiguous,
+  protectRecallQueueItems,
+  pruneQueuedItemPayloads,
   recordDraftEdit,
   registerMountedDraftEditor,
   resetDraftRegistryForTest,
   retrySessionDraftWrite,
+  saveQueuedItemPayload,
   type DraftPayload,
 } from "./drafts";
 
@@ -3679,6 +3685,133 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
           .view(sessionId)
           ?.transcript.map((i) => (i.kind === "turn" ? i.turn_id : i.kind)),
       ).toEqual(["t6", "t7"]);
+
+      unsub();
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("reconciles ambiguous recall protection against post-replay queue and ignores stale in-flight snapshots", async () => {
+    resetDraftRegistryForTest();
+    const sessionId = "local:sess-amb-replay";
+    let pushEvent!: (ev: BridgeEvent) => void;
+    connectMock.mockImplementationOnce((onEvent: unknown) => {
+      pushEvent = onEvent as (ev: BridgeEvent) => void;
+      return rpcCallMock;
+    });
+
+    let resolveSubscribe!: (snap: SessionViewSnapshot) => void;
+    let subscribeCalls = 0;
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          backend_incarnation_id: "inc-amb-replay",
+          client_epoch: 1,
+          sessions: [
+            {
+              session_key: sessionId,
+              host_id: "local",
+              session_id: "sess-amb-replay",
+              project_path: "/tmp/proj",
+              project_name: "proj",
+              title: "Ambiguous replay session",
+              starred: false,
+              lifecycle: "live",
+              activity: {
+                turn_in_flight: false,
+                active_job_count: 0,
+                active_service_count: 0,
+                unread_completion: false,
+                unread_error: false,
+              },
+              warm_cache: { status: "unknown_or_cold" },
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "subscribe_session") {
+        subscribeCalls += 1;
+        return new Promise<SessionViewSnapshot>((resolve) => {
+          resolveSubscribe = resolve;
+        });
+      }
+      return {};
+    });
+
+    const client = await live();
+    try {
+      const q1Payload = { parts: ["Queued Q1"], images: [] };
+      const q2Payload = { parts: ["Queued Q2"], images: [] };
+      saveQueuedItemPayload(sessionId, "q1", q1Payload);
+      saveQueuedItemPayload(sessionId, "q2", q2Payload);
+      pruneQueuedItemPayloads(sessionId, ["q1", "q2"]);
+
+      // Start subscribe_session BEFORE dequeue becomes ambiguous.
+      const unsub = client.subscribe(sessionId);
+      await Promise.resolve();
+      expect(subscribeCalls).toBe(1);
+
+      // While subscribe_session is in flight, both q1 and q2 become ambiguously protected at rev 5.
+      const tok1 = protectRecallQueueItems(sessionId, ["q1"]);
+      markRecallProtectionAmbiguous(sessionId, tok1, { queueRevision: 5 });
+      const tok2 = protectRecallQueueItems(sessionId, ["q2"]);
+      markRecallProtectionAmbiguous(sessionId, tok2, { queueRevision: 5 });
+
+      // Buffered QueueItemRemoved arrives removing q1 (leaving q2 in the stale snapshot).
+      pushEvent({
+        type: "session_queue_updated",
+        session_key: sessionId,
+        queued_inputs: [{ id: "q2", preview: "Queued Q2", queue_revision: 5 }],
+      });
+
+      // Stale pre-dequeue snapshot resolves still containing BOTH q1 and q2 at rev 5.
+      resolveSubscribe({
+        ...makeSnapshot(sessionId),
+        queued_inputs: [
+          { id: "q1", preview: "Queued Q1", queue_revision: 5 },
+          { id: "q2", preview: "Queued Q2", queue_revision: 5 },
+        ],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // 1) q1 was removed by buffered replay -> must remain protected!
+      // 2) q2 was present in the stale pre-ambiguity snapshot at rev 5 -> must ALSO remain protected!
+      expect(getRecallProtectedQueueIds(sessionId).has("q1")).toBe(true);
+      expect(getRecallProtectedQueueIds(sessionId).has("q2")).toBe(true);
+
+      // Reactive pruning against the post-replay queue must NOT delete q1 or q2.
+      pruneQueuedItemPayloads(sessionId, []);
+      expect(getQueuedItemPayload(sessionId, "q1")).toEqual(q1Payload);
+      expect(getQueuedItemPayload(sessionId, "q2")).toEqual(q2Payload);
+
+      // A subsequent FRESH subscribe_session (refresh) started AFTER ambiguity confirming q2 is still queued
+      // releases q2 while keeping absent q1 protected.
+      const refreshPromise = client.refresh(sessionId);
+      await Promise.resolve();
+      expect(subscribeCalls).toBe(2);
+      resolveSubscribe({
+        ...makeSnapshot(sessionId),
+        queued_inputs: [{ id: "q2", preview: "Queued Q2", queue_revision: 5 }],
+      });
+      await refreshPromise;
+
+      expect(getRecallProtectedQueueIds(sessionId).has("q1")).toBe(true);
+      expect(getRecallProtectedQueueIds(sessionId).has("q2")).toBe(false);
 
       unsub();
     } finally {

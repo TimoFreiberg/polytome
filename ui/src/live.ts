@@ -54,6 +54,7 @@ import {
   getLatestDraftWriteSeq,
   getPendingDraftWritePromises,
   getPromptDraft,
+  getRecallAmbiguityTick,
   getStoredDraftSessions,
   hasUnsentDraft,
   hydrateDraftRegistry,
@@ -388,13 +389,35 @@ export function createSessionViewsStore(opts?: {
     return snapshotGen.get(id) ?? 0;
   }
 
-  function replace(id: string, snapshot: SessionViewSnapshot) {
+  function maxQueueRevision(
+    queuedInputs: ReadonlyArray<{ queue_revision?: number | null }>,
+  ): number | undefined {
+    let max: number | undefined;
+    for (const item of queuedInputs) {
+      if (typeof item.queue_revision === "number") {
+        max = max === undefined ? item.queue_revision : Math.max(max, item.queue_revision);
+      }
+    }
+    return max;
+  }
+
+  function replace(
+    id: string,
+    snapshot: SessionViewSnapshot,
+    opts?: { deferAmbiguousReconcile?: boolean; snapshotStartTick?: number },
+  ) {
     snapshotGen.set(id, (snapshotGen.get(id) ?? 0) + 1);
     set(id, reconcile(snapshot, { key: null, merge: true }));
-    reconcileAmbiguousRecallQueueItems(
-      id,
-      snapshot.queued_inputs.map((q) => q.id),
-    );
+    if (!opts?.deferAmbiguousReconcile) {
+      reconcileAmbiguousRecallQueueItems(
+        id,
+        snapshot.queued_inputs.map((q) => q.id),
+        {
+          snapshotStartTick: opts?.snapshotStartTick,
+          queueRevision: maxQueueRevision(snapshot.queued_inputs),
+        },
+      );
+    }
     touch(id);
     enforceLru();
   }
@@ -405,7 +428,9 @@ export function createSessionViewsStore(opts?: {
     isReplayAfterSnapshot = false,
   ) {
     if (e.type === "session_snapshot_replaced") {
-      replace(id, e.snapshot);
+      replace(id, e.snapshot, {
+        deferAmbiguousReconcile: isReplayAfterSnapshot,
+      });
       return;
     }
     if (!views[id]) return;
@@ -1474,6 +1499,7 @@ export async function live(): Promise<Live> {
       inFlightSnapshotBuffers.set(targetId, setForId);
     }
     setForId.add(buffer);
+    const snapshotStartTick = getRecallAmbiguityTick();
     let run!: Promise<void>;
     run = (async () => {
       try {
@@ -1492,7 +1518,7 @@ export async function live(): Promise<Live> {
           return;
         }
         batch(() => {
-          replace(targetId, snap);
+          replace(targetId, snap, { deferAmbiguousReconcile: true });
           cacheProjectCatalog(targetId, snap.catalog, snap);
           for (const ev of buffer) {
             if ("session_key" in ev && ev.session_key === targetId) {
@@ -1504,6 +1530,24 @@ export async function live(): Promise<Live> {
               }
             }
           }
+          const finalQueued = views[targetId]?.queued_inputs ?? [];
+          let finalQueueRevision: number | undefined;
+          for (const q of finalQueued) {
+            if (typeof q.queue_revision === "number") {
+              finalQueueRevision =
+                finalQueueRevision === undefined
+                  ? q.queue_revision
+                  : Math.max(finalQueueRevision, q.queue_revision);
+            }
+          }
+          reconcileAmbiguousRecallQueueItems(
+            targetId,
+            finalQueued.map((q) => q.id),
+            {
+              snapshotStartTick,
+              queueRevision: finalQueueRevision,
+            },
+          );
           setReadySubscription({
             id: targetId,
             gen: targetGen,
