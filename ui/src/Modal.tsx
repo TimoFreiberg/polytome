@@ -8,6 +8,9 @@ import {
 } from "solid-js";
 import { Portal } from "solid-js/web";
 import { isRecordingShortcut } from "./keys";
+import { getTabbableElements, isElementFocusable } from "./cycleTab";
+
+export { getTabbableElements, isElementFocusable };
 
 export const MODAL_OPENED_EVENT = "pt-modal-opened";
 
@@ -18,49 +21,6 @@ export function useModalId(): string | null {
 }
 
 const POPOVER_MENU_SELECTOR = "[data-pt-select-menu], .context-menu";
-
-const FOCUSABLE_SELECTOR = [
-  "a[href]",
-  "area[href]",
-  "button:not([disabled])",
-  "input:not([disabled]):not([type='hidden'])",
-  "select:not([disabled])",
-  "textarea:not([disabled])",
-  "iframe",
-  "object",
-  "embed",
-  "[contenteditable]:not([contenteditable='false'])",
-  "[tabindex]:not([tabindex='-1'])",
-].join(",");
-
-function isElementVisible(el: HTMLElement): boolean {
-  if (!el.isConnected) return false;
-  if (el.hidden) return false;
-  if (el.closest("[hidden], [inert]")) return false;
-  const style = window.getComputedStyle(el);
-  if (style.display === "none" || style.visibility === "hidden") return false;
-  return true;
-}
-
-export function isElementFocusable(el: HTMLElement): boolean {
-  if (!isElementVisible(el)) return false;
-  if (
-    (el instanceof HTMLButtonElement ||
-      el instanceof HTMLInputElement ||
-      el instanceof HTMLSelectElement ||
-      el instanceof HTMLTextAreaElement) &&
-    el.disabled
-  ) {
-    return false;
-  }
-  return el.matches(FOCUSABLE_SELECTOR) || el.tabIndex >= 0;
-}
-
-export function getTabbableElements(root: HTMLElement): HTMLElement[] {
-  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => el.tabIndex >= 0 && isElementFocusable(el),
-  );
-}
 
 function findSafeFallbackFocus(
   customFallback?: () => HTMLElement | null | undefined,

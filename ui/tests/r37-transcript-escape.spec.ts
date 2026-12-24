@@ -354,6 +354,39 @@ test("R37-4: Escape with both transcript find and rewind confirmation open close
     await expect(buttons.first()).toBeFocused();
   }
 
+  // Ctrl+Tab and Ctrl+Shift+Tab must not be intercepted by rewindConfirm's cycleTab
+  // so workspace tab-cycling shortcuts still propagate cleanly.
+  await p.evaluate(() => {
+    const events: Array<{ ctrlKey: boolean; shiftKey: boolean; defaultPrevented: boolean }> = [];
+    (window as unknown as Record<string, unknown>).__ctrlTabEvents = events;
+    const listener = (ev: KeyboardEvent) => {
+      if (ev.key === "Tab" && ev.ctrlKey) {
+        events.push({
+          ctrlKey: ev.ctrlKey,
+          shiftKey: ev.shiftKey,
+          defaultPrevented: ev.defaultPrevented,
+        });
+      }
+    };
+    document.addEventListener("keydown", listener);
+    (window as unknown as Record<string, unknown>).__cleanupCtrlTab = () => {
+      document.removeEventListener("keydown", listener);
+    };
+  });
+  await p.keyboard.press("Control+Tab");
+  await expect(buttons.first()).toBeFocused();
+  await p.keyboard.press("Control+Shift+Tab");
+  await expect(buttons.first()).toBeFocused();
+  const ctrlTabEvents = await p.evaluate(() => {
+    const w = window as unknown as Record<string, unknown>;
+    (w.__cleanupCtrlTab as () => void)?.();
+    return w.__ctrlTabEvents;
+  });
+  expect(ctrlTabEvents).toEqual([
+    { ctrlKey: true, shiftKey: false, defaultPrevented: false },
+    { ctrlKey: true, shiftKey: true, defaultPrevented: false },
+  ]);
+
   // IME Escape on rewind confirmation must be ignored.
   await rewindConfirm.evaluate((el) => {
     const ev = new KeyboardEvent("keydown", {

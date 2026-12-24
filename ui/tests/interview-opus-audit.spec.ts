@@ -452,8 +452,31 @@ test("Opus #3: unknown Polytoken interrogative shows unsupported type header and
   );
 
   const details = overlay.locator("[data-unknown-payload-details]");
+  const summary = details.locator("summary");
   await expect(details).toBeVisible();
-  await details.locator("summary").click();
+
+  // Keyboard Tab navigation inside an unknown prompt must reach the disclosure <summary>.
+  await overlay.focus();
+  let reachedSummary = false;
+  for (let i = 0; i < 6; i++) {
+    await page.keyboard.press("Tab");
+    if (await summary.evaluate((el) => el === document.activeElement)) {
+      reachedSummary = true;
+      break;
+    }
+  }
+  expect(reachedSummary).toBe(true);
+  await expect(summary).toBeFocused();
+
+  // Shift+Tab away and Tab back should also return to the <summary>.
+  await page.keyboard.press("Shift+Tab");
+  await expect(summary).not.toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(summary).toBeFocused();
+
+  // Pressing Enter on the focused <summary> opens the raw payload disclosure.
+  await page.keyboard.press("Enter");
+  await expect(details).toHaveAttribute("open", "");
   await expect(details.locator("pre")).toContainText('"budget_approval"');
   await expect(details.locator("pre")).toContainText('"estimated_cost_usd": 25.5');
   await expect(details.locator("pre")).toContainText('"currency": "USD"');
