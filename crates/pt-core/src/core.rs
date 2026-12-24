@@ -33,7 +33,7 @@ use pt_bridge::{
     WarmCacheStatus,
 };
 use pt_client::{
-    classify_turn_outcome, fetch_history_from, now_ms,
+    classify_turn_outcome, now_ms,
     reload_status_from_error, reload_status_from_response, reload_status_reloading,
     reload_status_waiting_for_idle, scan_scratch_artifacts, start_subscription,
     summarize_systemic_failure, ActivityTransition, ClientError, DaemonClient, HistoryTail,
@@ -2614,16 +2614,24 @@ fn apply_polled_activity_snapshot(
     let live_turn_in_flight = state.turn_in_flight || live_turn_state.is_some();
     let systemic_error = summarize_systemic_failure(&state.systemic_failure);
 
+    let history_rewound_in_tail = matches!(
+        history_tail,
+        Some(Ok(tail))
+            if (initial_offset == 0 || tail.restarted_from_fresh)
+                && tail.total_items.is_some_and(|total| {
+                    total < tracker.history_offset
+                        || tracker
+                            .history_scan_total_items
+                            .is_some_and(|scan_total| total < scan_total)
+                })
+    );
+    if history_rewound_in_tail {
+        tracker.reset_history_progress();
+    }
+
     if !tracker.initialized {
         match history_tail {
             Some(Ok(tail)) => {
-                if tail.restarted_from_fresh
-                    && tail
-                        .total_items
-                        .is_some_and(|total| total < tracker.history_offset)
-                {
-                    tracker.last_raw_index = None;
-                }
                 let mut max_raw: Option<u64> = tracker.last_raw_index;
                 let mut finalized_turn_ids = Vec::new();
                 let mut finalized_seen = HashSet::new();
@@ -2685,9 +2693,13 @@ fn apply_polled_activity_snapshot(
                 let checkpoint_behind_current = covered_total < sync.history.total_items;
 
                 if !tail.is_complete() || continuation_invalidated || checkpoint_behind_current {
-                    // Partial initial baseline, rejected continuation, or older checkpoint that
-                    // predates newer history: record turns seen so far without marking initialized
-                    // or advancing `last_cursor`, so subsequent polls finish baseline acquisition.
+                    // Only mark turns with confirmed outcomes as finalized while unseen history
+                    // remains, so in-flight turns whose outcomes live in the unseen tail are not
+                    // swallowed before incremental reconciliation sees them.
+                    finalized_turn_ids.retain(|id| {
+                        outcome_turn_ids.contains(id.as_str())
+                            || tracker.activity.is_turn_finalized(id.as_str())
+                    });
                     tracker.activity.apply(ActivityTransition::SeedBaseline {
                         finalized_turn_ids,
                         active_turn_id: None,
@@ -2695,7 +2707,14 @@ fn apply_polled_activity_snapshot(
                         systemic_error,
                     });
                     tracker.history_tail_incomplete = true;
-                    if !tail.is_complete() && !continuation_invalidated {
+                    if tail.is_complete() && !continuation_invalidated {
+                        // The initial checkpoint itself completed, just behind newer history:
+                        // lock in the original baseline boundary so subsequent catch-up items go
+                        // through incremental TurnOutcome reconciliation instead of being
+                        // silently absorbed into SeedBaseline.
+                        tracker.initialized = true;
+                        tracker.clear_history_continuation();
+                    } else if !tail.is_complete() && !continuation_invalidated {
                         tracker.history_next_page = tail.next_page.clone();
                         tracker.history_scan_offset = next_offset;
                         tracker.history_scan_epoch = Some(sync.daemon_epoch.clone());
@@ -2764,13 +2783,6 @@ fn apply_polled_activity_snapshot(
                     domain: SessionErrorDomain::History,
                     message: None,
                 });
-            if tail.restarted_from_fresh
-                && tail
-                    .total_items
-                    .is_some_and(|total| total < tracker.history_offset)
-            {
-                tracker.last_raw_index = None;
-            }
             let effective_offset = if tail.restarted_from_fresh {
                 0
             } else {
@@ -2955,41 +2967,58 @@ async fn fetch_polled_history_tail(
             }
             break;
         }
-        // Fetch one page at a time so timeout cancellation can never discard
-        // already-completed pages or their continuation token.
+        let checkpoint = next_token.as_deref().unwrap_or("fresh");
+        // Fetch one page directly without internal 410 retries so timeout cancellation
+        // cannot hide an expired continuation token and trap the poller in a retry loop.
         match tokio::time::timeout(
             remaining,
-            fetch_history_from(client, next_token.as_deref(), 1),
+            client.get_history(Some(checkpoint), None, None),
         )
         .await
         {
-            Ok(Ok(mut page)) => {
-                let fetched_count = page.item_count() as u64;
-                let continuation = page.next_page.clone();
-                if page.restarted_from_fresh {
-                    // Checkpoint expired and restarted from `fresh`: discard any previously
-                    // accumulated pages and checkpoint-relative progress before accepting
-                    // the restarted prefix.
-                    restart_count += 1;
-                    effective_initial_offset = 0;
-                    combined = Some(page);
-                    if restart_count > pt_client::MAX_HISTORY_CHECKPOINT_EXPIRED_RETRIES {
-                        break;
+            Ok(Ok(page)) => {
+                let fetched_count = page.value.items.len() as u64;
+                let total_items = Some(page.value.total_items);
+                let continuation = page.value.next_page.clone();
+                // A successful page fetch (including a fresh restart after 410) supersedes
+                // any previously expired continuation token.
+                invalidate_continuation = false;
+                match &mut combined {
+                    Some(acc) => {
+                        acc.pages.push(page);
+                        acc.total_items = total_items.or(acc.total_items);
+                        acc.next_page = continuation.clone();
                     }
-                } else {
-                    match &mut combined {
-                        Some(acc) => {
-                            acc.pages.append(&mut page.pages);
-                            acc.total_items = page.total_items.or(acc.total_items);
-                            acc.next_page = page.next_page;
-                        }
-                        None => combined = Some(page),
+                    None => {
+                        combined = Some(HistoryTail {
+                            pages: vec![page],
+                            total_items,
+                            next_page: continuation.clone(),
+                            restarted_from_fresh: restart_count > 0,
+                        });
                     }
                 }
                 if continuation.is_none() || fetched_count == 0 {
                     break;
                 }
                 next_token = continuation;
+            }
+            Ok(Err(ClientError::ResyncRequired { ref reason }))
+                if reason == "checkpoint_expired" =>
+            {
+                // Invalidate the expired continuation token immediately so even if the
+                // subsequent `fresh` retry times out or fails, the caller clears
+                // `history_next_page` instead of retrying the expired token forever.
+                invalidate_continuation = true;
+                restart_count += 1;
+                effective_initial_offset = 0;
+                combined = None;
+                next_token = None;
+                if restart_count > pt_client::MAX_HISTORY_CHECKPOINT_EXPIRED_RETRIES {
+                    fetch_err = Some("resync required: checkpoint_expired".to_string());
+                    break;
+                }
+                continue;
             }
             Ok(Err(err)) => {
                 if is_invalid_history_continuation_error(&err) {
@@ -4017,13 +4046,14 @@ async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), Rpc
 
 fn stop_entry_returning_seed(entry: SubscriptionEntry) -> BackgroundTracker {
     let cursor = entry.subscriber.cursor();
+    let daemon_epoch = entry.subscriber.daemon_epoch();
     let known = entry.subscriber.known_history_count();
     let activity = entry.subscriber.activity_machine();
     entry.task.abort();
     BackgroundTracker {
         initialized: true,
         last_cursor: cursor,
-        last_daemon_epoch: None,
+        last_daemon_epoch: (!daemon_epoch.is_empty()).then_some(daemon_epoch),
         history_offset: known as u64,
         last_raw_index: known.checked_sub(1).map(|n| n as u64),
         history_tail_incomplete: false,
@@ -18146,18 +18176,22 @@ mod tests {
         assert!(tracker.activity.is_turn_finalized("t3"));
         assert!(tracker.activity.unread_completion());
 
-        // Case B: Uninitialized tracker finishing an older checkpoint behind sync.history.total_items.
+        // Case B: Uninitialized tracker finishing an older checkpoint behind sync.history.total_items
+        // must lock in the original baseline boundary (initialized = true, history_tail_incomplete = true,
+        // last_cursor empty) so turns completed during acquisition go through TurnOutcome reconciliation
+        // and produce unread notifications rather than being silently absorbed into SeedBaseline.
         let mut uninit = BackgroundTracker::default();
         let older_tail = make_history_tail(
             vec![
                 user_history_item(0, "t1"),
                 outcome_history_item(1, "t1", "succeeded"),
+                user_history_item(2, "t2"),
             ],
-            2,
+            3,
         );
         apply_polled_activity_snapshot(
             &mut uninit,
-            &make_sync("c2", 4),
+            &make_sync("c2", 6),
             &state,
             0,
             false,
@@ -18165,12 +18199,99 @@ mod tests {
             &mut last_active,
         );
         assert!(
-            !uninit.initialized,
-            "baseline must not be marked initialized while older checkpoint lags sync.history.total_items"
+            uninit.initialized,
+            "completing the initial checkpoint itself must lock in the baseline boundary"
         );
         assert!(uninit.history_tail_incomplete);
         assert!(uninit.history_next_page.is_none());
         assert!(uninit.last_cursor.is_empty());
+        assert!(uninit.activity.is_turn_finalized("t1"));
+        assert!(
+            !uninit.activity.is_turn_finalized("t2"),
+            "in-flight turn without TurnOutcomeV1 in older checkpoint must not be swallowed"
+        );
+        assert!(
+            !uninit.activity.unread_completion(),
+            "baseline turn t1 must not trigger an unread completion"
+        );
+
+        // Recovery poll catches up via a fresh scan containing t2's outcome (succeeded) and
+        // a newly started+succeeded turn t3 completed during acquisition.
+        let catchup_tail = make_history_tail(
+            vec![
+                user_history_item(0, "t1"),
+                outcome_history_item(1, "t1", "succeeded"),
+                user_history_item(2, "t2"),
+                outcome_history_item(3, "t2", "succeeded"),
+                user_history_item(4, "t3"),
+                outcome_history_item(5, "t3", "succeeded"),
+            ],
+            6,
+        );
+        apply_polled_activity_snapshot(
+            &mut uninit,
+            &make_sync("c2", 6),
+            &state,
+            0,
+            false,
+            Some(Ok(&catchup_tail)),
+            &mut last_active,
+        );
+        assert!(!uninit.history_tail_incomplete);
+        assert_eq!(uninit.last_cursor, "c2");
+        assert!(uninit.activity.is_turn_finalized("t2"));
+        assert!(uninit.activity.is_turn_finalized("t3"));
+        assert!(
+            uninit.activity.unread_completion(),
+            "turns completed during initial acquisition must emit unread completion"
+        );
+
+        // Case C: Uninitialized tracker finishing an older checkpoint while a failed turn
+        // completes during acquisition must emit unread_error on catch-up.
+        let mut uninit_err = BackgroundTracker::default();
+        let older_err_tail = make_history_tail(
+            vec![
+                user_history_item(0, "t1"),
+                outcome_history_item(1, "t1", "succeeded"),
+            ],
+            2,
+        );
+        apply_polled_activity_snapshot(
+            &mut uninit_err,
+            &make_sync("c2", 4),
+            &state,
+            0,
+            false,
+            Some(Ok(&older_err_tail)),
+            &mut last_active,
+        );
+        assert!(uninit_err.initialized);
+        assert!(uninit_err.history_tail_incomplete);
+        let catchup_err_tail = make_history_tail(
+            vec![
+                user_history_item(0, "t1"),
+                outcome_history_item(1, "t1", "succeeded"),
+                user_history_item(2, "t2"),
+                outcome_history_item(3, "t2", "failed"),
+            ],
+            4,
+        );
+        apply_polled_activity_snapshot(
+            &mut uninit_err,
+            &make_sync("c2", 4),
+            &state,
+            0,
+            false,
+            Some(Ok(&catchup_err_tail)),
+            &mut last_active,
+        );
+        assert!(!uninit_err.history_tail_incomplete);
+        assert_eq!(uninit_err.last_cursor, "c2");
+        assert!(uninit_err.activity.is_turn_finalized("t2"));
+        assert!(
+            uninit_err.activity.unread_error(),
+            "failed turn completed during initial acquisition must emit unread error"
+        );
     }
 
     #[test]
@@ -18482,6 +18603,368 @@ mod tests {
 
             proxy_task.abort();
         }
+
+        sim.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn polled_history_invalidates_expired_checkpoint_when_fresh_retry_times_out() {
+        let config = pt_sim::SimConfig::new()
+            .with_seeded_turn("turn 1", pt_sim::ScriptedTurn::new().with_final_prose("ans 1"));
+        let sim = pt_sim::SimDaemon::start(config).await.expect("start sim");
+        let sim_client = DaemonClient::new(
+            sim.base_url(),
+            pt_client::ZeroizingToken::new(sim.token().to_string()),
+        );
+        let sync = sim_client.get_sync().await.expect("sync").value;
+        let state = sim_client.get_state().await.expect("state").value;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let proxy_addr = listener.local_addr().expect("proxy addr");
+        let target_base = sim.base_url().to_string();
+        let expired_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fresh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let expired_hits_task = expired_hits.clone();
+        let fresh_hits_task = fresh_hits.clone();
+        let proxy_task = tokio::spawn(async move {
+            let http = reqwest::Client::new();
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let http = http.clone();
+                let target_base = target_base.clone();
+                let expired_hits = expired_hits_task.clone();
+                let fresh_hits = fresh_hits_task.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path_and_query = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    // Each request takes 180ms: fits independently inside a 280ms deadline,
+                    // while expired + fresh combined (360ms) exceeds the 280ms deadline.
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    if path_and_query.contains("checkpoint=expired-tok") {
+                        expired_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let body = r#"{"code":"checkpoint_expired","message":"checkpoint expired"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 410 Gone\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    fresh_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let auth = req
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("authorization: ")
+                                .or_else(|| l.strip_prefix("Authorization: "))
+                        })
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let url = format!("{target_base}{path_and_query}");
+                    let mut builder = http.get(&url);
+                    if !auth.is_empty() {
+                        builder = builder.header("Authorization", auth);
+                    }
+                    let Ok(resp) = builder.send().await else {
+                        return;
+                    };
+                    let status = resp.status();
+                    let body = resp.bytes().await.unwrap_or_default();
+                    let header = format!(
+                        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        status.as_u16(),
+                        status.canonical_reason().unwrap_or("OK"),
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+
+        let proxy_client = DaemonClient::new(
+            format!("http://{proxy_addr}"),
+            pt_client::ZeroizingToken::new(sim.token().to_string()),
+        );
+        let mut tracker = BackgroundTracker {
+            history_next_page: Some("expired-tok".to_string()),
+            history_scan_offset: 2,
+            history_scan_epoch: Some(sync.daemon_epoch.clone()),
+            history_tail_incomplete: true,
+            ..Default::default()
+        };
+        let mut last_active = None;
+
+        // Poll 1: expired-tok returns 410 after 180ms; the fresh retry times out at 280ms.
+        // The expired token must still be invalidated so it is never retried again.
+        let poll1 = fetch_polled_history_tail(
+            &proxy_client,
+            tracker.history_next_page.as_deref(),
+            tracker.history_scan_offset,
+            tokio::time::Instant::now() + Duration::from_millis(280),
+        )
+        .await;
+        assert!(
+            poll1.invalidate_continuation,
+            "410 checkpoint_expired followed by fresh timeout must still invalidate continuation"
+        );
+        assert!(matches!(poll1.result, Some(Err(_))));
+        apply_polled_activity_snapshot(
+            &mut tracker,
+            &sync,
+            &state,
+            poll1.effective_initial_offset,
+            poll1.invalidate_continuation,
+            poll1
+                .result
+                .as_ref()
+                .map(|res| res.as_ref().map_err(String::as_str)),
+            &mut last_active,
+        );
+        assert!(
+            tracker.history_next_page.is_none(),
+            "expired continuation token must be cleared from tracker after timeout on fresh retry"
+        );
+
+        // Poll 2: standalone fresh request fits comfortably inside the same 280ms deadline.
+        let poll2 = fetch_polled_history_tail(
+            &proxy_client,
+            tracker.history_next_page.as_deref(),
+            tracker.history_scan_offset,
+            tokio::time::Instant::now() + Duration::from_millis(280),
+        )
+        .await;
+        assert!(!poll2.invalidate_continuation);
+        let tail2 = poll2
+            .result
+            .as_ref()
+            .expect("poll2 result")
+            .as_ref()
+            .expect("poll2 ok");
+        assert!(tail2.is_complete());
+        assert_eq!(
+            expired_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "expired continuation token must never be retried on subsequent polls"
+        );
+        assert!(fresh_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+        proxy_task.abort();
+        sim.shutdown().await;
+    }
+
+    #[test]
+    fn polled_history_fresh_rewind_between_sync_and_history_resets_tracker() {
+        let make_sync = |cursor: &str, total_items: u64| {
+            let mut sync = make_polled_sync(cursor, None, 0);
+            sync.daemon_epoch = "ep-1".to_string();
+            sync.history.total_items = total_items;
+            sync
+        };
+        let state = make_polled_state(false, Value::Null);
+        let mut last_active = None;
+
+        // Tracker previously processed 100 items (last_raw_index = 99).
+        let mut tracker = BackgroundTracker::default();
+        let initial_items: Vec<_> = (0..50u64)
+            .flat_map(|i| {
+                let tid = format!("old-t{i}");
+                [
+                    user_history_item(i * 2, &tid),
+                    outcome_history_item(i * 2 + 1, &tid, "succeeded"),
+                ]
+            })
+            .collect();
+        let init_tail = make_history_tail(initial_items, 100);
+        apply_polled_activity_snapshot(
+            &mut tracker,
+            &make_sync("c1", 100),
+            &state,
+            0,
+            false,
+            Some(Ok(&init_tail)),
+            &mut last_active,
+        );
+        assert!(tracker.initialized);
+        assert_eq!(tracker.history_offset, 100);
+        assert_eq!(tracker.last_raw_index, Some(99));
+        assert!(tracker.activity.is_turn_finalized("old-t0"));
+
+        // /sync reports 102 (no rewind detected yet), then history rewinds to 60 before an
+        // ordinary fresh /history fetch (restarted_from_fresh = false, initial_offset = 0).
+        let pre_rewind_sync = make_sync("c2", 102);
+        assert!(!reconcile_tracker_for_sync_boundary(
+            &mut tracker,
+            &pre_rewind_sync
+        ));
+        let rewound_items: Vec<_> = (0..30u64)
+            .flat_map(|i| {
+                let tid = format!("rep-t{i}");
+                [
+                    user_history_item(i * 2, &tid),
+                    outcome_history_item(i * 2 + 1, &tid, "succeeded"),
+                ]
+            })
+            .collect();
+        let rewound_tail = make_history_tail(rewound_items, 60);
+        assert!(!rewound_tail.restarted_from_fresh);
+        apply_polled_activity_snapshot(
+            &mut tracker,
+            &pre_rewind_sync,
+            &state,
+            0,
+            false,
+            Some(Ok(&rewound_tail)),
+            &mut last_active,
+        );
+        assert!(
+            !tracker.activity.is_turn_finalized("old-t0"),
+            "stale pre-rewind activity must be cleared on fresh history shrinkage"
+        );
+        assert!(
+            tracker.activity.is_turn_finalized("rep-t0"),
+            "replacement baseline items at reused indices must be processed"
+        );
+        assert_eq!(tracker.history_offset, 60);
+        assert_eq!(
+            tracker.last_raw_index,
+            Some(59),
+            "last_raw_index must be reset to replacement tail instead of staying at 99"
+        );
+        assert!(tracker.history_tail_incomplete);
+        assert!(tracker.last_cursor.is_empty());
+
+        // Subsequent poll after rewind: a new replacement turn completes at indices 60, 61 (<= 99).
+        let post_rewind_sync = make_sync("c3", 62);
+        assert!(!reconcile_tracker_for_sync_boundary(
+            &mut tracker,
+            &post_rewind_sync
+        ));
+        let mut post_items: Vec<_> = (0..30u64)
+            .flat_map(|i| {
+                let tid = format!("rep-t{i}");
+                [
+                    user_history_item(i * 2, &tid),
+                    outcome_history_item(i * 2 + 1, &tid, "succeeded"),
+                ]
+            })
+            .collect();
+        post_items.push(user_history_item(60, "rep-new"));
+        post_items.push(outcome_history_item(61, "rep-new", "succeeded"));
+        let post_tail = make_history_tail(post_items, 62);
+        apply_polled_activity_snapshot(
+            &mut tracker,
+            &post_rewind_sync,
+            &state,
+            0,
+            false,
+            Some(Ok(&post_tail)),
+            &mut last_active,
+        );
+        assert!(!tracker.history_tail_incomplete);
+        assert_eq!(tracker.last_cursor, "c3");
+        assert_eq!(tracker.last_raw_index, Some(61));
+        assert!(
+            tracker.activity.is_turn_finalized("rep-new"),
+            "replacement outcome at index 61 (< old 99) must not be suppressed"
+        );
+        assert!(
+            tracker.activity.unread_completion(),
+            "new replacement turn after rewind must produce an unread completion"
+        );
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_handoff_seeds_daemon_epoch_and_detects_equal_length_replacement() {
+        let config = pt_sim::SimConfig::new()
+            .with_seeded_turn("turn 1", pt_sim::ScriptedTurn::new().with_final_prose("ans 1"));
+        let sim = pt_sim::SimDaemon::start(config).await.expect("start sim");
+        let client = Arc::new(DaemonClient::new(
+            sim.base_url(),
+            pt_client::ZeroizingToken::new(sim.token().to_string()),
+        ));
+        let initial_sync = client.get_sync().await.expect("sync").value;
+        let initial_epoch = initial_sync.daemon_epoch.clone();
+        assert!(!initial_epoch.is_empty());
+
+        let subscriber = SessionSubscriber::new(
+            client.clone(),
+            SessionMetadata::local("handoff-epoch", "/tmp/handoff-epoch"),
+        );
+        subscriber
+            .load_baseline(SnapshotReplaceReason::Initial)
+            .await
+            .expect("load baseline");
+        assert_eq!(subscriber.daemon_epoch(), initial_epoch);
+        let initial_count = subscriber.known_history_count();
+        assert!(initial_count >= 2);
+
+        let entry = SubscriptionEntry {
+            subscriber,
+            control: None,
+            task: tokio::spawn(async {}),
+        };
+        let mut tracker = stop_entry_returning_seed(entry);
+        assert!(tracker.initialized);
+        assert_eq!(
+            tracker.last_daemon_epoch.as_deref(),
+            Some(initial_epoch.as_str()),
+            "unsubscribe handoff must seed last_daemon_epoch from the subscriber"
+        );
+        assert_eq!(tracker.history_offset, initial_count as u64);
+        assert_eq!(tracker.last_raw_index, Some((initial_count - 1) as u64));
+
+        // Before the first background poll, the daemon restarts under a new epoch with an
+        // EQUAL history length. Epoch detection must reset stale progress and last_raw_index.
+        let mut replaced_sync = make_polled_sync("c-replaced", None, 0);
+        replaced_sync.daemon_epoch = format!("{initial_epoch}-restarted");
+        replaced_sync.history.total_items = initial_count as u64;
+        assert!(
+            reconcile_tracker_for_sync_boundary(&mut tracker, &replaced_sync),
+            "equal-length epoch replacement right after unsubscribe handoff must trigger reset"
+        );
+        assert!(!tracker.initialized);
+        assert_eq!(tracker.history_offset, 0);
+        assert_eq!(tracker.last_raw_index, None);
+
+        // Replacement items at reused indices (0, 1) are processed cleanly under the new epoch.
+        let replacement_tail = make_history_tail(
+            vec![
+                user_history_item(0, "replacement-t1"),
+                outcome_history_item(1, "replacement-t1", "succeeded"),
+            ],
+            initial_count as u64,
+        );
+        let state = make_polled_state(false, Value::Null);
+        let mut last_active = None;
+        apply_polled_activity_snapshot(
+            &mut tracker,
+            &replaced_sync,
+            &state,
+            0,
+            false,
+            Some(Ok(&replacement_tail)),
+            &mut last_active,
+        );
+        assert!(tracker.initialized);
+        assert_eq!(
+            tracker.last_daemon_epoch.as_deref(),
+            Some(replaced_sync.daemon_epoch.as_str())
+        );
+        assert!(tracker.activity.is_turn_finalized("replacement-t1"));
 
         sim.shutdown().await;
     }

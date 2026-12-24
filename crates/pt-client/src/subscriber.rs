@@ -183,6 +183,10 @@ impl SessionSubscriber {
         self.lock_reducer().cursor().to_string()
     }
 
+    pub fn daemon_epoch(&self) -> String {
+        self.lock_reducer().daemon_epoch().to_string()
+    }
+
     pub fn known_history_count(&self) -> usize {
         self.lock_reducer().known_history_count()
     }
