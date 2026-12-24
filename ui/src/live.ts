@@ -35,21 +35,27 @@ import {
 import { applyKeyOverrides, keyOverrides, setKeySync } from "./keys";
 import {
   cloneDraftBasePayload,
+  cloneDraftPayload,
+  deletePromptDraft,
   flushPendingDraftWrites,
   getDraftRevision,
+  getPendingDraftWritePromises,
+  getPromptDraft,
+  getStoredDraftSessions,
   hasUnsentDraft,
+  hydrateDraftRegistry,
   isBaseDraftPayloadNonEmpty,
   isDraftPayloadNonEmpty,
   isPasteBlock,
-  QUEUED_PAYLOADS_STORE_PREFIX,
   reconcileAcceptedDraft,
   recordDraftEdit,
   recordRejectedFirstPrompt,
-  refreshUnsentDraftFlags,
-  setUnsentDraftFlag,
+  retryAllFailedDraftWrites,
+  saveStoredDraftSessions,
   type DraftBasePayload,
   type DraftImage,
   type DraftPayload,
+  type StoredDraftSession,
 } from "./drafts";
 
 export type DesktopNotificationEvent = {
@@ -74,19 +80,6 @@ import {
   local,
   persist,
 } from "./model";
-type StoredDraftSession = {
-  id: string;
-  hostId: string;
-  hostLabel: string;
-  projectPath: string;
-  projectName: string;
-  title: string;
-  explicitTitle?: string | null;
-  model?: string;
-  reasoningEffort?: string | null;
-  explicitEffort?: boolean;
-  facet?: string;
-};
 type RuntimeDraftSession = StoredDraftSession & {
   launching?: boolean;
 };
@@ -98,24 +91,6 @@ type ArchivedLocalDraft = {
   archivedAtMs: number;
 };
 const MAX_ARCHIVED_LOCAL_DRAFTS = 50;
-
-function cloneDraftPayload(
-  value: DraftPayload | null | undefined,
-): DraftPayload | null {
-  if (!value) return null;
-  return {
-    ...cloneDraftBasePayload(value),
-    recall_stash: value.recall_stash
-      ? cloneDraftBasePayload(value.recall_stash)
-      : null,
-    failed_prompt: value.failed_prompt
-      ? {
-          payload: cloneDraftBasePayload(value.failed_prompt.payload),
-          error: value.failed_prompt.error,
-        }
-      : null,
-  };
-}
 
 function cloneJsonValue<T>(value: T): T {
   if (value === null || value === undefined) return value;
@@ -133,17 +108,15 @@ function adoptClientEpoch(epoch: number | undefined) {
     menuAccelSyncGen = 0;
   }
 }
-const DRAFT_SESSIONS_KEY = "draft-sessions";
-const DRAFT_SESSIONS_STORE_KEY = "__draft_sessions__";
 
 function draftPayloadHasContent(draftId: string): {
   nonEmpty: boolean;
   snippet: string;
 } {
-  const payload = local<DraftPayload>("draft:" + draftId, {
+  const payload = getPromptDraft(draftId) ?? {
     parts: [],
     images: [],
-  });
+  };
   const text = payload.parts
     .map((p) =>
       typeof p === "string"
@@ -301,30 +274,6 @@ function writeIfAbsent(storageKey: string, value: unknown) {
 }
 function hydrateClientStore(store: ClientStoreSnapshot | undefined) {
   if (!store) return;
-  for (const [key, value] of Object.entries(store.prompt_drafts ?? {})) {
-    if (key === DRAFT_SESSIONS_STORE_KEY) {
-      writeIfAbsent("pt:" + DRAFT_SESSIONS_KEY, value);
-      continue;
-    }
-    if (key.startsWith(QUEUED_PAYLOADS_STORE_PREFIX)) {
-      const sessionKey = key.slice(QUEUED_PAYLOADS_STORE_PREFIX.length);
-      writeIfAbsent("pt:queued-payloads:" + sessionKey, value);
-      continue;
-    }
-    writeIfAbsent("pt:draft:" + key, value);
-  }
-  for (const [key, value] of Object.entries(store.interview_drafts ?? {})) {
-    if (key.startsWith("[")) {
-      writeIfAbsent("pt:interview:" + key, value);
-      continue;
-    }
-    const split = key.lastIndexOf(":");
-    if (split > 0)
-      writeIfAbsent(
-        "pt:interview:" + JSON.stringify([key.slice(0, split), key.slice(split + 1)]),
-        value,
-      );
-  }
   for (const [key, value] of Object.entries(store.view_strips ?? {}))
     writeIfAbsent("pt:layout:" + key, value);
   for (const [key, value] of Object.entries(store.workbench_tabs ?? {}))
@@ -1828,7 +1777,9 @@ export async function live(): Promise<Live> {
     setStoreRecoveryWarnings(boot.store_recovery_warnings ?? []);
   });
   hydrateClientStore(boot.client_store);
-  refreshUnsentDraftFlags();
+  hydrateDraftRegistry(boot.client_store, (namespace, key, value) =>
+    enqueueStoreWrite(namespace, key, value),
+  );
   const putStore: Live["putStore"] = (namespace, key, value) =>
     enqueueStoreWrite(namespace, key, value);
   const savePrefs: Live["savePrefs"] = async (patch) => {
@@ -1907,7 +1858,7 @@ export async function live(): Promise<Live> {
   });
   const pinnedProjects = () => preferences().pinned_projects ?? [];
   let promotedCb: ((draftId: string, realId: string) => void) | undefined;
-  const initialDrafts = local<StoredDraftSession[]>(DRAFT_SESSIONS_KEY, []).filter(
+  const initialDrafts = getStoredDraftSessions().filter(
     (d) =>
       d &&
       typeof d.id === "string" &&
@@ -1935,19 +1886,10 @@ export async function live(): Promise<Live> {
         explicitEffort: !!d.explicitEffort,
         facet: d.facet,
       }));
-    persist(DRAFT_SESSIONS_KEY, clean);
-    void putStore("prompt_drafts", DRAFT_SESSIONS_STORE_KEY, clean).catch(
-      () => {},
-    );
+    saveStoredDraftSessions(clean, writeDraftStore);
   }
   function removeDraftStorage(draftId: string) {
-    setUnsentDraftFlag(draftId, false);
-    try {
-      localStorage.removeItem("pt:draft:" + draftId);
-    } catch {
-      // Ignore storage errors.
-    }
-    void putStore("prompt_drafts", draftId, null).catch(() => {});
+    deletePromptDraft(draftId, writeDraftStore);
   }
   function findSeedView(dest: DraftDestination): SessionViewSnapshot | undefined {
     const matching = rows.sessions.find(
@@ -2295,10 +2237,12 @@ export async function live(): Promise<Live> {
         prev.map((d) => (d.id === draftId ? { ...d, launching: true } : d)),
       );
       const preCreateRev = getDraftRevision(draftId);
-      const storedFirstDraft = local<DraftPayload | null>(
-        "draft:" + draftId,
-        null,
-      );
+      const storedFirstDraft = getPromptDraft(draftId);
+      const preservedRecallStash =
+        storedFirstDraft?.recall_stash &&
+        isBaseDraftPayloadNonEmpty(storedFirstDraft.recall_stash)
+          ? cloneDraftBasePayload(storedFirstDraft.recall_stash)
+          : null;
       const intactFirstPayload: DraftBasePayload = isBaseDraftPayloadNonEmpty(
         storedFirstDraft,
       )
@@ -2332,13 +2276,14 @@ export async function live(): Promise<Live> {
       }
 
       // If the operator edited the draft (text or attachments) while create_session was pending, migrate that newer draft onto realKey before promoting!
+      let migratedPostEdit = false;
       if (getDraftRevision(draftId) !== preCreateRev) {
-        const postSubmitDraft = local<DraftPayload | null>(
-          "draft:" + draftId,
-          null,
-        );
+        const postSubmitDraft = getPromptDraft(draftId);
         if (isDraftPayloadNonEmpty(postSubmitDraft)) {
-          recordDraftEdit(realKey, postSubmitDraft!, writeDraftStore);
+          recordDraftEdit(realKey, postSubmitDraft!, writeDraftStore, {
+            immediate: true,
+          });
+          migratedPostEdit = true;
         }
       }
 
@@ -2357,6 +2302,7 @@ export async function live(): Promise<Live> {
           intactFirstPayload,
           msg,
           writeDraftStore,
+          preservedRecallStash,
         );
         removeDraftStorage(draftId);
         persistDraftSessions(drafts());
@@ -2390,13 +2336,26 @@ export async function live(): Promise<Live> {
           intactFirstPayload,
           msg,
           writeDraftStore,
+          preservedRecallStash,
         );
         removeDraftStorage(draftId);
         persistDraftSessions(drafts());
         throw e;
       }
 
-      // Prompt is authoritatively accepted/queued — NEVER resurrect it even if post-ack subscribe_session fails!
+      // Prompt is authoritatively accepted/queued — promote recall_stash onto realKey if present.
+      if (!migratedPostEdit && preservedRecallStash) {
+        recordDraftEdit(
+          realKey,
+          {
+            ...preservedRecallStash,
+            recall_stash: null,
+            failed_prompt: null,
+          },
+          writeDraftStore,
+          { immediate: true },
+        );
+      }
       removeDraftStorage(draftId);
       persistDraftSessions(drafts());
       if (active() === realKey) {
@@ -2555,6 +2514,7 @@ export async function live(): Promise<Live> {
               failed.value,
             ).catch(() => {});
           }
+          void retryAllFailedDraftWrites();
         }
         const timeoutMs = opts?.flushTimeoutMs ?? 5000;
         const deadline = Date.now() + timeoutMs;
@@ -2563,6 +2523,7 @@ export async function live(): Promise<Live> {
           const pending: Promise<void>[] = [
             prefWriteTail,
             ...storeWriteTails.values(),
+            ...getPendingDraftWritePromises(),
           ];
           const remaining = deadline - Date.now();
           if (remaining <= 0) {
@@ -2592,6 +2553,7 @@ export async function live(): Promise<Live> {
           const nextPending: Promise<void>[] = [
             prefWriteTail,
             ...storeWriteTails.values(),
+            ...getPendingDraftWritePromises(),
           ];
           if (
             nextPending.length === pending.length &&
@@ -2903,9 +2865,7 @@ export async function live(): Promise<Live> {
         const draft = drafts().find((d) => d.id === id);
         if (draft && draft.launching) throw Error("Session is still starting.");
         if (draft) {
-          const payload = cloneDraftPayload(
-            local<DraftPayload | null>("draft:" + id, null),
-          );
+          const payload = cloneDraftPayload(getPromptDraft(id));
           const workbench = cloneJsonValue(
             local<unknown | null>("workbench:" + id, null),
           );

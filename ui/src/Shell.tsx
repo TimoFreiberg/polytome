@@ -119,8 +119,8 @@ import {
 } from "./model";
 import {
   flushPendingDraftWrites,
+  getPromptDraft,
   hasUnsentDraft,
-  type DraftPayload,
 } from "./drafts";
 import {
   clearSessionFileBuffers,
@@ -2250,10 +2250,10 @@ export function Shell(p: {
   }
   function draftIsCompletelyEmpty(draftId: string): boolean {
     if (hasSessionDirtyOrSavingBuffers(draftId)) return false;
-    const payload = local<DraftPayload>("draft:" + draftId, {
+    const payload = getPromptDraft(draftId) ?? {
       parts: [],
       images: [],
-    });
+    };
     return (
       payload.images.length === 0 &&
       !payload.parts.some((pt) =>

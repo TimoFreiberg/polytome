@@ -29,10 +29,7 @@ import { fsTarget } from "./FileTree";
 import { fileUriPath } from "./links";
 import { normalizeRepoPath } from "./MarkdownView";
 import { Interview } from "./Interview";
-import {
-  interviewDraftStoreKey,
-  interviewRequestFingerprint,
-} from "./drafts";
+import { interviewRequestFingerprint } from "./drafts";
 import { Document } from "./Documents";
 import { OverviewPopover } from "./OverviewPopover";
 import { TodoBar } from "./TodoBar";
@@ -956,15 +953,6 @@ export function SessionPane(p: {
                       contextClearDisabled={
                         v().catalog?.context_clear_disabled
                       }
-                      saveDraft={(value) => {
-                        void c
-                          .putStore(
-                            "interview_drafts",
-                            interviewDraftStoreKey(session_key, req.id),
-                            value,
-                          )
-                          .catch(() => {});
-                      }}
                       submit={async (response) => {
                         const ack = await c.call({
                           type: "respond_interrogative",

@@ -348,16 +348,13 @@ test("disposed composer with in-flight attach does not overwrite a newer draft",
   });
   await page.waitForTimeout(250);
 
-  // Newer draft must remain intact in DOM, localStorage, and mirrored store writes.
+  // Newer draft must remain intact in DOM and canonical Rust store writes (with no localStorage dual-write).
   await expect(composer).toHaveText("fresh newer draft");
   await expect(page.locator("[data-composer-image]")).toHaveCount(0);
-  const stored = await page.evaluate((key) => {
-    const raw = localStorage.getItem("pt:draft:" + key);
-    return raw ? JSON.parse(raw) : null;
+  const storedLocal = await page.evaluate((key) => {
+    return localStorage.getItem("pt:draft:" + key);
   }, SESSION_KEY);
-  expect(stored).toBeTruthy();
-  expect(stored.parts).toEqual(["fresh newer draft"]);
-  expect(stored.images).toEqual([]);
+  expect(storedLocal).toBeNull();
 
   const draftWrites = callsOf("put_client_store_entry").filter(
     (c) => c.namespace === "prompt_drafts" && c.key === SESSION_KEY,

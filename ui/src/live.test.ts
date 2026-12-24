@@ -66,7 +66,7 @@ vi.mock("./transport", () => ({
 
 import { createSessionViewsStore, live } from "./live";
 import { local, persist } from "./model";
-import { recordDraftEdit, type DraftPayload } from "./drafts";
+import { getPromptDraft, recordDraftEdit, type DraftPayload } from "./drafts";
 
 function makeSnapshot(
   sessionKey: string,
@@ -351,7 +351,7 @@ describe("live() local draft archive/restore (H1) and retarget (M6)", () => {
       expect(outcome).toBe("stopped");
       expect(client.summary(draftId)).toBeUndefined();
       expect(client.archived().some((s) => s.id === draftId)).toBe(true);
-      expect(local<DraftPayload | null>("draft:" + draftId, null)).toBeNull();
+      expect(getPromptDraft(draftId)).toBeNull();
 
       rpcCallMock.mockClear();
 
@@ -374,7 +374,7 @@ describe("live() local draft archive/restore (H1) and retarget (M6)", () => {
       expect(restoredView?.header.active_facet).toBe("plan");
       expect(client.archived().some((s) => s.id === draftId)).toBe(false);
 
-      const restoredPayload = local<DraftPayload | null>("draft:" + draftId, null);
+      const restoredPayload = getPromptDraft(draftId);
       expect(restoredPayload?.parts).toEqual(["Please inspect the CI logs"]);
       expect(restoredPayload?.images).toEqual([
         { media_type: "image/png", data_base64: "iVBORw0KGgo=" },

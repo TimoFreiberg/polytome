@@ -1,11 +1,37 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  beginPromptRecall,
+  cancelDraftSubmission,
+  clearInterviewDraft,
+  finishPromptRecallPastNewest,
+  flushPendingDraftWrites,
+  getInterviewDraft,
+  getInterviewDraftWriteFailure,
+  getPendingDraftWritePromises,
+  getPromptDraft,
+  getQueuedItemPayload,
+  getSessionDraftWriteFailure,
+  getStoredDraftSessions,
+  hasUnsentDraft,
+  hydrateDraftRegistry,
+  interviewDraftStoreKey,
+  reconcileAcceptedDraft,
+  recordDraftEdit,
+  recordDraftSubmission,
+  recordInterviewDraftEdit,
+  resetDraftRegistryForTest,
   restoreRejectedFirstPromptPayload,
+  retryDraftWrite,
+  retrySessionDraftWrite,
+  saveQueuedItemPayload,
+  saveStoredDraftSessions,
   swapStashedRecallDraft,
+  type DraftNamespace,
   type DraftPayload,
   type PasteBlock,
 } from "./drafts";
-import type { ReferenceItem } from "./references";
+import { getSessionReferences, type ReferenceItem } from "./references";
+import type { ClientStoreSnapshot, PendingInterrogative } from "./bridge-contract";
 
 const sampleRef: ReferenceItem = {
   uid: "ref-1",
@@ -140,5 +166,413 @@ describe("H2 lossless draft restoration helpers", () => {
       recall_stash: { parts: ["Active work"], images: [] },
       failed_prompt: null,
     });
+  });
+});
+
+function emptyStoreSnapshot(
+  overrides: Partial<ClientStoreSnapshot> = {},
+): ClientStoreSnapshot {
+  return {
+    prompt_drafts: {},
+    interview_drafts: {},
+    view_strips: {},
+    workbench_tabs: {},
+    preferences: { keymap_overrides: {}, ssh_hosts: [] },
+    ...overrides,
+  };
+}
+
+const sampleInterviewRequest: PendingInterrogative = {
+  id: "req-1",
+  kind: "ask_user_question",
+  question: "Pick a mode",
+  payload: {
+    questions: [
+      {
+        id: "q1",
+        question: "Pick a mode",
+        mode: "single_select",
+        allow_free_text: true,
+        options: [{ id: "opt-a", label: "A", description: "Option A" }],
+      },
+    ],
+  },
+};
+
+describe("Canonical draft ownership, legacy import, serialization & retry (#2)", () => {
+  beforeEach(() => {
+    resetDraftRegistryForTest();
+    localStorage.clear();
+  });
+
+  it("hydrates from bootstrap snapshot with zero ongoing localStorage dual-writes", async () => {
+    const writes: Array<{ ns: DraftNamespace; key: string; value: unknown }> =
+      [];
+    const writer = vi.fn(
+      async (ns: DraftNamespace, key: string, value: unknown | null) => {
+        writes.push({ ns, key, value });
+      },
+    );
+
+    const store = emptyStoreSnapshot({
+      prompt_drafts: {
+        "local:s1": {
+          parts: ["Hydrated draft ", sampleRef],
+          images: [],
+          recall_stash: null,
+          failed_prompt: null,
+        },
+        __draft_sessions__: [
+          {
+            id: "new:d1",
+            hostId: "local",
+            hostLabel: "local",
+            projectPath: "/tmp/proj",
+            projectName: "proj",
+            title: "Draft 1",
+          },
+        ],
+      },
+    });
+
+    await Promise.all(hydrateDraftRegistry(store, writer));
+
+    expect(getPromptDraft("local:s1")?.parts).toEqual([
+      "Hydrated draft ",
+      sampleRef,
+    ]);
+    expect(hasUnsentDraft("local:s1")).toBe(true);
+    expect(getSessionReferences("local:s1").map((r) => r.uid)).toEqual([
+      "ref-1",
+    ]);
+    expect(getStoredDraftSessions().map((d) => d.id)).toEqual(["new:d1"]);
+
+    // Subsequent edits update canonical memory and Rust writer ONLY — never localStorage.
+    recordDraftEdit(
+      "local:s2",
+      { parts: ["New canonical draft"], images: [] },
+      undefined,
+      { immediate: true },
+    );
+    saveQueuedItemPayload("local:s2", "q-item-1", {
+      parts: ["Queued text"],
+      images: [],
+    });
+    saveStoredDraftSessions([
+      {
+        id: "new:d2",
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/tmp/proj2",
+        projectName: "proj2",
+        title: "Draft 2",
+      },
+    ]);
+    const ivDraft = getInterviewDraft("local:s2", sampleInterviewRequest);
+    recordInterviewDraftEdit(
+      "local:s2",
+      "req-1",
+      { ...ivDraft, feedback: "looks good" },
+      { immediate: true },
+    );
+
+    await Promise.all(getPendingDraftWritePromises());
+
+    expect(getPromptDraft("local:s2")?.parts).toEqual(["New canonical draft"]);
+    expect(getQueuedItemPayload("local:s2", "q-item-1")?.parts).toEqual([
+      "Queued text",
+    ]);
+    expect(
+      getInterviewDraft("local:s2", sampleInterviewRequest).feedback,
+    ).toBe("looks good");
+
+    // Zero draft keys written to localStorage.
+    expect(localStorage.length).toBe(0);
+    expect(writes.some((w) => w.ns === "prompt_drafts" && w.key === "local:s2")).toBe(
+      true,
+    );
+    expect(
+      writes.some(
+        (w) =>
+          w.ns === "interview_drafts" &&
+          w.key === interviewDraftStoreKey("local:s2", "req-1"),
+      ),
+    ).toBe(true);
+
+    clearInterviewDraft("local:s2", "req-1");
+    await Promise.all(getPendingDraftWritePromises());
+    expect(
+      getInterviewDraft("local:s2", sampleInterviewRequest).feedback,
+    ).toBe("");
+  });
+
+  it("imports legacy browser-only localStorage drafts once and deletes localStorage ONLY after Rust write succeeds", async () => {
+    localStorage.setItem(
+      "pt:draft:local:legacy-ok",
+      JSON.stringify({ parts: ["Legacy browser draft"], images: [] }),
+    );
+    localStorage.setItem(
+      "pt:draft:local:legacy-fail",
+      JSON.stringify({ parts: ["Must survive failed import"], images: [] }),
+    );
+    localStorage.setItem(
+      "pt:draft:local:conflict",
+      JSON.stringify({ parts: ["Differing browser copy"], images: [] }),
+    );
+
+    let resolveOk!: () => void;
+    const okGate = new Promise<void>((r) => {
+      resolveOk = r;
+    });
+
+    const writer = vi.fn(
+      async (_ns: DraftNamespace, key: string, _value: unknown | null) => {
+        if (key === "local:legacy-ok") {
+          await okGate;
+          return;
+        }
+        if (key === "local:legacy-fail") {
+          throw new Error("disk full");
+        }
+      },
+    );
+
+    const store = emptyStoreSnapshot({
+      prompt_drafts: {
+        "local:conflict": {
+          parts: ["Authoritative Rust draft"],
+          images: [],
+          recall_stash: null,
+          failed_prompt: null,
+        },
+      },
+    });
+
+    const imports = hydrateDraftRegistry(store, writer);
+
+    // Before okGate resolves, pt:draft:local:legacy-ok MUST NOT be deleted yet.
+    expect(localStorage.getItem("pt:draft:local:legacy-ok")).not.toBeNull();
+    expect(getPromptDraft("local:legacy-ok")?.parts).toEqual([
+      "Legacy browser draft",
+    ]);
+
+    resolveOk();
+    await Promise.all(imports);
+
+    // Succeeded writes delete their legacy localStorage keys.
+    expect(localStorage.getItem("pt:draft:local:legacy-ok")).toBeNull();
+    expect(localStorage.getItem("pt:draft:local:conflict")).toBeNull();
+
+    // Failed write MUST retain its legacy localStorage key AND record a retryable failure.
+    expect(localStorage.getItem("pt:draft:local:legacy-fail")).not.toBeNull();
+    expect(getSessionDraftWriteFailure("local:legacy-fail")?.error).toContain(
+      "disk full",
+    );
+
+    // Differing browser copy alongside Rust draft is preserved as recoverable recall_stash.
+    const merged = getPromptDraft("local:conflict");
+    expect(merged?.parts).toEqual(["Authoritative Rust draft"]);
+    expect(merged?.recall_stash?.parts).toEqual(["Differing browser copy"]);
+  });
+
+  it("serializes writes per key, retains failed writes with retry, and flushes pending timers on quit", async () => {
+    const order: string[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+    let failNext = false;
+
+    const writer = vi.fn(
+      async (ns: DraftNamespace, key: string, value: unknown | null) => {
+        const label =
+          ns === "prompt_drafts"
+            ? `${key}:${String((value as DraftPayload | null)?.parts?.[0] ?? "null")}`
+            : `iv:${key}`;
+        if (label === "local:ser:first") {
+          await firstGate;
+        }
+        if (failNext) {
+          failNext = false;
+          throw new Error("simulated io error");
+        }
+        order.push(label);
+      },
+    );
+
+    await Promise.all(hydrateDraftRegistry(emptyStoreSnapshot(), writer));
+
+    // Enqueue two immediate writes for the same key; second must wait for first.
+    recordDraftEdit(
+      "local:ser",
+      { parts: ["first"], images: [] },
+      undefined,
+      { immediate: true },
+    );
+    recordDraftEdit(
+      "local:ser",
+      { parts: ["second"], images: [] },
+      undefined,
+      { immediate: true },
+    );
+
+    releaseFirst();
+    await Promise.all(getPendingDraftWritePromises());
+    expect(order).toEqual(["local:ser:first", "local:ser:second"]);
+
+    // Now fail a write: draft stays in memory, failure is surfaced, retry clears it.
+    failNext = true;
+    recordDraftEdit(
+      "local:ser",
+      { parts: ["third"], images: [] },
+      undefined,
+      { immediate: true },
+    );
+    await Promise.all(getPendingDraftWritePromises());
+    expect(getPromptDraft("local:ser")?.parts).toEqual(["third"]);
+    expect(getSessionDraftWriteFailure("local:ser")?.error).toBe(
+      "simulated io error",
+    );
+
+    const retried = await retrySessionDraftWrite("local:ser");
+    expect(retried).toBe(true);
+    expect(getSessionDraftWriteFailure("local:ser")).toBeNull();
+    expect(order.at(-1)).toBe("local:ser:third");
+
+    // Failed interview write retains failure and retries cleanly.
+    failNext = true;
+    const iv = getInterviewDraft("local:ser", sampleInterviewRequest);
+    recordInterviewDraftEdit(
+      "local:ser",
+      "req-1",
+      { ...iv, feedback: "retry me" },
+      { immediate: true },
+    );
+    await Promise.all(getPendingDraftWritePromises());
+    expect(getInterviewDraftWriteFailure("local:ser", "req-1")?.error).toBe(
+      "simulated io error",
+    );
+    expect(
+      await retryDraftWrite(
+        "interview_drafts",
+        interviewDraftStoreKey("local:ser", "req-1"),
+      ),
+    ).toBe(true);
+    expect(getInterviewDraftWriteFailure("local:ser", "req-1")).toBeNull();
+
+    // Debounced prompt + interview writes flush immediately on flushPendingDraftWrites().
+    recordDraftEdit("local:quit", { parts: ["pending quit"], images: [] });
+    recordInterviewDraftEdit("local:quit", "req-1", {
+      ...iv,
+      feedback: "pending iv",
+    });
+    const flushedCount = flushPendingDraftWrites();
+    expect(flushedCount).toBe(2);
+    await Promise.all(getPendingDraftWritePromises());
+    expect(order).toContain("local:quit:pending quit");
+    expect(order).toContain(
+      `iv:${interviewDraftStoreKey("local:quit", "req-1")}`,
+    );
+  });
+});
+
+describe("Lossless recalled prompt rules (#8)", () => {
+  beforeEach(() => {
+    resetDraftRegistryForTest();
+    localStorage.clear();
+  });
+
+  it("stashes full payload (text, images, references, folded pastes) on first recall from nonempty draft", () => {
+    const richDraft: DraftPayload = {
+      parts: ["Work in progress ", sampleRef, " ", samplePaste],
+      images: [{ media_type: "image/png", data_base64: "AAAA" }],
+      recall_stash: null,
+      failed_prompt: null,
+    };
+
+    const res = beginPromptRecall(richDraft, "Previous prompt");
+    expect(res.accepted).toBe(true);
+    expect(res.createdStash).toBe(true);
+    expect(res.next.parts).toEqual(["Previous prompt"]);
+    expect(res.next.images).toEqual([]);
+    expect(res.next.recall_stash).toEqual({
+      parts: ["Work in progress ", sampleRef, " ", samplePaste],
+      images: [{ media_type: "image/png", data_base64: "AAAA" }],
+    });
+
+    // ↓ past newest restores original full payload and clears recall_stash.
+    const restored = finishPromptRecallPastNewest(res.next, res.createdStash);
+    expect(restored.parts).toEqual(richDraft.parts);
+    expect(restored.images).toEqual(richDraft.images);
+    expect(restored.recall_stash).toBeNull();
+  });
+
+  it("creates NO stash when starting recall from an empty draft", () => {
+    const empty: DraftPayload = {
+      parts: ["   "],
+      images: [],
+      recall_stash: null,
+      failed_prompt: null,
+    };
+    const res = beginPromptRecall(empty, "Old prompt");
+    expect(res.accepted).toBe(true);
+    expect(res.createdStash).toBe(false);
+    expect(res.next.recall_stash).toBeNull();
+    expect(res.next.parts).toEqual(["Old prompt"]);
+
+    const restored = finishPromptRecallPastNewest(res.next, res.createdStash);
+    expect(restored.parts).toEqual([]);
+    expect(restored.images).toEqual([]);
+    expect(restored.recall_stash).toBeNull();
+  });
+
+  it("blocks recall when recall_stash already exists and composer is nonempty", () => {
+    const existing: DraftPayload = {
+      parts: ["Edited recalled text"],
+      images: [],
+      recall_stash: {
+        parts: ["Original stashed draft ", samplePaste],
+        images: [{ media_type: "image/png", data_base64: "BBBB" }],
+      },
+      failed_prompt: null,
+    };
+    const res = beginPromptRecall(existing, "Older prompt");
+    expect(res.accepted).toBe(false);
+    expect(res.createdStash).toBe(false);
+    expect(res.next).toEqual(existing);
+  });
+
+  it("promotes recall_stash on successful submit and preserves both payloads on failed submit", async () => {
+    const writer = vi.fn(async () => {});
+    await Promise.all(hydrateDraftRegistry(emptyStoreSnapshot(), writer));
+
+    const payload: DraftPayload = {
+      parts: ["Recalled prompt edited"],
+      images: [],
+      recall_stash: {
+        parts: ["Stashed original ", sampleRef],
+        images: [{ media_type: "image/png", data_base64: "CCCC" }],
+      },
+      failed_prompt: null,
+    };
+    recordDraftEdit("local:s8", payload, undefined, { immediate: true });
+
+    // Failed submit cancels submission without touching active draft or recall_stash.
+    recordDraftSubmission("local:s8", "draft-fail");
+    cancelDraftSubmission("local:s8", "draft-fail");
+    const afterFail = getPromptDraft("local:s8");
+    expect(afterFail?.parts).toEqual(["Recalled prompt edited"]);
+    expect(afterFail?.recall_stash).toEqual(payload.recall_stash);
+
+    // Successful submit promotes recall_stash into active draft and clears recall_stash.
+    recordDraftSubmission("local:s8", "draft-ok");
+    const reconciled = reconcileAcceptedDraft("local:s8", "draft-ok");
+    expect(reconciled).toBe(true);
+    const afterOk = getPromptDraft("local:s8");
+    expect(afterOk?.parts).toEqual(["Stashed original ", sampleRef]);
+    expect(afterOk?.images).toEqual([
+      { media_type: "image/png", data_base64: "CCCC" },
+    ]);
+    expect(afterOk?.recall_stash).toBeNull();
   });
 });

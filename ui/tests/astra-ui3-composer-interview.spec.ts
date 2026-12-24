@@ -621,3 +621,116 @@ test("H5, M10, M11: interview fingerprint remounts on semantic change, persists 
     )
     .toBe(true);
 });
+
+test("Slice 4 (#2 + #8): lossless recall_stash lifecycle and failed draft write retry UI", async ({
+  page,
+}) => {
+  const sessionKey = "local:slice4-recall";
+  let failNextDraftWrite = false;
+  const storeWrites: Array<{ namespace: string; key: string; value: unknown }> =
+    [];
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const { id, req } = JSON.parse(String(raw));
+      if (req.type === "put_client_store_entry") {
+        storeWrites.push({
+          namespace: req.namespace,
+          key: req.key,
+          value: req.value,
+        });
+        if (failNextDraftWrite && req.namespace === "prompt_drafts") {
+          failNextDraftWrite = false;
+          ws.send(
+            JSON.stringify({
+              id,
+              res: {
+                ok: false,
+                error: { code: "store_error", message: "Simulated disk full" },
+              },
+            }),
+          );
+          return;
+        }
+        ws.send(JSON.stringify({ id, res: { ok: true, data: { saved: true } } }));
+        return;
+      }
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [makeSummary(sessionKey)],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = makeSnapshot(sessionKey);
+      } else if (req.type === "session_evidence") {
+        data = { session_key: sessionKey, entries: [] };
+      } else if (req.type === "get_prompt_history") {
+        data = { entries: ["Older history prompt", "Latest history prompt"], notice: null };
+      } else if (req.type === "send_prompt") {
+        data = {
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.goto("/");
+  const composer = page.locator("[data-composer]");
+  await expect(composer).toBeVisible();
+
+  // Type nonempty draft -> press ArrowUp -> stashes into durable recall_stash
+  await composer.click();
+  await page.keyboard.type("My original work");
+  await expect(composer).toContainText("My original work");
+
+  await page.keyboard.press("ArrowUp");
+  await expect(composer).toContainText("Latest history prompt");
+  await expect(page.locator("[data-stashed-draft]")).toBeVisible();
+
+  // ArrowDown past newest restores original draft and clears recall_stash
+  await page.keyboard.press("ArrowDown");
+  await expect(composer).toContainText("My original work");
+  await expect(page.locator("[data-stashed-draft]")).toHaveCount(0);
+
+  // Press ArrowUp again and edit -> keeps recall_stash; subsequent ArrowUp MUST NOT start recall
+  await page.keyboard.press("ArrowUp");
+  await expect(composer).toContainText("Latest history prompt");
+  await expect(page.locator("[data-stashed-draft]")).toBeVisible();
+  await page.keyboard.type(" edited");
+  await expect(composer).toContainText("Latest history prompt edited");
+
+  await page.keyboard.press("Home");
+  await page.keyboard.press("ArrowUp");
+  // Must still be the edited recalled prompt, NOT "Older history prompt"
+  await expect(composer).toContainText("Latest history prompt edited");
+  await expect(page.locator("[data-stashed-draft]")).toBeVisible();
+
+  // Submit promotes recall_stash cleanly back into the composer
+  await page.keyboard.press("Enter");
+  await expect(composer).toContainText("My original work");
+  await expect(page.locator("[data-stashed-draft]")).toHaveCount(0);
+
+  // Failed draft write shows retry UI and clicking Retry save clears it
+  failNextDraftWrite = true;
+  await composer.click();
+  await page.keyboard.type(" plus more");
+  await expect(page.locator("[data-draft-save-error]")).toBeVisible();
+  await expect(page.locator("[data-draft-save-error]")).toContainText(
+    "Simulated disk full",
+  );
+  await page.locator("[data-retry-draft-save]").click();
+  await expect(page.locator("[data-draft-save-error]")).toHaveCount(0);
+});

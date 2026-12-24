@@ -1,6 +1,5 @@
 import { createSignal } from "solid-js";
 import type { VcsDiffDocument, VcsDiffSpec } from "./bridge-contract";
-import { local, persist } from "./model";
 
 export type ReferenceSourceKind =
   | "diff"
@@ -86,16 +85,9 @@ export type ReferencePatch = Partial<
   >
 >;
 
-const STORAGE_PREFIX = "references:";
-
 const [storeMap, setStoreMap] = createSignal<Record<string, ReferenceItem[]>>(
   {},
 );
-const hydratedSessions = new Set<string>();
-
-function storageKey(sessionKey: string): string {
-  return STORAGE_PREFIX + sessionKey;
-}
 
 function normalizeLegacyOrStoredItem(
   sessionKey: string,
@@ -176,42 +168,13 @@ function normalizeLegacyOrStoredItem(
   };
 }
 
-function loadSessionFromStorage(sessionKey: string): ReferenceItem[] {
-  const raw = local<unknown>(storageKey(sessionKey), null);
-  if (!Array.isArray(raw)) return [];
-  const out: ReferenceItem[] = [];
-  for (const entry of raw) {
-    const item = normalizeLegacyOrStoredItem(sessionKey, entry);
-    if (item) out.push(item);
-  }
-  return out;
-}
-
-function persistSession(sessionKey: string, items: ReferenceItem[]): void {
-  if (items.length === 0) {
-    try {
-      localStorage.removeItem("pt:" + storageKey(sessionKey));
-    } catch {
-      // Ignore storage errors.
-    }
-    return;
-  }
-  persist(storageKey(sessionKey), items);
-}
-
 function ensureHydrated(sessionKey: string): ReferenceItem[] {
   if (!sessionKey) return [];
-  if (!hydratedSessions.has(sessionKey)) {
-    hydratedSessions.add(sessionKey);
-    const loaded = loadSessionFromStorage(sessionKey);
-    if (loaded.length > 0) {
-      setStoreMap((prev) => {
-        if (prev[sessionKey]?.length) return prev;
-        return { ...prev, [sessionKey]: loaded };
-      });
-    }
-  }
   return storeMap()[sessionKey] ?? [];
+}
+
+export function resetAllReferences(): void {
+  setStoreMap({});
 }
 
 export function getSessionReferences(sessionKey: string): ReferenceItem[] {
@@ -251,7 +214,6 @@ export function addReference(
   };
   const next = [...existing.filter((r) => r.uid !== uid), item];
   setStoreMap((prev) => ({ ...prev, [sessionKey]: next }));
-  persistSession(sessionKey, next);
   return item;
 }
 
@@ -285,7 +247,6 @@ export function updateReference(
   });
   if (!updated) return undefined;
   setStoreMap((prev) => ({ ...prev, [sessionKey]: next }));
-  persistSession(sessionKey, next);
   return updated;
 }
 
@@ -294,7 +255,6 @@ export function removeReference(sessionKey: string, uid: string): void {
   const next = existing.filter((item) => item.uid !== uid);
   if (next.length === existing.length) return;
   setStoreMap((prev) => ({ ...prev, [sessionKey]: next }));
-  persistSession(sessionKey, next);
 }
 
 export function clearSessionReferences(sessionKey: string): void {
@@ -305,7 +265,6 @@ export function clearSessionReferences(sessionKey: string): void {
     const { [sessionKey]: _, ...rest } = prev;
     return rest;
   });
-  persistSession(sessionKey, []);
 }
 
 export function syncSessionReferencesFromDraft(
@@ -330,7 +289,6 @@ export function syncSessionReferencesFromDraft(
   if (!changed) return;
   const next = Array.from(byUid.values());
   setStoreMap((prev) => ({ ...prev, [sessionKey]: next }));
-  persistSession(sessionKey, next);
 }
 
 export function workspaceDisplayLabel(ws: string): string {
@@ -755,5 +713,4 @@ export function reanchorDiffReferences(
 
   if (!changed) return;
   setStoreMap((prev) => ({ ...prev, [sessionKey]: next }));
-  persistSession(sessionKey, next);
 }

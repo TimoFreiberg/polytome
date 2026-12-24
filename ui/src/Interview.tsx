@@ -10,10 +10,14 @@ import { Portal } from "solid-js/web";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import { Check, ChevronDown, ChevronUp } from "lucide-solid";
-import { local, persist } from "./model";
 import {
+  clearInterviewDraft,
+  flushPendingDraftWrites,
+  getInterviewDraft,
+  getInterviewDraftWriteFailure,
   interviewDraftStoreKey,
-  restoreInterviewDraft,
+  recordInterviewDraftEdit,
+  retryDraftWrite,
   type InterviewAnswer,
   type InterviewDraft,
 } from "./drafts";
@@ -201,52 +205,12 @@ export function Interview(p: Props) {
     permission_candidate_rule?: PermissionCandidateRule;
     permission_classifier_unsure_report?: ClassifierUnsureReport;
   };
-  let mirror: number | undefined;
-  let pendingMirrorValue: { hasValue: boolean; value: unknown | null } = {
-    hasValue: false,
-    value: null,
-  };
   let rootEl: HTMLDivElement | undefined;
   let scopeWrapEl: HTMLDivElement | undefined;
   let scopeMenuEl: HTMLDivElement | undefined;
   let scopeToggleEl: HTMLButtonElement | undefined;
   let answerTextarea: HTMLTextAreaElement | undefined;
   let feedbackTextarea: HTMLTextAreaElement | undefined;
-
-  function flushMirrorDraft() {
-    if (mirror !== undefined) {
-      clearTimeout(mirror);
-      mirror = undefined;
-    }
-    if (!pendingMirrorValue.hasValue) return;
-    const value = pendingMirrorValue.value;
-    pendingMirrorValue = { hasValue: false, value: null };
-    p.saveDraft?.(value);
-  }
-
-  function mirrorDraft(value: unknown | null, immediate = false) {
-    if (mirror !== undefined) {
-      clearTimeout(mirror);
-      mirror = undefined;
-    }
-    if (!p.saveDraft) {
-      pendingMirrorValue = { hasValue: false, value: null };
-      return;
-    }
-    if (immediate) {
-      pendingMirrorValue = { hasValue: false, value: null };
-      p.saveDraft(value);
-      return;
-    }
-    pendingMirrorValue = { hasValue: true, value };
-    mirror = window.setTimeout(() => {
-      mirror = undefined;
-      if (!pendingMirrorValue.hasValue) return;
-      const latest = pendingMirrorValue.value;
-      pendingMirrorValue = { hasValue: false, value: null };
-      p.saveDraft?.(latest);
-    }, 180);
-  }
   function promptText() {
     return (
       data.proposed_summary ||
@@ -280,10 +244,9 @@ export function Interview(p: Props) {
   ) {
     return data.action_labels?.[decision] || decision.replaceAll("_", " ");
   }
-  const list = data.questions ?? [],
-    key = "interview:" + interviewDraftStoreKey(p.session, p.request.id);
+  const list = data.questions ?? [];
   const [draft, change] = createSignal<InterviewDraft>(
-      restoreInterviewDraft(local(key, null), p.request),
+      getInterviewDraft(p.session, p.request),
     ),
     [error, fail] = createSignal(""),
     [pending, wait] = createSignal(false),
@@ -376,9 +339,11 @@ export function Interview(p: Props) {
 
   function save(value: InterviewDraft) {
     change(value);
-    fail(persist(key, value) ? "" : "Draft storage unavailable");
-    mirrorDraft(value);
+    recordInterviewDraftEdit(p.session, p.request.id, value);
+    p.saveDraft?.(value);
   }
+  const draftSaveFailure = () =>
+    getInterviewDraftWriteFailure(p.session, p.request.id);
   function answer(patch: Partial<Answer>) {
     save({
       ...draft(),
@@ -406,12 +371,8 @@ export function Interview(p: Props) {
     wait(true);
     try {
       await p.submit(value);
-      try {
-        localStorage.removeItem("pt:" + key);
-      } catch {
-        // Ignore storage removal errors.
-      }
-      mirrorDraft(null, true);
+      clearInterviewDraft(p.session, p.request.id);
+      p.saveDraft?.(null);
     } catch (e) {
       wait(false);
       fail(String(e));
@@ -641,7 +602,7 @@ export function Interview(p: Props) {
     onCleanup(() => {
       window.removeEventListener("keydown", keypress);
       chatEl?.removeEventListener("mousedown", onChatMouseDown);
-      flushMirrorDraft();
+      flushPendingDraftWrites();
     });
   });
 
@@ -1334,6 +1295,31 @@ export function Interview(p: Props) {
               <div class="error" role="alert">
                 {error()}
               </div>
+            </Show>
+            <Show when={draftSaveFailure()}>
+              {(failure) => (
+                <div
+                  class="row stashed-draft-bar"
+                  data-interview-draft-save-error
+                  role="alert"
+                >
+                  <span class="fill truncate">
+                    Draft not saved: {failure().error}
+                  </span>
+                  <button
+                    type="button"
+                    data-retry-interview-draft-save
+                    onClick={() => {
+                      void retryDraftWrite(
+                        "interview_drafts",
+                        interviewDraftStoreKey(p.session, p.request.id),
+                      );
+                    }}
+                  >
+                    Retry save
+                  </button>
+                </div>
+              )}
             </Show>
             <div class="interview-footer">
               <button

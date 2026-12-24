@@ -6,15 +6,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::{Context, Result};
+use base64::Engine as _;
 use pt_bridge::{
-    ClientStoreNamespace, ClientStoreSnapshot, EvidenceEntry, PartialClientPreferences,
-    RecentProjectEntry, SshHostConfig, StoreRecoveryWarning,
+    ClientPreferences, ClientStoreNamespace, ClientStoreSnapshot, EvidenceEntry,
+    PartialClientPreferences, RecentProjectEntry, SshHostConfig, StoreRecoveryWarning,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 
 pub const CURRENT_STORE_SCHEMA_VERSION: u64 = 1;
+const BLOB_SHA256_FIELD: &str = "blob_sha256";
+const BLOB_ENCODING_FIELD: &str = "blob_encoding";
 
 enum PartitionReadOutcome<T> {
     Loaded(T),
@@ -29,14 +33,16 @@ fn check_schema_version(value: &Value, path: &Path, label: &str) -> Result<bool>
     let Some(version_val) = obj.get("schema_version") else {
         return Ok(true);
     };
-    match version_val.as_u64() {
-        Some(v) if v == CURRENT_STORE_SCHEMA_VERSION => Ok(true),
-        Some(v) if v > CURRENT_STORE_SCHEMA_VERSION => Err(anyhow::anyhow!(
-            "unsupported {label} schema_version {v} in {} (maximum supported: {CURRENT_STORE_SCHEMA_VERSION})",
+    if let Some(num) = version_val.as_number() {
+        if num.as_u64() == Some(CURRENT_STORE_SCHEMA_VERSION) {
+            return Ok(true);
+        }
+        return Err(anyhow::anyhow!(
+            "unsupported {label} schema_version {num} in {} (supported: {CURRENT_STORE_SCHEMA_VERSION})",
             path.display()
-        )),
-        _ => Ok(false),
+        ));
     }
+    Ok(false)
 }
 
 fn read_json_partition<T: serde::de::DeserializeOwned>(
@@ -87,6 +93,27 @@ fn quarantine_corrupt_file(path: &Path, label: &str) -> Result<PathBuf> {
     let unique = uuid::Uuid::new_v4().simple();
     let quarantine_path = parent.join(format!("{stem}.corrupt-{ts_secs}-{unique}.json"));
 
+    // Enforce 0600 permissions BEFORE renaming into quarantine on a verified regular-file handle
+    // so the original stays at its active path if chmod fails.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = std::fs::File::open(path).with_context(|| {
+            format!("open corrupt {label} {} before quarantine", path.display())
+        })?;
+        let meta = file.metadata().with_context(|| {
+            format!("stat corrupt {label} {} before quarantine", path.display())
+        })?;
+        if !meta.is_file() {
+            anyhow::bail!(
+                "refusing to quarantine non-regular {label} {}",
+                path.display()
+            );
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 0600 corrupt {label} {}", path.display()))?;
+    }
+
     std::fs::rename(path, &quarantine_path).with_context(|| {
         format!(
             "quarantine corrupt {label} from {} to {} (refusing to overwrite original file)",
@@ -94,18 +121,6 @@ fn quarantine_corrupt_file(path: &Path, label: &str) -> Result<PathBuf> {
             quarantine_path.display()
         )
     })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&quarantine_path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| {
-                format!(
-                    "chmod 0600 quarantined {label} {}",
-                    quarantine_path.display()
-                )
-            })?;
-    }
 
     Ok(quarantine_path)
 }
@@ -159,6 +174,413 @@ fn atomic_write_0600(target_path: &Path, label: &str, bytes: &[u8]) -> Result<()
     Ok(())
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DraftNamespace {
+    Prompt,
+    Interview,
+}
+
+impl DraftNamespace {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Prompt => "prompt_drafts",
+            Self::Interview => "interview_drafts",
+        }
+    }
+
+    fn file_prefix(self) -> &'static str {
+        match self {
+            Self::Prompt => "prompt",
+            Self::Interview => "interview",
+        }
+    }
+
+    fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "prompt_drafts" => Some(Self::Prompt),
+            "interview_drafts" => Some(Self::Interview),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DraftRecordFile {
+    schema_version: u64,
+    namespace: String,
+    key: String,
+    value: Value,
+}
+
+/// Per-record durable draft store backed by `drafts/<ns>-<sha256(key)>.json`
+/// and content-addressed attachment blobs under `draft-attachments/<sha256>`.
+struct DraftRecordStore {
+    drafts_dir: PathBuf,
+    attachments_dir: PathBuf,
+    prompt_drafts: BTreeMap<String, Value>,
+    interview_drafts: BTreeMap<String, Value>,
+    record_digests: BTreeMap<(DraftNamespace, String), BTreeSet<String>>,
+}
+
+impl DraftRecordStore {
+    fn load_with_quarantine<F>(
+        state_dir: &Path,
+        quarantine: &F,
+        recovery_warnings: &mut Vec<StoreRecoveryWarning>,
+    ) -> Result<Self>
+    where
+        F: Fn(&Path, &str) -> Result<PathBuf>,
+    {
+        let mut store = Self {
+            drafts_dir: state_dir.join("drafts"),
+            attachments_dir: state_dir.join("draft-attachments"),
+            prompt_drafts: BTreeMap::new(),
+            interview_drafts: BTreeMap::new(),
+            record_digests: BTreeMap::new(),
+        };
+
+        let entries = match std::fs::read_dir(&store.drafts_dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(store),
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("read drafts directory {}", store.drafts_dir.display())
+                });
+            }
+        };
+
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry = entry.with_context(|| {
+                format!("read drafts directory entry in {}", store.drafts_dir.display())
+            })?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".json") || name.contains(".corrupt-") || name.contains(".tmp-") {
+                continue;
+            }
+            paths.push(path);
+        }
+        paths.sort();
+
+        for path in paths {
+            let outcome =
+                read_json_partition::<DraftRecordFile>(&path, "draft record", false)?;
+            match outcome {
+                PartitionReadOutcome::Missing => continue,
+                PartitionReadOutcome::Malformed => {
+                    Self::quarantine_record(&path, quarantine, recovery_warnings)?;
+                }
+                PartitionReadOutcome::Loaded(record) => {
+                    let Some(ns) = DraftNamespace::from_str(&record.namespace) else {
+                        Self::quarantine_record(&path, quarantine, recovery_warnings)?;
+                        continue;
+                    };
+                    if record.key.is_empty() {
+                        Self::quarantine_record(&path, quarantine, recovery_warnings)?;
+                        continue;
+                    }
+                    let mut digests = BTreeSet::new();
+                    match store.hydrate_attachments(&record.value, &mut digests)? {
+                        Some(hydrated) => {
+                            match ns {
+                                DraftNamespace::Prompt => {
+                                    store.prompt_drafts.insert(record.key.clone(), hydrated);
+                                }
+                                DraftNamespace::Interview => {
+                                    store.interview_drafts.insert(record.key.clone(), hydrated);
+                                }
+                            }
+                            if !digests.is_empty() {
+                                store.record_digests.insert((ns, record.key), digests);
+                            }
+                        }
+                        None => {
+                            Self::quarantine_record(&path, quarantine, recovery_warnings)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(store)
+    }
+
+    fn quarantine_record<F>(
+        path: &Path,
+        quarantine: &F,
+        recovery_warnings: &mut Vec<StoreRecoveryWarning>,
+    ) -> Result<()>
+    where
+        F: Fn(&Path, &str) -> Result<PathBuf>,
+    {
+        let quarantine_path = quarantine(path, "draft record")?;
+        let quarantine_str = quarantine_path.to_string_lossy().into_owned();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("draft.json");
+        recovery_warnings.push(StoreRecoveryWarning {
+            affected_data: "draft_record".to_string(),
+            message: format!(
+                "A saved draft record ({file_name}) was corrupted and quarantined at {quarantine_str}."
+            ),
+            quarantine_path: quarantine_str,
+        });
+        Ok(())
+    }
+
+    fn record_path(&self, ns: DraftNamespace, key: &str) -> PathBuf {
+        self.drafts_dir
+            .join(format!("{}-{}.json", ns.file_prefix(), sha256_hex(key.as_bytes())))
+    }
+
+    fn contains(&self, ns: DraftNamespace, key: &str) -> bool {
+        match ns {
+            DraftNamespace::Prompt => self.prompt_drafts.contains_key(key),
+            DraftNamespace::Interview => self.interview_drafts.contains_key(key),
+        }
+    }
+
+    fn put(&mut self, ns: DraftNamespace, key: String, value: Option<Value>) -> Result<()> {
+        let path = self.record_path(ns, &key);
+        let old_digests = self
+            .record_digests
+            .get(&(ns, key.clone()))
+            .cloned()
+            .unwrap_or_default();
+
+        match value {
+            Some(hydrated_val) => {
+                let mut new_digests = BTreeSet::new();
+                let externalized = self.externalize_attachments(&hydrated_val, &mut new_digests)?;
+                let record = DraftRecordFile {
+                    schema_version: CURRENT_STORE_SCHEMA_VERSION,
+                    namespace: ns.as_str().to_string(),
+                    key: key.clone(),
+                    value: externalized,
+                };
+                let bytes = serde_json::to_vec_pretty(&record)
+                    .context("serialize draft record")?;
+                atomic_write_0600(&path, "draft record", &bytes)?;
+
+                match ns {
+                    DraftNamespace::Prompt => {
+                        self.prompt_drafts.insert(key.clone(), hydrated_val);
+                    }
+                    DraftNamespace::Interview => {
+                        self.interview_drafts.insert(key.clone(), hydrated_val);
+                    }
+                }
+                if new_digests.is_empty() {
+                    self.record_digests.remove(&(ns, key));
+                } else {
+                    self.record_digests.insert((ns, key), new_digests.clone());
+                }
+                self.prune_unreferenced_blobs(&old_digests, &new_digests);
+            }
+            None => {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(err)
+                            .with_context(|| format!("remove draft record {}", path.display()));
+                    }
+                }
+                match ns {
+                    DraftNamespace::Prompt => {
+                        self.prompt_drafts.remove(&key);
+                    }
+                    DraftNamespace::Interview => {
+                        self.interview_drafts.remove(&key);
+                    }
+                }
+                self.record_digests.remove(&(ns, key));
+                self.prune_unreferenced_blobs(&old_digests, &BTreeSet::new());
+            }
+        }
+        Ok(())
+    }
+
+    fn prune_unreferenced_blobs(
+        &self,
+        old_digests: &BTreeSet<String>,
+        new_digests: &BTreeSet<String>,
+    ) {
+        for digest in old_digests {
+            if new_digests.contains(digest) {
+                continue;
+            }
+            let still_used = self
+                .record_digests
+                .values()
+                .any(|set| set.contains(digest));
+            if !still_used {
+                let _ = std::fs::remove_file(self.attachments_dir.join(digest));
+            }
+        }
+    }
+
+    fn externalize_attachments(
+        &self,
+        value: &Value,
+        digests: &mut BTreeSet<String>,
+    ) -> Result<Value> {
+        match value {
+            Value::Object(map) => {
+                if let (Some(Value::String(_media_type)), Some(Value::String(b64))) =
+                    (map.get("media_type"), map.get("data_base64"))
+                {
+                    if !map.contains_key(BLOB_SHA256_FIELD) {
+                        let (bytes, raw_encoding) = match base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                        {
+                            Ok(decoded)
+                                if base64::engine::general_purpose::STANDARD.encode(&decoded)
+                                    == *b64 =>
+                            {
+                                (decoded, false)
+                            }
+                            _ => (b64.as_bytes().to_vec(), true),
+                        };
+                        let digest = sha256_hex(&bytes);
+                        let blob_path = self.attachments_dir.join(&digest);
+                        if !blob_path.exists() {
+                            atomic_write_0600(&blob_path, "draft attachment", &bytes)?;
+                        }
+                        digests.insert(digest.clone());
+                        let mut next = serde_json::Map::with_capacity(map.len() + 1);
+                        for (k, v) in map {
+                            if k == "data_base64" {
+                                continue;
+                            }
+                            next.insert(k.clone(), self.externalize_attachments(v, digests)?);
+                        }
+                        next.insert(BLOB_SHA256_FIELD.to_string(), Value::String(digest));
+                        if raw_encoding {
+                            next.insert(
+                                BLOB_ENCODING_FIELD.to_string(),
+                                Value::String("raw".to_string()),
+                            );
+                        }
+                        return Ok(Value::Object(next));
+                    }
+                }
+                let mut next = serde_json::Map::with_capacity(map.len());
+                for (k, v) in map {
+                    next.insert(k.clone(), self.externalize_attachments(v, digests)?);
+                }
+                Ok(Value::Object(next))
+            }
+            Value::Array(items) => {
+                let mut next = Vec::with_capacity(items.len());
+                for item in items {
+                    next.push(self.externalize_attachments(item, digests)?);
+                }
+                Ok(Value::Array(next))
+            }
+            other => Ok(other.clone()),
+        }
+    }
+
+    fn hydrate_attachments(
+        &self,
+        value: &Value,
+        digests: &mut BTreeSet<String>,
+    ) -> Result<Option<Value>> {
+        match value {
+            Value::Object(map) => {
+                if let Some(Value::String(digest)) = map.get(BLOB_SHA256_FIELD) {
+                    if !is_valid_sha256_hex(digest) {
+                        return Ok(None);
+                    }
+                    let blob_path = self.attachments_dir.join(digest);
+                    let bytes = match std::fs::read(&blob_path) {
+                        Ok(bytes) => bytes,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            return Ok(None);
+                        }
+                        Err(err) => {
+                            return Err(err).with_context(|| {
+                                format!("read draft attachment {}", blob_path.display())
+                            });
+                        }
+                    };
+                    let encoding = map
+                        .get(BLOB_ENCODING_FIELD)
+                        .and_then(Value::as_str)
+                        .unwrap_or("base64");
+                    let data_base64 = match encoding {
+                        "raw" => match String::from_utf8(bytes) {
+                            Ok(s) => s,
+                            Err(_) => return Ok(None),
+                        },
+                        "base64" => base64::engine::general_purpose::STANDARD.encode(&bytes),
+                        _ => return Ok(None),
+                    };
+                    digests.insert(digest.clone());
+                    let mut next = serde_json::Map::with_capacity(map.len());
+                    for (k, v) in map {
+                        if k == BLOB_SHA256_FIELD || k == BLOB_ENCODING_FIELD {
+                            continue;
+                        }
+                        let Some(hv) = self.hydrate_attachments(v, digests)? else {
+                            return Ok(None);
+                        };
+                        next.insert(k.clone(), hv);
+                    }
+                    next.insert("data_base64".to_string(), Value::String(data_base64));
+                    return Ok(Some(Value::Object(next)));
+                }
+                let mut next = serde_json::Map::with_capacity(map.len());
+                for (k, v) in map {
+                    let Some(hv) = self.hydrate_attachments(v, digests)? else {
+                        return Ok(None);
+                    };
+                    next.insert(k.clone(), hv);
+                }
+                Ok(Some(Value::Object(next)))
+            }
+            Value::Array(items) => {
+                let mut next = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(hv) = self.hydrate_attachments(item, digests)? else {
+                        return Ok(None);
+                    };
+                    next.push(hv);
+                }
+                Ok(Some(Value::Array(next)))
+            }
+            other => Ok(Some(other.clone())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+struct PersistedClientStoreFile {
+    schema_version: u64,
+    view_strips: BTreeMap<String, Value>,
+    workbench_tabs: BTreeMap<String, Value>,
+    preferences: ClientPreferences,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 struct LegacyClientStoreFile {
     #[serde(flatten)]
@@ -167,12 +589,15 @@ struct LegacyClientStoreFile {
     session_evidence: BTreeMap<String, Vec<EvidenceEntry>>,
 }
 
-/// Loads and atomically persists `client-store.json` and `session-evidence.json`
-/// in the state directory.
+/// Loads and atomically persists `client-store.json`, `session-evidence.json`,
+/// and per-record drafts under `drafts/` + `draft-attachments/` in the state directory.
 pub struct ClientStore {
     path: PathBuf,
     evidence_path: PathBuf,
-    snapshot: ClientStoreSnapshot,
+    view_strips: BTreeMap<String, Value>,
+    workbench_tabs: BTreeMap<String, Value>,
+    preferences: ClientPreferences,
+    drafts: DraftRecordStore,
     session_evidence: BTreeMap<String, Vec<EvidenceEntry>>,
     recovery_warnings: Vec<StoreRecoveryWarning>,
 }
@@ -180,13 +605,15 @@ pub struct ClientStore {
 impl ClientStore {
     /// Load the store from `state_dir`, falling back to defaults when absent.
     ///
-    /// Malformed JSON partitions are quarantined independently with `0600` permissions
-    /// and reset to clean defaults with a structured [`StoreRecoveryWarning`].
+    /// Malformed JSON partitions and individual draft records are quarantined
+    /// independently with `0600` permissions and reset to clean defaults with
+    /// structured [`StoreRecoveryWarning`] entries.
     /// Permission, I/O, and unsupported `schema_version` errors fail load without
     /// quarantining or overwriting the file.
     ///
-    /// Transparently migrates any legacy `session_evidence` embedded in `client-store.json`
-    /// into `session-evidence.json` when the separate evidence partition does not yet exist.
+    /// Transparently migrates any legacy `session_evidence`, `prompt_drafts`, and
+    /// `interview_drafts` embedded in `client-store.json` into their dedicated
+    /// partitions on load.
     pub fn load(state_dir: &Path) -> Result<Self> {
         Self::load_with_quarantine(state_dir, quarantine_corrupt_file)
     }
@@ -216,7 +643,7 @@ impl ClientStore {
                 recovery_warnings.push(StoreRecoveryWarning {
                     affected_data: "client_store".to_string(),
                     message: format!(
-                        "Client preferences and drafts (client-store.json) were corrupted and reset to defaults. The unreadable file was quarantined at {quarantine_str}."
+                        "Client preferences (client-store.json) were corrupted and reset to defaults. The unreadable file was quarantined at {quarantine_str}."
                     ),
                     quarantine_path: quarantine_str,
                 });
@@ -237,6 +664,9 @@ impl ClientStore {
             PartitionReadOutcome::Malformed => {
                 let quarantine_path = quarantine(&evidence_path, "session evidence")?;
                 let quarantine_str = quarantine_path.to_string_lossy().into_owned();
+                // Persist an empty session-evidence.json partition so missing-partition
+                // migration on next startup cannot resurrect stale embedded legacy evidence.
+                atomic_write_0600(&evidence_path, "session evidence", b"{}")?;
                 recovery_warnings.push(StoreRecoveryWarning {
                     affected_data: "session_evidence".to_string(),
                     message: format!(
@@ -248,13 +678,44 @@ impl ClientStore {
             }
         };
 
-        Ok(Self {
+        let mut drafts =
+            DraftRecordStore::load_with_quarantine(state_dir, &quarantine, &mut recovery_warnings)?;
+
+        let had_legacy_drafts = !legacy.snapshot.prompt_drafts.is_empty()
+            || !legacy.snapshot.interview_drafts.is_empty();
+        if had_legacy_drafts {
+            for (k, v) in legacy.snapshot.prompt_drafts {
+                if !drafts.contains(DraftNamespace::Prompt, &k) {
+                    drafts.put(DraftNamespace::Prompt, k, Some(v))?;
+                }
+            }
+            for (k, v) in legacy.snapshot.interview_drafts {
+                if !drafts.contains(DraftNamespace::Interview, &k) {
+                    drafts.put(DraftNamespace::Interview, k, Some(v))?;
+                }
+            }
+        }
+
+        let store = Self {
             path,
             evidence_path,
-            snapshot: legacy.snapshot,
+            view_strips: legacy.snapshot.view_strips,
+            workbench_tabs: legacy.snapshot.workbench_tabs,
+            preferences: legacy.snapshot.preferences,
+            drafts,
             session_evidence,
             recovery_warnings,
-        })
+        };
+
+        if had_legacy_drafts {
+            store.write_client_store_file(
+                &store.view_strips,
+                &store.workbench_tabs,
+                &store.preferences,
+            )?;
+        }
+
+        Ok(store)
     }
 
     pub fn recovery_warnings(&self) -> &[StoreRecoveryWarning] {
@@ -262,11 +723,17 @@ impl ClientStore {
     }
 
     pub fn snapshot(&self) -> ClientStoreSnapshot {
-        self.snapshot.clone()
+        ClientStoreSnapshot {
+            prompt_drafts: self.drafts.prompt_drafts.clone(),
+            interview_drafts: self.drafts.interview_drafts.clone(),
+            view_strips: self.view_strips.clone(),
+            workbench_tabs: self.workbench_tabs.clone(),
+            preferences: self.preferences.clone(),
+        }
     }
 
     pub fn ssh_hosts(&self) -> Vec<SshHostConfig> {
-        self.snapshot.preferences.ssh_hosts.clone()
+        self.preferences.ssh_hosts.clone()
     }
 
     pub fn session_evidence(&self, session_key: &str) -> Vec<EvidenceEntry> {
@@ -295,36 +762,56 @@ impl ClientStore {
         self.commit_evidence(next)
     }
 
-    /// Insert or remove a namespaced entry, then persist `client-store.json`
-    /// without cloning or serializing `session_evidence`.
+    /// Insert or remove a namespaced entry.
+    /// Draft namespaces write exclusively to per-record files under `drafts/` (never touching
+    /// `client-store.json`); layout namespaces persist to `client-store.json`.
     pub fn put_entry(
         &mut self,
         namespace: ClientStoreNamespace,
         key: String,
         value: Option<Value>,
     ) -> Result<()> {
-        let mut next = self.snapshot.clone();
-        let map = match namespace {
-            ClientStoreNamespace::PromptDrafts => &mut next.prompt_drafts,
-            ClientStoreNamespace::InterviewDrafts => &mut next.interview_drafts,
-            ClientStoreNamespace::ViewStrips => &mut next.view_strips,
-            ClientStoreNamespace::WorkbenchTabs => &mut next.workbench_tabs,
-        };
-        match value {
-            Some(value) => {
-                map.insert(key, value);
+        match namespace {
+            ClientStoreNamespace::PromptDrafts => {
+                self.drafts.put(DraftNamespace::Prompt, key, value)
             }
-            None => {
-                map.remove(&key);
+            ClientStoreNamespace::InterviewDrafts => {
+                self.drafts.put(DraftNamespace::Interview, key, value)
+            }
+            ClientStoreNamespace::ViewStrips => {
+                let mut next = self.view_strips.clone();
+                match value {
+                    Some(v) => {
+                        next.insert(key, v);
+                    }
+                    None => {
+                        next.remove(&key);
+                    }
+                }
+                self.write_client_store_file(&next, &self.workbench_tabs, &self.preferences)?;
+                self.view_strips = next;
+                Ok(())
+            }
+            ClientStoreNamespace::WorkbenchTabs => {
+                let mut next = self.workbench_tabs.clone();
+                match value {
+                    Some(v) => {
+                        next.insert(key, v);
+                    }
+                    None => {
+                        next.remove(&key);
+                    }
+                }
+                self.write_client_store_file(&self.view_strips, &next, &self.preferences)?;
+                self.workbench_tabs = next;
+                Ok(())
             }
         }
-        self.commit_snapshot(next)
     }
 
     /// Merge partial preferences into the store, persisting to disk before updating memory.
     pub fn save_preferences(&mut self, partial: PartialClientPreferences) -> Result<()> {
-        let mut next = self.snapshot.clone();
-        let preferences = &mut next.preferences;
+        let mut preferences = self.preferences.clone();
         if let Some(theme_id) = partial.theme_id {
             let trimmed = theme_id.trim();
             preferences.theme_id = if trimmed.is_empty() {
@@ -401,7 +888,9 @@ impl ClientStore {
         if let Some(prevent_sleep) = partial.prevent_sleep_while_running {
             preferences.prevent_sleep_while_running = Some(prevent_sleep);
         }
-        self.commit_snapshot(next)
+        self.write_client_store_file(&self.view_strips, &self.workbench_tabs, &preferences)?;
+        self.preferences = preferences;
+        Ok(())
     }
 
     pub fn record_recent_project(
@@ -411,8 +900,8 @@ impl ClientStore {
         project_name: &str,
         at_ms: i64,
     ) -> Result<()> {
-        let mut next = self.snapshot.clone();
-        let recents = &mut next.preferences.recent_projects;
+        let mut preferences = self.preferences.clone();
+        let recents = &mut preferences.recent_projects;
         recents.retain(|r| !(r.host_id == host_id && r.project_path == project_path));
         recents.insert(
             0,
@@ -426,15 +915,26 @@ impl ClientStore {
         if recents.len() > 60 {
             recents.truncate(60);
         }
-        self.commit_snapshot(next)
+        self.write_client_store_file(&self.view_strips, &self.workbench_tabs, &preferences)?;
+        self.preferences = preferences;
+        Ok(())
     }
 
-    fn commit_snapshot(&mut self, next: ClientStoreSnapshot) -> Result<()> {
+    fn write_client_store_file(
+        &self,
+        view_strips: &BTreeMap<String, Value>,
+        workbench_tabs: &BTreeMap<String, Value>,
+        preferences: &ClientPreferences,
+    ) -> Result<()> {
+        let persisted = PersistedClientStoreFile {
+            schema_version: CURRENT_STORE_SCHEMA_VERSION,
+            view_strips: view_strips.clone(),
+            workbench_tabs: workbench_tabs.clone(),
+            preferences: preferences.clone(),
+        };
         let bytes =
-            serde_json::to_vec_pretty(&next).context("serialize client store snapshot")?;
-        atomic_write_0600(&self.path, "client store", &bytes)?;
-        self.snapshot = next;
-        Ok(())
+            serde_json::to_vec_pretty(&persisted).context("serialize client store snapshot")?;
+        atomic_write_0600(&self.path, "client store", &bytes)
     }
 
     fn commit_evidence(&mut self, next: BTreeMap<String, Vec<EvidenceEntry>>) -> Result<()> {
@@ -566,7 +1066,7 @@ impl AsyncClientStore {
     pub fn from_store(store: ClientStore) -> Self {
         let recovery_warnings = store.recovery_warnings.clone();
         let cache = Arc::new(StdMutex::new(ClientStoreReadCache {
-            snapshot: store.snapshot.clone(),
+            snapshot: store.snapshot(),
             session_evidence: store.session_evidence.clone(),
         }));
         let (tx, rx) = mpsc::unbounded_channel();
@@ -1134,16 +1634,16 @@ mod tests {
         assert_eq!(mem.theme_id.as_deref(), Some("rose-pine"));
         assert_eq!(mem.font_size_px, Some(15));
 
-        // Remove the blocking directory and perform an unrelated store write;
+        // Remove the blocking directory and perform an unrelated client-store write;
         // the failed preference mutation must NOT leak onto disk.
         std::fs::remove_dir(&store_path).expect("remove blocking directory");
         store
             .put_entry(
-                ClientStoreNamespace::PromptDrafts,
-                "draft-1".to_string(),
-                Some(serde_json::json!("hello")),
+                ClientStoreNamespace::ViewStrips,
+                "strip-1".to_string(),
+                Some(serde_json::json!({ "ids": ["chat"] })),
             )
-            .expect("unrelated store write succeeds");
+            .expect("unrelated client-store write succeeds");
 
         let reloaded = ClientStore::load(&dir).expect("reload store after unrelated write");
         assert_eq!(
@@ -1152,8 +1652,8 @@ mod tests {
         );
         assert_eq!(reloaded.snapshot().preferences.font_size_px, Some(15));
         assert_eq!(
-            reloaded.snapshot().prompt_drafts.get("draft-1"),
-            Some(&serde_json::json!("hello"))
+            reloaded.snapshot().view_strips.get("strip-1"),
+            Some(&serde_json::json!({ "ids": ["chat"] }))
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1292,9 +1792,11 @@ mod tests {
         r3.expect("v3");
         assert_eq!(store.snapshot().prompt_drafts.get("k"), Some(&json!("v3")));
 
-        // Block client-store.json with a directory so the next write fails.
+        // Block client-store.json with a directory so the next preference write fails.
         let store_path = dir.join("client-store.json");
-        std::fs::remove_file(&store_path).expect("remove store file");
+        if store_path.exists() {
+            std::fs::remove_file(&store_path).expect("remove store file");
+        }
         std::fs::create_dir(&store_path).expect("block store path");
 
         let err = store
@@ -1701,6 +2203,374 @@ mod tests {
                 corrupt_membership
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_record_draft_writes_and_deletes_are_isolated_from_client_store() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-per-record-drafts-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut store = ClientStore::load(&dir).expect("load fresh store");
+        store
+            .put_entry(
+                ClientStoreNamespace::PromptDrafts,
+                "local:s1".to_string(),
+                Some(json!({ "parts": ["draft one"], "images": [] })),
+            )
+            .expect("write prompt draft");
+        store
+            .put_entry(
+                ClientStoreNamespace::InterviewDrafts,
+                "[\"local:s1\",\"req-1\"]".to_string(),
+                Some(json!({ "fingerprint": "fp1", "index": 0, "answers": [], "feedback": "hi" })),
+            )
+            .expect("write interview draft");
+
+        // Writing drafts must not create or touch client-store.json.
+        assert!(
+            !dir.join("client-store.json").exists(),
+            "draft writes must not touch client-store.json"
+        );
+        let draft_files: Vec<PathBuf> = std::fs::read_dir(dir.join("drafts"))
+            .expect("read drafts dir")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        assert_eq!(draft_files.len(), 2, "expected 2 per-record draft files");
+        #[cfg(unix)]
+        for file in &draft_files {
+            assert_mode_0600(file);
+        }
+
+        let mut reloaded = ClientStore::load(&dir).expect("reload per-record drafts");
+        assert_eq!(
+            reloaded.snapshot().prompt_drafts["local:s1"]["parts"][0],
+            "draft one"
+        );
+        assert_eq!(
+            reloaded.snapshot().interview_drafts["[\"local:s1\",\"req-1\"]"]["feedback"],
+            "hi"
+        );
+
+        // Deleting a draft removes its individual record file.
+        reloaded
+            .put_entry(ClientStoreNamespace::PromptDrafts, "local:s1".to_string(), None)
+            .expect("delete prompt draft");
+        let remaining: Vec<PathBuf> = std::fs::read_dir(dir.join("drafts"))
+            .expect("read drafts dir")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        assert_eq!(remaining.len(), 1, "deleting draft must remove its record file");
+
+        let reloaded2 = ClientStore::load(&dir).expect("reload after delete");
+        assert!(!reloaded2.snapshot().prompt_drafts.contains_key("local:s1"));
+        assert!(reloaded2
+            .snapshot()
+            .interview_drafts
+            .contains_key("[\"local:s1\",\"req-1\"]"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_addressed_attachment_dedup_across_rewrites_stashes_and_drafts() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-attachment-dedup-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+        let mut store = ClientStore::load(&dir).expect("load fresh store");
+
+        // Write draft with the same image in active payload and recall_stash.
+        let draft1 = json!({
+            "parts": ["first"],
+            "images": [{ "media_type": "image/png", "data_base64": png_b64 }],
+            "recall_stash": {
+                "parts": ["stashed"],
+                "images": [{ "media_type": "image/png", "data_base64": png_b64 }]
+            }
+        });
+        store
+            .put_entry(
+                ClientStoreNamespace::PromptDrafts,
+                "local:s1".to_string(),
+                Some(draft1.clone()),
+            )
+            .expect("write draft 1");
+
+        // Rewrite draft 1 and write a second draft referencing the exact same image.
+        let draft1_v2 = json!({
+            "parts": ["first edited"],
+            "images": [{ "media_type": "image/png", "data_base64": png_b64 }],
+            "recall_stash": {
+                "parts": ["stashed"],
+                "images": [{ "media_type": "image/png", "data_base64": png_b64 }]
+            }
+        });
+        store
+            .put_entry(
+                ClientStoreNamespace::PromptDrafts,
+                "local:s1".to_string(),
+                Some(draft1_v2.clone()),
+            )
+            .expect("rewrite draft 1");
+        store
+            .put_entry(
+                ClientStoreNamespace::PromptDrafts,
+                "local:s2".to_string(),
+                Some(json!({
+                    "parts": ["second"],
+                    "images": [{ "media_type": "image/png", "data_base64": png_b64 }]
+                })),
+            )
+            .expect("write draft 2");
+
+        // Exactly ONE blob file should exist under draft-attachments/.
+        let blobs: Vec<PathBuf> = std::fs::read_dir(dir.join("draft-attachments"))
+            .expect("read attachments dir")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        assert_eq!(blobs.len(), 1, "identical image bytes must be deduplicated to one blob");
+        #[cfg(unix)]
+        assert_mode_0600(&blobs[0]);
+
+        // Record JSON on disk must reference blob_sha256 instead of embedding data_base64.
+        let draft_files: Vec<PathBuf> = std::fs::read_dir(dir.join("drafts"))
+            .expect("read drafts dir")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        for path in &draft_files {
+            let raw = std::fs::read_to_string(path).expect("read draft file");
+            assert!(
+                !raw.contains(png_b64),
+                "draft record should reference attachment by digest, not inline base64"
+            );
+            assert!(raw.contains(BLOB_SHA256_FIELD));
+        }
+
+        // Reloading hydrates the full base64 image losslessly.
+        let mut reloaded = ClientStore::load(&dir).expect("reload store");
+        assert_eq!(reloaded.snapshot().prompt_drafts["local:s1"], draft1_v2);
+        assert_eq!(
+            reloaded.snapshot().prompt_drafts["local:s2"]["images"][0]["data_base64"],
+            png_b64
+        );
+
+        // Deleting s1 keeps the blob because s2 still references it.
+        reloaded
+            .put_entry(ClientStoreNamespace::PromptDrafts, "local:s1".to_string(), None)
+            .expect("delete s1");
+        assert!(blobs[0].is_file(), "blob must remain while s2 references it");
+
+        // Deleting s2 removes the now-unreferenced blob.
+        reloaded
+            .put_entry(ClientStoreNamespace::PromptDrafts, "local:s2".to_string(), None)
+            .expect("delete s2");
+        assert!(!blobs[0].exists(), "unreferenced blob should be pruned");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_drafts_in_client_store_migrate_once_to_per_record_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-legacy-draft-migration-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+        let legacy = json!({
+            "prompt_drafts": {
+                "local:legacy": {
+                    "parts": ["migrated draft"],
+                    "images": [{ "media_type": "image/png", "data_base64": png_b64 }]
+                }
+            },
+            "interview_drafts": {
+                "[\"local:legacy\",\"req-9\"]": {
+                    "fingerprint": "fp9",
+                    "index": 1,
+                    "answers": [],
+                    "feedback": "looks good"
+                }
+            },
+            "view_strips": { "local:legacy": { "ids": ["chat"] } },
+            "workbench_tabs": {},
+            "preferences": { "theme_id": "rose-pine" }
+        });
+        std::fs::write(
+            dir.join("client-store.json"),
+            serde_json::to_vec_pretty(&legacy).expect("serialize legacy"),
+        )
+        .expect("write legacy client-store");
+
+        let store = ClientStore::load(&dir).expect("load and migrate legacy store");
+        assert_eq!(
+            store.snapshot().prompt_drafts["local:legacy"]["parts"][0],
+            "migrated draft"
+        );
+        assert_eq!(
+            store.snapshot().prompt_drafts["local:legacy"]["images"][0]["data_base64"],
+            png_b64
+        );
+        assert_eq!(
+            store.snapshot().interview_drafts["[\"local:legacy\",\"req-9\"]"]["feedback"],
+            "looks good"
+        );
+        assert_eq!(
+            store.snapshot().preferences.theme_id.as_deref(),
+            Some("rose-pine")
+        );
+
+        // client-store.json must now be rewritten without prompt_drafts / interview_drafts.
+        let rewritten: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("client-store.json")).expect("read client-store"),
+        )
+        .expect("parse rewritten client-store");
+        assert!(rewritten.get("prompt_drafts").is_none());
+        assert!(rewritten.get("interview_drafts").is_none());
+        assert_eq!(rewritten["preferences"]["theme_id"], "rose-pine");
+
+        // Per-record draft files and attachment blob exist on disk.
+        let draft_count = std::fs::read_dir(dir.join("drafts"))
+            .expect("read drafts dir")
+            .count();
+        assert_eq!(draft_count, 2);
+        let blob_count = std::fs::read_dir(dir.join("draft-attachments"))
+            .expect("read draft-attachments dir")
+            .count();
+        assert_eq!(blob_count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_draft_record_is_quarantined_independently_and_future_schema_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-corrupt-draft-record-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut store = ClientStore::load(&dir).expect("init store");
+        store
+            .put_entry(
+                ClientStoreNamespace::PromptDrafts,
+                "local:healthy".to_string(),
+                Some(json!({ "parts": ["still intact"], "images": [] })),
+            )
+            .expect("write healthy draft");
+
+        // Write a corrupt draft record alongside the healthy one.
+        let corrupt_path = dir.join("drafts").join("prompt-bad.json");
+        std::fs::write(&corrupt_path, b"{ truncated json").expect("write corrupt draft");
+
+        let recovered = ClientStore::load(&dir).expect("recover corrupt draft record");
+        assert_eq!(
+            recovered.snapshot().prompt_drafts["local:healthy"]["parts"][0],
+            "still intact"
+        );
+        assert!(!corrupt_path.exists());
+        assert_eq!(recovered.recovery_warnings().len(), 1);
+        let warn = &recovered.recovery_warnings()[0];
+        assert_eq!(warn.affected_data, "draft_record");
+        let qpath = PathBuf::from(&warn.quarantine_path);
+        assert!(qpath.is_file());
+        #[cfg(unix)]
+        assert_mode_0600(&qpath);
+
+        // Unsupported schema_version (both 0 and > CURRENT) fails without quarantining.
+        for bad_ver in [0_u64, 99_u64] {
+            let bad_schema_path = dir.join("drafts").join("prompt-badschema.json");
+            let payload = serde_json::to_vec_pretty(&json!({
+                "schema_version": bad_ver,
+                "namespace": "prompt_drafts",
+                "key": "local:badver",
+                "value": {}
+            }))
+            .expect("serialize bad schema");
+            std::fs::write(&bad_schema_path, &payload).expect("write bad schema draft");
+
+            let err = ClientStore::load(&dir)
+                .err()
+                .expect("unsupported draft schema_version must fail");
+            assert!(err.to_string().contains("schema_version"));
+            assert_eq!(
+                std::fs::read(&bad_schema_path).expect("read untouched bad schema"),
+                payload
+            );
+            std::fs::remove_file(&bad_schema_path).expect("cleanup bad schema");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_session_evidence_quarantine_does_not_resurrect_legacy_evidence_on_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-no-resurrect-evidence-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let legacy_entry = sample_evidence_entry("/tmp/repo/stale-legacy.rs");
+        let legacy_client = json!({
+            "preferences": { "theme_id": "default" },
+            "session_evidence": {
+                "local:s1": [legacy_entry]
+            }
+        });
+        std::fs::write(
+            dir.join("client-store.json"),
+            serde_json::to_vec_pretty(&legacy_client).expect("serialize legacy client"),
+        )
+        .expect("write legacy client-store");
+        std::fs::write(dir.join("session-evidence.json"), b"{corrupt")
+            .expect("write corrupt session-evidence");
+
+        // First load quarantines corrupt session-evidence.json and writes empty replacement.
+        let first = ClientStore::load(&dir).expect("first load recovers");
+        assert!(first.session_evidence("local:s1").is_empty());
+        assert_eq!(first.recovery_warnings().len(), 1);
+        assert!(dir.join("session-evidence.json").is_file());
+
+        // Second load must NOT resurrect stale embedded legacy evidence from client-store.json.
+        let second = ClientStore::load(&dir).expect("second load");
+        assert!(second.recovery_warnings().is_empty());
+        assert!(second.session_evidence("local:s1").is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_version_zero_is_rejected_without_quarantine() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-schema-zero-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let zero_client = serde_json::to_vec_pretty(&json!({
+            "schema_version": 0,
+            "preferences": { "theme_id": "v0" }
+        }))
+        .expect("serialize schema 0");
+        let client_path = dir.join("client-store.json");
+        std::fs::write(&client_path, &zero_client).expect("write schema 0");
+
+        let err = ClientStore::load(&dir)
+            .err()
+            .expect("schema_version 0 must fail without quarantine");
+        assert!(err.to_string().contains("schema_version"));
+        assert_eq!(std::fs::read(&client_path).expect("read client"), zero_client);
+        assert!(list_corrupt_files(&dir, "client-store").is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

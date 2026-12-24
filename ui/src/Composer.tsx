@@ -76,9 +76,13 @@ import {
 import { ImageLightbox, type LightboxImage } from "./ImageLightbox";
 import { Modal, hasOpenModal } from "./Modal";
 import {
+  beginPromptRecall,
   cancelDraftSubmission,
   cloneDraftBasePayload,
+  finishPromptRecallPastNewest,
+  getPromptDraft,
   getQueuedItemPayload,
+  getSessionDraftWriteFailure,
   isBaseDraftPayloadNonEmpty,
   isDraftPayloadNonEmpty,
   isMountedDraftEditorActive,
@@ -91,6 +95,7 @@ import {
   removeQueuedItemPayload,
   restoreRecoveredPrompt,
   restoreRejectedFirstPromptPayload,
+  retrySessionDraftWrite,
   swapStashedRecallDraft,
   saveQueuedItemPayload,
   type DraftBasePayload,
@@ -364,9 +369,8 @@ export function Composer(p: {
   onRegisterDropHandler?: (handler: ((e: DragEvent) => Promise<void>) | null) => void;
 }) {
   const id = p.view.session_key,
-    key = "draft:" + id,
     histKey = "prompt-history:" + id,
-    initial = local<DraftPayload>(key, { parts: [], images: [] }),
+    initial = getPromptDraft(id) ?? { parts: [], images: [] },
     call = p.client.call,
     writeDraftStore = (sessionKey: string, value: unknown | null) =>
       p.client.putStore("prompt_drafts", sessionKey, value);
@@ -381,10 +385,10 @@ export function Composer(p: {
     range: Range | undefined,
     peekTimer: number | undefined,
     historyIdx = -1,
+    createdRecallStashThisWalk = false,
     isMounted = true,
     disposed = false,
     draftGeneration = 0,
-    stashedDraft: DraftPayload | null = null,
     reverseSearchStash: DraftBasePayload | null = null,
     reverseSearchReqSeq = 0,
     compositionEndedAt = 0,
@@ -1601,7 +1605,7 @@ export function Composer(p: {
       lastSharedHistoryIdentity = identity;
       setSharedHistoryState({ identity, entries: [] });
       historyIdx = -1;
-      stashedDraft = null;
+      createdRecallStashThisWalk = false;
       resetReverseSearchState();
     }
     loadSharedHistory(pm, identity);
@@ -1650,19 +1654,35 @@ export function Composer(p: {
     const stash = reverseSearchStash;
     resetReverseSearchState();
     if (matched !== undefined) {
-      const preservedChips = (stash?.parts ?? []).filter(
-        (part) => typeof part !== "string",
+      const existingStash = stashedForRecall();
+      const failed = rejectedFirstPrompt();
+      const currentForRecall: DraftPayload = {
+        parts: stash ? cloneDraftBasePayload(stash).parts : parts(),
+        images: stash ? cloneDraftBasePayload(stash).images : [...images()],
+        recall_stash: existingStash
+          ? cloneDraftBasePayload(existingStash)
+          : null,
+        failed_prompt: failed
+          ? {
+              payload: cloneDraftBasePayload(failed.payload),
+              error: failed.error,
+            }
+          : null,
+      };
+      const res = beginPromptRecall(currentForRecall, matched);
+      if (!res.accepted) {
+        info("Send or restore your stashed draft first.");
+        requestAnimationFrame(() => el?.focus());
+        return;
+      }
+      historyIdx = -1;
+      createdRecallStashThisWalk = false;
+      setStashedForRecall(
+        res.next.recall_stash
+          ? cloneDraftBasePayload(res.next.recall_stash)
+          : null,
       );
-      const nextParts: DraftPart[] = preservedChips.length
-        ? [matched, " ", ...preservedChips]
-        : [matched];
-      applyDraftToDom(
-        {
-          parts: nextParts,
-          images: stash ? [...stash.images] : [...images()],
-        },
-        true,
-      );
+      applyDraftToDom(res.next, true);
       save();
     } else if (stash) {
       applyDraftToDom(stash, false);
@@ -1791,32 +1811,68 @@ export function Composer(p: {
       ? caretRect.top <= minTop + tol
       : caretRect.bottom >= maxBottom - tol;
   }
+  function persistHistoryStep() {
+    if (
+      !isDraftGenerationActive(draftGeneration) ||
+      !isMountedDraftEditorActive(id, editorToken)
+    ) {
+      return;
+    }
+    const value = syncContent();
+    recordDraftEdit(id, value, writeDraftStore, { editorToken });
+  }
   function stepPromptHistory(delta: -1 | 1): boolean {
     if (isSubmissionBlocked()) return false;
     const entries = mergedPromptHistory();
     if (!entries.length) return false;
     if (delta === -1) {
       if (historyIdx < 0) {
-        stashedDraft = { parts: parts(), images: [...images()] };
+        const res = beginPromptRecall(
+          syncContent(),
+          entries[entries.length - 1],
+        );
+        if (!res.accepted) {
+          return false;
+        }
+        createdRecallStashThisWalk = res.createdStash;
         historyIdx = entries.length - 1;
+        setStashedForRecall(
+          res.next.recall_stash
+            ? cloneDraftBasePayload(res.next.recall_stash)
+            : null,
+        );
+        applyDraftToDom(res.next);
+        persistHistoryStep();
+        return true;
       } else if (historyIdx > 0) {
         historyIdx -= 1;
       } else {
         return true;
       }
       applyDraftToDom({ parts: [entries[historyIdx]], images: [] });
+      persistHistoryStep();
       return true;
     }
     if (historyIdx < 0) return false;
     if (historyIdx < entries.length - 1) {
       historyIdx += 1;
       applyDraftToDom({ parts: [entries[historyIdx]], images: [] });
+      persistHistoryStep();
       return true;
     }
-    const restorePayload = stashedDraft ?? { parts: [], images: [] };
+    const restorePayload = finishPromptRecallPastNewest(
+      syncContent(),
+      createdRecallStashThisWalk,
+    );
     historyIdx = -1;
-    stashedDraft = null;
+    createdRecallStashThisWalk = false;
+    setStashedForRecall(
+      restorePayload.recall_stash
+        ? cloneDraftBasePayload(restorePayload.recall_stash)
+        : null,
+    );
     applyDraftToDom(restorePayload);
+    persistHistoryStep();
     return true;
   }
   function syncContent(): DraftPayload {
@@ -1855,7 +1911,7 @@ export function Composer(p: {
     }
     if (!applyingHistory) {
       historyIdx = -1;
-      stashedDraft = null;
+      createdRecallStashThisWalk = false;
     }
     if (!syncingFromStore && !applyingHistory && historyIdx < 0 && el) {
       const presentUids = new Set<string>();
@@ -1870,8 +1926,7 @@ export function Composer(p: {
       }
     }
     const value = syncContent();
-    if (!recordDraftEdit(id, value, writeDraftStore, { editorToken }))
-      info("Could not save this draft locally. Keep this view open.");
+    recordDraftEdit(id, value, writeDraftStore, { editorToken });
   }
   function clearMounted() {
     invalidateDraftGeneration();
@@ -1879,7 +1934,8 @@ export function Composer(p: {
     if (el) el.replaceChildren();
     range = undefined;
     historyIdx = -1;
-    stashedDraft = null;
+    createdRecallStashThisWalk = false;
+    setStashedForRecall(null);
     resetReverseSearchState();
     pasteUndoStack = [];
     setSuppressSuggest(false);
@@ -2038,7 +2094,7 @@ export function Composer(p: {
       if (!opts?.preserveDom) {
         invalidateDraftGeneration();
         historyIdx = -1;
-        stashedDraft = null;
+        createdRecallStashThisWalk = false;
         resetReverseSearchState();
         pasteUndoStack = [];
         setSuppressSuggest(false);
@@ -2065,7 +2121,7 @@ export function Composer(p: {
           : null,
       };
     };
-    const current = local<DraftPayload>(key, { parts: [], images: [] });
+    const current = getPromptDraft(id) ?? { parts: [], images: [] };
     setImages(current.images ?? []);
     setStashedForRecall(
       current.recall_stash ? cloneDraftBasePayload(current.recall_stash) : null,
@@ -2719,6 +2775,8 @@ export function Composer(p: {
     if (isSubmissionBlocked()) return;
     const next = swapStashedRecallDraft(syncContent());
     if (!next) return;
+    historyIdx = -1;
+    createdRecallStashThisWalk = false;
     setStashedForRecall(
       next.recall_stash ? cloneDraftBasePayload(next.recall_stash) : null,
     );
@@ -3964,7 +4022,7 @@ export function Composer(p: {
       reconcileAcceptedDraft(d.sessionKey, d.draftId, writeDraftStore);
       if (isCurrentDialog) {
         historyIdx = -1;
-        stashedDraft = null;
+        createdRecallStashThisWalk = false;
         resetReverseSearchState();
         pasteUndoStack = [];
         if (d.kind === "feedback") {
@@ -4089,7 +4147,7 @@ export function Composer(p: {
         persist(targetHistKey, nextHistory);
       }
       historyIdx = -1;
-      stashedDraft = null;
+      createdRecallStashThisWalk = false;
       resetReverseSearchState();
       pasteUndoStack = [];
       reconcileAcceptedDraft(id, draft, writeDraftStore);
@@ -4522,6 +4580,24 @@ export function Composer(p: {
             </div>
           </Show>
         </div>
+      </Show>
+      <Show when={getSessionDraftWriteFailure(id)}>
+        {(failure) => (
+          <div class="row stashed-draft-bar" data-draft-save-error role="alert">
+            <span class="fill truncate">
+              Could not save draft: {failure().error}
+            </span>
+            <button
+              type="button"
+              data-retry-draft-save
+              onClick={() => {
+                void retrySessionDraftWrite(id, writeDraftStore);
+              }}
+            >
+              Retry save
+            </button>
+          </div>
+        )}
       </Show>
       <Show when={status()}>
         <div class="notice">
@@ -5036,7 +5112,7 @@ export function Composer(p: {
             pasteUndoStack = [];
             if (reverseSearchOpen()) resetReverseSearchState();
             historyIdx = -1;
-            stashedDraft = null;
+            createdRecallStashThisWalk = false;
           }
           save();
         }}
