@@ -3039,8 +3039,39 @@ fn apply_polled_activity_snapshot(
 
 struct PolledHistoryFetch {
     result: Option<Result<HistoryTail, String>>,
+    first_observed_total_items: Option<u64>,
     effective_initial_offset: u64,
     invalidate_continuation: bool,
+}
+
+impl PolledHistoryFetch {
+    fn apply_to(
+        &self,
+        tracker: &mut BackgroundTracker,
+        sync: &SessionSyncSnapshotV1,
+        state: &SessionStateSnapshot,
+        last_active_at_ms: &mut Option<u64>,
+    ) {
+        if self.invalidate_continuation {
+            tracker.clear_history_continuation();
+        }
+        // Keep the first checkpoint's boundary even if expiry discarded its pages.
+        // Include it in the high-water check so a shorter fresh tail resets it.
+        if !tracker.initialized && tracker.initial_baseline_total_items.is_none() {
+            tracker.initial_baseline_total_items = self.first_observed_total_items;
+        }
+        apply_polled_activity_snapshot(
+            tracker,
+            sync,
+            state,
+            self.effective_initial_offset,
+            self.invalidate_continuation,
+            self.result
+                .as_ref()
+                .map(|res| res.as_ref().map_err(String::as_str)),
+            last_active_at_ms,
+        );
+    }
 }
 
 fn is_invalid_history_continuation_error(err: &ClientError) -> bool {
@@ -3067,6 +3098,7 @@ async fn fetch_polled_history_tail(
     } else {
         0
     };
+    let mut first_observed_total_items = None;
     let mut combined: Option<HistoryTail> = None;
     let mut fetch_err: Option<String> = None;
     let mut invalidate_continuation = false;
@@ -3090,6 +3122,7 @@ async fn fetch_polled_history_tail(
         .await
         {
             Ok(Ok(page)) => {
+                first_observed_total_items.get_or_insert(page.value.total_items);
                 let fetched_count = page.value.items.len() as u64;
                 let total_items = Some(page.value.total_items);
                 let continuation = page.value.next_page.clone();
@@ -3163,6 +3196,7 @@ async fn fetch_polled_history_tail(
 
     PolledHistoryFetch {
         result,
+        first_observed_total_items,
         effective_initial_offset,
         invalidate_continuation,
     }
@@ -3387,25 +3421,15 @@ async fn poll_single_unsubscribed_session(
     } else {
         PolledHistoryFetch {
             result: None,
+            first_observed_total_items: None,
             effective_initial_offset: 0,
             invalidate_continuation: false,
         }
     };
-    if fetched.invalidate_continuation {
-        tracker.clear_history_continuation();
-    }
-    let fetched_tail = fetched.result;
-
-    let tail_ref = fetched_tail
-        .as_ref()
-        .map(|res| res.as_ref().map_err(String::as_str));
-    apply_polled_activity_snapshot(
+    fetched.apply_to(
         &mut tracker,
         &sync.value,
         &state.value,
-        fetched.effective_initial_offset,
-        fetched.invalidate_continuation,
-        tail_ref,
         &mut last_active_at_ms,
     );
     tracker
@@ -3423,7 +3447,8 @@ async fn poll_single_unsubscribed_session(
 
     let tail_incomplete = tracker.history_tail_incomplete
         || fetched.invalidate_continuation
-        || fetched_tail
+        || fetched
+            .result
             .as_ref()
             .is_some_and(|res| res.as_ref().is_ok_and(|tail| !tail.is_complete()));
 
@@ -19000,6 +19025,109 @@ mod tests {
             tracker.activity.unread_completion(),
             "new replacement turn after rewind must produce an unread completion"
         );
+    }
+
+    #[tokio::test]
+    async fn polled_history_first_fetch_keeps_baseline_across_checkpoint_expiry() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // New turns retire prior notifications, so exercise each final outcome separately.
+        for (total, outcome) in [(104, "succeeded"), (104, "failed"), (98, "failed")] {
+            let mut items = Vec::new();
+            for index in (0..total).step_by(2) {
+                let id = format!("turn-{index}");
+                items.push(user_history_item(index, &id));
+                let result = if index + 2 == total {
+                    outcome
+                } else {
+                    "succeeded"
+                };
+                items.push(outcome_history_item(index + 1, &id, result));
+            }
+            let first = json!({
+                "checkpoint_id": "original", "expires_at": "2099-01-01T00:00:00Z",
+                "total_items": 100, "truncated": false, "items": &items[..40],
+                "next_page": "expired",
+            });
+            // Leave the rewound scan incomplete so its new boundary remains observable.
+            let rewind = total < 100;
+            let fresh_len = if rewind { 60 } else { items.len() };
+            let fresh = json!({
+                "checkpoint_id": "replacement", "expires_at": "2099-01-01T00:00:00Z",
+                "total_items": total, "truncated": false, "items": &items[..fresh_len],
+                "next_page": rewind.then_some("remaining"),
+            });
+            let requests = Arc::new(AtomicUsize::new(0));
+            let count = requests.clone();
+            let handler = move |uri: axum::http::Uri| {
+                let response = match (count.fetch_add(1, Ordering::SeqCst), uri.query()) {
+                    (0, Some("checkpoint=fresh")) => (StatusCode::OK, Json(first.clone())),
+                    (1, Some("checkpoint=expired")) => (
+                        StatusCode::GONE,
+                        Json(json!({"code": "checkpoint_expired", "message": "expired"})),
+                    ),
+                    (2, Some("checkpoint=fresh")) => (StatusCode::OK, Json(fresh.clone())),
+                    (3, Some("checkpoint=remaining")) if rewind => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"code": "unavailable", "message": "retry later"})),
+                    ),
+                    request => panic!("unexpected history request: {request:?}"),
+                };
+                async move { response }
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = DaemonClient::new(
+                format!("http://{}", listener.local_addr().unwrap()),
+                pt_client::ZeroizingToken::new("test".to_string()),
+            );
+            let server = tokio::spawn(async move {
+                axum::serve(listener, Router::new().fallback(get(handler)))
+                    .await
+                    .unwrap();
+            });
+
+            let fetched = fetch_polled_history_tail(
+                &client,
+                None,
+                0,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+            server.abort();
+            assert_eq!(requests.load(Ordering::SeqCst), if rewind { 4 } else { 3 });
+            assert_eq!(fetched.first_observed_total_items, Some(100));
+            let tail = fetched.result.as_ref().unwrap().as_ref().unwrap();
+            assert!(tail.restarted_from_fresh);
+            assert_eq!(tail.item_count(), fresh_len);
+
+            let mut tracker = BackgroundTracker::default();
+            let mut sync = make_polled_sync("initial", None, 0);
+            sync.history.total_items = 100;
+            fetched.apply_to(
+                &mut tracker,
+                &sync,
+                &make_polled_state(false, Value::Null),
+                &mut None,
+            );
+            assert_eq!(tracker.history_offset, fresh_len as u64);
+            assert_eq!(tracker.last_raw_index, Some(fresh_len as u64 - 1));
+            if rewind {
+                assert!(!tracker.initialized);
+                assert_eq!(tracker.initial_baseline_total_items, Some(98));
+                assert_eq!(tracker.history_next_page.as_deref(), Some("remaining"));
+                assert!(!tracker.activity.unread_completion());
+                assert!(!tracker.activity.unread_error());
+                assert_eq!(tracker.history_high_water_items(), total);
+            } else {
+                assert!(tracker.initialized);
+                assert_eq!(tracker.initial_baseline_total_items, None);
+                assert!(tracker.activity.is_turn_finalized("turn-100"));
+                assert!(tracker.activity.is_turn_finalized("turn-102"));
+                assert_eq!(tracker.activity.unread_completion(), outcome == "succeeded");
+                assert_eq!(tracker.activity.unread_error(), outcome == "failed");
+            }
+        }
     }
 
     #[test]
