@@ -174,6 +174,10 @@ impl SessionActivityMachine {
         self.pending_outcome_turn_id.is_some() || self.pending_outcome_anonymous
     }
 
+    pub fn is_turn_finalized(&self, turn_id: &str) -> bool {
+        self.finalized_turns.contains(turn_id)
+    }
+
     pub fn unread_completion(&self) -> bool {
         !self.turn_in_flight() && self.unread_completion
     }
@@ -316,6 +320,20 @@ pub fn apply_activity_transition(
         } => {
             let prev_primary = machine.errors.primary_error();
             let active_turn_id = active_turn_id.filter(|id| !id.is_empty());
+            let confirmed_outcome_ids: HashSet<&str> = confirmed_outcomes
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect();
+            let active_turn_already_finalized = active_turn_id.as_deref().is_some_and(|id| {
+                confirmed_outcome_ids.contains(id) || machine.finalized_turns.contains(id)
+            });
+            let effective_active_turn_id = if active_turn_already_finalized {
+                None
+            } else {
+                active_turn_id
+            };
+            let effective_anonymous_in_flight =
+                anonymous_turn_in_flight && !active_turn_already_finalized;
 
             // A successful baseline reload clears transient fetch/resync errors while preserving
             // any existing turn error unless retired below by a new turn or terminal outcome.
@@ -326,13 +344,16 @@ pub fn apply_activity_transition(
             // If a previously active turn is no longer active and has no outcome of its own,
             // do not let it block newer confirmed outcomes that completed while disconnected.
             if let Some(prev_active) = machine.active_turn_id.as_deref() {
-                let prev_still_active = active_turn_id.as_deref() == Some(prev_active);
+                let prev_still_active =
+                    effective_active_turn_id.as_deref() == Some(prev_active);
                 let prev_has_outcome = confirmed_outcomes
                     .iter()
                     .any(|(id, _)| id == prev_active);
-                let other_unfinalized_outcome = confirmed_outcomes
-                    .iter()
-                    .any(|(id, _)| id != prev_active && !machine.finalized_turns.contains(id));
+                let other_unfinalized_outcome = confirmed_outcomes.iter().any(|(id, _)| {
+                    id != prev_active
+                        && !machine.finalized_turns.contains(id)
+                        && !machine.is_strictly_older_turn(id)
+                });
                 if !prev_still_active && !prev_has_outcome && other_unfinalized_outcome {
                     machine.active_turn_id = None;
                     machine.pending_outcome_turn_id = None;
@@ -348,13 +369,17 @@ pub fn apply_activity_transition(
                 );
             }
 
-            if let Some(turn_id) = active_turn_id.clone() {
-                if machine.active_turn_id.as_deref() == Some(turn_id.as_str()) {
+            if let Some(turn_id) = effective_active_turn_id {
+                if machine.active_turn_id.as_deref() == Some(turn_id.as_str())
+                    || machine.pending_outcome_turn_id.as_deref() == Some(turn_id.as_str())
+                {
+                    machine.active_turn_id = Some(turn_id);
                     machine.pending_outcome_turn_id = None;
                     machine.pending_outcome_anonymous = false;
                     machine.anonymous_turn_in_flight = false;
-                } else {
-                    machine.finalized_turns.remove(&turn_id);
+                } else if !machine.finalized_turns.contains(&turn_id)
+                    && !machine.is_strictly_older_turn(&turn_id)
+                {
                     machine.register_turn(&turn_id);
                     machine.active_turn_id = Some(turn_id);
                     machine.anonymous_turn_in_flight = false;
@@ -365,11 +390,13 @@ pub fn apply_activity_transition(
                     machine.unread_error = false;
                     machine.acknowledged_error = None;
                 }
-            } else if anonymous_turn_in_flight {
-                if machine.active_turn_id.is_none() && !machine.anonymous_turn_in_flight {
+            } else if effective_anonymous_in_flight {
+                if machine.active_turn_id.is_none()
+                    && !machine.anonymous_turn_in_flight
+                    && machine.pending_outcome_turn_id.is_none()
+                    && !machine.pending_outcome_anonymous
+                {
                     machine.anonymous_turn_in_flight = true;
-                    machine.pending_outcome_turn_id = None;
-                    machine.pending_outcome_anonymous = false;
                     machine.errors.clear(SessionErrorDomain::Turn);
                     machine.unread_completion = false;
                     machine.unread_error = false;
@@ -381,26 +408,30 @@ pub fn apply_activity_transition(
                     machine.pending_outcome_anonymous = false;
                 }
             } else {
+                let had_anonymous =
+                    machine.anonymous_turn_in_flight || machine.pending_outcome_anonymous;
                 if let Some(prev_active) = machine.active_turn_id.take() {
                     if !machine.finalized_turns.contains(&prev_active)
-                        && finalized_turn_ids.iter().any(|id| id == &prev_active)
+                        && !machine.is_strictly_older_turn(&prev_active)
                     {
                         machine.pending_outcome_turn_id = Some(prev_active);
                     }
                 }
-                if let Some(prev_pending) = machine.pending_outcome_turn_id.clone() {
-                    if machine.finalized_turns.contains(&prev_pending)
-                        || !finalized_turn_ids.iter().any(|id| id == &prev_pending)
+                if let Some(prev_pending) = machine.pending_outcome_turn_id.as_deref() {
+                    if machine.finalized_turns.contains(prev_pending)
+                        || machine.is_strictly_older_turn(prev_pending)
                     {
                         machine.pending_outcome_turn_id = None;
                     }
                 }
                 machine.anonymous_turn_in_flight = false;
-                machine.pending_outcome_anonymous = false;
+                machine.pending_outcome_anonymous =
+                    had_anonymous && machine.pending_outcome_turn_id.is_none();
             }
 
             for id in finalized_turn_ids {
                 if !id.is_empty()
+                    && !machine.pending_outcome_anonymous
                     && machine.active_turn_id.as_deref() != Some(id.as_str())
                     && machine.pending_outcome_turn_id.as_deref() != Some(id.as_str())
                 {
@@ -484,7 +515,12 @@ pub fn apply_activity_transition(
             if machine.active_turn_id.as_deref() == Some(turn_id.as_str()) {
                 machine.active_turn_id = None;
             }
-            if machine.pending_outcome_turn_id.as_deref() == Some(turn_id.as_str()) {
+            if machine.pending_outcome_turn_id.as_deref() == Some(turn_id.as_str())
+                || machine
+                    .pending_outcome_turn_id
+                    .as_deref()
+                    .is_some_and(|pending| machine.is_strictly_older_turn(pending))
+            {
                 machine.pending_outcome_turn_id = None;
             }
             machine.anonymous_turn_in_flight = false;
@@ -887,5 +923,153 @@ mod tests {
         });
         assert_eq!(m.error_domains().turn.as_deref(), Some("Turn failed"));
         assert!(m.unread_error());
+    }
+
+    #[test]
+    fn reconcile_baseline_does_not_resurrect_turn_with_confirmed_outcome_still_active_in_sync() {
+        let mut m = SessionActivityMachine::new();
+        m.apply(ActivityTransition::SeedBaseline {
+            finalized_turn_ids: vec!["t0".into()],
+            active_turn_id: Some("t1".into()),
+            anonymous_turn_in_flight: false,
+            systemic_error: None,
+        });
+        assert!(m.turn_in_flight());
+
+        // /sync still reports t1 active while /history already has its confirmed completion.
+        m.apply(ActivityTransition::ReconcileBaseline {
+            finalized_turn_ids: vec!["t0".into(), "t1".into()],
+            confirmed_outcomes: vec![
+                ("t0".into(), TurnOutcomeClass::Completed),
+                ("t1".into(), TurnOutcomeClass::Completed),
+            ],
+            active_turn_id: Some("t1".into()),
+            anonymous_turn_in_flight: false,
+            systemic_error: None,
+        });
+        assert!(!m.turn_in_flight());
+        assert_eq!(m.active_turn_id(), None);
+        assert!(!m.is_outcome_pending());
+        assert!(m.unread_completion());
+        assert!(m.is_turn_finalized("t1"));
+
+        // Stale /sync still reporting already-finalized t1 active on a later resync is ignored.
+        m.apply(ActivityTransition::ReconcileBaseline {
+            finalized_turn_ids: vec!["t0".into(), "t1".into()],
+            confirmed_outcomes: vec![],
+            active_turn_id: Some("t1".into()),
+            anonymous_turn_in_flight: false,
+            systemic_error: None,
+        });
+        assert!(!m.turn_in_flight());
+        assert!(m.is_turn_finalized("t1"));
+
+        // Same race when t2 fails between /sync and /history.
+        m.apply(ActivityTransition::TurnStarted {
+            turn_id: "t2".into(),
+        });
+        m.apply(ActivityTransition::ReconcileBaseline {
+            finalized_turn_ids: vec!["t0".into(), "t1".into(), "t2".into()],
+            confirmed_outcomes: vec![(
+                "t2".into(),
+                TurnOutcomeClass::Failed {
+                    message: "tool boom".into(),
+                },
+            )],
+            active_turn_id: Some("t2".into()),
+            anonymous_turn_in_flight: false,
+            systemic_error: None,
+        });
+        assert!(!m.turn_in_flight());
+        assert_eq!(m.active_turn_id(), None);
+        assert!(m.unread_error());
+        assert_eq!(m.error_domains().turn.as_deref(), Some("tool boom"));
+        assert!(m.is_turn_finalized("t2"));
+    }
+
+    #[test]
+    fn reconcile_baseline_preserves_pending_named_and_anonymous_turns_absent_from_baseline() {
+        // Case A: named pending turn absent from truncated baseline history stays pending.
+        let mut m = SessionActivityMachine::new();
+        m.apply(ActivityTransition::TurnStarted {
+            turn_id: "t1".into(),
+        });
+        m.apply(ActivityTransition::TurnDisappearedWithoutOutcome);
+        assert_eq!(m.pending_outcome_turn_id(), Some("t1"));
+
+        m.apply(ActivityTransition::ReconcileBaseline {
+            finalized_turn_ids: vec!["t0".into()],
+            confirmed_outcomes: vec![],
+            active_turn_id: None,
+            anonymous_turn_in_flight: false,
+            systemic_error: None,
+        });
+        assert!(m.is_outcome_pending());
+        assert_eq!(m.pending_outcome_turn_id(), Some("t1"));
+        assert!(m.turn_in_flight());
+        assert!(!m.unread_completion());
+
+        // A demonstrably newer turn outcome supersedes pending t1 cleanly.
+        m.apply(ActivityTransition::ReconcileBaseline {
+            finalized_turn_ids: vec!["t0".into(), "t2".into()],
+            confirmed_outcomes: vec![("t2".into(), TurnOutcomeClass::Completed)],
+            active_turn_id: None,
+            anonymous_turn_in_flight: false,
+            systemic_error: None,
+        });
+        assert!(!m.is_outcome_pending());
+        assert_eq!(m.pending_outcome_turn_id(), None);
+        assert!(!m.turn_in_flight());
+        assert!(m.unread_completion());
+
+        // Case B: active turn absent from baseline transitions to pending (not dropped).
+        let mut m2 = SessionActivityMachine::new();
+        m2.apply(ActivityTransition::TurnStarted {
+            turn_id: "t3".into(),
+        });
+        m2.apply(ActivityTransition::ReconcileBaseline {
+            finalized_turn_ids: vec![],
+            confirmed_outcomes: vec![],
+            active_turn_id: None,
+            anonymous_turn_in_flight: false,
+            systemic_error: None,
+        });
+        assert!(m2.is_outcome_pending());
+        assert_eq!(m2.pending_outcome_turn_id(), Some("t3"));
+        assert!(m2.turn_in_flight());
+
+        // Case C: anonymous in-flight / pending state survives resync until confirmed outcome.
+        let mut m3 = SessionActivityMachine::new();
+        m3.apply(ActivityTransition::AnonymousTurnStarted);
+        m3.apply(ActivityTransition::ReconcileBaseline {
+            finalized_turn_ids: vec!["t_unconfirmed".into()],
+            confirmed_outcomes: vec![],
+            active_turn_id: None,
+            anonymous_turn_in_flight: false,
+            systemic_error: None,
+        });
+        assert!(m3.is_outcome_pending());
+        assert!(m3.turn_in_flight());
+        assert!(!m3.is_turn_finalized("t_unconfirmed"));
+
+        // Second resync without outcome still preserves anonymous pending state.
+        m3.apply(ActivityTransition::ReconcileBaseline {
+            finalized_turn_ids: vec!["t_unconfirmed".into()],
+            confirmed_outcomes: vec![],
+            active_turn_id: None,
+            anonymous_turn_in_flight: false,
+            systemic_error: None,
+        });
+        assert!(m3.is_outcome_pending());
+        assert!(m3.turn_in_flight());
+
+        // Confirmed outcome settles anonymous pending state cleanly.
+        m3.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t_unconfirmed".into(),
+            outcome: TurnOutcomeClass::Completed,
+        });
+        assert!(!m3.is_outcome_pending());
+        assert!(!m3.turn_in_flight());
+        assert!(m3.unread_completion());
     }
 }

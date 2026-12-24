@@ -129,6 +129,10 @@ impl SessionSubscriber {
         self.lock_reducer().activity_machine().clone()
     }
 
+    pub fn seed_activity_machine(&self, machine: SessionActivityMachine) {
+        self.lock_reducer().seed_activity_machine(machine);
+    }
+
     pub fn is_outcome_pending(&self) -> bool {
         self.lock_reducer().activity_machine().is_outcome_pending()
     }
@@ -576,6 +580,7 @@ pub struct SessionSubscriberConfig {
     pub reconnect_delay_ms: u64,
     pub initial_evidence: Vec<EvidenceEntry>,
     pub initial_reload_status: Option<SessionReloadStatus>,
+    pub initial_activity: Option<SessionActivityMachine>,
     pub max_baseline_history_pages: usize,
     pub baseline_history_page_size: u64,
     pub outbound_event_capacity: usize,
@@ -589,6 +594,7 @@ impl Default for SessionSubscriberConfig {
             reconnect_delay_ms: 50,
             initial_evidence: Vec::new(),
             initial_reload_status: None,
+            initial_activity: None,
             max_baseline_history_pages: DEFAULT_MAX_BASELINE_HISTORY_PAGES,
             baseline_history_page_size: DEFAULT_BASELINE_HISTORY_PAGE_SIZE,
             outbound_event_capacity: DEFAULT_OUTBOUND_EVENT_CAPACITY,
@@ -716,6 +722,9 @@ pub async fn start_subscription(
     }
     if config.initial_reload_status.is_some() {
         subscriber.seed_reload_status(config.initial_reload_status);
+    }
+    if let Some(initial_activity) = config.initial_activity {
+        subscriber.seed_activity_machine(initial_activity);
     }
     let outbound_capacity = config.outbound_event_capacity.max(1);
     let (events_tx, events_rx) = mpsc::channel(outbound_capacity);
@@ -955,25 +964,28 @@ async fn daemon_reader_loop(
 }
 
 const MAX_JOBS_RETRY_ATTEMPTS: u32 = 5;
-const MAX_OUTCOME_RETRY_ATTEMPTS: u32 = 8;
+const MAX_FAST_OUTCOME_RETRY_ATTEMPTS: u32 = 8;
 
 struct JobsRetryState {
     deadline: tokio::time::Instant,
     attempt: u32,
 }
 
-enum OutcomeRetryState {
-    Scheduled {
-        deadline: tokio::time::Instant,
-        attempt: u32,
-    },
-    Exhausted,
+struct OutcomeRetryState {
+    deadline: tokio::time::Instant,
+    attempt: u32,
 }
 
 fn outcome_retry_backoff(delay: Duration, attempt: u32) -> Duration {
-    let base = delay.max(Duration::from_millis(25));
-    let factor = 1u32.checked_shl(attempt.min(5)).unwrap_or(32);
-    base.saturating_mul(factor).min(Duration::from_secs(2))
+    let base = delay.max(Duration::from_millis(1));
+    if attempt < MAX_FAST_OUTCOME_RETRY_ATTEMPTS {
+        let factor = 1u32.checked_shl(attempt.min(5)).unwrap_or(32);
+        base.saturating_mul(factor).min(Duration::from_secs(2))
+    } else {
+        // After the fast backoff window, continue low-frequency polling while an outcome
+        // remains pending so a delayed outcome still resolves without another SSE frame.
+        base.saturating_mul(64).min(Duration::from_secs(5))
+    }
 }
 
 fn sync_outcome_retry(
@@ -986,7 +998,7 @@ fn sync_outcome_retry(
         return;
     }
     if outcome_retry.is_none() {
-        *outcome_retry = Some(OutcomeRetryState::Scheduled {
+        *outcome_retry = Some(OutcomeRetryState {
             deadline: tokio::time::Instant::now() + outcome_retry_backoff(delay, 0),
             attempt: 0,
         });
@@ -1013,15 +1025,13 @@ async fn handle_pending_outcome_retry(
             }
             if !subscriber.is_outcome_pending() {
                 *outcome_retry = None;
-            } else if attempt + 1 < MAX_OUTCOME_RETRY_ATTEMPTS {
-                let next_attempt = attempt + 1;
-                *outcome_retry = Some(OutcomeRetryState::Scheduled {
+            } else {
+                let next_attempt = attempt.saturating_add(1);
+                *outcome_retry = Some(OutcomeRetryState {
                     deadline: tokio::time::Instant::now()
                         + outcome_retry_backoff(delay, next_attempt),
                     attempt: next_attempt,
                 });
-            } else {
-                *outcome_retry = Some(OutcomeRetryState::Exhausted);
             }
             true
         }
@@ -1266,21 +1276,17 @@ async fn run_subscription(
                 },
                 _ = async {
                     match outcome_retry.as_ref() {
-                        Some(OutcomeRetryState::Scheduled { deadline, .. }) => {
-                            tokio::time::sleep_until(*deadline).await
-                        }
-                        Some(OutcomeRetryState::Exhausted) | None => {
-                            std::future::pending::<()>().await
-                        }
+                        Some(state) => tokio::time::sleep_until(state.deadline).await,
+                        None => std::future::pending::<()>().await,
                     }
                 } => {
-                    if let Some(OutcomeRetryState::Scheduled { attempt, .. }) = outcome_retry.take() {
+                    if let Some(state) = outcome_retry.take() {
                         if !handle_pending_outcome_retry(
                             &subscriber,
                             &events_tx,
                             &mut control_rx,
                             delay,
-                            attempt,
+                            state.attempt,
                             &mut outcome_retry,
                             &mut resync_reason,
                         )

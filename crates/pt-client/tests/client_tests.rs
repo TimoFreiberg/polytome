@@ -1180,14 +1180,16 @@ async fn req006_permission_monitor_and_autodrain_hydrate_on_attach_and_reconnect
         );
         assert_eq!(reducer.snapshot().header.permission_monitor, "unknown");
         assert!(!reducer.snapshot().header.notification_autodrain_known);
+        // Unconfirmed turn without TurnOutcomeV1 must stay InProgress rather than inferring
+        // CompletedCollapsed from absence in `/sync`.
         assert!(matches!(
             find_turn(&reducer.snapshot(), "p-overlap-b")
                 .expect("turn B")
                 .completion,
-            TurnCompletionState::CompletedCollapsed { .. }
+            TurnCompletionState::InProgress { .. }
         ));
 
-        // Now /sync/events replays TurnStarted(p-overlap-b) -> inferred completion MUST reopen to InProgress!
+        // Now /sync/events replays TurnStarted(p-overlap-b) -> remains InProgress with phase started.
         let _ = reducer.apply_sync_record(
             &pt_wire::SyncRecordV1 {
                 revision: "999".to_string(),
@@ -1204,9 +1206,12 @@ async fn req006_permission_monitor_and_autodrain_hydrate_on_attach_and_reconnect
         );
         assert!(matches!(
             find_turn(&reducer.snapshot(), "p-overlap-b")
-                .expect("reopened turn B")
+                .expect("turn B")
                 .completion,
-            TurnCompletionState::InProgress { .. }
+            TurnCompletionState::InProgress {
+                phase: Some(ref phase),
+                ..
+            } if phase == "started"
         ));
     }
 
@@ -4244,5 +4249,106 @@ async fn bounded_outbound_queue_never_blocks_stop_when_consumer_is_stalled() {
         .await
         .expect("shutdown must not block when outbound channel is full");
 
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn subscribed_pending_outcome_keeps_retrying_beyond_fast_window_without_sse_frames() {
+    let handle = start_sim("0simpendinglong").await;
+    let client = client_for(&handle);
+    let config = SessionSubscriberConfig {
+        reconnect_delay_ms: 2,
+        ..SessionSubscriberConfig::default()
+    };
+    let sub = start_sub(&handle, config).await;
+    let controller = handle.controller();
+
+    let run = controller.run_scripted_turn(
+        ScriptedTurn::default()
+            .with_prose("Delayed outcome past 8 retries...")
+            .without_turn_outcome()
+            .leave_open(),
+    );
+    let prompt_id = run.prompt_id.clone();
+
+    wait_for_summary(
+        &sub,
+        |summary| summary.activity.turn_in_flight,
+        "turn in flight",
+    )
+    .await;
+
+    controller.emit_daemon_event(
+        serde_json::from_value(json!({
+            "type": "session_idle",
+            "prompt_id": prompt_id,
+        }))
+        .expect("session_idle event"),
+    );
+
+    let pending_deadline = Instant::now() + Duration::from_secs(5);
+    while !sub.subscriber().is_outcome_pending() {
+        assert!(
+            Instant::now() < pending_deadline,
+            "timed out waiting for pending outcome after SessionIdle"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // With reconnect_delay_ms=2, the 8 fast backoff attempts sum to:
+    // 2 + 4 + 8 + 16 + 32 + 64 + 64 + 64 = 254ms. Wait 450ms so we are well past
+    // the 8-attempt threshold where Exhausted previously disabled retries permanently.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert!(sub.subscriber().is_outcome_pending());
+    assert!(sub.summary().activity.turn_in_flight);
+
+    // Append TurnOutcomeV1 directly to /history WITHOUT emitting any further SSE frame.
+    let mut history_items = client
+        .get_history(Some("fresh"), None, Some(500))
+        .await
+        .expect("fetch current history")
+        .value
+        .items;
+    let next_index = history_items
+        .last()
+        .map(|item| item.raw_index + 1)
+        .unwrap_or(0);
+    history_items.push(pt_wire::PublicHistoryItemV1 {
+        raw_index: next_index,
+        lineage: "main".into(),
+        attribution: pt_wire::PublicAttributionV1 {
+            facet: None,
+            model: None,
+            provenance: "assistant".into(),
+            secret_coverage: "none".into(),
+            unknown_fields: BTreeMap::new(),
+        },
+        prompt_id: Some(prompt_id.clone()),
+        emitted_at: Some("2099-01-01T00:00:05Z".into()),
+        body: pt_wire::PublicHistoryBodyV1::TurnOutcomeV1(pt_wire::PublicTurnOutcomeBodyV1 {
+            prompt_id: prompt_id.clone(),
+            outcome: "completed".into(),
+            ended_at: "2099-01-01T00:00:05Z".into(),
+            superseded_by: None,
+            unknown_fields: BTreeMap::new(),
+        }),
+        unknown_fields: BTreeMap::new(),
+    });
+    controller.set_history(history_items);
+
+    // Low-frequency retry past attempt 8 must still fetch the outcome and settle the turn.
+    wait_for_summary(
+        &sub,
+        |summary| {
+            !summary.activity.turn_in_flight
+                && summary.activity.unread_completion
+                && !summary.activity.unread_error
+        },
+        "delayed outcome settled via low-frequency retry",
+    )
+    .await;
+    assert!(!sub.subscriber().is_outcome_pending());
+
+    sub.shutdown().await;
     handle.shutdown().await;
 }

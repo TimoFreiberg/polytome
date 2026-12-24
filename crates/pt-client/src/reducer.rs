@@ -1209,6 +1209,7 @@ pub struct SessionReducer {
     cache_ttl_ms: i64,
     last_cached_tokens: Option<u64>,
     activity_machine: SessionActivityMachine,
+    activity_seeded: bool,
     last_history_delta_error: Option<String>,
     slots: Vec<TranscriptSlot>,
     turns: HashMap<String, TurnTracker>,
@@ -2283,6 +2284,7 @@ impl SessionReducer {
             cache_ttl_ms: 300_000,
             last_cached_tokens: None,
             activity_machine: SessionActivityMachine::new(),
+            activity_seeded: false,
             last_history_delta_error: None,
             slots: Vec::new(),
             turns: HashMap::new(),
@@ -2398,6 +2400,11 @@ impl SessionReducer {
 
     pub fn activity_machine(&self) -> &SessionActivityMachine {
         &self.activity_machine
+    }
+
+    pub fn seed_activity_machine(&mut self, machine: SessionActivityMachine) {
+        self.activity_machine = machine;
+        self.activity_seeded = true;
     }
 
     pub fn apply_activity_transition(&mut self, transition: ActivityTransition) -> bool {
@@ -3475,28 +3482,75 @@ impl SessionReducer {
             }
         }
 
+        let confirmed_outcome_ids: HashSet<&str> = confirmed_outcomes
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
         let active_turn_state = sync_value.turn.as_ref().filter(|t| t.phase != "idle");
-        let active_turn_id = active_turn_state.map(|turn_state| {
+        let raw_active_turn_id = active_turn_state.map(|turn_state| {
             turn_state
                 .prompt_id
                 .clone()
                 .unwrap_or_else(|| format!("turn-{}", turn_state.generation))
         });
+        let active_turn_already_finalized = raw_active_turn_id
+            .as_deref()
+            .is_some_and(|id| confirmed_outcome_ids.contains(id));
+        let active_turn_id = if active_turn_already_finalized {
+            None
+        } else {
+            raw_active_turn_id
+        };
 
-        // Public history omits `non_public` `turn_outcome_v1` records in Polytoken 0.10.3.
-        // Any historical turn that is not currently active in `/sync` is completed.
-        let _ = self.finalize_inactive_turns(active_turn_id.as_deref());
-
-        let finalized_turn_ids: Vec<String> = self
-            .slots
-            .iter()
-            .filter_map(|slot| match slot {
-                TranscriptSlot::Turn(id) if active_turn_id.as_deref() != Some(id.as_str()) => {
-                    Some(id.clone())
-                }
-                _ => None,
-            })
-            .collect();
+        let anonymous_turn_in_flight =
+            state_value.turn_in_flight && active_turn_id.is_none() && !active_turn_already_finalized;
+        let systemic_error = summarize_systemic_failure(&state_value.systemic_failure);
+        let use_reconcile = reason != SnapshotReplaceReason::Initial || self.activity_seeded;
+        if use_reconcile {
+            let finalized_turn_ids: Vec<String> = self
+                .slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    TranscriptSlot::Turn(id)
+                        if active_turn_id.as_deref() != Some(id.as_str())
+                            && (confirmed_outcome_ids.contains(id.as_str())
+                                || self.activity_machine.is_turn_finalized(id)) =>
+                    {
+                        Some(id.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            self.activity_machine
+                .apply(ActivityTransition::ReconcileBaseline {
+                    finalized_turn_ids,
+                    confirmed_outcomes,
+                    active_turn_id: active_turn_id.clone(),
+                    anonymous_turn_in_flight,
+                    systemic_error,
+                });
+        } else {
+            let finalized_turn_ids: Vec<String> = self
+                .slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    TranscriptSlot::Turn(id)
+                        if active_turn_id.as_deref() != Some(id.as_str()) =>
+                    {
+                        Some(id.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            self.activity_machine
+                .apply(ActivityTransition::SeedBaseline {
+                    finalized_turn_ids,
+                    active_turn_id: active_turn_id.clone(),
+                    anonymous_turn_in_flight,
+                    systemic_error,
+                });
+        }
+        self.activity_seeded = true;
 
         if let (Some(turn_state), Some(turn_id)) = (active_turn_state, active_turn_id.as_ref()) {
             let started = parse_uuid_v7_ms(turn_id).unwrap_or_else(now_ms);
@@ -3512,26 +3566,9 @@ impl SessionReducer {
             }
         }
 
-        let anonymous_turn_in_flight = state_value.turn_in_flight && active_turn_id.is_none();
-        let systemic_error = summarize_systemic_failure(&state_value.systemic_failure);
-        if reason == SnapshotReplaceReason::Initial {
-            self.activity_machine
-                .apply(ActivityTransition::SeedBaseline {
-                    finalized_turn_ids,
-                    active_turn_id,
-                    anonymous_turn_in_flight,
-                    systemic_error,
-                });
-        } else {
-            self.activity_machine
-                .apply(ActivityTransition::ReconcileBaseline {
-                    finalized_turn_ids,
-                    confirmed_outcomes,
-                    active_turn_id,
-                    anonymous_turn_in_flight,
-                    systemic_error,
-                });
-        }
+        // Only finalize historical turns that are already finalized in the activity machine;
+        // unresolved/pending turns keep InProgress until their confirmed TurnOutcomeV1 arrives.
+        let _ = self.finalize_inactive_turns_reconciled(active_turn_id.as_deref(), use_reconcile);
 
         let surviving_turns = self.surviving_turns();
         let fresh_evidence = std::mem::take(&mut self.evidence);
@@ -3609,12 +3646,35 @@ impl SessionReducer {
     }
 
     pub fn finalize_inactive_turns(&mut self, active_turn_id: Option<&str>) -> Vec<String> {
+        self.finalize_inactive_turns_reconciled(active_turn_id, false)
+    }
+
+    fn finalize_inactive_turns_reconciled(
+        &mut self,
+        active_turn_id: Option<&str>,
+        require_machine_finalized: bool,
+    ) -> Vec<String> {
+        let machine_active = self.activity_machine.active_turn_id().map(str::to_string);
+        let machine_pending = self
+            .activity_machine
+            .pending_outcome_turn_id()
+            .map(str::to_string);
+        let anonymous_pending =
+            self.activity_machine.is_outcome_pending() && machine_pending.is_none();
         let mut finalized = Vec::new();
         for slot in &self.slots {
             let TranscriptSlot::Turn(turn_id) = slot else {
                 continue;
             };
-            if active_turn_id == Some(turn_id.as_str()) {
+            if active_turn_id == Some(turn_id.as_str())
+                || machine_active.as_deref() == Some(turn_id.as_str())
+                || machine_pending.as_deref() == Some(turn_id.as_str())
+            {
+                continue;
+            }
+            if (require_machine_finalized || anonymous_pending)
+                && !self.activity_machine.is_turn_finalized(turn_id)
+            {
                 continue;
             }
             if let Some(turn) = self.turns.get_mut(turn_id) {
@@ -7845,5 +7905,136 @@ mod tests {
         let _ = r.replace_baseline(resync_again, SnapshotReplaceReason::Resync);
         assert_eq!(r.activity().error_domains.turn.as_deref(), Some("Turn failed"));
         assert!(r.activity().unread_error);
+    }
+
+    #[test]
+    fn resync_does_not_infer_completion_for_unresolved_pending_turn_in_transcript() {
+        fn make_user_item(raw_index: u64, prompt_id: &str) -> PublicHistoryItemV1 {
+            serde_json::from_value(serde_json::json!({
+                "raw_index": raw_index,
+                "lineage": "main",
+                "prompt_id": prompt_id,
+                "emitted_at": "2026-12-20T12:00:00Z",
+                "attribution": { "provenance": "user", "secret_coverage": "none" },
+                "body": {
+                    "type": "user_message",
+                    "content": { "text": format!("Prompt {prompt_id}"), "truncated": false },
+                    "attachments": []
+                }
+            }))
+            .expect("user history item")
+        }
+        fn make_outcome_item(raw_index: u64, prompt_id: &str, outcome: &str) -> PublicHistoryItemV1 {
+            PublicHistoryItemV1 {
+                raw_index,
+                lineage: "main".into(),
+                attribution: pt_wire::PublicAttributionV1 {
+                    facet: None,
+                    model: None,
+                    provenance: "assistant".into(),
+                    secret_coverage: "none".into(),
+                    unknown_fields: BTreeMap::new(),
+                },
+                prompt_id: Some(prompt_id.into()),
+                emitted_at: Some("2026-12-20T12:00:05Z".into()),
+                body: PublicHistoryBodyV1::TurnOutcomeV1(pt_wire::PublicTurnOutcomeBodyV1 {
+                    prompt_id: prompt_id.into(),
+                    outcome: outcome.into(),
+                    ended_at: "2026-12-20T12:00:05Z".into(),
+                    superseded_by: None,
+                    unknown_fields: BTreeMap::new(),
+                }),
+                unknown_fields: BTreeMap::new(),
+            }
+        }
+
+        let mut r = test_reducer();
+        let _ = r.replace_baseline(
+            make_idle_baseline(0, serde_json::Value::Null),
+            SnapshotReplaceReason::Initial,
+        );
+        send_sync_turn_started(&mut r, "2", 1, "t1");
+        assert!(r.activity().turn_in_flight);
+
+        // Resync when /sync is idle and /history has t1's user message WITHOUT TurnOutcomeV1.
+        // Activity machine keeps t1 pending, and transcript must NOT infer CompletedCollapsed.
+        let mut resync_pending = make_idle_baseline(0, serde_json::Value::Null);
+        resync_pending.history_items.push(make_user_item(0, "t1"));
+        let _ = r.replace_baseline(resync_pending, SnapshotReplaceReason::Resync);
+
+        assert!(r.activity_machine().is_outcome_pending());
+        assert_eq!(r.activity_machine().pending_outcome_turn_id(), Some("t1"));
+        assert!(r.activity().turn_in_flight);
+        assert!(!r.activity().unread_completion);
+        let turn_pending = r
+            .snapshot()
+            .transcript
+            .into_iter()
+            .find_map(|item| match item {
+                TranscriptItem::Turn(t) if t.turn_id == "t1" => Some(t),
+                _ => None,
+            })
+            .expect("t1 in transcript");
+        assert!(
+            matches!(turn_pending.completion, TurnCompletionState::InProgress { .. }),
+            "unresolved pending turn must stay InProgress, got {:?}",
+            turn_pending.completion
+        );
+
+        // When the confirmed failed outcome arrives via incremental history, transcript derives
+        // Failed directly from TurnOutcomeV1 and settles activity state.
+        let page = pt_wire::PublicHistoryPageV1 {
+            checkpoint_id: "cp-1".into(),
+            expires_at: "2099-01-01T00:00:00Z".into(),
+            items: vec![make_outcome_item(1, "t1", "failed")],
+            total_items: 2,
+            next_page: None,
+            truncated: false,
+            unknown_fields: BTreeMap::new(),
+        };
+        let _ = r.apply_history_page_incremental(&page, &[]);
+        assert!(!r.activity_machine().is_outcome_pending());
+        assert!(!r.activity().turn_in_flight);
+        assert!(r.activity().unread_error);
+        let turn_failed = r
+            .snapshot()
+            .transcript
+            .into_iter()
+            .find_map(|item| match item {
+                TranscriptItem::Turn(t) if t.turn_id == "t1" => Some(t),
+                _ => None,
+            })
+            .expect("t1 in transcript");
+        assert!(
+            matches!(turn_failed.completion, TurnCompletionState::Failed { .. }),
+            "confirmed failed outcome must set Failed completion, got {:?}",
+            turn_failed.completion
+        );
+
+        // Resync where /sync still reports t2 active while /history already has t2's outcome
+        // must settle t2 cleanly instead of resurrecting it.
+        send_sync_turn_started(&mut r, "3", 2, "t2");
+        let mut resync_race = make_idle_baseline(0, serde_json::Value::Null);
+        resync_race.sync.value.turn = Some(pt_wire::PublicTurnStateV1 {
+            generation: 2,
+            phase: "streaming".into(),
+            prompt_id: Some("t2".into()),
+            cancel_requested: false,
+            retry: None,
+            unknown_fields: BTreeMap::new(),
+        });
+        resync_race.state.value.turn_in_flight = true;
+        resync_race.history_items.push(make_user_item(0, "t1"));
+        resync_race
+            .history_items
+            .push(make_outcome_item(1, "t1", "failed"));
+        resync_race.history_items.push(make_user_item(2, "t2"));
+        resync_race
+            .history_items
+            .push(make_outcome_item(3, "t2", "completed"));
+        let _ = r.replace_baseline(resync_race, SnapshotReplaceReason::Resync);
+        assert!(!r.activity().turn_in_flight);
+        assert!(r.activity().unread_completion);
+        assert_eq!(r.activity_machine().active_turn_id(), None);
     }
 }

@@ -5282,10 +5282,20 @@ async fn start_live_subscription_claimed(
     };
     let client = connection.client.clone();
     let tunnel = connection.tunnel;
+    let initial_activity = {
+        let fleet = inner.fleet.lock().await;
+        fleet
+            .bg_trackers
+            .get(session_key)
+            .filter(|tracker| tracker.initialized)
+            .map(|tracker| tracker.activity.clone())
+    };
+    let had_initial_activity = initial_activity.is_some();
     let initial_evidence = inner.store.session_evidence(session_key);
     let config = SessionSubscriberConfig {
         initial_evidence,
         initial_reload_status: inner.get_reload_status(session_key),
+        initial_activity,
         ..SessionSubscriberConfig::default()
     };
     let mut subscription = start_subscription(client, metadata, config)
@@ -5333,14 +5343,17 @@ async fn start_live_subscription_claimed(
         }
         Err(_) => None,
     };
-    // Transfer prior unread completion / error acknowledgement state explicitly into the new
-    // subscription's authoritative `SessionActivityMachine` during handoff.
+    // When no initialized background tracker was transferred, preserve prior unread/ack flags.
+    // Even when a tracker was transferred, honor any concurrent error acknowledgement.
     {
         let fleet = inner.fleet.lock().await;
         if let Some(rt) = fleet.sessions.get(session_key) {
             let baseline = subscription.summary();
             if !baseline.activity.turn_in_flight {
-                if rt.summary.activity.unread_completion && !baseline.activity.unread_completion {
+                if !had_initial_activity
+                    && rt.summary.activity.unread_completion
+                    && !baseline.activity.unread_completion
+                {
                     subscription.subscriber().set_unread(true);
                 }
                 if baseline.activity.unread_error
@@ -6230,7 +6243,9 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                             gen,
                         );
                         if let Some(prev) = prev_entry {
-                            prev.task.abort();
+                            let seed = stop_entry_returning_seed(prev);
+                            let mut fleet = inner.fleet.lock().await;
+                            fleet.bg_trackers.insert(session_key.clone(), seed);
                         }
                         let start_result = start_live_subscription_claimed(
                             inner,
@@ -17143,6 +17158,160 @@ mod tests {
             sub_after_json.contains("first prompt") && !sub_after_json.contains("second prompt"),
             "active subscriber must serve post-rewind history to new owner: {sub_after}"
         );
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn subscribe_handoff_preserves_poller_active_turn_completion_and_turn_error() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-subscribe-handoff-activity-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let session_id = "0simhandoffact";
+        let session_key = format!("local:{session_id}");
+        let handle = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id(session_id)
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Handoff activity"),
+        )
+        .await
+        .expect("start sim");
+        handle
+            .write_session_files(&sessions_v1)
+            .expect("write session files");
+
+        let core = Core::with_options(CoreOptions {
+            app_mode: AppMode::Desktop,
+            state_dir_override: Some(state_dir),
+            polytoken_data_dir_override: Some(data_dir),
+            polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+            ..CoreOptions::default()
+        })
+        .await
+        .expect("core");
+        let _ = core.rpc(json!({ "type": "bootstrap" })).await;
+
+        let parse_item = |v: Value| -> pt_wire::PublicHistoryItemV1 {
+            serde_json::from_value(v).expect("PublicHistoryItemV1")
+        };
+
+        // Case 1: Background poller saw turn `t1` active; before subscribe fetches baseline,
+        // `t1` finishes in history. Handoff must reconcile the poller's activity machine and
+        // mark unread_completion rather than swallowing the completion.
+        let mut tracker = BackgroundTracker {
+            initialized: true,
+            ..BackgroundTracker::default()
+        };
+        tracker.activity.apply(ActivityTransition::SeedBaseline {
+            finalized_turn_ids: vec![],
+            active_turn_id: Some("t1".into()),
+            anonymous_turn_in_flight: false,
+            systemic_error: None,
+        });
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            fleet.bg_trackers.insert(session_key.clone(), tracker);
+        }
+        handle.controller().set_history(vec![
+            parse_item(user_history_item(0, "t1")),
+            parse_item(outcome_history_item(1, "t1", "completed")),
+        ]);
+
+        let sub_res = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(sub_res["ok"], json!(true), "subscribe failed: {sub_res}");
+        {
+            let fleet = core.inner.fleet.lock().await;
+            let rt = fleet.sessions.get(&session_key).expect("session runtime");
+            assert!(
+                !rt.summary.activity.turn_in_flight,
+                "t1 completed during handoff"
+            );
+            assert!(
+                rt.summary.activity.unread_completion,
+                "completion during handoff must not be swallowed"
+            );
+        }
+
+        // Unsubscribe so we can test Case 2 (existing turn error preserved across handoff).
+        let unsub = core
+            .rpc(json!({
+                "type": "unsubscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(unsub["ok"], json!(true), "unsubscribe failed: {unsub}");
+
+        // Case 2: Background poller holds a turn failure for finalized `t2`.
+        // Subscribing must preserve the turn error and unread_error flag.
+        let mut err_tracker = BackgroundTracker {
+            initialized: true,
+            ..BackgroundTracker::default()
+        };
+        err_tracker
+            .activity
+            .apply(ActivityTransition::SeedBaseline {
+                finalized_turn_ids: vec!["t1".into()],
+                active_turn_id: Some("t2".into()),
+                anonymous_turn_in_flight: false,
+                systemic_error: None,
+            });
+        err_tracker.activity.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t2".into(),
+            outcome: pt_client::TurnOutcomeClass::Failed {
+                message: "Tool boom".into(),
+            },
+        });
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            fleet.bg_trackers.insert(session_key.clone(), err_tracker);
+        }
+        handle.controller().set_history(vec![
+            parse_item(user_history_item(0, "t1")),
+            parse_item(outcome_history_item(1, "t1", "completed")),
+            parse_item(user_history_item(2, "t2")),
+            parse_item(outcome_history_item(3, "t2", "failed")),
+        ]);
+
+        let sub_res2 = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 2,
+            }))
+            .await;
+        assert_eq!(sub_res2["ok"], json!(true), "subscribe2 failed: {sub_res2}");
+        {
+            let fleet = core.inner.fleet.lock().await;
+            let rt = fleet.sessions.get(&session_key).expect("session runtime");
+            assert!(!rt.summary.activity.turn_in_flight);
+            assert_eq!(
+                rt.summary.activity.error_domains.turn.as_deref(),
+                Some("Tool boom"),
+                "existing poller turn failure must be preserved on subscribe handoff"
+            );
+            assert!(rt.summary.activity.unread_error);
+        }
 
         drop(core);
         handle.shutdown().await;
