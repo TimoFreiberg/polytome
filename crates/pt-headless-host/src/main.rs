@@ -15,11 +15,11 @@ use pt_core::{AppMode, Core, CoreOptions, StreamFrame, StreamHub};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     net::SocketAddr,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -144,8 +144,70 @@ fn accept_queued_frame(
 }
 
 const MAX_INFLIGHT_RPCS: usize = 32;
+const MAX_PRIORITY_RPCS: usize = 16;
 const RPC_REPLY_CHANNEL_CAPACITY: usize = 256;
 const STREAM_FRAME_CHANNEL_CAPACITY: usize = 512;
+
+fn rpc_type(req: &Value) -> Option<&str> {
+    req.get("type").and_then(Value::as_str)
+}
+
+fn is_priority_rpc(req: &Value) -> bool {
+    matches!(
+        rpc_type(req),
+        Some(
+            "terminal_close"
+                | "unsubscribe_session"
+                | "fs_watch_stop"
+                | "cancel_quit"
+                | "ack_quit_probe"
+                | "confirm_quit"
+                | "abort_turn"
+                | "archive_session"
+        )
+    )
+}
+
+fn overloaded_rpc_reply(id: u64, priority: bool) -> Value {
+    let lane = if priority { "priority" } else { "ordinary" };
+    json!({
+        "id": id,
+        "res": {
+            "ok": false,
+            "error": {
+                "code": "overloaded",
+                "message": format!("Too many concurrent {lane} RPCs in flight; retry shortly."),
+                "retryable": true,
+            }
+        }
+    })
+}
+
+#[derive(Default)]
+struct ConnectionWatches {
+    closed: bool,
+    active: HashSet<String>,
+}
+
+impl ConnectionWatches {
+    fn register_or_reject(&mut self, watch_id: String) -> bool {
+        if self.closed {
+            false
+        } else {
+            self.active.insert(watch_id);
+            true
+        }
+    }
+
+    fn remove(&mut self, watch_id: &str) {
+        self.active.remove(watch_id);
+    }
+
+    fn close_and_drain(&mut self) -> Vec<String> {
+        self.closed = true;
+        self.active.drain().collect()
+    }
+}
 
 enum BridgeSocket {
     Ws(WebSocket),
@@ -196,9 +258,12 @@ async fn bridge_with_rpc<F, Fut>(
     let (stream_tx, mut stream_rx) =
         mpsc::channel::<QueuedStreamFrame>(STREAM_FRAME_CHANNEL_CAPACITY);
     let (rpc_reply_tx, mut rpc_reply_rx) = mpsc::channel::<Value>(RPC_REPLY_CHANNEL_CAPACITY);
-    let rpc_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS));
+    let ordinary_rpc_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS));
+    let priority_rpc_sem = Arc::new(Semaphore::new(MAX_PRIORITY_RPCS));
     let rpc_fn = Arc::new(rpc_fn);
+    let watches = Arc::new(StdMutex::new(ConnectionWatches::default()));
     let mut rpc_tasks: JoinSet<()> = JoinSet::new();
+    let mut watch_start_tasks: JoinSet<()> = JoinSet::new();
     let mut active_streams: HashMap<u64, ActiveStream> = HashMap::new();
 
     loop {
@@ -210,16 +275,83 @@ async fn bridge_with_rpc<F, Fut>(
                     };
                     match msg {
                         ClientMessage::Rpc { id, req } => {
-                            let sem = Arc::clone(&rpc_sem);
+                            let priority = is_priority_rpc(&req);
+                            let sem = if priority {
+                                Arc::clone(&priority_rpc_sem)
+                            } else {
+                                Arc::clone(&ordinary_rpc_sem)
+                            };
+                            let Ok(permit) = sem.try_acquire_owned() else {
+                                if sock
+                                    .send(Message::Text(
+                                        overloaded_rpc_reply(id, priority).to_string().into(),
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                continue;
+                            };
                             let rpc_fn = Arc::clone(&rpc_fn);
                             let tx = rpc_reply_tx.clone();
-                            rpc_tasks.spawn(async move {
-                                let Ok(_permit) = sem.acquire_owned().await else {
-                                    return;
-                                };
-                                let res = rpc_fn(req).await;
-                                let _ = tx.send(json!({"id": id, "res": res})).await;
-                            });
+                            let watches = Arc::clone(&watches);
+                            match rpc_type(&req) {
+                                Some("fs_watch_start") => {
+                                    watch_start_tasks.spawn(async move {
+                                        let _permit = permit;
+                                        let res = rpc_fn(req).await;
+                                        let started_watch_id = (res.get("ok") == Some(&Value::Bool(true)))
+                                            .then(|| {
+                                                res.pointer("/data/watch_id")
+                                                    .and_then(Value::as_str)
+                                                    .map(str::to_owned)
+                                            })
+                                            .flatten();
+                                        if let Some(watch_id) = started_watch_id {
+                                            let registered = watches
+                                                .lock()
+                                                .expect("connection watches lock")
+                                                .register_or_reject(watch_id.clone());
+                                            if !registered {
+                                                let _ = rpc_fn(json!({
+                                                    "type": "fs_watch_stop",
+                                                    "watch_id": watch_id,
+                                                }))
+                                                .await;
+                                                return;
+                                            }
+                                        }
+                                        let _ = tx.send(json!({"id": id, "res": res})).await;
+                                    });
+                                }
+                                Some("fs_watch_stop") => {
+                                    let stop_watch_id = req
+                                        .get("watch_id")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned);
+                                    rpc_tasks.spawn(async move {
+                                        let _permit = permit;
+                                        let res = rpc_fn(req).await;
+                                        if let Some(watch_id) = stop_watch_id {
+                                            if res.get("ok") == Some(&Value::Bool(true)) {
+                                                watches
+                                                    .lock()
+                                                    .expect("connection watches lock")
+                                                    .remove(&watch_id);
+                                            }
+                                        }
+                                        let _ = tx.send(json!({"id": id, "res": res})).await;
+                                    });
+                                }
+                                _ => {
+                                    rpc_tasks.spawn(async move {
+                                        let _permit = permit;
+                                        let res = rpc_fn(req).await;
+                                        let _ = tx.send(json!({"id": id, "res": res})).await;
+                                    });
+                                }
+                            }
                             continue;
                         }
                         ClientMessage::StreamSub { stream_sub } => {
@@ -276,6 +408,7 @@ async fn bridge_with_rpc<F, Fut>(
                 out
             },
             Some(_) = rpc_tasks.join_next(), if !rpc_tasks.is_empty() => continue,
+            Some(_) = watch_start_tasks.join_next(), if !watch_start_tasks.is_empty() => continue,
         };
         if sock
             .send(Message::Text(out.to_string().into()))
@@ -286,12 +419,27 @@ async fn bridge_with_rpc<F, Fut>(
         }
     }
 
+    drop(rpc_reply_rx);
     rpc_tasks.abort_all();
     while rpc_tasks.join_next().await.is_some() {}
     for (_, active) in active_streams.drain() {
         streams.unsubscribe(active.hub_id);
         active.task.abort();
     }
+
+    let owned_watches = watches
+        .lock()
+        .expect("connection watches lock")
+        .close_and_drain();
+    for watch_id in owned_watches {
+        let _ = rpc_fn(json!({
+            "type": "fs_watch_stop",
+            "watch_id": watch_id,
+        }))
+        .await;
+    }
+
+    while watch_start_tasks.join_next().await.is_some() {}
 }
 
 #[derive(Deserialize)]
@@ -709,5 +857,336 @@ mod tests {
             .await
             .expect("bridge task did not exit")
             .expect("bridge task join");
+    }
+
+    #[tokio::test]
+    async fn ordinary_rpc_saturation_returns_retryable_overload_and_preserves_priority_lane() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (in_tx, in_rx) = mpsc::channel::<Message>(64);
+        let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
+        let (_events_tx, events_rx) = broadcast::channel::<Value>(8);
+        let streams = StreamHub::new();
+
+        let (started_tx, mut started_rx) = mpsc::channel::<()>(MAX_INFLIGHT_RPCS + 4);
+        let ordinary_invocations = Arc::new(AtomicUsize::new(0));
+        let ordinary_invocations_for_rpc = Arc::clone(&ordinary_invocations);
+
+        let bridge_task = tokio::spawn(bridge_with_rpc(
+            BridgeSocket::Channel {
+                rx: in_rx,
+                tx: out_tx,
+            },
+            events_rx,
+            streams.clone(),
+            move |req| {
+                let started_tx = started_tx.clone();
+                let ordinary_invocations = Arc::clone(&ordinary_invocations_for_rpc);
+                async move {
+                    match req.get("type").and_then(Value::as_str) {
+                        Some("terminal_write") => {
+                            ordinary_invocations.fetch_add(1, Ordering::SeqCst);
+                            let _ = started_tx.send(()).await;
+                            std::future::pending::<Value>().await
+                        }
+                        Some("terminal_close") => {
+                            let tid = req
+                                .get("terminal_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            json!({"ok": true, "data": {"closed": tid}})
+                        }
+                        _ => json!({"ok": true, "data": null}),
+                    }
+                }
+            },
+        ));
+
+        // 1. Saturate all ordinary RPC permits with blocked terminal_write requests.
+        for id in 1..=(MAX_INFLIGHT_RPCS as u64) {
+            in_tx
+                .send(Message::Text(
+                    json!({"id": id, "req": {"type": "terminal_write", "terminal_id": "t1", "data": "x"}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .expect("send terminal_write");
+        }
+        for _ in 0..MAX_INFLIGHT_RPCS {
+            tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+                .await
+                .expect("ordinary rpc did not start")
+                .expect("started_rx closed");
+        }
+        assert_eq!(ordinary_invocations.load(Ordering::SeqCst), MAX_INFLIGHT_RPCS);
+
+        // 2. An extra ordinary RPC must be rejected immediately with a structured retryable
+        // overload error WITHOUT spawning a task.
+        in_tx
+            .send(Message::Text(
+                json!({"id": 1000, "req": {"type": "terminal_write", "terminal_id": "t1", "data": "overflow"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send overflow ordinary rpc");
+        let overload_msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("timed out waiting for overload reply")
+            .expect("outbound channel closed");
+        let Message::Text(overload_text) = overload_msg else {
+            panic!("expected text frame");
+        };
+        let overload: Value = serde_json::from_str(&overload_text).expect("parse overload json");
+        assert_eq!(overload["id"], 1000);
+        assert_eq!(overload["res"]["ok"], false);
+        assert_eq!(overload["res"]["error"]["code"], "overloaded");
+        assert_eq!(overload["res"]["error"]["retryable"], true);
+        assert_eq!(
+            ordinary_invocations.load(Ordering::SeqCst),
+            MAX_INFLIGHT_RPCS,
+            "overload must reject before spawning a task"
+        );
+
+        // 3. A priority terminal_close RPC must still complete promptly while ordinary permits are saturated.
+        in_tx
+            .send(Message::Text(
+                json!({"id": 2000, "req": {"type": "terminal_close", "terminal_id": "t1"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send priority terminal_close");
+        let close_msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("timed out waiting for priority terminal_close reply")
+            .expect("outbound channel closed");
+        let Message::Text(close_text) = close_msg else {
+            panic!("expected text frame");
+        };
+        let close_reply: Value = serde_json::from_str(&close_text).expect("parse close json");
+        assert_eq!(close_reply["id"], 2000);
+        assert_eq!(close_reply["res"]["ok"], true);
+        assert_eq!(close_reply["res"]["data"]["closed"], "t1");
+
+        // 4. Stream subscriptions remain responsive while ordinary RPCs are saturated.
+        in_tx
+            .send(Message::Text(
+                json!({"stream_sub": {"id": 50, "stream": "term:t1"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send stream_sub");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while streams.subscriber_count("term:t1") == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(streams.subscriber_count("term:t1"), 1);
+        streams.push_json("term:t1", json!({"alive": true}));
+        let stream_msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("timed out waiting for stream frame")
+            .expect("outbound channel closed");
+        let Message::Text(stream_text) = stream_msg else {
+            panic!("expected text frame");
+        };
+        let stream_frame: Value = serde_json::from_str(&stream_text).expect("parse stream frame");
+        assert_eq!(stream_frame["stream_id"], 50);
+        assert_eq!(stream_frame["frame"]["data"]["alive"], true);
+
+        // 5. Disconnect cleans up all blocked ordinary RPCs promptly.
+        drop(in_tx);
+        tokio::time::timeout(Duration::from_secs(2), bridge_task)
+            .await
+            .expect("bridge task did not exit on disconnect while saturated")
+            .expect("bridge task join");
+        assert_eq!(streams.subscriber_count("term:t1"), 0);
+    }
+
+    #[tokio::test]
+    async fn disconnect_stops_owned_watches_and_cleans_up_inflight_watch_start() {
+        let root = std::env::temp_dir().join(format!(
+            "pt-headless-watch-cleanup-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+
+        let (in_tx, in_rx) = mpsc::channel::<Message>(32);
+        let (out_tx, mut out_rx) = mpsc::channel::<Message>(32);
+        let (_events_tx, events_rx) = broadcast::channel::<Value>(8);
+        let streams = StreamHub::new();
+        let watcher = Arc::new(pt_core::FsWatcherManager::with_debounce(
+            streams.clone(),
+            Duration::from_millis(50),
+        ));
+
+        let (inflight_started_tx, inflight_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (inflight_release_tx, inflight_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let inflight_started_tx = Arc::new(StdMutex::new(Some(inflight_started_tx)));
+        let inflight_release_rx = Arc::new(tokio::sync::Mutex::new(Some(inflight_release_rx)));
+
+        let watcher_for_rpc = Arc::clone(&watcher);
+        let root_for_rpc = root.clone();
+        let bridge_task = tokio::spawn(bridge_with_rpc(
+            BridgeSocket::Channel {
+                rx: in_rx,
+                tx: out_tx,
+            },
+            events_rx,
+            streams,
+            move |req| {
+                let watcher = Arc::clone(&watcher_for_rpc);
+                let root = root_for_rpc.clone();
+                let inflight_started_tx = Arc::clone(&inflight_started_tx);
+                let inflight_release_rx = Arc::clone(&inflight_release_rx);
+                async move {
+                    match req.get("type").and_then(Value::as_str) {
+                        Some("fs_watch_start") => {
+                            let delay = req
+                                .get("delay_in_test")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if delay {
+                                if let Some(tx) =
+                                    inflight_started_tx.lock().expect("lock").take()
+                                {
+                                    let _ = tx.send(());
+                                }
+                                if let Some(rx) = inflight_release_rx.lock().await.take() {
+                                    let _ = rx.await;
+                                }
+                            }
+                            let resp = tokio::task::spawn_blocking(move || {
+                                watcher.start("local", &root, &[String::new()])
+                            })
+                            .await
+                            .expect("spawn_blocking join")
+                            .expect("watcher start");
+                            json!({
+                                "ok": true,
+                                "data": {
+                                    "watch_id": resp.watch_id,
+                                    "stream_name": resp.stream_name,
+                                }
+                            })
+                        }
+                        Some("fs_watch_stop") => {
+                            let watch_id = req
+                                .get("watch_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let res = tokio::task::spawn_blocking(move || watcher.stop(&watch_id))
+                                .await
+                                .expect("spawn_blocking join");
+                            match res {
+                                Ok(()) => json!({"ok": true, "data": {}}),
+                                Err(err) => json!({
+                                    "ok": false,
+                                    "error": {"code": "watch_not_found", "message": err.to_string()}
+                                }),
+                            }
+                        }
+                        _ => json!({"ok": false, "error": {"code": "unknown", "message": "unknown"}}),
+                    }
+                }
+            },
+        ));
+
+        // 1. Start two watches and verify both are active.
+        let mut watch_ids = Vec::new();
+        for id in [1u64, 2u64] {
+            in_tx
+                .send(Message::Text(
+                    json!({"id": id, "req": {"type": "fs_watch_start", "paths": [""]}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .expect("send fs_watch_start");
+            let msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .expect("timed out waiting for fs_watch_start")
+                .expect("outbound channel closed");
+            let Message::Text(text) = msg else {
+                panic!("expected text frame");
+            };
+            let parsed: Value = serde_json::from_str(&text).expect("parse start reply");
+            assert_eq!(parsed["id"], id);
+            assert_eq!(parsed["res"]["ok"], true);
+            watch_ids.push(
+                parsed["res"]["data"]["watch_id"]
+                    .as_str()
+                    .expect("watch_id")
+                    .to_string(),
+            );
+        }
+        assert_eq!(watcher.active_count(), 2);
+
+        // 2. Explicitly stop the first watch; the second remains active.
+        in_tx
+            .send(Message::Text(
+                json!({"id": 3, "req": {"type": "fs_watch_stop", "watch_id": watch_ids[0]}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send fs_watch_stop");
+        let stop_msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("timed out waiting for fs_watch_stop")
+            .expect("outbound channel closed");
+        let Message::Text(stop_text) = stop_msg else {
+            panic!("expected text frame");
+        };
+        let stop_parsed: Value = serde_json::from_str(&stop_text).expect("parse stop reply");
+        assert_eq!(stop_parsed["id"], 3);
+        assert_eq!(stop_parsed["res"]["ok"], true);
+        assert_eq!(watcher.active_count(), 1);
+
+        // 3. Start a third watch whose fs_watch_start is still in flight when we disconnect.
+        in_tx
+            .send(Message::Text(
+                json!({"id": 4, "req": {"type": "fs_watch_start", "paths": [""], "delay_in_test": true}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send delayed fs_watch_start");
+        tokio::time::timeout(Duration::from_secs(2), inflight_started_rx)
+            .await
+            .expect("delayed fs_watch_start did not start")
+            .expect("inflight_started_tx dropped");
+
+        // 4. Disconnect without stopping watch #2 and while watch #3 is in flight.
+        drop(in_tx);
+
+        // Watch #2 must be stopped immediately on disconnect, even before watch #3 finishes.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while watcher.active_count() > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            watcher.active_count(),
+            0,
+            "already-owned watch should be stopped on disconnect"
+        );
+
+        // 5. Release the in-flight fs_watch_start; it will register a watch after disconnect
+        // and must immediately stop it before bridge_task exits.
+        let _ = inflight_release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), bridge_task)
+            .await
+            .expect("bridge task did not exit after in-flight watch cleanup")
+            .expect("bridge task join");
+        assert_eq!(
+            watcher.active_count(),
+            0,
+            "in-flight fs_watch_start must not leak a watch after disconnect"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
