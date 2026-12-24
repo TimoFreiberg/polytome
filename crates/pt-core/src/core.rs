@@ -3,14 +3,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use axum::http::Method;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use pt_bridge::{
-    AckResponse, ArchiveRejectReason, ArchiveRiskSummary, ArchiveSessionResponse,
+    AckQuitProbeResponse, AckResponse, ArchiveRejectReason, ArchiveRiskSummary, ArchiveSessionResponse,
     ArchiveStopOutcome, ArchivedSessionEntry, ArtifactEntry, ArtifactSandboxTicket,
     ArtifactTicketTarget, BackgroundCurrentToolResponse, BootstrapSnapshot, BridgeEvent,
     BridgeRequest, CheckLocalPathResponse, ClearSessionNotificationsResponse,
@@ -589,6 +589,8 @@ impl Core {
             current_badge_count: AtomicUsize::new(0),
             dirty_buffer_count: AtomicUsize::new(0),
             dirty_buffer_sync_seq: AtomicU64::new(0),
+            quit_probe_gen: AtomicU64::new(0),
+            quit_probe_cancelled: AtomicBool::new(false),
             last_badge_count: StdMutex::new(None),
             sleep_inhibitor: StdMutex::new(SleepInhibitor::new()),
             external_launcher: StdMutex::new(None),
@@ -738,9 +740,54 @@ impl Core {
         self.inner.dirty_buffer_count.load(AtomicOrdering::SeqCst)
     }
 
-    /// Monotonically incremented whenever the UI reports dirty-buffer state or confirms quit.
+    /// Monotonically incremented whenever the UI reports dirty-buffer state,
+    /// acknowledges a quit probe, or confirms quit.
     pub fn dirty_buffer_sync_seq(&self) -> u64 {
         self.inner.dirty_buffer_sync_seq.load(AtomicOrdering::SeqCst)
+    }
+
+    /// Starts a new native quit probe, clearing any previous fallback-cancel flag
+    /// and returning `(probe_gen, sync_seq_before)`.
+    pub fn begin_quit_probe(&self) -> (u64, u64) {
+        self.inner
+            .quit_probe_cancelled
+            .store(false, AtomicOrdering::SeqCst);
+        let probe_gen = self
+            .inner
+            .quit_probe_gen
+            .fetch_add(1, AtomicOrdering::SeqCst)
+            + 1;
+        let sync_seq = self.dirty_buffer_sync_seq();
+        (probe_gen, sync_seq)
+    }
+
+    /// Returns the current native quit probe generation counter.
+    pub fn quit_probe_gen(&self) -> u64 {
+        self.inner.quit_probe_gen.load(AtomicOrdering::SeqCst)
+    }
+
+    /// Cancels `expected_probe_gen` if it is still the active probe, advancing the
+    /// generation counter and marking the probe cancelled so any late `confirm_quit`
+    /// from that probe is rejected.
+    pub fn cancel_quit_probe(&self, expected_probe_gen: u64) -> bool {
+        if self
+            .inner
+            .quit_probe_gen
+            .compare_exchange(
+                expected_probe_gen,
+                expected_probe_gen + 1,
+                AtomicOrdering::SeqCst,
+                AtomicOrdering::SeqCst,
+            )
+            .is_ok()
+        {
+            self.inner
+                .quit_probe_cancelled
+                .store(true, AtomicOrdering::SeqCst);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn set_external_launcher(&self, launcher: ExternalLauncher) {
@@ -804,6 +851,8 @@ pub(crate) struct Inner {
     current_badge_count: AtomicUsize,
     dirty_buffer_count: AtomicUsize,
     dirty_buffer_sync_seq: AtomicU64,
+    quit_probe_gen: AtomicU64,
+    quit_probe_cancelled: AtomicBool,
     last_badge_count: StdMutex<Option<usize>>,
     sleep_inhibitor: StdMutex<SleepInhibitor>,
     external_launcher: StdMutex<Option<ExternalLauncher>>,
@@ -5679,7 +5728,26 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .fetch_add(1, AtomicOrdering::SeqCst);
             encode(AckResponse::default())
         }
-        BridgeRequest::ConfirmQuit => {
+        BridgeRequest::AckQuitProbe => {
+            inner
+                .dirty_buffer_sync_seq
+                .fetch_add(1, AtomicOrdering::SeqCst);
+            let cancelled = inner.quit_probe_cancelled.load(AtomicOrdering::SeqCst);
+            let probe_gen = inner.quit_probe_gen.load(AtomicOrdering::SeqCst);
+            encode(AckQuitProbeResponse {
+                acknowledged: !cancelled,
+                probe_gen,
+            })
+        }
+        BridgeRequest::ConfirmQuit { probe_gen } => {
+            let cancelled = inner.quit_probe_cancelled.load(AtomicOrdering::SeqCst);
+            let current_gen = inner.quit_probe_gen.load(AtomicOrdering::SeqCst);
+            if cancelled || probe_gen.is_some_and(|gen| gen != current_gen) {
+                return Err(rpc_error(
+                    "quit_cancelled",
+                    "Quit request was cancelled or superseded.",
+                ));
+            }
             inner.dirty_buffer_count.store(0, AtomicOrdering::SeqCst);
             inner
                 .dirty_buffer_sync_seq

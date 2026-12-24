@@ -554,14 +554,13 @@ test.describe("R21 quit sync retry, confirmQuit rollback, and preference/SSH ord
         ).map((h) => h.alias);
         const finalRuntimeHosts = client.hosts!().map((h) => h.host_id);
 
-        // --- Part C: reconnectHost alone adding a new host updates preferences().ssh_hosts ---
-        const reconnectGammaP = client.reconnectHost!("ssh:gamma");
-        await waitFor(() => deferredHostConfigs.length === 3);
-        deferredHostConfigs[2]!.resolve([
-          makeHostRow("alpha"),
-          makeHostRow("gamma"),
-        ]);
-        await reconnectGammaP;
+        // --- Part C: reconnectHost for an unconfigured host rejects instead of adding it ---
+        let gammaReconnectError = "";
+        try {
+          await client.reconnectHost!("ssh:gamma");
+        } catch (err) {
+          gammaReconnectError = err instanceof Error ? err.message : String(err);
+        }
         const prefSshHostsAfterGammaReconnect = (
           client.preferences?.().ssh_hosts ?? []
         ).map((h) => h.alias);
@@ -577,6 +576,7 @@ test.describe("R21 quit sync retry, confirmQuit rollback, and preference/SSH ord
           sshHostsAfterReconnectBeforeConfigure,
           finalPrefSshHosts,
           finalRuntimeHosts,
+          gammaReconnectError,
           prefSshHostsAfterGammaReconnect,
         };
       } finally {
@@ -601,7 +601,6 @@ test.describe("R21 quit sync retry, confirmQuit rollback, and preference/SSH ord
       "pref:third",
       "ssh:alpha,beta",
       "ssh:alpha",
-      "ssh:alpha,gamma",
     ]);
     expect(result.queuedCountWhileS1InFlight).toBe(1);
     expect(result.optimisticTheme).toBe("third");
@@ -611,6 +610,7 @@ test.describe("R21 quit sync retry, confirmQuit rollback, and preference/SSH ord
     expect(result.sshHostsAfterReconnectBeforeConfigure).toEqual(["alpha"]);
     expect(result.finalPrefSshHosts).toEqual(["alpha"]);
     expect(result.finalRuntimeHosts).toEqual(["ssh:alpha"]);
-    expect(result.prefSshHostsAfterGammaReconnect).toEqual(["alpha", "gamma"]);
+    expect(result.gammaReconnectError).toContain("no longer configured");
+    expect(result.prefSshHostsAfterGammaReconnect).toEqual(["alpha"]);
   });
 });

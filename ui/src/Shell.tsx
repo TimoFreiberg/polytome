@@ -108,7 +108,11 @@ import {
   formatRelativeTime,
   formatExactTime,
 } from "./model";
-import { hasUnsentDraft, type DraftPayload } from "./drafts";
+import {
+  flushPendingDraftWrites,
+  hasUnsentDraft,
+  type DraftPayload,
+} from "./drafts";
 import {
   clearSessionFileBuffers,
   discardAllDirtyBuffers,
@@ -3406,6 +3410,7 @@ export function Shell(p: {
   let shellDisposed = false;
   let allowUnloadWithoutPrompt = false;
   let confirmQuitSeq = 0;
+  let activeQuitProbeGen: number | undefined;
   const [confirmingQuit, setConfirmingQuit] = createSignal(false);
   let quitSaveBtnEl: HTMLButtonElement | undefined;
   function clearDirtySyncRetryTimer() {
@@ -3478,8 +3483,12 @@ export function Shell(p: {
       void flushDirtyBufferCount();
     }
   }
-  async function requestConfirmQuit() {
+  async function requestConfirmQuit(opts?: {
+    probeGen?: number;
+    ignorePersistenceFailures?: boolean;
+  }) {
     if (!c.confirmQuit || confirmingQuit()) return;
+    flushPendingDraftWrites();
     const initialDirty = getAllDirtyBuffers().length;
     if (hasAnyDirtyBuffers() || initialDirty > 0) {
       allowUnloadWithoutPrompt = false;
@@ -3491,10 +3500,15 @@ export function Shell(p: {
     const seq = ++confirmQuitSeq;
     allowUnloadWithoutPrompt = false;
     setConfirmingQuit(true);
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
     try {
       await c.confirmQuit({
         shouldAbort: () =>
           hasAnyDirtyBuffers() || getAllDirtyBuffers().length > 0,
+        probeGen: opts?.probeGen ?? activeQuitProbeGen,
+        ignorePersistenceFailures: opts?.ignorePersistenceFailures,
       });
       const remainingDirty = getAllDirtyBuffers().length;
       if (hasAnyDirtyBuffers() || remainingDirty > 0) {
@@ -3512,7 +3526,17 @@ export function Shell(p: {
         allowUnloadWithoutPrompt = false;
       }
       const detail = err instanceof Error ? err.message : String(err ?? "");
-      note(detail ? `Could not quit: ${detail}` : "Could not quit.", 8000);
+      if (err instanceof Error && err.name === "QuitPersistenceError") {
+        setQuitError(detail);
+        setQuitPrompt(true);
+      } else if (
+        detail.includes("quit_cancelled") ||
+        detail.includes("Quit request was cancelled")
+      ) {
+        // Fallback dialog already cancelled or superseded this quit request.
+      } else {
+        note(detail ? `Could not quit: ${detail}` : "Could not quit.", 8000);
+      }
     } finally {
       if (seq === confirmQuitSeq) {
         setConfirmingQuit(false);
@@ -3614,14 +3638,31 @@ export function Shell(p: {
     });
     c.onMenuAction?.((action) => {
       if (action === "requestQuit") {
-        const dirtyCount = getAllDirtyBuffers().length;
-        if (hasAnyDirtyBuffers() || dirtyCount > 0) {
-          scheduleDirtyBufferSync(Math.max(dirtyCount, 1), true);
-          setQuitError("");
-          setQuitPrompt(true);
-        } else {
-          void requestConfirmQuit();
-        }
+        void (async () => {
+          let probeGen: number | undefined;
+          if (c.ackQuitProbe) {
+            try {
+              const ack = await c.ackQuitProbe();
+              if (ack && ack.acknowledged === false) {
+                return;
+              }
+              if (ack && typeof ack.probe_gen === "number") {
+                probeGen = ack.probe_gen;
+                activeQuitProbeGen = ack.probe_gen;
+              }
+            } catch {
+              // Proceed with quit handshake even if ack_quit_probe fails on a mock bridge.
+            }
+          }
+          const dirtyCount = getAllDirtyBuffers().length;
+          if (hasAnyDirtyBuffers() || dirtyCount > 0) {
+            scheduleDirtyBufferSync(Math.max(dirtyCount, 1), true);
+            setQuitError("");
+            setQuitPrompt(true);
+          } else {
+            await requestConfirmQuit({ probeGen });
+          }
+        })();
         return;
       }
       const isZoomAction =
@@ -3852,6 +3893,25 @@ export function Shell(p: {
         e.preventDefault();
       }
     };
+    const onConfirmingQuitBlockEvent = (e: Event) => {
+      if (!confirmingQuit()) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    };
+    const confirmingQuitBlockedEvents = [
+      "keydown",
+      "keypress",
+      "beforeinput",
+      "input",
+      "paste",
+      "cut",
+      "drop",
+      "compositionstart",
+      "compositionupdate",
+    ] as const;
+    for (const evName of confirmingQuitBlockedEvents) {
+      window.addEventListener(evName, onConfirmingQuitBlockEvent, true);
+    }
     window.addEventListener("keydown", key);
     window.addEventListener("blur", blur);
     window.addEventListener("resize", onWindowResize);
@@ -3868,6 +3928,9 @@ export function Shell(p: {
       shellDisposed = true;
       clearDirtySyncRetryTimer();
       disposeCommands();
+      for (const evName of confirmingQuitBlockedEvents) {
+        window.removeEventListener(evName, onConfirmingQuitBlockEvent, true);
+      }
       window.removeEventListener("resize", onWindowResize);
       window.removeEventListener("focus", onWindowFocusOrVisible);
       document.removeEventListener("visibilitychange", onWindowFocusOrVisible);
@@ -3944,6 +4007,7 @@ export function Shell(p: {
       data-variant={resolvedVariant()}
       data-macos-overlay={macOverlay ? "true" : undefined}
       data-sidebar-open={side() ? "true" : "false"}
+      data-confirming-quit={confirmingQuit() ? "true" : undefined}
       style={shellStyle() as JSX.CSSProperties}
     >
       <div class="topbar-left" data-tauri-drag-region>
@@ -6180,7 +6244,11 @@ export function Shell(p: {
           const dirtyList = () => getAllDirtyBuffers();
           const summary = () => {
             const list = dirtyList();
-            if (list.length === 0) return "No unsaved changes remain.";
+            if (list.length === 0) {
+              return quitError()
+                ? "Some settings or drafts could not be saved."
+                : "No unsaved changes remain.";
+            }
             if (list.length === 1) {
               return `You have unsaved changes in ${list[0].title}.`;
             }
@@ -6225,7 +6293,7 @@ export function Shell(p: {
             if (quitBusy()) return;
             discardAllDirtyBuffers();
             setQuitPrompt(false);
-            void requestConfirmQuit();
+            void requestConfirmQuit({ ignorePersistenceFailures: true });
           };
           return (
             <Modal
@@ -6289,6 +6357,22 @@ export function Shell(p: {
             </Modal>
           );
         })()}
+      </Show>
+      <Show when={confirmingQuit()}>
+        <div
+          class="overlay"
+          data-quit-confirming-overlay
+          aria-busy="true"
+          role="status"
+          aria-live="polite"
+          style={{
+            position: "fixed",
+            inset: "0",
+            "z-index": "9999",
+            "pointer-events": "auto",
+            cursor: "wait",
+          }}
+        />
       </Show>
       <TooltipHost mount={() => shellEl} />
     </div>

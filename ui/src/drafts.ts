@@ -230,6 +230,7 @@ export function hasUnsentDraft(sessionKey: string): boolean {
 interface SessionDraftState {
   revision: number;
   mirrorTimer?: number;
+  pendingMirrorFlush?: () => void;
   submissions: Map<string, number>;
   pendingNotice?: string;
   clearMounted?: () => void;
@@ -399,11 +400,31 @@ export function recordDraftEdit(
   setUnsentDraftFlag(sessionKey, nonEmpty);
   const ok = persist("draft:" + sessionKey, value);
   clearTimeout(state.mirrorTimer);
-  state.mirrorTimer = window.setTimeout(() => {
+  const flush = () => {
     state.mirrorTimer = undefined;
+    state.pendingMirrorFlush = undefined;
     void writeStore(sessionKey, nonEmpty ? value : null).catch(() => {});
-  }, 160);
+  };
+  state.pendingMirrorFlush = flush;
+  state.mirrorTimer = window.setTimeout(flush, 160);
   return ok;
+}
+
+export function flushPendingDraftWrites(): number {
+  let flushed = 0;
+  for (const state of registry.values()) {
+    if (state.mirrorTimer !== undefined) {
+      clearTimeout(state.mirrorTimer);
+      state.mirrorTimer = undefined;
+    }
+    if (state.pendingMirrorFlush) {
+      const flush = state.pendingMirrorFlush;
+      state.pendingMirrorFlush = undefined;
+      flush();
+      flushed += 1;
+    }
+  }
+  return flushed;
 }
 
 export function getDraftRevision(sessionKey: string): number {
@@ -441,6 +462,7 @@ export function reconcileAcceptedDraft(
   }
   clearTimeout(state.mirrorTimer);
   state.mirrorTimer = undefined;
+  state.pendingMirrorFlush = undefined;
   const current = readCurrentDraft(sessionKey);
   const preservedFailed = current?.failed_prompt
     ? {

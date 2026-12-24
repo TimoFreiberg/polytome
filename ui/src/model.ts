@@ -114,9 +114,12 @@ export interface Client {
   clearSessionNotifications?: (id: string) => Promise<void>;
   previewNotificationSound?: (sound: NotificationSound) => Promise<void>;
   setDirtyBufferCount?: (count: number) => Promise<void>;
+  ackQuitProbe?: () => Promise<{ acknowledged: boolean; probe_gen: number }>;
   confirmQuit?: (opts?: {
     shouldAbort?: () => boolean;
     flushTimeoutMs?: number;
+    probeGen?: number;
+    ignorePersistenceFailures?: boolean;
   }) => Promise<void>;
   hideWindow?: () => Promise<void>;
   rename?: (id: string, title: string) => Promise<void>;

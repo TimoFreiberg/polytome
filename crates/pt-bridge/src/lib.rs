@@ -1933,8 +1933,18 @@ pub enum BridgeRequest {
     SetDirtyBufferCount {
         count: usize,
     },
-    ConfirmQuit,
+    AckQuitProbe,
+    ConfirmQuit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        probe_gen: Option<u64>,
+    },
     HideWindow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AckQuitProbeResponse {
+    pub acknowledged: bool,
+    pub probe_gen: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

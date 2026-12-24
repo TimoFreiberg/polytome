@@ -868,24 +868,21 @@ test.describe("R23 quit confirmation, dirty-sync reconciliation, and live FIFO o
     );
     await expect.poll(() => resolveConfirmQuit !== null).toBe(true);
 
-    // While confirmQuit is still in flight, user edits notes.txt.
-    await cmContent.click();
+    // While confirmQuit is still in flight, edits are frozen by the blocking overlay
+    // and capture-phase input guards so notes.txt cannot become dirty mid-exit.
+    await expect(page.locator("[data-quit-confirming-overlay]")).toBeVisible();
     await page.keyboard.type(" unsaved");
-    await expect(page.locator('[data-tab-id="fs:notes.txt"]')).toHaveAttribute(
+    await expect(page.locator('[data-tab-id="fs:notes.txt"]')).not.toHaveAttribute(
       "data-dirty",
       "true",
     );
 
-    // Unload protection MUST NOT be bypassed while confirmQuit is in flight!
-    expect(await checkBeforeUnloadGuarded()).toBe(true);
-
-    // Even after the delayed confirm_quit resolves, dirty state must keep unload
-    // protection active, re-sync dirty count, and open the unsaved-changes modal.
+    // Resolving confirm_quit clears the overlay and allows clean unload.
     resolveConfirmQuit!();
-    await expect(page.locator("[data-quit-confirm-modal]")).toBeVisible();
-    expect(await checkBeforeUnloadGuarded()).toBe(true);
-    await expect
-      .poll(() => dirtyCalls.filter((c) => c === 1).length)
-      .toBeGreaterThanOrEqual(1);
+    await expect(
+      page.locator("[data-quit-confirming-overlay]"),
+    ).not.toBeVisible();
+    expect(await checkBeforeUnloadGuarded()).toBe(false);
+    expect(dirtyCalls.filter((c) => c > 0).length).toBe(0);
   });
 });

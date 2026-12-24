@@ -1164,7 +1164,11 @@ export type BridgeRequest =
       count: number;
     }
   | {
+      type: "ack_quit_probe";
+    }
+  | {
       type: "confirm_quit";
+      probe_gen?: number;
     }
   | {
       type: "hide_window";

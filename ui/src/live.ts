@@ -28,6 +28,7 @@ import {
 import { applyKeyOverrides, keyOverrides, setKeySync } from "./keys";
 import {
   cloneDraftBasePayload,
+  flushPendingDraftWrites,
   getDraftRevision,
   hasUnsentDraft,
   isBaseDraftPayloadNonEmpty,
@@ -755,6 +756,7 @@ export async function live(): Promise<Live> {
     }
   }
   const storeWriteTails = new Map<string, Promise<void>>();
+  const storeWriteFailures = new Map<string, string>();
   const enqueueStoreWrite = (
     namespace: ClientStoreNamespace,
     key: string,
@@ -770,7 +772,19 @@ export async function live(): Promise<Live> {
         namespace,
         key,
         value,
-      }).then(() => undefined);
+      }).then(
+        () => {
+          storeWriteFailures.delete(queueKey);
+        },
+        (err) => {
+          const detail =
+            err instanceof Error
+              ? err.message
+              : String(err ?? "Store write failed");
+          storeWriteFailures.set(queueKey, detail);
+          throw err;
+        },
+      );
     const run = prev.then(dispatch, dispatch);
     const tail = run.then(
       () => undefined,
@@ -1294,6 +1308,7 @@ export async function live(): Promise<Live> {
   };
   const committedPrefs = new Map<PrefKey, CommittedPrefEntry>();
   const pendingPrefWrites = new Map<PrefKey, PendingPrefWrite[]>();
+  const prefWriteFailures = new Map<PrefKey, string>();
   let nextPrefVersion = 0;
   let prefWriteTail: Promise<void> = Promise.resolve();
   function enqueuePrefWrite<T>(task: () => Promise<T>): Promise<T> {
@@ -1380,6 +1395,7 @@ export async function live(): Promise<Live> {
       const res = await enqueuePrefWrite(() =>
         call({ type: "configure_ssh_hosts", hosts }),
       );
+      prefWriteFailures.delete("ssh_hosts");
       removePending();
       const committed = committedPrefs.get("ssh_hosts");
       if (!committed || v >= committed.version) {
@@ -1394,6 +1410,11 @@ export async function live(): Promise<Live> {
       syncPrefFields(["ssh_hosts"]);
       return res;
     } catch (err) {
+      const detail =
+        err instanceof Error
+          ? err.message
+          : String(err ?? "Preference write failed");
+      prefWriteFailures.set("ssh_hosts", detail);
       removePending();
       syncPrefFields(["ssh_hosts"]);
       throw err;
@@ -1417,11 +1438,29 @@ export async function live(): Promise<Live> {
       return;
     }
     const targetAlias = hostId.replace(/^ssh:/, "");
+    const prefHosts = preferences().ssh_hosts;
     const configs = new Map<string, SshHostInput>();
-    for (const cfg of preferences().ssh_hosts ?? []) {
+    for (const cfg of prefHosts ?? []) {
       configs.set(cfg.alias, cfg);
     }
-    if (targetAlias && !configs.has(targetAlias)) {
+    if (!targetAlias) {
+      throw new Error(`Host "${hostId}" is no longer configured.`);
+    }
+    if (Array.isArray(prefHosts)) {
+      if (!configs.has(targetAlias)) {
+        throw new Error(`Host "${targetAlias}" is no longer configured.`);
+      }
+    } else {
+      const knownRuntimeHost = rows.hosts.some(
+        (h) =>
+          !h.is_local &&
+          (h.host_id === hostId ||
+            h.ssh_target === targetAlias ||
+            h.label === targetAlias),
+      );
+      if (!knownRuntimeHost) {
+        throw new Error(`Host "${targetAlias}" is no longer configured.`);
+      }
       configs.set(targetAlias, { alias: targetAlias });
     }
     const list = [...configs.values()];
@@ -1552,6 +1591,9 @@ export async function live(): Promise<Live> {
       await enqueuePrefWrite(() =>
         call({ type: "save_preferences", preferences: patch }),
       );
+      for (const k of keys) {
+        prefWriteFailures.delete(k);
+      }
       removePending();
       for (const k of keys) {
         const v = versions.get(k)!;
@@ -1566,6 +1608,13 @@ export async function live(): Promise<Live> {
       }
       syncPrefFields(keys);
     } catch (err) {
+      const detail =
+        err instanceof Error
+          ? err.message
+          : String(err ?? "Preference write failed");
+      for (const k of keys) {
+        prefWriteFailures.set(k, detail);
+      }
       removePending();
       syncPrefFields(keys);
       throw err;
@@ -2164,10 +2213,15 @@ export async function live(): Promise<Live> {
     setDirtyBufferCount: async (count) => {
       await call({ type: "set_dirty_buffer_count", count });
     },
+    ackQuitProbe: async () => {
+      return await call({ type: "ack_quit_probe" });
+    },
     confirmQuit: async (opts) => {
+      flushPendingDraftWrites();
       const timeoutMs = opts?.flushTimeoutMs ?? 5000;
       const deadline = Date.now() + timeoutMs;
       while (true) {
+        flushPendingDraftWrites();
         const pending: Promise<void>[] = [
           prefWriteTail,
           ...storeWriteTails.values(),
@@ -2192,6 +2246,7 @@ export async function live(): Promise<Live> {
             "Timed out waiting for pending settings and draft writes to finish.",
           );
         }
+        flushPendingDraftWrites();
         const nextPending: Promise<void>[] = [
           prefWriteTail,
           ...storeWriteTails.values(),
@@ -2203,10 +2258,30 @@ export async function live(): Promise<Live> {
           break;
         }
       }
+      if (opts?.ignorePersistenceFailures) {
+        prefWriteFailures.clear();
+        storeWriteFailures.clear();
+      } else if (prefWriteFailures.size > 0 || storeWriteFailures.size > 0) {
+        const reasons = [
+          ...prefWriteFailures.values(),
+          ...storeWriteFailures.values(),
+        ];
+        const first = reasons[0] ?? "Persistence failed";
+        const extra =
+          reasons.length > 1 ? ` (+${reasons.length - 1} more)` : "";
+        const err = new Error(
+          `Failed to save settings or drafts before quitting: ${first}${extra}`,
+        );
+        err.name = "QuitPersistenceError";
+        throw err;
+      }
       if (opts?.shouldAbort?.()) {
         return;
       }
-      await call({ type: "confirm_quit" });
+      await call({
+        type: "confirm_quit",
+        ...(opts?.probeGen !== undefined ? { probe_gen: opts.probeGen } : {}),
+      });
     },
     hideWindow: async () => {
       await call({ type: "hide_window" });

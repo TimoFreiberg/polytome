@@ -434,6 +434,7 @@ export interface BridgeResponseMap {
   clear_session_notifications: { cleared: boolean };
   preview_notification_sound: { played: boolean };
   set_dirty_buffer_count: AckResponse;
+  ack_quit_probe: { acknowledged: boolean; probe_gen: number };
   confirm_quit: AckResponse;
   hide_window: { hidden: boolean };
 }

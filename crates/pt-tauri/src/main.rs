@@ -6,7 +6,7 @@ mod macos_notifications;
 use pt_core::{Core, CoreOptions, StreamFrame};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::{OnceLock, Weak};
 use std::sync::{Arc, Mutex};
@@ -536,6 +536,7 @@ where
 }
 
 const QUIT_PROBE_FALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1800);
+const UNRESPONSIVE_QUIT_ARM_WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloseRequestAction {
@@ -548,13 +549,51 @@ enum CloseRequestAction {
 enum QuitFallbackChoice {
     QuitAnyway,
     Cancel,
+    DialogUnavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuitFallbackOutcome {
     Skipped,
     Cancelled,
+    ArmedForRepeatQuit,
     ConfirmedQuit,
+}
+
+#[derive(Default)]
+struct UnresponsiveQuitArm {
+    armed_until: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl UnresponsiveQuitArm {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn clear(&self) {
+        if let Ok(mut guard) = self.armed_until.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Returns `true` if a prior unavailable-dialog quit attempt armed force-quit
+    /// within the window (consuming the arm); otherwise arms for `window` and returns `false`.
+    fn consume_if_armed_or_arm(
+        &self,
+        now: std::time::Instant,
+        window: std::time::Duration,
+    ) -> bool {
+        if let Ok(mut guard) = self.armed_until.lock() {
+            if let Some(deadline) = *guard {
+                if now <= deadline {
+                    *guard = None;
+                    return true;
+                }
+            }
+            *guard = Some(now + window);
+        }
+        false
+    }
 }
 
 fn close_request_action(
@@ -598,6 +637,18 @@ fn should_show_quit_fallback_dialog(
         && current_sync_seq == sync_seq_before
 }
 
+fn can_apply_quit_fallback_choice(
+    is_quitting: bool,
+    current_probe_gen: u64,
+    expected_probe_gen: u64,
+    current_sync_seq: u64,
+    sync_seq_before: u64,
+) -> bool {
+    !is_quitting
+        && current_probe_gen == expected_probe_gen
+        && current_sync_seq == sync_seq_before
+}
+
 fn quit_fallback_dialog_message(dirty_buffer_count: usize) -> String {
     if dirty_buffer_count > 0 {
         format!(
@@ -631,7 +682,8 @@ end run"#;
             {
                 QuitFallbackChoice::QuitAnyway
             }
-            _ => QuitFallbackChoice::Cancel,
+            Ok(_) => QuitFallbackChoice::Cancel,
+            Err(_) => QuitFallbackChoice::DialogUnavailable,
         };
     }
     #[cfg(target_os = "linux")]
@@ -678,12 +730,35 @@ end run"#;
                 QuitFallbackChoice::Cancel
             };
         }
-        return QuitFallbackChoice::Cancel;
+        for bin in ["gxmessage", "xmessage"] {
+            if let Ok(status) = std::process::Command::new(bin)
+                .args([
+                    "-title",
+                    "Quit Polytome?",
+                    "-buttons",
+                    "Cancel:1,Quit Anyway:0",
+                    "-default",
+                    "Cancel",
+                    &message,
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+            {
+                return if status.code() == Some(0) {
+                    QuitFallbackChoice::QuitAnyway
+                } else {
+                    QuitFallbackChoice::Cancel
+                };
+            }
+        }
+        return QuitFallbackChoice::DialogUnavailable;
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = message;
-        QuitFallbackChoice::Cancel
+        QuitFallbackChoice::DialogUnavailable
     }
 }
 
@@ -701,8 +776,8 @@ async fn run_quit_probe_fallback<F, E>(
     sync_seq_before: u64,
     core: Arc<Core>,
     is_quitting: Arc<AtomicBool>,
-    quit_probe_gen: Arc<AtomicU64>,
     fallback_dialog_open: Arc<AtomicBool>,
+    unresponsive_quit_arm: Arc<UnresponsiveQuitArm>,
     prompt_user: F,
     exit_app: E,
 ) -> QuitFallbackOutcome
@@ -711,12 +786,16 @@ where
     E: FnOnce(),
 {
     tokio::time::sleep(timeout).await;
+    let current_sync_seq = core.dirty_buffer_sync_seq();
+    if current_sync_seq != sync_seq_before {
+        unresponsive_quit_arm.clear();
+    }
     if !should_show_quit_fallback_dialog(
         is_quitting.load(Ordering::SeqCst),
         fallback_dialog_open.load(Ordering::SeqCst),
-        quit_probe_gen.load(Ordering::SeqCst),
+        core.quit_probe_gen(),
         probe_gen,
-        core.dirty_buffer_sync_seq(),
+        current_sync_seq,
         sync_seq_before,
     ) {
         return QuitFallbackOutcome::Skipped;
@@ -732,14 +811,53 @@ where
     let choice = tokio::task::spawn_blocking(move || prompt_user(dirty_count))
         .await
         .unwrap_or(QuitFallbackChoice::Cancel);
+
+    // Revalidate both quit_probe_gen and dirty_buffer_sync_seq AFTER the fallback
+    // dialog returns so a late renderer response or newer quit request prevents
+    // this stale dialog from exiting or cancelling a newer probe.
+    let post_sync_seq = core.dirty_buffer_sync_seq();
+    if post_sync_seq != sync_seq_before {
+        unresponsive_quit_arm.clear();
+    }
+    if !can_apply_quit_fallback_choice(
+        is_quitting.load(Ordering::SeqCst),
+        core.quit_probe_gen(),
+        probe_gen,
+        post_sync_seq,
+        sync_seq_before,
+    ) {
+        return QuitFallbackOutcome::Skipped;
+    }
+
     match choice {
         QuitFallbackChoice::QuitAnyway => {
+            unresponsive_quit_arm.clear();
             if !is_quitting.swap(true, Ordering::SeqCst) {
                 exit_app();
             }
             QuitFallbackOutcome::ConfirmedQuit
         }
-        QuitFallbackChoice::Cancel => QuitFallbackOutcome::Cancelled,
+        QuitFallbackChoice::Cancel => {
+            unresponsive_quit_arm.clear();
+            core.cancel_quit_probe(probe_gen);
+            QuitFallbackOutcome::Cancelled
+        }
+        QuitFallbackChoice::DialogUnavailable => {
+            if unresponsive_quit_arm
+                .consume_if_armed_or_arm(std::time::Instant::now(), UNRESPONSIVE_QUIT_ARM_WINDOW)
+            {
+                if !is_quitting.swap(true, Ordering::SeqCst) {
+                    exit_app();
+                }
+                QuitFallbackOutcome::ConfirmedQuit
+            } else {
+                eprintln!(
+                    "Polytome window did not respond to quit request and no native dialog helper is available; repeat quit within {}s to force exit.",
+                    UNRESPONSIVE_QUIT_ARM_WINDOW.as_secs()
+                );
+                QuitFallbackOutcome::ArmedForRepeatQuit
+            }
+        }
     }
 }
 
@@ -747,19 +865,18 @@ fn trigger_renderer_quit_probe<R: tauri::Runtime>(
     app_handle: &tauri::AppHandle<R>,
     core: &Arc<Core>,
     is_quitting: &Arc<AtomicBool>,
-    quit_probe_gen: &Arc<AtomicU64>,
     fallback_dialog_open: &Arc<AtomicBool>,
+    unresponsive_quit_arm: &Arc<UnresponsiveQuitArm>,
 ) {
-    let sync_seq_before = core.dirty_buffer_sync_seq();
-    let probe_gen = quit_probe_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let (probe_gen, sync_seq_before) = core.begin_quit_probe();
     focus_main_window(app_handle);
     core.trigger_menu_action("requestQuit");
 
     let app_handle = app_handle.clone();
     let core = Arc::clone(core);
     let is_quitting = Arc::clone(is_quitting);
-    let quit_probe_gen = Arc::clone(quit_probe_gen);
     let fallback_dialog_open = Arc::clone(fallback_dialog_open);
+    let unresponsive_quit_arm = Arc::clone(unresponsive_quit_arm);
     tauri::async_runtime::spawn(async move {
         let _ = run_quit_probe_fallback(
             QUIT_PROBE_FALLBACK_TIMEOUT,
@@ -767,8 +884,8 @@ fn trigger_renderer_quit_probe<R: tauri::Runtime>(
             sync_seq_before,
             core,
             is_quitting,
-            quit_probe_gen,
             fallback_dialog_open,
+            unresponsive_quit_arm,
             show_native_quit_fallback_dialog,
             move || {
                 app_handle.exit(0);
@@ -782,6 +899,7 @@ fn trigger_quit_fallback_without_core<R: tauri::Runtime>(
     app_handle: &tauri::AppHandle<R>,
     is_quitting: &Arc<AtomicBool>,
     fallback_dialog_open: &Arc<AtomicBool>,
+    unresponsive_quit_arm: &Arc<UnresponsiveQuitArm>,
 ) {
     if is_quitting.load(Ordering::SeqCst)
         || fallback_dialog_open
@@ -793,13 +911,31 @@ fn trigger_quit_fallback_without_core<R: tauri::Runtime>(
     let app_handle = app_handle.clone();
     let is_quitting = Arc::clone(is_quitting);
     let fallback_dialog_open = Arc::clone(fallback_dialog_open);
+    let unresponsive_quit_arm = Arc::clone(unresponsive_quit_arm);
     tauri::async_runtime::spawn(async move {
         let _guard = FallbackDialogGuard(fallback_dialog_open);
         let choice = tokio::task::spawn_blocking(|| show_native_quit_fallback_dialog(0))
             .await
             .unwrap_or(QuitFallbackChoice::Cancel);
-        if choice == QuitFallbackChoice::QuitAnyway && !is_quitting.swap(true, Ordering::SeqCst) {
-            app_handle.exit(0);
+        match choice {
+            QuitFallbackChoice::QuitAnyway => {
+                unresponsive_quit_arm.clear();
+                if !is_quitting.swap(true, Ordering::SeqCst) {
+                    app_handle.exit(0);
+                }
+            }
+            QuitFallbackChoice::Cancel => {
+                unresponsive_quit_arm.clear();
+            }
+            QuitFallbackChoice::DialogUnavailable => {
+                if unresponsive_quit_arm.consume_if_armed_or_arm(
+                    std::time::Instant::now(),
+                    UNRESPONSIVE_QUIT_ARM_WINDOW,
+                ) && !is_quitting.swap(true, Ordering::SeqCst)
+                {
+                    app_handle.exit(0);
+                }
+            }
         }
     });
 }
@@ -823,10 +959,10 @@ fn main() {
     }
     let is_quitting = Arc::new(AtomicBool::new(false));
     let is_quitting_for_setup = Arc::clone(&is_quitting);
-    let quit_probe_gen = Arc::new(AtomicU64::new(0));
-    let quit_probe_gen_for_setup = Arc::clone(&quit_probe_gen);
     let fallback_dialog_open = Arc::new(AtomicBool::new(false));
     let fallback_dialog_open_for_setup = Arc::clone(&fallback_dialog_open);
+    let unresponsive_quit_arm = Arc::new(UnresponsiveQuitArm::new());
+    let unresponsive_quit_arm_for_setup = Arc::clone(&unresponsive_quit_arm);
 
     tauri::Builder::default()
         .menu(build_app_menu)
@@ -937,8 +1073,9 @@ fn main() {
                 let quitting = Arc::clone(&is_quitting_for_setup);
                 let core_for_events = Arc::clone(&core);
                 let app_handle_for_events = app.handle().clone();
-                let quit_probe_gen_for_events = Arc::clone(&quit_probe_gen_for_setup);
                 let fallback_dialog_open_for_events = Arc::clone(&fallback_dialog_open_for_setup);
+                let unresponsive_quit_arm_for_events =
+                    Arc::clone(&unresponsive_quit_arm_for_setup);
                 window.on_window_event(move |event| match event {
                     tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
                         state_for_events.update_from_window(&win_for_events);
@@ -968,8 +1105,8 @@ fn main() {
                                     &app_handle_for_events,
                                     &core_for_events,
                                     &quitting,
-                                    &quit_probe_gen_for_events,
                                     &fallback_dialog_open_for_events,
+                                    &unresponsive_quit_arm_for_events,
                                 );
                             }
                         }
@@ -1020,8 +1157,8 @@ fn main() {
                             app_handle,
                             &core,
                             &is_quitting,
-                            &quit_probe_gen,
                             &fallback_dialog_open,
+                            &unresponsive_quit_arm,
                         );
                     } else {
                         focus_main_window(app_handle);
@@ -1029,6 +1166,7 @@ fn main() {
                             app_handle,
                             &is_quitting,
                             &fallback_dialog_open,
+                            &unresponsive_quit_arm,
                         );
                     }
                 } else {
@@ -1618,7 +1756,7 @@ mod tests {
     #[tokio::test]
     async fn unanswered_quit_probe_shows_fallback_dialog_and_never_auto_exits_on_cancel() {
         use std::sync::{
-            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc,
         };
         use std::time::Duration;
@@ -1630,30 +1768,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).expect("create tempdir");
 
+        let confirm_quit_calls = Arc::new(AtomicUsize::new(0));
+        let cq = Arc::clone(&confirm_quit_calls);
         let options = pt_core::CoreOptions {
             state_dir_override: Some(tmp.join("state")),
             polytoken_data_dir_override: Some(tmp.join("data")),
+            on_confirm_quit: Some(Arc::new(move || {
+                cq.fetch_add(1, Ordering::SeqCst);
+            })),
             ..Default::default()
         };
         let core = Arc::new(pt_core::Core::with_options(options).await.expect("core init"));
 
-        // Case 1: Unresponsive renderer -> Cancel -> never exits and clears dialog guard.
+        // Case 1: Unresponsive renderer -> Cancel -> never exits, clears dialog guard,
+        // and rejects any stale confirm_quit from that cancelled probe.
         let is_quitting = Arc::new(AtomicBool::new(false));
-        let probe_gen = Arc::new(AtomicU64::new(1));
         let dialog_open = Arc::new(AtomicBool::new(false));
+        let arm = Arc::new(super::UnresponsiveQuitArm::new());
         let prompt_calls = Arc::new(AtomicUsize::new(0));
         let exit_calls = Arc::new(AtomicUsize::new(0));
 
+        let (probe1, sync1) = core.begin_quit_probe();
         let pc = Arc::clone(&prompt_calls);
         let ec = Arc::clone(&exit_calls);
         let outcome = super::run_quit_probe_fallback(
             Duration::from_millis(15),
-            1,
-            core.dirty_buffer_sync_seq(),
+            probe1,
+            sync1,
             Arc::clone(&core),
             Arc::clone(&is_quitting),
-            Arc::clone(&probe_gen),
             Arc::clone(&dialog_open),
+            Arc::clone(&arm),
             move |dirty_count| {
                 assert_eq!(dirty_count, 0);
                 pc.fetch_add(1, Ordering::SeqCst);
@@ -1669,26 +1814,45 @@ mod tests {
         assert_eq!(exit_calls.load(Ordering::SeqCst), 0);
         assert!(!is_quitting.load(Ordering::SeqCst));
         assert!(!dialog_open.load(Ordering::SeqCst));
+        assert!(core.quit_probe_gen() > probe1);
 
-        // Case 2: Renderer responds before timeout (advances dirty_buffer_sync_seq) -> skipped, no dialog.
-        let sync_before = core.dirty_buffer_sync_seq();
+        // Stale confirm_quit after Cancel must be rejected and must NOT invoke on_confirm_quit.
+        let stale_confirm = core
+            .rpc(serde_json::json!({ "type": "confirm_quit", "probe_gen": probe1 }))
+            .await;
+        assert_eq!(stale_confirm["ok"], serde_json::json!(false));
+        assert_eq!(stale_confirm["error"]["code"], serde_json::json!("quit_cancelled"));
+        assert_eq!(confirm_quit_calls.load(Ordering::SeqCst), 0);
+
+        // Even an unversioned stale confirm_quit while cancelled is rejected.
+        let stale_unversioned = core
+            .rpc(serde_json::json!({ "type": "confirm_quit" }))
+            .await;
+        assert_eq!(stale_unversioned["ok"], serde_json::json!(false));
+        assert_eq!(confirm_quit_calls.load(Ordering::SeqCst), 0);
+
+        // Case 2: Renderer responds before timeout (via ack_quit_probe) -> skipped, no dialog.
+        let (probe2, sync2) = core.begin_quit_probe();
         let core_responder = Arc::clone(&core);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(5)).await;
-            let _ = core_responder
-                .rpc(serde_json::json!({ "type": "set_dirty_buffer_count", "count": 2 }))
+            let ack = core_responder
+                .rpc(serde_json::json!({ "type": "ack_quit_probe" }))
                 .await;
+            assert_eq!(ack["ok"], serde_json::json!(true));
+            assert_eq!(ack["data"]["acknowledged"], serde_json::json!(true));
+            assert_eq!(ack["data"]["probe_gen"], serde_json::json!(probe2));
         });
         let pc2 = Arc::clone(&prompt_calls);
         let ec2 = Arc::clone(&exit_calls);
         let outcome2 = super::run_quit_probe_fallback(
             Duration::from_millis(40),
-            1,
-            sync_before,
+            probe2,
+            sync2,
             Arc::clone(&core),
             Arc::clone(&is_quitting),
-            Arc::clone(&probe_gen),
             Arc::clone(&dialog_open),
+            Arc::clone(&arm),
             move |_| {
                 pc2.fetch_add(1, Ordering::SeqCst);
                 super::QuitFallbackChoice::QuitAnyway
@@ -1702,20 +1866,25 @@ mod tests {
         assert_eq!(prompt_calls.load(Ordering::SeqCst), 1);
         assert_eq!(exit_calls.load(Ordering::SeqCst), 0);
 
+        // Set dirty count to 2 for Case 3.
+        let _ = core
+            .rpc(serde_json::json!({ "type": "set_dirty_buffer_count", "count": 2 }))
+            .await;
+
         // Case 3: Unresponsive renderer even with dirty_count == 2 -> Quit Anyway -> exits once.
-        let sync_before_dirty = core.dirty_buffer_sync_seq();
+        let (probe3, sync3) = core.begin_quit_probe();
         let observed_dirty = Arc::new(AtomicUsize::new(0));
         let od = Arc::clone(&observed_dirty);
         let pc3 = Arc::clone(&prompt_calls);
         let ec3 = Arc::clone(&exit_calls);
         let outcome3 = super::run_quit_probe_fallback(
             Duration::from_millis(15),
-            1,
-            sync_before_dirty,
+            probe3,
+            sync3,
             Arc::clone(&core),
             Arc::clone(&is_quitting),
-            Arc::clone(&probe_gen),
             Arc::clone(&dialog_open),
+            Arc::clone(&arm),
             move |dirty_count| {
                 od.store(dirty_count, Ordering::SeqCst);
                 pc3.fetch_add(1, Ordering::SeqCst);
@@ -1732,6 +1901,178 @@ mod tests {
         assert_eq!(exit_calls.load(Ordering::SeqCst), 1);
         assert!(is_quitting.load(Ordering::SeqCst));
         assert!(!dialog_open.load(Ordering::SeqCst));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn fallback_dialog_revalidates_sync_seq_and_probe_gen_after_dialog_returns() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-tauri-quit-fallback-revalidate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create tempdir");
+
+        let options = pt_core::CoreOptions {
+            state_dir_override: Some(tmp.join("state")),
+            polytoken_data_dir_override: Some(tmp.join("data")),
+            ..Default::default()
+        };
+        let core = Arc::new(pt_core::Core::with_options(options).await.expect("core init"));
+
+        let is_quitting = Arc::new(AtomicBool::new(false));
+        let dialog_open = Arc::new(AtomicBool::new(false));
+        let arm = Arc::new(super::UnresponsiveQuitArm::new());
+        let exit_calls = Arc::new(AtomicUsize::new(0));
+
+        // Case A: Late renderer ack arrives WHILE the fallback dialog is open ->
+        // even if user clicks "Quit Anyway", stale dialog MUST NOT exit.
+        let (probe_a, sync_a) = core.begin_quit_probe();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let ec_a = Arc::clone(&exit_calls);
+        let task_a = tokio::spawn(super::run_quit_probe_fallback(
+            Duration::from_millis(5),
+            probe_a,
+            sync_a,
+            Arc::clone(&core),
+            Arc::clone(&is_quitting),
+            Arc::clone(&dialog_open),
+            Arc::clone(&arm),
+            move |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                super::QuitFallbackChoice::QuitAnyway
+            },
+            move || {
+                ec_a.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+        entered_rx.await.expect("dialog opened");
+        // Renderer responds while dialog is open.
+        let ack = core
+            .rpc(serde_json::json!({ "type": "ack_quit_probe" }))
+            .await;
+        assert_eq!(ack["ok"], serde_json::json!(true));
+        let _ = release_tx.send(());
+        let outcome_a = task_a.await.expect("task_a");
+        assert_eq!(outcome_a, super::QuitFallbackOutcome::Skipped);
+        assert_eq!(exit_calls.load(Ordering::SeqCst), 0);
+        assert!(!is_quitting.load(Ordering::SeqCst));
+        assert!(!dialog_open.load(Ordering::SeqCst));
+
+        // Case B: A newer quit probe begins WHILE the old fallback dialog is open ->
+        // even if user clicks "Quit Anyway" on the old dialog, it MUST NOT exit.
+        let (probe_b, sync_b) = core.begin_quit_probe();
+        let (entered_tx2, entered_rx2) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx2, release_rx2) = std::sync::mpsc::channel::<()>();
+        let ec_b = Arc::clone(&exit_calls);
+        let task_b = tokio::spawn(super::run_quit_probe_fallback(
+            Duration::from_millis(5),
+            probe_b,
+            sync_b,
+            Arc::clone(&core),
+            Arc::clone(&is_quitting),
+            Arc::clone(&dialog_open),
+            Arc::clone(&arm),
+            move |_| {
+                let _ = entered_tx2.send(());
+                let _ = release_rx2.recv();
+                super::QuitFallbackChoice::QuitAnyway
+            },
+            move || {
+                ec_b.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+        entered_rx2.await.expect("dialog B opened");
+        // Newer quit probe supersedes probe_b while dialog is open.
+        let (probe_c, _) = core.begin_quit_probe();
+        assert!(probe_c > probe_b);
+        let _ = release_tx2.send(());
+        let outcome_b = task_b.await.expect("task_b");
+        assert_eq!(outcome_b, super::QuitFallbackOutcome::Skipped);
+        assert_eq!(exit_calls.load(Ordering::SeqCst), 0);
+        assert!(!is_quitting.load(Ordering::SeqCst));
+        assert!(!dialog_open.load(Ordering::SeqCst));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn unavailable_fallback_dialog_arms_then_exits_on_repeat_quit() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-tauri-quit-fallback-unavailable-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create tempdir");
+
+        let options = pt_core::CoreOptions {
+            state_dir_override: Some(tmp.join("state")),
+            polytoken_data_dir_override: Some(tmp.join("data")),
+            ..Default::default()
+        };
+        let core = Arc::new(pt_core::Core::with_options(options).await.expect("core init"));
+
+        let is_quitting = Arc::new(AtomicBool::new(false));
+        let dialog_open = Arc::new(AtomicBool::new(false));
+        let arm = Arc::new(super::UnresponsiveQuitArm::new());
+        let exit_calls = Arc::new(AtomicUsize::new(0));
+
+        // First unresponsive attempt with no dialog binary arms force-quit without exiting.
+        let (probe1, sync1) = core.begin_quit_probe();
+        let ec1 = Arc::clone(&exit_calls);
+        let outcome1 = super::run_quit_probe_fallback(
+            Duration::from_millis(5),
+            probe1,
+            sync1,
+            Arc::clone(&core),
+            Arc::clone(&is_quitting),
+            Arc::clone(&dialog_open),
+            Arc::clone(&arm),
+            |_| super::QuitFallbackChoice::DialogUnavailable,
+            move || {
+                ec1.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(outcome1, super::QuitFallbackOutcome::ArmedForRepeatQuit);
+        assert_eq!(exit_calls.load(Ordering::SeqCst), 0);
+        assert!(!is_quitting.load(Ordering::SeqCst));
+
+        // Second unresponsive attempt within arm window exits cleanly instead of deadlocking.
+        let (probe2, sync2) = core.begin_quit_probe();
+        let ec2 = Arc::clone(&exit_calls);
+        let outcome2 = super::run_quit_probe_fallback(
+            Duration::from_millis(5),
+            probe2,
+            sync2,
+            Arc::clone(&core),
+            Arc::clone(&is_quitting),
+            Arc::clone(&dialog_open),
+            Arc::clone(&arm),
+            |_| super::QuitFallbackChoice::DialogUnavailable,
+            move || {
+                ec2.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(outcome2, super::QuitFallbackOutcome::ConfirmedQuit);
+        assert_eq!(exit_calls.load(Ordering::SeqCst), 1);
+        assert!(is_quitting.load(Ordering::SeqCst));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
