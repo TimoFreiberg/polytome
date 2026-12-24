@@ -515,7 +515,7 @@ test("keyboard navigation (Esc, arrows, digit Other), Review cues, CTA kbd hints
   await page.goto("/");
 
   const overlay = page.locator(".interview.interview-overlay");
-  const footer = page.locator(".chat > .foot");
+  const footer = page.locator(".chat .foot");
   await expect(overlay).toBeVisible();
   await expect(footer).toBeVisible();
 
@@ -542,6 +542,7 @@ test("keyboard navigation (Esc, arrows, digit Other), Review cues, CTA kbd hints
   ).toHaveText("Cancel request");
 
   // Digit options.length + 1 (4) focuses Other without inserting "4".
+  await page.waitForTimeout(320);
   await page.keyboard.press("4");
   await expect(textarea).toBeFocused();
   await expect(textarea).toHaveValue("");
@@ -687,7 +688,7 @@ test("permission request formats tool call and candidate rule and maps scope lab
   await menu.locator('[data-permission-scope="project_local"]').click();
   await expect(menu).toHaveCount(0);
   const allowBtn = overlay.locator("[data-permission-allow]");
-  await expect(allowBtn).toHaveText("Allow · Project (local)");
+  await expect(allowBtn).toContainText("Allow · Project (local)");
   await allowBtn.click();
 
   await expect.poll(() => submitted.length).toBe(1);
@@ -900,7 +901,7 @@ test("permission request with empty keep_targets shows Once only without scope s
   await expect(overlay).toBeVisible();
 
   const allowBtn = overlay.locator("[data-permission-allow]");
-  await expect(allowBtn).toHaveText("Allow");
+  await expect(allowBtn).toContainText("Allow");
   await expect(overlay.locator("[data-permission-scope-toggle]")).toHaveCount(0);
   await expect(page.locator("[data-permission-scope-menu]")).toHaveCount(0);
 

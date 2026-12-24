@@ -5,6 +5,11 @@ import {
   interviewRequestFingerprint,
   restoreInterviewDraft,
 } from "./drafts";
+import {
+  KEYBOARD_GRACE_MS,
+  interviewPlanLabel,
+  interviewPromptTitle,
+} from "./interviewHelpers";
 
 function makeQuestionRequest(
   overrides: Partial<PendingInterrogative> = {},
@@ -151,5 +156,48 @@ describe("Interview draft keying, fingerprinting, and validation (H5, M10, M11)"
       free_text: "keep this note",
     });
     expect(restored.feedback).toBe("preserved feedback");
+  });
+});
+
+describe("Interview human titles, plan labels, and grace period (#1, #11)", () => {
+  it("maps raw internal kinds to clean human titles and preserves real custom titles", () => {
+    expect(interviewPromptTitle("permission")).toBe("Allow this action?");
+    expect(
+      interviewPromptTitle("permission", { title: "permission", command: "rm -rf build" }),
+    ).toBe("Allow this command?");
+    expect(
+      interviewPromptTitle("permission", { toolName: "Bash" }),
+    ).toBe("Allow this command?");
+    expect(interviewPromptTitle("confirmation", { title: "confirmation" })).toBe(
+      "Confirm action",
+    );
+    expect(interviewPromptTitle("capability")).toBe("Grant capability?");
+    expect(interviewPromptTitle("goal_proposal")).toBe("Accept proposed goal?");
+    expect(interviewPromptTitle("plan_handoff", { title: "plan_handoff" })).toBe(
+      "Approve plan",
+    );
+    expect(interviewPromptTitle("clarification")).toBe("Clarification needed");
+    expect(interviewPromptTitle("clarification", { title: "Clarify scope" })).toBe(
+      "Clarify scope",
+    );
+  });
+
+  it("formats plan handoff action labels in sentence case without raw snake_case", () => {
+    expect(interviewPlanLabel("implement_new_context")).toBe(
+      "Implement in new context",
+    );
+    expect(interviewPlanLabel("implement_current_context")).toBe(
+      "Implement in current context",
+    );
+    expect(
+      interviewPlanLabel("implement_new_context", {
+        implement_new_context: "Start fresh",
+      }),
+    ).toBe("Start fresh");
+  });
+
+  it("uses a short keyboard grace period to prevent accidental submission on arrival", () => {
+    expect(KEYBOARD_GRACE_MS).toBeGreaterThanOrEqual(200);
+    expect(KEYBOARD_GRACE_MS).toBeLessThanOrEqual(400);
   });
 });

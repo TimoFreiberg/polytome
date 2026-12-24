@@ -1,5 +1,5 @@
-import { For, Show, createEffect, createMemo, onCleanup } from "solid-js";
-import { Bot, FileCode2, FileDiff, FileText, Globe, Image, Paperclip, Terminal, X } from "lucide-solid";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { Bot, ChevronDown, ChevronRight, FileCode2, FileDiff, FileText, Globe, Image, Paperclip, Terminal, X } from "lucide-solid";
 import type {
   ArtifactEntry,
   EvidenceEntry,
@@ -158,14 +158,17 @@ export function OverviewPopover(p: {
     return out;
   });
 
-  const files = createMemo<OverviewFileItem[]>(() => {
-    const out: OverviewFileItem[] = [];
+  const [readsExpanded, setReadsExpanded] = createSignal(false);
+
+  const fileGroups = createMemo<{ primary: OverviewFileItem[]; reads: Extract<OverviewFileItem, { source: "file" }>[] }>(() => {
+    const primary: OverviewFileItem[] = [];
+    const reads: Extract<OverviewFileItem, { source: "file" }>[] = [];
     const seenPaths = new Set<string>();
 
     for (const entry of p.view.attached.artifacts ?? []) {
       const norm = normalizePathKey(entry.path, p.projectPath);
       if (norm) seenPaths.add(norm);
-      out.push({
+      primary.push({
         key: `attached:${entry.artifact_key}`,
         itemId: `artifact:attached:${entry.artifact_key}`,
         source: "attached_artifact",
@@ -180,7 +183,7 @@ export function OverviewPopover(p: {
       const norm = normalizePathKey(file.relPath, p.projectPath);
       if (seenPaths.has(norm)) continue;
       seenPaths.add(norm);
-      out.push({
+      primary.push({
         key: `evidence:${file.relPath}`,
         itemId: `artifact:evidence:${file.relPath}`,
         source: "evidence_html",
@@ -195,7 +198,7 @@ export function OverviewPopover(p: {
       if (!norm || seenPaths.has(norm)) continue;
       seenPaths.add(norm);
       const mode = flag.mode?.trim() || undefined;
-      out.push({
+      primary.push({
         key: `flag:${norm}`,
         itemId: `file:flag:${norm}`,
         source: "file",
@@ -211,7 +214,7 @@ export function OverviewPopover(p: {
       const norm = normalizePathKey(ev.abs_path, p.projectPath);
       if (!norm || seenPaths.has(norm)) continue;
       seenPaths.add(norm);
-      out.push({
+      reads.push({
         key: `read:${norm}`,
         itemId: `file:read:${norm}`,
         source: "file",
@@ -222,7 +225,7 @@ export function OverviewPopover(p: {
     }
 
     for (const surface of p.view.attached.surfaces ?? []) {
-      out.push({
+      primary.push({
         key: `surface:${surface.plugin}:${surface.surface_id}`,
         itemId: `surface:${surface.plugin}:${surface.surface_id}`,
         source: "surface",
@@ -232,14 +235,18 @@ export function OverviewPopover(p: {
       });
     }
 
-    return out;
+    return { primary, reads };
   });
+
+  const primaryFiles = () => fileGroups().primary;
+  const readFiles = () => fileGroups().reads;
+  const totalFilesCount = () => primaryFiles().length + readFiles().length;
 
   const isEmpty = createMemo(
     () =>
       !activePlan() &&
       !reviewItems().length &&
-      !files().length &&
+      !totalFilesCount() &&
       !jobs().length &&
       !uploads().length,
   );
@@ -390,15 +397,15 @@ export function OverviewPopover(p: {
               </section>
             </Show>
 
-            <Show when={files().length > 0}>
+            <Show when={totalFilesCount() > 0}>
               <section class="overview-group" data-overview-group="files">
                 <div class="overview-group-head">
                   <span class="overview-group-title">
-                    Files <span class="overview-count" data-overview-count="files">{files().length}</span>
+                    Files <span class="overview-count" data-overview-count="files">{totalFilesCount()}</span>
                   </span>
                 </div>
                 <ul class="overview-list">
-                  <For each={files()}>
+                  <For each={primaryFiles()}>
                     {(item) => (
                       <li>
                         <button
@@ -453,6 +460,57 @@ export function OverviewPopover(p: {
                       </li>
                     )}
                   </For>
+                  <Show when={readFiles().length > 0}>
+                    <li class="overview-read-group">
+                      <button
+                        type="button"
+                        class="overview-row overview-read-toggle"
+                        data-overview-read-toggle
+                        aria-expanded={readsExpanded()}
+                        onClick={() => setReadsExpanded((prev) => !prev)}
+                      >
+                        <Show
+                          when={readsExpanded()}
+                          fallback={<ChevronRight class="overview-icon" />}
+                        >
+                          <ChevronDown class="overview-icon" />
+                        </Show>
+                        <span class="overview-row-main truncate">
+                          {readFiles().length === 1
+                            ? "Read 1 file"
+                            : `Read ${readFiles().length} files`}
+                        </span>
+                      </button>
+                      <Show when={readsExpanded()}>
+                        <ul class="overview-list overview-read-list" data-overview-read-list>
+                          <For each={readFiles()}>
+                            {(item) => (
+                              <li>
+                                <button
+                                  type="button"
+                                  class="overview-row"
+                                  data-overview-item={item.itemId}
+                                  onClick={() => p.onOpenHtmlFile(item.relPath)}
+                                >
+                                  <FileText class="overview-icon" />
+                                  <span class="overview-row-stack">
+                                    <span class="overview-row-top">
+                                      <span class="overview-row-main truncate preserve-space">
+                                        {formatBoundaryWhitespace(item.title)}
+                                      </span>
+                                    </span>
+                                    <span class="overview-row-path mono" data-overview-path>
+                                      {formatBoundaryWhitespace(item.pathSubtitle)}
+                                    </span>
+                                  </span>
+                                </button>
+                              </li>
+                            )}
+                          </For>
+                        </ul>
+                      </Show>
+                    </li>
+                  </Show>
                 </ul>
               </section>
             </Show>

@@ -24,8 +24,21 @@ import {
 import type { PendingInterrogative } from "./bridge-contract";
 import { openExternalUrl } from "./transport";
 import { Markdown } from "./Transcript";
+import {
+  KEYBOARD_GRACE_MS,
+  interviewPlanLabel,
+  interviewPromptTitle,
+} from "./interviewHelpers";
 
 const TEXTAREA_MAX_HEIGHT = 240;
+
+function isEditableElement(el: Element | null): boolean {
+  if (!el) return false;
+  if (el.closest("textarea, input, [contenteditable='true'], [contenteditable='']")) {
+    return true;
+  }
+  return Boolean(el.closest("[data-composer]"));
+}
 
 const INLINE_MD_SANITIZE_CONFIG = {
   ALLOWED_TAGS: [
@@ -242,8 +255,17 @@ export function Interview(p: Props) {
   function planLabel(
     decision: "implement_new_context" | "implement_current_context",
   ) {
-    return data.action_labels?.[decision] || decision.replaceAll("_", " ");
+    return interviewPlanLabel(decision, data.action_labels);
   }
+  function promptTitle() {
+    return interviewPromptTitle(p.request.kind, {
+      title: data.title,
+      command: data.command,
+      toolName: data.permission_tool_call?.tool_name,
+    });
+  }
+  const mountedAt = Date.now();
+  const inGracePeriod = () => Date.now() - mountedAt < KEYBOARD_GRACE_MS;
   const list = data.questions ?? [];
   const [draft, change] = createSignal<InterviewDraft>(
       getInterviewDraft(p.session, p.request),
@@ -327,14 +349,14 @@ export function Interview(p: Props) {
         ? `Question ${i() + 1} of ${list.length}`
         : `Review · ${answeredCount()}/${list.length} answered`;
     }
-    return data.title || p.request.kind.replaceAll("_", " ");
+    return promptTitle();
   }
 
   function collapsedSummary() {
     if (list.length) {
       return `Question waiting · ${answeredCount()}/${list.length} answered`;
     }
-    return `${data.title || p.request.kind.replaceAll("_", " ")} waiting`;
+    return `${promptTitle()} · Waiting`;
   }
 
   function save(value: InterviewDraft) {
@@ -363,7 +385,27 @@ export function Interview(p: Props) {
     });
   }
   function step(index: number) {
+    const wasFocused = Boolean(
+      rootEl &&
+        document.activeElement instanceof Node &&
+        rootEl.contains(document.activeElement),
+    );
     save({ ...draft(), index });
+    if (wasFocused) {
+      queueMicrotask(() => {
+        if (collapsed() || !rootEl) return;
+        const active = document.activeElement;
+        if (!(active instanceof Node) || !rootEl.contains(active)) {
+          rootEl.focus({ preventScroll: true });
+        }
+      });
+    }
+  }
+  function expandPrompt() {
+    setCollapsed(false);
+    queueMicrotask(() => {
+      if (!collapsed()) rootEl?.focus({ preventScroll: true });
+    });
   }
   async function submit(value: unknown) {
     if (pending()) return;
@@ -434,7 +476,7 @@ export function Interview(p: Props) {
     }
 
     const inEditable = Boolean(
-      targetEl?.closest("textarea,input,[contenteditable=true]"),
+      targetEl?.closest("textarea,input,[contenteditable=true],[contenteditable=''],[data-composer]"),
     );
 
     if (e.key === "Escape") {
@@ -451,7 +493,74 @@ export function Interview(p: Props) {
       return;
     }
 
-    if (!list.length) return;
+    const activeEl = document.activeElement;
+    const promptFocused = Boolean(
+      rootEl && activeEl instanceof Node && rootEl.contains(activeEl),
+    );
+    if (!promptFocused) return;
+
+    if (!list.length) {
+      if (inEditable || scopeOpen() || pending() || inGracePeriod()) return;
+      if (e.repeat) {
+        if (e.key === "Enter") e.preventDefault();
+        return;
+      }
+
+      if (e.key === "Enter") {
+        if (targetEl?.closest("button, a")) return;
+        if (p.request.kind === "permission") {
+          e.preventDefault();
+          void submit({
+            kind: "permission_answer",
+            granted: true,
+            persistence_target: hasPersistenceScopes() ? scope() || null : null,
+          });
+        } else if (p.request.kind === "confirmation") {
+          e.preventDefault();
+          void submit({ kind: "confirmation_answer", confirmed: true });
+        } else if (p.request.kind === "capability") {
+          e.preventDefault();
+          void submit({ kind: "capability_answer", granted: true });
+        } else if (p.request.kind === "goal_proposal") {
+          e.preventDefault();
+          void submit({ kind: "goal_proposal_answer", accepted: true });
+        } else if (p.request.kind === "plan_handoff") {
+          e.preventDefault();
+          const primaryDecision = p.contextClearDisabled
+            ? "implement_current_context"
+            : "implement_new_context";
+          void submit({
+            kind: "plan_handoff_answer",
+            decision: primaryDecision,
+          });
+        }
+        return;
+      }
+
+      const lower = e.key.toLowerCase();
+      if (lower === "d" || lower === "n") {
+        if (p.request.kind === "permission" && lower === "d") {
+          e.preventDefault();
+          void submit({ kind: "permission_answer", granted: false });
+        } else if (p.request.kind === "confirmation" && (lower === "n" || lower === "d")) {
+          e.preventDefault();
+          void submit({ kind: "confirmation_answer", confirmed: false });
+        } else if (p.request.kind === "capability" && (lower === "n" || lower === "d")) {
+          e.preventDefault();
+          void submit({ kind: "capability_answer", granted: false });
+        } else if (p.request.kind === "goal_proposal" && (lower === "d" || lower === "n")) {
+          e.preventDefault();
+          void submit({ kind: "goal_proposal_answer", accepted: false });
+        } else if (p.request.kind === "plan_handoff" && lower === "d") {
+          e.preventDefault();
+          void submit({
+            kind: "plan_handoff_answer",
+            decision: "cancel",
+          });
+        }
+      }
+      return;
+    }
 
     if (e.key === "ArrowUp" || e.key === "ArrowDown") {
       const navEls = Array.from(
@@ -504,6 +613,8 @@ export function Interview(p: Props) {
       }
       return;
     }
+
+    if (inGracePeriod()) return;
 
     if (e.key === "Enter") {
       if (e.repeat) {
@@ -584,6 +695,26 @@ export function Interview(p: Props) {
   onMount(() => {
     window.addEventListener("keydown", keypress);
     const chatEl = rootEl?.closest<HTMLElement>(".chat");
+    const threadEl = chatEl?.querySelector<HTMLElement>(".thread");
+    if (threadEl) {
+      const distFromBottom =
+        threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight;
+      if (distFromBottom <= 80) {
+        requestAnimationFrame(() => {
+          threadEl.scrollTop = threadEl.scrollHeight;
+        });
+      }
+    }
+    // Focus the prompt only when the user is not actively typing in an editable field.
+    const active = document.activeElement;
+    if (
+      rootEl &&
+      !rootEl.closest("[hidden]") &&
+      !document.querySelector(".overlay, .pin") &&
+      !isEditableElement(active)
+    ) {
+      rootEl.focus({ preventScroll: true });
+    }
     function onChatMouseDown(e: MouseEvent) {
       if (collapsed() || !rootEl) return;
       if (e.button !== 0) return;
@@ -592,7 +723,7 @@ export function Interview(p: Props) {
       if (path.includes(rootEl)) return;
       if (
         (e.target as Element | null)?.closest?.(
-          ".overview-popover, .pin, .overlay, .foot, .permission-scope-popover",
+          ".overview-popover, .pin, .overlay, .foot, .compose-wrap, .permission-scope-popover",
         )
       )
         return;
@@ -616,7 +747,7 @@ export function Interview(p: Props) {
           data-interview-collapsed
           role="region"
           aria-label="Collapsed question"
-          onClick={() => setCollapsed(false)}
+          onClick={expandPrompt}
         >
           <span class="interview-collapsed-summary">{collapsedSummary()}</span>
           <button
@@ -625,7 +756,7 @@ export function Interview(p: Props) {
             data-interview-expand
             onClick={(e) => {
               e.stopPropagation();
-              setCollapsed(false);
+              expandPrompt();
             }}
           >
             <span>Expand</span>
@@ -640,6 +771,7 @@ export function Interview(p: Props) {
         data-interview-expanded
         role="region"
         aria-label={headerLabel()}
+        tabIndex={0}
       >
         <div class="interview-header">
           <span class="interview-header-title">{headerLabel()}</span>
@@ -663,7 +795,6 @@ export function Interview(p: Props) {
               when={list.length}
               fallback={
                 <>
-                  <h2>{data.title || p.request.kind.replaceAll("_", " ")}</h2>
                   <Show
                     when={data.plan_text}
                     fallback={
@@ -858,7 +989,10 @@ export function Interview(p: Props) {
                           )
                         }
                       >
-                        No
+                        <span>No</span>
+                        <kbd class="interview-kbd-hint" aria-hidden="true">
+                          N
+                        </kbd>
                       </button>
                       <button
                         type="button"
@@ -875,7 +1009,10 @@ export function Interview(p: Props) {
                           )
                         }
                       >
-                        Yes
+                        <span>Yes</span>
+                        <kbd class="cta-kbd" aria-hidden="true">
+                          ⏎
+                        </kbd>
                       </button>
                     </div>
                   </Show>
@@ -907,7 +1044,10 @@ export function Interview(p: Props) {
                           submit({ kind: "permission_answer", granted: false })
                         }
                       >
-                        Deny
+                        <span>Deny</span>
+                        <kbd class="interview-kbd-hint" aria-hidden="true">
+                          D
+                        </kbd>
                       </button>
                       <Show
                         when={hasPersistenceScopes()}
@@ -925,7 +1065,10 @@ export function Interview(p: Props) {
                               })
                             }
                           >
-                            Allow
+                            <span>Allow</span>
+                            <kbd class="cta-kbd" aria-hidden="true">
+                              ⏎
+                            </kbd>
                           </button>
                         }
                       >
@@ -943,9 +1086,14 @@ export function Interview(p: Props) {
                               })
                             }
                           >
-                            {scope()
-                              ? `Allow · ${permissionScopeInfo(scope()).label}`
-                              : "Allow"}
+                            <span>
+                              {scope()
+                                ? `Allow · ${permissionScopeInfo(scope()).label}`
+                                : "Allow"}
+                            </span>
+                            <kbd class="cta-kbd" aria-hidden="true">
+                              ⏎
+                            </kbd>
                           </button>
                           <button
                             type="button"
@@ -1032,7 +1180,10 @@ export function Interview(p: Props) {
                           })
                         }
                       >
-                        Decline
+                        <span>Decline</span>
+                        <kbd class="interview-kbd-hint" aria-hidden="true">
+                          D
+                        </kbd>
                       </button>
                       <button
                         type="button"
@@ -1045,75 +1196,10 @@ export function Interview(p: Props) {
                           })
                         }
                       >
-                        Accept goal
-                      </button>
-                    </div>
-                  </Show>
-                  <Show when={p.request.kind === "plan_handoff"}>
-                    <textarea
-                      ref={feedbackTextarea}
-                      rows={2}
-                      placeholder="Feedback on the plan"
-                      value={feedback()}
-                      onInput={(e) => edit(e.currentTarget.value)}
-                    />
-                    <div class="row interview-actions interview-actions-wrap">
-                      <button
-                        type="button"
-                        class="btn-outline"
-                        disabled={!feedback().trim() || pending()}
-                        onClick={() =>
-                          submit({
-                            kind: "plan_handoff_answer",
-                            decision: { refuse: { feedback: feedback() } },
-                          })
-                        }
-                      >
-                        {data.action_labels?.refuse || "Request changes"}
-                      </button>
-                      <For
-                        each={
-                          p.contextClearDisabled
-                            ? (["implement_current_context"] as const)
-                            : ([
-                                "implement_current_context",
-                                "implement_new_context",
-                              ] as const)
-                        }
-                      >
-                        {(decision) => {
-                          const isPrimary = p.contextClearDisabled
-                            ? decision === "implement_current_context"
-                            : decision === "implement_new_context";
-                          return (
-                            <button
-                              type="button"
-                              class={isPrimary ? "primary" : "btn-outline"}
-                              disabled={pending()}
-                              onClick={() =>
-                                submit({
-                                  kind: "plan_handoff_answer",
-                                  decision,
-                                })
-                              }
-                            >
-                              {planLabel(decision)}
-                            </button>
-                          );
-                        }}
-                      </For>
-                      <button
-                        type="button"
-                        class="btn-ghost"
-                        disabled={pending()}
-                        onClick={() =>
-                          submit({
-                            kind: "plan_handoff_answer",
-                            decision: "cancel",
-                          })
-                        }
-                      >
-                        {data.action_labels?.cancel || "Cancel handoff"}
+                        <span>Accept goal</span>
+                        <kbd class="cta-kbd" aria-hidden="true">
+                          ⏎
+                        </kbd>
                       </button>
                     </div>
                   </Show>
@@ -1291,48 +1377,161 @@ export function Interview(p: Props) {
                 </button>
               </div>
             </Show>
-            <Show when={error()}>
-              <div class="error" role="alert">
-                {error()}
+            <Show when={p.request.kind !== "plan_handoff"}>
+              <Show when={error()}>
+                <div class="error" role="alert">
+                  {error()}
+                </div>
+              </Show>
+              <Show when={draftSaveFailure()}>
+                {(failure) => (
+                  <div
+                    class="row stashed-draft-bar"
+                    data-interview-draft-save-error
+                    role="alert"
+                  >
+                    <span class="fill truncate">
+                      Draft not saved: {failure().error}
+                    </span>
+                    <button
+                      type="button"
+                      data-retry-interview-draft-save
+                      onClick={() => {
+                        void retryDraftWrite(
+                          "interview_drafts",
+                          interviewDraftStoreKey(p.session, p.request.id),
+                        );
+                      }}
+                    >
+                      Retry save
+                    </button>
+                  </div>
+                )}
+              </Show>
+              <div class="interview-footer">
+                <button
+                  type="button"
+                  class="btn-ghost interview-cancel-btn"
+                  disabled={pending()}
+                  onClick={() => submit({ kind: "cancel" })}
+                >
+                  Cancel request
+                </button>
               </div>
             </Show>
-            <Show when={draftSaveFailure()}>
-              {(failure) => (
-                <div
-                  class="row stashed-draft-bar"
-                  data-interview-draft-save-error
-                  role="alert"
-                >
-                  <span class="fill truncate">
-                    Draft not saved: {failure().error}
-                  </span>
-                  <button
-                    type="button"
-                    data-retry-interview-draft-save
-                    onClick={() => {
-                      void retryDraftWrite(
-                        "interview_drafts",
-                        interviewDraftStoreKey(p.session, p.request.id),
-                      );
-                    }}
-                  >
-                    Retry save
-                  </button>
-                </div>
-              )}
-            </Show>
-            <div class="interview-footer">
-              <button
-                type="button"
-                class="btn-ghost interview-cancel-btn"
-                disabled={pending()}
-                onClick={() => submit({ kind: "cancel" })}
-              >
-                Cancel request
-              </button>
-            </div>
           </div>
         </div>
+        <Show when={!list.length && p.request.kind === "plan_handoff"}>
+          <div class="interview-plan-footer" data-interview-plan-footer>
+            <div class="interview-inner">
+              <textarea
+                ref={feedbackTextarea}
+                rows={2}
+                aria-label="Feedback on the plan"
+                placeholder="Feedback on the plan…"
+                value={feedback()}
+                onInput={(e) => edit(e.currentTarget.value)}
+              />
+              <Show when={error()}>
+                <div class="error" role="alert">
+                  {error()}
+                </div>
+              </Show>
+              <Show when={draftSaveFailure()}>
+                {(failure) => (
+                  <div
+                    class="row stashed-draft-bar"
+                    data-interview-draft-save-error
+                    role="alert"
+                  >
+                    <span class="fill truncate">
+                      Draft not saved: {failure().error}
+                    </span>
+                    <button
+                      type="button"
+                      data-retry-interview-draft-save
+                      onClick={() => {
+                        void retryDraftWrite(
+                          "interview_drafts",
+                          interviewDraftStoreKey(p.session, p.request.id),
+                        );
+                      }}
+                    >
+                      Retry save
+                    </button>
+                  </div>
+                )}
+              </Show>
+              <div class="row interview-actions interview-actions-wrap">
+                <button
+                  type="button"
+                  class="btn-outline"
+                  disabled={!feedback().trim() || pending()}
+                  onClick={() =>
+                    submit({
+                      kind: "plan_handoff_answer",
+                      decision: { refuse: { feedback: feedback() } },
+                    })
+                  }
+                >
+                  {data.action_labels?.refuse || "Request changes"}
+                </button>
+                <For
+                  each={
+                    p.contextClearDisabled
+                      ? (["implement_current_context"] as const)
+                      : ([
+                          "implement_current_context",
+                          "implement_new_context",
+                        ] as const)
+                  }
+                >
+                  {(decision) => {
+                    const isPrimary = p.contextClearDisabled
+                      ? decision === "implement_current_context"
+                      : decision === "implement_new_context";
+                    return (
+                      <button
+                        type="button"
+                        class={isPrimary ? "primary" : "btn-outline"}
+                        disabled={pending()}
+                        onClick={() =>
+                          submit({
+                            kind: "plan_handoff_answer",
+                            decision,
+                          })
+                        }
+                      >
+                        <span>{planLabel(decision)}</span>
+                        <Show when={isPrimary}>
+                          <kbd class="cta-kbd" aria-hidden="true">
+                            ⏎
+                          </kbd>
+                        </Show>
+                      </button>
+                    );
+                  }}
+                </For>
+                <button
+                  type="button"
+                  class="btn-ghost"
+                  disabled={pending()}
+                  onClick={() =>
+                    submit({
+                      kind: "plan_handoff_answer",
+                      decision: "cancel",
+                    })
+                  }
+                >
+                  <span>{data.action_labels?.cancel || "Cancel handoff"}</span>
+                  <kbd class="interview-kbd-hint" aria-hidden="true">
+                    D
+                  </kbd>
+                </button>
+              </div>
+            </div>
+          </div>
+        </Show>
       </div>
     </Show>
   );

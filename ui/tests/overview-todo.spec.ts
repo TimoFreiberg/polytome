@@ -797,6 +797,10 @@ test("FR 7–10 OverviewPopover: relativizes only at project directory boundary 
   // All three items (/repo/a -> a, flagged /repo2/a -> /repo2/a, flagged .//repo2/a -> repo2/a) must be distinct.
   await expect(popover.locator('[data-overview-count="files"]')).toHaveText("3");
 
+  const readToggle = popover.locator("[data-overview-read-toggle]");
+  await expect(readToggle).toBeVisible();
+  await readToggle.click();
+
   const inRepoRow = popover.locator('[data-overview-item="file:read:a"]');
   const externalAbsRow = popover.locator('[data-overview-item="file:flag:/repo2/a"]');
   const relativeSiblingRow = popover.locator('[data-overview-item="file:flag:repo2/a"]');

@@ -22,7 +22,6 @@ import type { Rpc } from "./transport";
 import { registerCommandHandlers } from "./keys";
 import { hasDraggedFiles } from "./imageAttachments";
 import { Composer } from "./Composer";
-import { SessionFooter } from "./Controls";
 import { Transcript } from "./Transcript";
 import { openResolvedFileLink } from "./Documents";
 import { fsTarget } from "./FileTree";
@@ -869,19 +868,6 @@ export function SessionPane(p: {
                   </Show>
                 </div>
               </Show>
-              <Show when={!v().interrogatives[0]}>
-                <Composer
-                  view={v()}
-                  client={c}
-                  api={p.api}
-                  footerCall={footerCall}
-                  warmCache={() => c.summary(session_key)?.warm_cache}
-                  hideDraftProjectBar={isDraftEmptyLanding()}
-                  onRegisterDropHandler={(handler) => {
-                    composerDropHandler = handler;
-                  }}
-                />
-              </Show>
               <Show
                 when={
                   v().interrogatives[0]
@@ -914,14 +900,18 @@ export function SessionPane(p: {
                   );
                 }}
               </Show>
+              <Composer
+                view={v()}
+                client={c}
+                api={p.api}
+                footerCall={footerCall}
+                warmCache={() => c.summary(session_key)?.warm_cache}
+                hideDraftProjectBar={isDraftEmptyLanding()}
+                onRegisterDropHandler={(handler) => {
+                  composerDropHandler = handler;
+                }}
+              />
               </div>
-              <Show when={v().interrogatives[0]}>
-                <SessionFooter
-                  view={v()}
-                  call={footerCall}
-                  warmCache={() => c.summary(session_key)?.warm_cache}
-                />
-              </Show>
             </div>
           </Show>
           );

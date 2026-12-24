@@ -324,9 +324,14 @@ small svg.lucide {
 }
 .thread {
   height: 100%;
-  padding: 22px clamp(16px, 4%, 48px) 44px;
+  padding: 0 calc(clamp(16px, 4%, 48px) + var(--overview-inset, 0px)) 44px clamp(16px, 4%, 48px);
   overflow-anchor: none;
   transition: padding-right 160ms ease;
+}
+.thread::before {
+  content: "";
+  display: block;
+  height: 22px;
 }
 .thread:focus,
 .thread:focus-visible {
@@ -430,6 +435,7 @@ small svg.lucide {
   position: relative;
 }
 .chat-stage {
+  --overview-inset: 0px;
   position: relative;
   flex: 1;
   min-width: 0;
@@ -1220,12 +1226,15 @@ details.unknown-wire-card > pre {
   );
 }
 .compose-wrap {
+  --stage-w: calc(100% - var(--overview-inset, 0px));
+  --box-w: min(var(--thread-max-width), calc(var(--stage-w) * 0.94));
   flex: none;
-  width: min(var(--thread-max-width), 94%);
-  margin: 0 auto 12px;
+  width: var(--box-w);
+  margin: 0 calc((var(--stage-w) - var(--box-w)) / 2 + var(--overview-inset, 0px)) 12px calc((var(--stage-w) - var(--box-w)) / 2);
   display: flex;
   flex-direction: column;
   gap: 6px;
+  transition: margin 160ms ease, width 160ms ease;
 }
 .compose-draft-bar {
   display: flex;
@@ -1383,12 +1392,11 @@ pre {
   overflow-wrap: anywhere;
 }
 .interview-overlay {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
+  position: relative;
+  flex: 0 1 auto;
+  min-height: 0;
   z-index: 8;
-  max-height: 80%;
+  max-height: min(58%, calc(100% - 140px));
   display: flex;
   flex-direction: column;
   background: var(--popup, var(--bg));
@@ -1397,6 +1405,26 @@ pre {
   box-shadow: var(--shadow);
   overflow: hidden;
   overflow-wrap: anywhere;
+}
+.interview-overlay:focus {
+  outline: none;
+}
+.interview-overlay:focus-visible {
+  box-shadow:
+    inset 0 0 0 1.5px color-mix(in srgb, var(--line-focus, var(--gold)) 70%, transparent),
+    var(--shadow);
+}
+.interview-plan-footer {
+  flex: none;
+  padding: 12px 20px 14px;
+  border-top: 1px solid var(--divider, var(--line));
+  background: var(--popup, var(--bg));
+}
+.interview-plan-footer textarea {
+  margin: 0 0 10px;
+}
+.interview-plan-footer .row {
+  margin: 0;
 }
 .interview-header {
   flex: none;
@@ -1657,6 +1685,15 @@ pre {
   color: inherit;
   background: color-mix(in srgb, var(--rail) 22%, transparent);
   border: 1px solid color-mix(in srgb, var(--rail) 28%, transparent);
+}
+.interview .interview-kbd-hint {
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: calc(10.5px * var(--pt-font-scale, 1));
+  line-height: 1.3;
+  color: var(--mut);
+  background: color-mix(in srgb, var(--line) 32%, transparent);
+  border: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
 }
 .option-other {
   cursor: text;
@@ -2532,7 +2569,7 @@ article img {
 }
 .jump-latest {
   position: absolute;
-  left: 50%;
+  left: calc((100% - var(--overview-inset, 0px)) / 2);
   bottom: 12px;
   transform: translate(-50%, 0);
   z-index: 5;
@@ -2543,7 +2580,7 @@ article img {
   border: 1px solid var(--divider);
   box-shadow: var(--shadow);
   opacity: 1;
-  transition: opacity 140ms ease, transform 140ms ease;
+  transition: opacity 140ms ease, transform 140ms ease, left 160ms ease;
 }
 @starting-style {
   .jump-latest {
@@ -5054,6 +5091,9 @@ input.jj-rev-input,
 .workbench-main.floating:has(.interview-overlay) {
   max-height: min(68vh, 520px);
 }
+.workbench-main.floating:has(.interview-overlay) .compose-wrap {
+  display: none;
+}
 .workbench-main.floating .workbench-bar,
 .workbench-main.floating .connection-banner,
 .workbench-main.floating .store-recovery-banner-stack,
@@ -7271,7 +7311,11 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
 .overview-popover { position: absolute; top: 8px; right: 14px; z-index: 40; width: min(320px, calc(100% - 28px)); max-height: min(440px, calc(100% - 24px)); display: flex; flex-direction: column; background: var(--popup); border: 1px solid var(--divider); border-radius: var(--panel-radius); box-shadow: var(--shadow); overflow: hidden; transition: top 160ms ease; }
 .overview-popover:focus { outline: none; }
 @container chat-stage (min-width: 720px) {
-  .chat:not(.is-empty-session) .chat-stage.has-overview-open .thread { padding-right: 348px; }
+  .chat:not(.is-empty-session) .chat-stage.has-overview-open > .thread-wrap,
+  .chat:not(.is-empty-session) .chat-stage.has-overview-open > .todo-bar,
+  .chat:not(.is-empty-session) .chat-stage.has-overview-open > .compose-wrap {
+    --overview-inset: 348px;
+  }
   .chat-stage.has-overview-open .find-bar { right: 348px; width: min(360px, calc(100% - 366px)); }
 }
 @container chat-stage (max-width: 719px) {
@@ -7304,8 +7348,12 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
 .overview-status { flex: none; font-size: calc(10.5px * var(--pt-font-scale, 1)); padding: 1px 6px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--line) 50%, transparent); background: color-mix(in srgb, var(--rail) 70%, transparent); color: var(--mut); text-transform: lowercase; }
 .overview-status.is-running { color: var(--gold); border-color: color-mix(in srgb, var(--gold) 35%, transparent); background: color-mix(in srgb, var(--gold) 10%, transparent); }
 .overview-status.is-failed { color: var(--error); border-color: color-mix(in srgb, var(--error) 35%, transparent); background: color-mix(in srgb, var(--error) 10%, transparent); }
+.overview-read-group { display: flex; flex-direction: column; gap: 2px; }
+.overview-read-toggle { color: var(--mut); }
+.overview-read-toggle:hover, .overview-read-toggle:focus-visible { color: var(--fg); }
+.overview-read-list { padding-left: 16px; }
 
-.todo-bar { flex: none; width: min(var(--thread-max-width), 94%); margin: 0 auto 8px; border: 1px solid color-mix(in srgb, var(--line) 72%, transparent); border-radius: 18px; background: var(--surface); overflow: hidden; }
+.todo-bar { --stage-w: calc(100% - var(--overview-inset, 0px)); --box-w: min(var(--thread-max-width), calc(var(--stage-w) * 0.94)); flex: none; width: var(--box-w); margin: 0 calc((var(--stage-w) - var(--box-w)) / 2 + var(--overview-inset, 0px)) 8px calc((var(--stage-w) - var(--box-w)) / 2); border: 1px solid color-mix(in srgb, var(--line) 72%, transparent); border-radius: 18px; background: var(--surface); overflow: hidden; transition: margin 160ms ease, width 160ms ease; }
 .todo-bar:has(+ .compose-wrap > .compose:first-child) { margin-bottom: 0; border-radius: 18px 18px 0 0; border-bottom: 0; }
 .todo-bar + .compose-wrap > .compose:first-child { border-top-left-radius: 0; border-top-right-radius: 0; }
 .todo-bar-toggle { width: 100%; display: flex; align-items: center; gap: 8px; padding: 6px 12px; border: 0; background: transparent; color: var(--fg); font-size: calc(12px * var(--pt-font-scale, 1)); text-align: left; min-width: 0; }
