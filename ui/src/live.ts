@@ -548,6 +548,28 @@ function modelMatchesLocator(
   );
 }
 
+function revalidateDraftEffort(
+  explicitModel: string | undefined,
+  explicitEffort: string | undefined,
+  catalog: SessionViewSnapshot["catalog"] | undefined,
+): string | undefined {
+  if (!explicitEffort) return undefined;
+  if (!catalog) return explicitEffort;
+  if (explicitModel) {
+    const matchedModel = catalog.models.find((m) =>
+      modelMatchesLocator(m, explicitModel),
+    );
+    return matchedModel?.reasoning_efforts?.includes(explicitEffort)
+      ? explicitEffort
+      : undefined;
+  }
+  return catalog.models.some((m) =>
+    m.reasoning_efforts?.includes(explicitEffort),
+  )
+    ? explicitEffort
+    : undefined;
+}
+
 function revalidateDraftSettings(
   draft: Pick<
     StoredDraftSession,
@@ -569,22 +591,11 @@ function revalidateDraftSettings(
     ? catalog.models.find((m) => modelMatchesLocator(m, draft.explicitModel!))
     : undefined;
   const nextModel = matchedModel ? draft.explicitModel : undefined;
-  let nextEffort: string | undefined;
-  if (draft.explicitEffort) {
-    if (draft.explicitModel) {
-      nextEffort =
-        matchedModel &&
-        matchedModel.reasoning_efforts?.includes(draft.explicitEffort)
-          ? draft.explicitEffort
-          : undefined;
-    } else {
-      nextEffort = catalog.models.some((m) =>
-        m.reasoning_efforts?.includes(draft.explicitEffort!),
-      )
-        ? draft.explicitEffort
-        : undefined;
-    }
-  }
+  const nextEffort = revalidateDraftEffort(
+    draft.explicitModel,
+    draft.explicitEffort,
+    catalog,
+  );
   const nextFacet =
     draft.explicitFacet &&
     catalog.facets.some((f) => f.name === draft.explicitFacet)
@@ -727,12 +738,31 @@ export async function live(): Promise<Live> {
     return { hostId, projectPath: canonical };
   }
 
+  function isStoppedSnapshot(
+    snapshot: SessionViewSnapshot | undefined,
+  ): boolean {
+    if (!snapshot) return false;
+    return (
+      snapshot.daemon_epoch === "stopped" ||
+      (snapshot.header as { lifecycle?: string } | undefined)?.lifecycle ===
+        "stopped"
+    );
+  }
+
   function cacheProjectCatalog(
     sessionKey: string,
     catalog: SessionViewSnapshot["catalog"] | undefined,
     snapshot?: SessionViewSnapshot,
   ) {
     if (!catalog) return;
+    if (isStoppedSnapshot(snapshot)) return;
+    if (
+      !snapshot &&
+      rows.sessions.find((s) => s.session_key === sessionKey)?.lifecycle ===
+        "stopped"
+    ) {
+      return;
+    }
     const target = resolveSessionHostAndPath(sessionKey, snapshot);
     if (!target) return;
     const key = projectCatalogKey(target.hostId, target.projectPath);
@@ -756,7 +786,9 @@ export async function live(): Promise<Live> {
       (s) =>
         s.host_id === hostId &&
         canonicalProjectPath(s.project_path) === canonical &&
-        !!views[s.session_key]?.catalog,
+        s.lifecycle !== "stopped" &&
+        !!views[s.session_key]?.catalog &&
+        !isStoppedSnapshot(views[s.session_key]),
     );
     return matching ? views[matching.session_key]?.catalog : undefined;
   }
@@ -2521,6 +2553,21 @@ export async function live(): Promise<Live> {
             : d.explicitEffort;
         if (patch.model !== undefined && !cleanedModel) {
           cleanedEffort = undefined;
+        } else if (cleanedEffort) {
+          const catalog = findProjectCatalog(d.hostId, d.projectPath);
+          if (catalog) {
+            cleanedEffort = revalidateDraftEffort(
+              cleanedModel,
+              cleanedEffort,
+              catalog,
+            );
+          } else if (
+            patch.model !== undefined &&
+            patch.reasoning_effort === undefined &&
+            cleanedModel !== d.explicitModel
+          ) {
+            cleanedEffort = undefined;
+          }
         }
         return {
           ...d,

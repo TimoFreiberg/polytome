@@ -1039,6 +1039,298 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
     }
   });
 
+  it("stopped snapshots with empty catalogs do not overwrite cached project catalogs or clear valid draft settings on retarget", async () => {
+    const liveA = makeSessionSummary("local:s-a-live", "local", "/work/a", "a");
+    const stoppedA = {
+      ...makeSessionSummary("local:s-a-stopped", "local", "/work/a", "a"),
+      lifecycle: "stopped" as const,
+    };
+    const stoppedOnly = {
+      ...makeSessionSummary(
+        "local:s-stopped-only",
+        "local",
+        "/work/stopped-only",
+        "stopped-only",
+      ),
+      lifecycle: "stopped" as const,
+    };
+    const snapLiveA = makeSnapshot("local:s-a-live", {
+      cwd: "/work/a",
+      project_cwd: "/work/a",
+    });
+    snapLiveA.catalog = {
+      ...snapLiveA.catalog,
+      models: [
+        {
+          locator: "anthropic/claude-opus-4-6",
+          provider: "anthropic",
+          reasoning_efforts: ["low", "medium", "high"],
+        },
+      ],
+      facets: [{ name: "plan", description: "Plan" }],
+    };
+    const snapStoppedA = makeSnapshot("local:s-a-stopped", {
+      cwd: "/work/a",
+      project_cwd: "/work/a",
+    });
+    snapStoppedA.daemon_epoch = "stopped";
+    snapStoppedA.catalog = {
+      ...snapStoppedA.catalog,
+      models: [],
+      facets: [],
+    };
+    const snapStoppedOnly = makeSnapshot("local:s-stopped-only", {
+      cwd: "/work/stopped-only",
+      project_cwd: "/work/stopped-only",
+    });
+    snapStoppedOnly.daemon_epoch = "stopped";
+    snapStoppedOnly.catalog = {
+      ...snapStoppedOnly.catalog,
+      models: [],
+      facets: [],
+    };
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [liveA, stoppedA, stoppedOnly],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "subscribe_session") {
+        if (req.session_key === "local:s-a-live") return snapLiveA;
+        if (req.session_key === "local:s-a-stopped") return snapStoppedA;
+        if (req.session_key === "local:s-stopped-only") return snapStoppedOnly;
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      // Cache valid catalog for /work/a from the live session.
+      const unsubLiveA = client.subscribe("local:s-a-live");
+      await vi.waitFor(() =>
+        expect(client.view("local:s-a-live")).toBeDefined(),
+      );
+      unsubLiveA();
+
+      // Open a stopped same-project session whose synthetic snapshot has an empty catalog.
+      const unsubStoppedA = client.subscribe("local:s-a-stopped");
+      await vi.waitFor(() =>
+        expect(client.view("local:s-a-stopped")).toBeDefined(),
+      );
+      unsubStoppedA();
+
+      // Open a stopped session in a project with no live catalog at all (tests fallback lookup).
+      const unsubStoppedOnly = client.subscribe("local:s-stopped-only");
+      await vi.waitFor(() =>
+        expect(client.view("local:s-stopped-only")).toBeDefined(),
+      );
+      unsubStoppedOnly();
+
+      // Create a draft in another project with valid explicit settings and retarget to /work/a.
+      const draftId = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/other",
+        projectName: "other",
+      });
+      client.setDraftControl(draftId, {
+        model: "anthropic/claude-opus-4-6",
+        reasoning_effort: "high",
+        facet: "plan",
+      });
+
+      expect(
+        client.retargetDraft!(draftId, {
+          hostId: "local",
+          hostLabel: "local",
+          projectPath: "/work/a",
+          projectName: "a",
+        }),
+      ).toBe(true);
+
+      // Cached /work/a catalog must remain intact and preserve all valid explicit settings.
+      const viewInA = client.view(draftId);
+      expect(viewInA?.catalog.models.map((m) => m.locator)).toEqual([
+        "anthropic/claude-opus-4-6",
+      ]);
+      expect(viewInA?.header.active_model).toBe("anthropic/claude-opus-4-6");
+      expect(viewInA?.header.reasoning_effort).toBe("high");
+      expect(viewInA?.header.active_facet).toBe("plan");
+
+      // Retargeting to a project whose only known view is a stopped snapshot must NOT treat its
+      // empty catalog as authoritative and clear explicit settings.
+      expect(
+        client.retargetDraft!(draftId, {
+          hostId: "local",
+          hostLabel: "local",
+          projectPath: "/work/stopped-only",
+          projectName: "stopped-only",
+        }),
+      ).toBe(true);
+
+      const viewInStoppedOnly = client.view(draftId);
+      expect(viewInStoppedOnly?.header.active_model).toBe(
+        "anthropic/claude-opus-4-6",
+      );
+      expect(viewInStoppedOnly?.header.reasoning_effort).toBe("high");
+      expect(viewInStoppedOnly?.header.active_facet).toBe("plan");
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("setDraftControl clears incompatible explicit reasoning effort on model change and preserves compatible effort", async () => {
+    const sessA = makeSessionSummary("local:s-a", "local", "/work/a", "a");
+    const snapA = makeSnapshot("local:s-a", {
+      cwd: "/work/a",
+      project_cwd: "/work/a",
+    });
+    snapA.catalog = {
+      ...snapA.catalog,
+      models: [
+        {
+          locator: "anthropic/claude-opus-4-6",
+          provider: "anthropic",
+          reasoning_efforts: ["low", "medium", "high"],
+        },
+        {
+          locator: "openai/o3",
+          provider: "openai",
+          reasoning_efforts: ["medium", "high"],
+        },
+        {
+          locator: "anthropic/claude-sonnet-4-6",
+          provider: "anthropic",
+          reasoning_efforts: ["low", "medium"],
+        },
+        {
+          locator: "openai/gpt-4o-mini",
+          provider: "openai",
+        },
+      ],
+    };
+
+    const createSessionCalls: Array<Record<string, unknown>> = [];
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [sessA],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "subscribe_session") {
+        return snapA;
+      }
+      if (req.type === "create_session") {
+        createSessionCalls.push(req);
+        return {
+          session: makeSessionSummary("local:s-launched", "local", "/work/a", "a"),
+        };
+      }
+      if (req.type === "send_prompt") {
+        return {
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        };
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const unsub = client.subscribe("local:s-a");
+      await vi.waitFor(() => expect(client.view("local:s-a")).toBeDefined());
+      unsub();
+
+      const draftId = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/a",
+        projectName: "a",
+      });
+      recordDraftEdit(
+        draftId,
+        { parts: ["hello"], images: [] },
+        async () => {},
+      );
+      client.setDraftControl(draftId, {
+        model: "anthropic/claude-opus-4-6",
+        reasoning_effort: "high",
+      });
+      expect(client.view(draftId)?.header.active_model).toBe(
+        "anthropic/claude-opus-4-6",
+      );
+      expect(client.view(draftId)?.header.reasoning_effort).toBe("high");
+
+      // Changing to a model that also supports "high" (e.g. via /model openai/o3) preserves it.
+      client.setDraftControl(draftId, { model: "openai/o3" });
+      expect(client.view(draftId)?.header.active_model).toBe("openai/o3");
+      expect(client.view(draftId)?.header.reasoning_effort).toBe("high");
+
+      // Changing to a model that does not support "high" clears explicitEffort before persistence and launch.
+      client.setDraftControl(draftId, { model: "anthropic/claude-sonnet-4-6" });
+      expect(client.view(draftId)?.header.active_model).toBe(
+        "anthropic/claude-sonnet-4-6",
+      );
+      expect(client.view(draftId)?.header.reasoning_effort).toBeNull();
+
+      // Verify persisted draft state also cleared explicitEffort.
+      const persistedSonnet = getStoredDraftSessions().find(
+        (d) => d.id === draftId,
+      );
+      expect(persistedSonnet?.explicitModel).toBe(
+        "anthropic/claude-sonnet-4-6",
+      );
+      expect(persistedSonnet?.explicitEffort).toBeUndefined();
+
+      // Set a compatible effort ("medium"), then switch to a model with no reasoning_efforts -> clears it.
+      client.setDraftControl(draftId, { reasoning_effort: "medium" });
+      expect(client.view(draftId)?.header.reasoning_effort).toBe("medium");
+
+      client.setDraftControl(draftId, { model: "openai/gpt-4o-mini" });
+      expect(client.view(draftId)?.header.active_model).toBe(
+        "openai/gpt-4o-mini",
+      );
+      expect(client.view(draftId)?.header.reasoning_effort).toBeNull();
+
+      // Launching the draft must not send the cleared incompatible reasoning_effort.
+      await client.launchDraft!(draftId, {
+        text: "hello",
+        images: [],
+        client_draft_id: "draft-effort-1",
+      });
+      expect(createSessionCalls).toHaveLength(1);
+      expect(createSessionCalls[0].model).toBe("openai/gpt-4o-mini");
+      expect(createSessionCalls[0].reasoning_effort).toBeUndefined();
+    } finally {
+      client.dispose();
+    }
+  });
+
   it("Fix 1 & 2: stale subscription cleanup preserves newer active selection and stale refresh skips replay without leaking owners", async () => {
     const sent: Array<Record<string, unknown>> = [];
     rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
