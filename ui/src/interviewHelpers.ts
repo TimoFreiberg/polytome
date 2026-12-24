@@ -1,5 +1,52 @@
 export const KEYBOARD_GRACE_MS = 280;
 
+export function isFocusUnowned(
+  active: Element | null,
+  doc: { body: Element | null; documentElement: Element | null } | null =
+    typeof document !== "undefined" ? document : null,
+): boolean {
+  if (!active) return true;
+  if (doc && (active === doc.body || active === doc.documentElement)) {
+    return true;
+  }
+  return false;
+}
+
+export function shouldAutoFocusInterview(
+  active: Element | null,
+  opts?: {
+    rootHidden?: boolean;
+    hasBlockingOverlay?: boolean;
+    doc?: { body: Element | null; documentElement: Element | null } | null;
+  },
+): boolean {
+  if (opts?.rootHidden || opts?.hasBlockingOverlay) return false;
+  return isFocusUnowned(active, opts?.doc);
+}
+
+export function isFocusInOverview(active: Element | null): boolean {
+  if (!active || typeof active.closest !== "function") return false;
+  return Boolean(
+    active.closest(
+      ".overview-popover, [data-overview-popover], [data-overview-trigger]",
+    ),
+  );
+}
+
+export function nextScopeOptionIndex(
+  current: number,
+  count: number,
+  key: "ArrowDown" | "ArrowUp" | "Home" | "End",
+): number {
+  if (count <= 0) return -1;
+  if (key === "Home") return 0;
+  if (key === "End") return count - 1;
+  const safeCurrent = current >= 0 && current < count ? current : 0;
+  return key === "ArrowDown"
+    ? (safeCurrent + 1) % count
+    : (safeCurrent - 1 + count) % count;
+}
+
 const RAW_INTERNAL_KIND_TITLES = new Set([
   "permission",
   "confirmation",

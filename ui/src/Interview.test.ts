@@ -9,6 +9,10 @@ import {
   KEYBOARD_GRACE_MS,
   interviewPlanLabel,
   interviewPromptTitle,
+  isFocusInOverview,
+  isFocusUnowned,
+  nextScopeOptionIndex,
+  shouldAutoFocusInterview,
 } from "./interviewHelpers";
 
 function makeQuestionRequest(
@@ -199,5 +203,56 @@ describe("Interview human titles, plan labels, and grace period (#1, #11)", () =
   it("uses a short keyboard grace period to prevent accidental submission on arrival", () => {
     expect(KEYBOARD_GRACE_MS).toBeGreaterThanOrEqual(200);
     expect(KEYBOARD_GRACE_MS).toBeLessThanOrEqual(400);
+  });
+});
+
+describe("Interview focus ownership, Overview Escape, and scope menu navigation (Audit #1, #11, #12)", () => {
+  it("treats only null, body, and documentElement as unowned focus", () => {
+    const body = { tagName: "BODY" } as unknown as Element;
+    const html = { tagName: "HTML" } as unknown as Element;
+    const toolbarBtn = { tagName: "BUTTON" } as unknown as Element;
+    const treeRow = { tagName: "DIV" } as unknown as Element;
+    const doc = { body, documentElement: html };
+
+    expect(isFocusUnowned(null, doc)).toBe(true);
+    expect(isFocusUnowned(body, doc)).toBe(true);
+    expect(isFocusUnowned(html, doc)).toBe(true);
+    expect(isFocusUnowned(toolbarBtn, doc)).toBe(false);
+    expect(isFocusUnowned(treeRow, doc)).toBe(false);
+
+    expect(shouldAutoFocusInterview(body, { doc })).toBe(true);
+    expect(shouldAutoFocusInterview(null, { doc })).toBe(true);
+    expect(shouldAutoFocusInterview(toolbarBtn, { doc })).toBe(false);
+    expect(
+      shouldAutoFocusInterview(body, { doc, rootHidden: true }),
+    ).toBe(false);
+    expect(
+      shouldAutoFocusInterview(body, { doc, hasBlockingOverlay: true }),
+    ).toBe(false);
+  });
+
+  it("detects when active focus is inside Overview popover or its trigger", () => {
+    const makeEl = (matches: string[]) =>
+      ({
+        closest: (selector: string) =>
+          matches.some((m) => selector.includes(m)) ? ({} as Element) : null,
+      }) as unknown as Element;
+
+    expect(isFocusInOverview(null)).toBe(false);
+    expect(isFocusInOverview(makeEl(["[data-interview-expanded]"]))).toBe(false);
+    expect(isFocusInOverview(makeEl(["[data-overview-popover]"]))).toBe(true);
+    expect(isFocusInOverview(makeEl([".overview-popover"]))).toBe(true);
+    expect(isFocusInOverview(makeEl(["[data-overview-trigger]"]))).toBe(true);
+  });
+
+  it("navigates permission scope options with ArrowDown, ArrowUp, Home, and End", () => {
+    expect(nextScopeOptionIndex(0, 5, "ArrowDown")).toBe(1);
+    expect(nextScopeOptionIndex(4, 5, "ArrowDown")).toBe(0);
+    expect(nextScopeOptionIndex(0, 5, "ArrowUp")).toBe(4);
+    expect(nextScopeOptionIndex(2, 5, "ArrowUp")).toBe(1);
+    expect(nextScopeOptionIndex(3, 5, "Home")).toBe(0);
+    expect(nextScopeOptionIndex(1, 5, "End")).toBe(4);
+    expect(nextScopeOptionIndex(0, 0, "ArrowDown")).toBe(-1);
+    expect(nextScopeOptionIndex(-1, 3, "ArrowDown")).toBe(1);
   });
 });

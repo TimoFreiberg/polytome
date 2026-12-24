@@ -838,3 +838,367 @@ test("R79 #9: long multiline plan feedback on a short viewport keeps approval co
     },
   });
 });
+
+test("Audit #1: incoming permission request preserves focus on non-editable controls and requires deliberate focus entry before Enter approves", async ({
+  page,
+}) => {
+  let activeWs: WebSocketRoute | null = null;
+  const submitted: Array<{ id: string; response: unknown }> = [];
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    activeWs = ws;
+    ws.onMessage((raw) => {
+      const { id, req } = JSON.parse(String(raw));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [makeSummary("local:ux-audit1")],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: "local:ux-audit1",
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          header: BASE_HEADER,
+          transcript: [makeTurn(1, "Working on your request...")],
+          has_older_history: false,
+          oldest_history_token: null,
+          interrogatives: [],
+          fyi_updates: [],
+          queued_inputs: [],
+          attached: {
+            jobs: [
+              { handle: "job-1", job_kind: "shell", status: "completed", label: "pnpm check" },
+            ],
+            todos: [],
+            surfaces: [],
+            flags: [],
+            artifacts: [],
+          },
+          catalog: EMPTY_CATALOG,
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: "local:ux-audit1", entries: [] };
+      } else if (req.type === "respond_interrogative") {
+        submitted.push({ id: req.interrogative_id, response: req.response });
+        data = { applied: true };
+      } else if (req.type === "put_client_store_entry") {
+        data = { saved: true };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/");
+
+  // Focus a non-editable toolbar button (Overview trigger).
+  const overviewBtn = page.locator("[data-overview-trigger]");
+  await expect(overviewBtn).toBeVisible();
+  await overviewBtn.focus();
+  await expect(overviewBtn).toBeFocused();
+
+  // Push an incoming permission prompt while focus is on the toolbar button.
+  activeWs!.send(
+    JSON.stringify({
+      event: {
+        type: "session_interrogatives_updated",
+        session_key: "local:ux-audit1",
+        interrogatives: [
+          {
+            id: "req-audit1-perm",
+            kind: "permission",
+            question: "Run `rm -rf dist`?",
+            payload: {
+              title: "permission",
+              command: "rm -rf dist",
+              permission_tool_call: {
+                tool_name: "Bash",
+                input: { command: "rm -rf dist" },
+              },
+            },
+          },
+        ],
+      },
+    }),
+  );
+
+  const overlay = page.locator(".interview.interview-overlay");
+  await expect(overlay).toBeVisible();
+
+  // Focus must remain on the non-editable button, NOT stolen by Interview.
+  await expect(overviewBtn).toBeFocused();
+  await expect(overlay.locator("[data-interview-focus-hint]")).toBeVisible();
+  await expect(overlay.locator("[data-interview-live-region]")).toContainText(
+    "Allow this command?",
+  );
+
+  // Wait past the 280ms grace period and press Enter — must activate Overview, NOT approve permission.
+  await page.waitForTimeout(350);
+  await page.keyboard.press("Enter");
+  await expect(page.locator("[data-overview-popover]")).toBeVisible();
+  expect(submitted).toHaveLength(0);
+
+  // Deliberately enter Interview via the explicit Alt+Shift+I shortcut.
+  await page.keyboard.press("Alt+Shift+I");
+  await expect(overlay).toBeFocused();
+  await expect(overlay.locator("[data-interview-focus-hint]")).toHaveCount(0);
+
+  // Now bare Enter approves the permission request.
+  await page.keyboard.press("Enter");
+  await expect.poll(() => submitted.length).toBe(1);
+  expect(submitted[0]).toEqual({
+    id: "req-audit1-perm",
+    response: { kind: "permission_answer", granted: true, persistence_target: null },
+  });
+});
+
+test("Audit #11: Escape collapses Interview when focus is in Interview while Overview is open, and closes Overview when focus is in Overview", async ({
+  page,
+}) => {
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const { id, req } = JSON.parse(String(raw));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [makeSummary("local:ux-audit11")],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: "local:ux-audit11",
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          header: BASE_HEADER,
+          transcript: [makeTurn(1, "Waiting for approval.")],
+          has_older_history: false,
+          oldest_history_token: null,
+          interrogatives: [
+            {
+              id: "req-audit11-perm",
+              kind: "permission",
+              question: "Run `ls`?",
+              payload: {
+                title: "permission",
+                command: "ls",
+              },
+            },
+          ],
+          fyi_updates: [],
+          queued_inputs: [],
+          attached: {
+            jobs: [
+              { handle: "job-1", job_kind: "shell", status: "completed", label: "pnpm check" },
+            ],
+            todos: [],
+            surfaces: [],
+            flags: [],
+            artifacts: [],
+          },
+          catalog: EMPTY_CATALOG,
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: "local:ux-audit11", entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/");
+
+  const overlay = page.locator("[data-interview-expanded]");
+  await expect(overlay).toBeVisible();
+
+  // Open Overview popover while Interview is expanded.
+  await page.locator("[data-overview-trigger]").click();
+  const popover = page.locator("[data-overview-popover]");
+  await expect(popover).toBeVisible();
+
+  // Focus Interview and press Escape -> Interview collapses, Overview stays open.
+  await overlay.focus();
+  await expect(overlay).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("[data-interview-collapsed]")).toBeVisible();
+  await expect(popover).toBeVisible();
+
+  // Expand Interview again, focus inside Overview, and press Escape -> Overview closes, Interview stays expanded.
+  await page.locator("[data-interview-expand]").click();
+  await expect(overlay).toBeVisible();
+  const overviewClose = popover.locator("[data-overview-close]");
+  await overviewClose.focus();
+  await expect(overviewClose).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(popover).toHaveCount(0);
+  await expect(overlay).toBeVisible();
+});
+
+test("Audit #12: permission scope menu supports Select keyboard navigation, focus restoration, and never auto-grants on scope change", async ({
+  page,
+}) => {
+  const submitted: Array<{ id: string; response: unknown }> = [];
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const { id, req } = JSON.parse(String(raw));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [makeSummary("local:ux-audit12")],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: "local:ux-audit12",
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          header: BASE_HEADER,
+          transcript: [makeTurn(1, "Need permission to run command.")],
+          has_older_history: false,
+          oldest_history_token: null,
+          interrogatives: [
+            {
+              id: "req-audit12-perm",
+              kind: "permission",
+              question: "Run `cargo test`?",
+              payload: {
+                title: "permission",
+                command: "cargo test",
+                permission_tool_call: {
+                  tool_name: "Bash",
+                  input: { command: "cargo test" },
+                },
+                permission_candidate_rule: {
+                  candidate_rule_raw: "Bash(cargo test:*)",
+                  keep_targets: ["session", "project_local", "user"],
+                },
+              },
+            },
+          ],
+          fyi_updates: [],
+          queued_inputs: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          catalog: EMPTY_CATALOG,
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: "local:ux-audit12", entries: [] };
+      } else if (req.type === "respond_interrogative") {
+        submitted.push({ id: req.interrogative_id, response: req.response });
+        data = { applied: true };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/");
+  await page.waitForTimeout(350);
+
+  const allowBtn = page.locator("[data-permission-allow]");
+  const scopeToggle = page.locator("[data-permission-scope-toggle]");
+  const scopeMenu = page.locator("[data-permission-scope-menu]");
+
+  await expect(scopeToggle).toBeVisible();
+  await scopeToggle.focus();
+  await expect(scopeToggle).toBeFocused();
+
+  // Open via ArrowDown and verify ARIA attributes and descriptions.
+  await page.keyboard.press("ArrowDown");
+  await expect(scopeMenu).toBeVisible();
+  await expect(scopeToggle).toHaveAttribute("aria-expanded", "true");
+  const menuId = await scopeMenu.getAttribute("id");
+  expect(menuId).toBeTruthy();
+  await expect(scopeToggle).toHaveAttribute("aria-controls", menuId!);
+  await expect(scopeMenu).toContainText("Allow until this session ends");
+
+  // Navigate with End, Home, ArrowDown, and confirm with Enter (must NOT auto-grant).
+  await page.keyboard.press("End");
+  await expect(scopeMenu.locator('[data-permission-scope="user"]')).toHaveAttribute(
+    "data-kbd-focus",
+    "true",
+  );
+  const userOptId = await scopeMenu
+    .locator('[data-permission-scope="user"]')
+    .getAttribute("id");
+  await expect(scopeToggle).toHaveAttribute("aria-activedescendant", userOptId!);
+
+  await page.keyboard.press("Home");
+  await expect(scopeMenu.locator('[data-permission-scope="once"]')).toHaveAttribute(
+    "data-kbd-focus",
+    "true",
+  );
+
+  await page.keyboard.press("ArrowDown");
+  await expect(scopeMenu.locator('[data-permission-scope="session"]')).toHaveAttribute(
+    "data-kbd-focus",
+    "true",
+  );
+
+  await page.keyboard.press("Enter");
+  await expect(scopeMenu).toHaveCount(0);
+  await expect(allowBtn).toContainText("Allow · This session");
+  await expect(scopeToggle).toBeFocused();
+  expect(submitted).toHaveLength(0);
+
+  // Reopen with ArrowUp, move highlight, press Escape -> closes without changing scope, restores focus, keeps Interview expanded.
+  await page.keyboard.press("ArrowUp");
+  await expect(scopeMenu).toBeVisible();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Escape");
+  await expect(scopeMenu).toHaveCount(0);
+  await expect(page.locator("[data-interview-expanded]")).toBeVisible();
+  await expect(allowBtn).toContainText("Allow · This session");
+  await expect(scopeToggle).toBeFocused();
+  expect(submitted).toHaveLength(0);
+
+  // Reopen and press Tab -> closes menu without auto-granting.
+  await page.keyboard.press("ArrowDown");
+  await expect(scopeMenu).toBeVisible();
+  await page.keyboard.press("Tab");
+  await expect(scopeMenu).toHaveCount(0);
+  expect(submitted).toHaveLength(0);
+
+  // Explicitly clicking Allow now submits with the chosen persistence target.
+  await allowBtn.click();
+  await expect.poll(() => submitted.length).toBe(1);
+  expect(submitted[0]).toEqual({
+    id: "req-audit12-perm",
+    response: {
+      kind: "permission_answer",
+      granted: true,
+      persistence_target: "session",
+    },
+  });
+});

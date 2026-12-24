@@ -1,6 +1,7 @@
 import {
   createEffect,
   createSignal,
+  createUniqueId,
   onMount,
   onCleanup,
   For,
@@ -24,10 +25,14 @@ import {
 import type { PendingInterrogative } from "./bridge-contract";
 import { openExternalUrl } from "./transport";
 import { Markdown } from "./Transcript";
+import { registerInteractionScope } from "./interactionScope";
 import {
   KEYBOARD_GRACE_MS,
   interviewPlanLabel,
   interviewPromptTitle,
+  isFocusInOverview,
+  nextScopeOptionIndex,
+  shouldAutoFocusInterview,
 } from "./interviewHelpers";
 
 const TEXTAREA_MAX_HEIGHT = 240;
@@ -281,6 +286,9 @@ export function Interview(p: Props) {
   }
   const mountedAt = Date.now();
   const inGracePeriod = () => Date.now() - mountedAt < KEYBOARD_GRACE_MS;
+  const scopeUid = createUniqueId();
+  const scopeListboxId = `pt-perm-scope-listbox-${scopeUid}`;
+  const scopeOptionId = (idx: number) => `pt-perm-scope-opt-${scopeUid}-${idx}`;
   const list = data.questions ?? [];
   const [draft, change] = createSignal<InterviewDraft>(
       getInterviewDraft(p.session, p.request),
@@ -289,12 +297,15 @@ export function Interview(p: Props) {
     [pending, wait] = createSignal(false),
     [scope, setScope] = createSignal(""),
     [scopeOpen, setScopeOpen] = createSignal(false),
+    [scopeActiveIdx, setScopeActiveIdx] = createSignal(0),
     [scopePos, setScopePos] = createSignal({
       top: 8,
       left: 8,
       maxHeight: 320,
     }),
-    [collapsed, setCollapsed] = createSignal(false);
+    [collapsed, setCollapsed] = createSignal(false),
+    [promptFocused, setPromptFocused] = createSignal(false),
+    [liveAnnouncement, setLiveAnnouncement] = createSignal("");
 
   const feedback = () => draft().feedback;
   function edit(value: string) {
@@ -356,6 +367,37 @@ export function Interview(p: Props) {
       left: Math.round(left),
       maxHeight: Math.round(available),
     });
+  }
+
+  function openScopeMenu() {
+    if (pending()) return;
+    const targets = permissionScopeTargets();
+    const selIdx = targets.indexOf(scope());
+    setScopeActiveIdx(selIdx >= 0 ? selIdx : 0);
+    positionScopeMenu();
+    setScopeOpen(true);
+  }
+
+  function closeScopeMenu(restoreFocus = false) {
+    const active = document.activeElement;
+    const shouldRestore =
+      restoreFocus &&
+      (!active ||
+        active === document.body ||
+        active === document.documentElement ||
+        active === scopeToggleEl ||
+        (active instanceof Node && !!scopeMenuEl?.contains(active)));
+    setScopeOpen(false);
+    if (shouldRestore) {
+      requestAnimationFrame(() =>
+        scopeToggleEl?.focus({ preventScroll: true }),
+      );
+    }
+  }
+
+  function selectScopeTarget(target: string) {
+    setScope(target);
+    closeScopeMenu(true);
   }
 
   function headerLabel() {
@@ -471,15 +513,32 @@ export function Interview(p: Props) {
   function keypress(e: KeyboardEvent) {
     if (
       e.defaultPrevented ||
-      collapsed() ||
       e.isComposing ||
-      e.metaKey ||
-      e.ctrlKey ||
-      e.altKey ||
       document.querySelector(".overlay,.pin") ||
       rootEl?.closest("[hidden]")
     )
       return;
+
+    // Explicit focus shortcut (Alt+Shift+I) brings focus into the waiting prompt
+    // without stealing focus on arrival.
+    if (
+      e.altKey &&
+      e.shiftKey &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      e.code === "KeyI"
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (collapsed()) {
+        expandPrompt();
+      } else {
+        rootEl?.focus({ preventScroll: true });
+      }
+      return;
+    }
+
+    if (collapsed() || e.metaKey || e.ctrlKey || e.altKey) return;
 
     const targetEl = e.target instanceof Element ? e.target : null;
     if (
@@ -502,12 +561,16 @@ export function Interview(p: Props) {
     if (e.key === "Escape") {
       if (scopeOpen()) {
         e.preventDefault();
-        setScopeOpen(false);
-        scopeToggleEl?.focus();
+        closeScopeMenu(true);
         return;
       }
       if (inEditable && !(targetEl && rootEl?.contains(targetEl))) return;
-      if (document.querySelector(".overview-popover, .foot-pop")) return;
+      if (document.querySelector(".foot-pop")) return;
+      const activeEl =
+        document.activeElement instanceof Element
+          ? document.activeElement
+          : null;
+      if (isFocusInOverview(activeEl)) return;
       e.preventDefault();
       setCollapsed(true);
       return;
@@ -692,39 +755,108 @@ export function Interview(p: Props) {
   });
 
   createEffect(() => {
-    if (collapsed() && scopeOpen()) setScopeOpen(false);
+    if (collapsed() && scopeOpen()) closeScopeMenu(false);
   });
 
   createEffect(() => {
     if (!scopeOpen()) return;
     positionScopeMenu();
     const rafId = requestAnimationFrame(() => {
-      if (scopeOpen()) positionScopeMenu();
+      if (!scopeOpen()) return;
+      positionScopeMenu();
+      scopeMenuEl
+        ?.querySelector<HTMLElement>('[data-kbd-focus="true"]')
+        ?.scrollIntoView({ block: "nearest" });
     });
-    function onDocMouseDown(e: MouseEvent) {
-      if (e.button !== 0) return;
-      const path = e.composedPath();
+
+    function onPointerDown(e: PointerEvent) {
+      const target = e.target as Node | null;
       if (
-        (scopeWrapEl && path.includes(scopeWrapEl)) ||
-        (scopeMenuEl && path.includes(scopeMenuEl))
+        target &&
+        (scopeMenuEl?.contains(target) || scopeToggleEl?.contains(target))
       ) {
         return;
       }
-      setScopeOpen(false);
+      closeScopeMenu(false);
     }
+
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.isComposing) return;
+      if (e.key === "Tab") {
+        closeScopeMenu(false);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeScopeMenu(true);
+        return;
+      }
+      const targets = permissionScopeTargets();
+      if (
+        e.key === "ArrowDown" ||
+        e.key === "ArrowUp" ||
+        e.key === "Home" ||
+        e.key === "End"
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        const next = nextScopeOptionIndex(
+          scopeActiveIdx(),
+          targets.length,
+          e.key,
+        );
+        if (next >= 0) {
+          setScopeActiveIdx(next);
+          scopeMenuEl
+            ?.querySelector<HTMLElement>(`[data-permission-scope-idx="${next}"]`)
+            ?.scrollIntoView({ block: "nearest" });
+        }
+        return;
+      }
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        e.stopPropagation();
+        const target = targets[scopeActiveIdx()];
+        if (target !== undefined) {
+          selectScopeTarget(target);
+        }
+      }
+    }
+
     function onScroll(e: Event) {
       const target = e.target;
       if (target instanceof Node && scopeMenuEl?.contains(target)) return;
-      setScopeOpen(false);
+      closeScopeMenu(false);
     }
-    document.addEventListener("mousedown", onDocMouseDown, true);
+
+    function onWindowBlur() {
+      closeScopeMenu(false);
+    }
+
+    const unregisterEscapeScope = registerInteractionScope({
+      id: `interview-scope:${scopeUid}`,
+      layer: "transient",
+      isActive: () => scopeOpen(),
+      onEscape: () => {
+        closeScopeMenu(true);
+        return true;
+      },
+    });
+
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", positionScopeMenu);
+    window.addEventListener("blur", onWindowBlur);
     onCleanup(() => {
+      unregisterEscapeScope();
       cancelAnimationFrame(rafId);
-      document.removeEventListener("mousedown", onDocMouseDown, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", positionScopeMenu);
+      window.removeEventListener("blur", onWindowBlur);
     });
   });
 
@@ -747,16 +879,29 @@ export function Interview(p: Props) {
         });
       }
     }
-    // Focus the prompt only when the user is not actively typing in an editable field.
+    // Focus the prompt only when focus is unowned so incoming requests never
+    // steal focus from controls, tabs, tree rows, toolbar buttons, or editors.
     const active = document.activeElement;
-    if (
-      rootEl &&
-      !rootEl.closest("[hidden]") &&
-      !document.querySelector(".overlay, .pin") &&
-      !isEditableElement(active)
-    ) {
+    const autoFocus = shouldAutoFocusInterview(active, {
+      rootHidden: Boolean(rootEl?.closest("[hidden]")),
+      hasBlockingOverlay: Boolean(document.querySelector(".overlay, .pin")),
+    });
+    if (rootEl && autoFocus) {
       rootEl.focus({ preventScroll: true });
+      setPromptFocused(true);
+    } else {
+      setPromptFocused(
+        Boolean(rootEl && active instanceof Node && rootEl.contains(active)),
+      );
     }
+    const label = headerLabel();
+    queueMicrotask(() => {
+      setLiveAnnouncement(
+        autoFocus
+          ? `${label} waiting for response.`
+          : `${label} waiting for response. Click or press Alt+Shift+I to focus.`,
+      );
+    });
     function onChatMouseDown(e: MouseEvent) {
       if (collapsed() || !rootEl) return;
       if (e.button !== 0) return;
@@ -853,22 +998,58 @@ export function Interview(p: Props) {
         role="region"
         aria-label={headerLabel()}
         tabIndex={0}
+        onFocusIn={() => setPromptFocused(true)}
+        onFocusOut={(e) => {
+          const next = e.relatedTarget;
+          if (
+            next instanceof Node &&
+            (rootEl?.contains(next) || scopeMenuEl?.contains(next))
+          ) {
+            return;
+          }
+          setPromptFocused(false);
+        }}
       >
+        <span
+          class="sr-only"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+          data-interview-live-region
+        >
+          {liveAnnouncement()}
+        </span>
         <div class="interview-header">
           <span class="interview-header-title">{headerLabel()}</span>
-          <button
-            type="button"
-            class="interview-toggle-btn"
-            data-interview-collapse
-            aria-label="Collapse question"
-            title="Collapse to view transcript (Esc)"
-            onClick={() => setCollapsed(true)}
-          >
-            <kbd class="interview-esc-hint" aria-hidden="true">
-              Esc
-            </kbd>
-            <ChevronDown />
-          </button>
+          <div style={{ display: "flex", "align-items": "center", gap: "6px" }}>
+            <Show when={!promptFocused()}>
+              <button
+                type="button"
+                class="interview-toggle-btn"
+                data-interview-focus-hint
+                title="Focus prompt (Alt+Shift+I)"
+                onClick={() => rootEl?.focus({ preventScroll: true })}
+              >
+                <span>Focus prompt</span>
+                <kbd class="interview-esc-hint" aria-hidden="true">
+                  Alt+Shift+I
+                </kbd>
+              </button>
+            </Show>
+            <button
+              type="button"
+              class="interview-toggle-btn"
+              data-interview-collapse
+              aria-label="Collapse question"
+              title="Collapse to view transcript (Esc)"
+              onClick={() => setCollapsed(true)}
+            >
+              <kbd class="interview-esc-hint" aria-hidden="true">
+                Esc
+              </kbd>
+              <ChevronDown />
+            </button>
+          </div>
         </div>
         <div class="interview-body scroll">
           <div class="interview-inner">
@@ -1184,8 +1365,27 @@ export function Interview(p: Props) {
                             aria-label="Permission scope"
                             aria-haspopup="listbox"
                             aria-expanded={scopeOpen()}
+                            aria-controls={
+                              scopeOpen() ? scopeListboxId : undefined
+                            }
+                            aria-activedescendant={
+                              scopeOpen()
+                                ? scopeOptionId(scopeActiveIdx())
+                                : undefined
+                            }
                             disabled={pending()}
-                            onClick={() => setScopeOpen((prev) => !prev)}
+                            onClick={() => {
+                              if (scopeOpen()) closeScopeMenu(false);
+                              else openScopeMenu();
+                            }}
+                            onKeyDown={(e) => {
+                              if (scopeOpen()) return;
+                              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                openScopeMenu();
+                              }
+                            }}
                           >
                             <ChevronDown />
                           </button>
@@ -1198,6 +1398,7 @@ export function Interview(p: Props) {
                               }
                             >
                               <div
+                                id={scopeListboxId}
                                 class="permission-scope-popover"
                                 ref={scopeMenuEl}
                                 role="listbox"
@@ -1210,21 +1411,34 @@ export function Interview(p: Props) {
                                 }}
                               >
                                 <For each={permissionScopeTargets()}>
-                                  {(target) => {
+                                  {(target, idx) => {
                                     const info = permissionScopeInfo(target);
-                                    const active = () => scope() === target;
+                                    const selected = () => scope() === target;
+                                    const isKbdActive = () =>
+                                      idx() === scopeActiveIdx();
                                     return (
                                       <button
                                         type="button"
+                                        id={scopeOptionId(idx())}
                                         role="option"
-                                        class="permission-scope-option"
-                                        classList={{ chosen: active() }}
-                                        aria-selected={active()}
-                                        data-permission-scope={target || "once"}
-                                        onClick={() => {
-                                          setScope(target);
-                                          setScopeOpen(false);
+                                        tabIndex={-1}
+                                        class="pop-item permission-scope-option"
+                                        classList={{
+                                          chosen: selected(),
+                                          "kbd-active": isKbdActive(),
                                         }}
+                                        aria-selected={selected()}
+                                        data-permission-scope={target || "once"}
+                                        data-permission-scope-idx={idx()}
+                                        data-kbd-focus={
+                                          isKbdActive() ? "true" : undefined
+                                        }
+                                        onMouseEnter={() =>
+                                          setScopeActiveIdx(idx())
+                                        }
+                                        onClick={() =>
+                                          selectScopeTarget(target)
+                                        }
                                       >
                                         <span class="permission-scope-option-body">
                                           <span class="permission-scope-option-label">
@@ -1234,7 +1448,7 @@ export function Interview(p: Props) {
                                             {info.desc}
                                           </small>
                                         </span>
-                                        <Show when={active()}>
+                                        <Show when={selected()}>
                                           <Check class="permission-scope-check" />
                                         </Show>
                                       </button>
