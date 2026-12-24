@@ -388,6 +388,7 @@ export function Composer(p: {
     applyingHistory = false;
   const [images, setImages] = createSignal<DraftImage[]>(initial.images),
     [pendingImageCount, setPendingImageCount] = createSignal(0),
+    [pendingFileImportCount, setPendingFileImportCount] = createSignal(0),
     [composing, setComposing] = createSignal(false),
     [localSent, setLocalSent] = createSignal<string[]>(
       local<string[]>(histKey, []),
@@ -475,6 +476,7 @@ export function Composer(p: {
   function invalidateDraftGeneration() {
     draftGeneration += 1;
     setPendingImageCount(0);
+    setPendingFileImportCount(0);
   }
   const isDraftGenerationActive = (gen: number) =>
     !disposed &&
@@ -550,10 +552,12 @@ export function Composer(p: {
     return { generation, prompt_id };
   };
   const hasPendingImages = () => pendingImageCount() > 0;
+  const hasPendingFileImports = () => pendingFileImportCount() > 0;
+  const hasPendingUploads = () => hasPendingImages() || hasPendingFileImports();
   const hasDraft = () => content().trim().length > 0 || images().length > 0;
-  const hasDraftOrPendingImages = () => hasDraft() || hasPendingImages();
+  const hasDraftOrPendingImages = () => hasDraft() || hasPendingUploads();
   const isSubmissionBlocked = () =>
-    hasPendingImages() || sending() || recallingQueue() || !!activeDialog();
+    hasPendingUploads() || sending() || recallingQueue() || !!activeDialog();
   const canSubmit = () => hasDraft() && !isSubmissionBlocked();
   const showStop = () => !hasDraftOrPendingImages() && !!cancellableTurn();
   const willQueueSubmission = () => {
@@ -567,6 +571,9 @@ export function Composer(p: {
       return pendingImageCount() === 1
         ? "Preparing image…"
         : "Preparing images…";
+    }
+    if (hasPendingFileImports()) {
+      return "Importing file…";
     }
     return willQueueSubmission() ? "Queue" : "Send";
   };
@@ -2399,57 +2406,65 @@ export function Composer(p: {
   ) {
     const gen = draftGeneration;
     if (!isDraftGenerationActive(gen)) return;
-    const imageFiles = files.filter((f) => isImageCandidateFile(f));
-    const imageErrors = imageFiles.length
-      ? await attach(imageFiles, { suppressNotice: true })
-      : [];
-    if (!isDraftGenerationActive(gen)) return;
-
-    const matchedUriPaths = uriPaths
-      ? matchDroppedUriPaths(files, uriPaths)
-      : files.map(() => undefined);
-    const otherEntries = files
-      .map((file, index) => ({
-        file,
-        uriPath: matchedUriPaths[index],
-      }))
-      .filter(({ file }) => !imageFiles.includes(file));
-    const unsupported: string[] = [];
-    for (const { file: f, uriPath } of otherEntries) {
+    if (!files.length) return;
+    setPendingFileImportCount((n) => n + 1);
+    try {
+      const imageFiles = files.filter((f) => isImageCandidateFile(f));
+      const imageErrors = imageFiles.length
+        ? await attach(imageFiles, { suppressNotice: true })
+        : [];
       if (!isDraftGenerationActive(gen)) return;
-      const matchedPath = resolveDroppedProjectRef(f, source, uriPath);
-      if (matchedPath) {
-        insertFileRefToken(matchedPath);
-        continue;
-      }
-      const isTextLike =
-        f.type.startsWith("text/") ||
-        f.type === "application/json" ||
-        TEXT_DROP_EXT_RE.test(f.name);
-      if (isTextLike && f.size <= 512_000) {
-        try {
-          const txt = await f.text();
-          if (!isDraftGenerationActive(gen)) return;
-          insertPastedText(txt);
+
+      const matchedUriPaths = uriPaths
+        ? matchDroppedUriPaths(files, uriPaths)
+        : files.map(() => undefined);
+      const otherEntries = files
+        .map((file, index) => ({
+          file,
+          uriPath: matchedUriPaths[index],
+        }))
+        .filter(({ file }) => !imageFiles.includes(file));
+      const unsupported: string[] = [];
+      for (const { file: f, uriPath } of otherEntries) {
+        if (!isDraftGenerationActive(gen)) return;
+        const matchedPath = resolveDroppedProjectRef(f, source, uriPath);
+        if (matchedPath) {
+          insertFileRefToken(matchedPath);
           continue;
-        } catch {
-          if (!isDraftGenerationActive(gen)) return;
-          // Fall through to unsupported below.
         }
+        const isTextLike =
+          f.type.startsWith("text/") ||
+          f.type === "application/json" ||
+          TEXT_DROP_EXT_RE.test(f.name);
+        if (isTextLike && f.size <= 512_000) {
+          try {
+            const txt = await f.text();
+            if (!isDraftGenerationActive(gen)) return;
+            insertPastedText(txt);
+            continue;
+          } catch {
+            if (!isDraftGenerationActive(gen)) return;
+            // Fall through to unsupported below.
+          }
+        }
+        unsupported.push(f.name || "unnamed file");
       }
-      unsupported.push(f.name || "unnamed file");
-    }
-    if (!isDraftGenerationActive(gen)) return;
-    const notices = [...imageErrors];
-    if (unsupported.length) {
-      notices.push(
-        (source === "paste"
-          ? "Unsupported pasted file: "
-          : "Unsupported dropped file: ") + unsupported.join(", "),
-      );
-    }
-    if (notices.length) {
-      info(notices.join(" "));
+      if (!isDraftGenerationActive(gen)) return;
+      const notices = [...imageErrors];
+      if (unsupported.length) {
+        notices.push(
+          (source === "paste"
+            ? "Unsupported pasted file: "
+            : "Unsupported dropped file: ") + unsupported.join(", "),
+        );
+      }
+      if (notices.length) {
+        info(notices.join(" "));
+      }
+    } finally {
+      if (gen === draftGeneration && !disposed) {
+        setPendingFileImportCount((n) => Math.max(0, n - 1));
+      }
     }
   }
   async function handleDrop(e: DragEvent) {
@@ -5216,12 +5231,15 @@ export function Composer(p: {
                   class="primary compose-send"
                   data-composer-send
                   data-preparing-images={hasPendingImages() ? "true" : undefined}
+                  data-importing-files={
+                    hasPendingFileImports() ? "true" : undefined
+                  }
                   disabled={!canSubmit()}
                   title={submitLabel()}
                   aria-label={submitLabel()}
                   onClick={send}
                 >
-                  <Show when={hasPendingImages()} fallback={<ArrowUp />}>
+                  <Show when={hasPendingUploads()} fallback={<ArrowUp />}>
                     <Loader2 class="spin" size={16} aria-hidden="true" />
                   </Show>
                 </button>

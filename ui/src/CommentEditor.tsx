@@ -1,4 +1,5 @@
-import { createEffect, onMount } from "solid-js";
+import { createEffect, createUniqueId, onCleanup, onMount } from "solid-js";
+import { registerInteractionScope } from "./interactionScope";
 import { isImeEvent } from "./keys";
 
 const DEFAULT_MAX_HEIGHT_PX = 180;
@@ -38,6 +39,22 @@ function syncEditorHeight(el: HTMLTextAreaElement, maxHeight: number) {
 export function CommentEditor(p: CommentEditorProps) {
   let textareaEl: HTMLTextAreaElement | undefined;
   let lastFocusedToken = 0;
+  const uid = createUniqueId();
+
+  const disposeEscapeScope = registerInteractionScope({
+    id: `comment-editor:${uid}`,
+    layer: "editor",
+    isActive: (ev) => {
+      if (!p.onCancel || !textareaEl || !textareaEl.isConnected) return false;
+      return document.activeElement === textareaEl || ev.target === textareaEl;
+    },
+    onEscape: () => {
+      if (!p.onCancel) return false;
+      p.onCancel();
+      return true;
+    },
+  });
+  onCleanup(disposeEscapeScope);
 
   const maxHeight = () => p.maxHeight ?? DEFAULT_MAX_HEIGHT_PX;
 
@@ -107,12 +124,6 @@ export function CommentEditor(p: CommentEditorProps) {
           ev.preventDefault();
           ev.stopPropagation();
           p.onSubmit();
-          return;
-        }
-        if (ev.key === "Escape" && p.onCancel) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          p.onCancel();
         }
       }}
     />

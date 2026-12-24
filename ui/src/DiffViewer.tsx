@@ -1098,6 +1098,9 @@ export function DiffViewer(p: DocumentProps) {
   const [workspace, setWorkspace] = createSignal<string>("");
   const [workspaces, setWorkspaces] = createSignal<string[]>([]);
   const [workspacesLoaded, setWorkspacesLoaded] = createSignal<boolean>(false);
+  const [workspaceDiscoveryError, setWorkspaceDiscoveryError] = createSignal<
+    string | null
+  >(null);
   const [filterPaths, setFilterPaths] = createSignal<string[]>([]);
   const [filterBanner, setFilterBanner] = createSignal<string>("");
   const [refreshSeq, setRefreshSeq] = createSignal<number>(0);
@@ -1233,23 +1236,25 @@ export function DiffViewer(p: DocumentProps) {
       if (gen !== workspaceRefreshGen || p.view.session_key !== sessionKey) {
         return;
       }
+      const current = workspace();
+      const disappeared = current !== "" && !next.includes(current);
       batch(() => {
         setWorkspaces(next);
         setWorkspacesLoaded(true);
-        const current = workspace();
-        if (current !== "" && !next.includes(current)) {
-          setWorkspace("");
-        }
+        setWorkspaceDiscoveryError(null);
       });
-    } catch {
+      if (disappeared) {
+        selectWorkspace("", { fromPendingJump: !!pendingJumpRef() });
+      }
+    } catch (err) {
       if (gen === workspaceRefreshGen && p.view.session_key === sessionKey) {
-        batch(() => {
-          setWorkspaces([]);
-          setWorkspacesLoaded(true);
-          if (workspace() !== "") {
-            setWorkspace("");
-          }
-        });
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : typeof err === "string" && err
+              ? err
+              : "Could not refresh workspaces.";
+        setWorkspaceDiscoveryError(msg);
       }
     }
   }
@@ -1262,7 +1267,9 @@ export function DiffViewer(p: DocumentProps) {
     if (sessionKey !== lastWorkspacesSessionKey) {
       lastWorkspacesSessionKey = sessionKey;
       workspaceRefreshGen += 1;
+      setWorkspaces([]);
       setWorkspacesLoaded(false);
+      setWorkspaceDiscoveryError(null);
       setPendingJumpRef(null);
       setJumpNotice(null);
     }
@@ -3439,9 +3446,22 @@ export function DiffViewer(p: DocumentProps) {
   }
 
   function cancelSelectionDraft(draft: DiffSelectionDraft) {
+    const wasInRoot =
+      !!rootEl &&
+      document.activeElement instanceof Node &&
+      rootEl.contains(document.activeElement);
     clearDiffDraftNote(diffCommentDraftKey(draft));
     setSelectionDraft((cur) => (cur === draft ? null : cur));
     setDraftFocusToken(0);
+    if (
+      wasInRoot &&
+      rootEl?.isConnected &&
+      (!document.activeElement ||
+        document.activeElement === document.body ||
+        document.activeElement === document.documentElement)
+    ) {
+      rootEl.focus({ preventScroll: true });
+    }
   }
 
   function finalizeDragSelection() {
@@ -4429,6 +4449,14 @@ export function DiffViewer(p: DocumentProps) {
                   value: ws,
                   label: workspaceLabel(ws),
                 })),
+                ...(workspace() !== "" && !workspaces().includes(workspace())
+                  ? [
+                      {
+                        value: workspace(),
+                        label: workspaceLabel(workspace()),
+                      },
+                    ]
+                  : []),
               ]}
               onChange={(val) => selectWorkspace(val)}
             />
@@ -4482,6 +4510,28 @@ export function DiffViewer(p: DocumentProps) {
             </button>
           </div>
         </form>
+
+        <Show when={workspaceDiscoveryError()}>
+          {(msg) => (
+            <div
+              class="diff-filter-banner diff-workspace-error"
+              data-diff-workspace-error
+              role="alert"
+            >
+              <span class="diff-filter-label">
+                Workspace refresh failed: {msg()}
+              </span>
+              <button
+                type="button"
+                class="diff-filter-clear"
+                data-diff-workspace-retry
+                onClick={() => void refreshWorkspaces()}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+        </Show>
 
         <Show when={showCommitTabs()}>
           <div
@@ -5930,8 +5980,21 @@ export function DiffViewer(p: DocumentProps) {
                             setTrayEditFocusToken(0);
                           }}
                           onCancel={() => {
+                            const wasInRoot =
+                              !!rootEl &&
+                              document.activeElement instanceof Node &&
+                              rootEl.contains(document.activeElement);
                             setEditingTrayUid(null);
                             setTrayEditFocusToken(0);
+                            if (
+                              wasInRoot &&
+                              rootEl?.isConnected &&
+                              (!document.activeElement ||
+                                document.activeElement === document.body ||
+                                document.activeElement === document.documentElement)
+                            ) {
+                              rootEl.focus({ preventScroll: true });
+                            }
                           }}
                           focusToken={trayEditFocusToken()}
                           onAutoFocused={(tok) => {

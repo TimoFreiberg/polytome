@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup } from "solid-js";
 import { Portal } from "solid-js/web";
 import { Check, ChevronDown } from "lucide-solid";
+import { registerInteractionScope } from "./interactionScope";
 import { getTopModalId, registerModalPopover, useModalId } from "./Modal";
 
 export interface SelectOption<T extends string = string> {
@@ -105,8 +106,16 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
   }
 
   function closeMenu(restoreFocus = false) {
+    const active = document.activeElement;
+    const shouldRestore =
+      restoreFocus &&
+      (!active ||
+        active === document.body ||
+        active === document.documentElement ||
+        active === triggerEl ||
+        (active instanceof Node && !!menuEl?.contains(active)));
     setOpen(false);
-    if (restoreFocus) {
+    if (shouldRestore) {
       requestAnimationFrame(() => triggerEl?.focus({ preventScroll: true }));
     }
   }
@@ -161,12 +170,6 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
 
     const onKeyDown = (ev: KeyboardEvent) => {
       if (getTopModalId() !== ownerModalId()) {
-        return;
-      }
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        ev.stopPropagation();
-        closeMenu(true);
         return;
       }
       if (ev.key === "Tab") {
@@ -271,6 +274,16 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
         })
       : undefined;
 
+    const unregisterEscapeScope = registerInteractionScope({
+      id: `select:${uid}`,
+      layer: "transient",
+      isActive: () => open() && getTopModalId() === ownerModalId(),
+      onEscape: () => {
+        closeMenu(true);
+        return true;
+      },
+    });
+
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("scroll", onScroll, true);
@@ -279,6 +292,7 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
 
     onCleanup(() => {
       clearTypeahead();
+      unregisterEscapeScope();
       unregisterPopover?.();
       cancelAnimationFrame(rafId);
       document.removeEventListener("pointerdown", onPointerDown, true);
