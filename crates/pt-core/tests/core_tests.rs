@@ -1869,7 +1869,12 @@ async fn unattended_inactive_session_updates_interrogative_completion_and_error_
     expect_ok(&core.rpc(json!({ "type": "subscribe_session", "session_key": "local:0simb" })).await);
 
     let ctl_a = sim_a.controller();
-    ctl_a.run_scripted_turn(ScriptedTurn::default().with_prose("Thinking").leave_open());
+    ctl_a.run_scripted_turn(
+        ScriptedTurn::default()
+            .with_prose("Thinking")
+            .leave_open()
+            .without_turn_outcome(),
+    );
     let q_id = ctl_a.register_interrogative(pt_sim::ScriptedInterrogative::ask_user_question("Which path?"));
 
     // Wait for background watcher to push sessions_updated with A's waiting question (without opening A!).

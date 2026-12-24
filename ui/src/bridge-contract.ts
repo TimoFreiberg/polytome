@@ -91,6 +91,29 @@ export interface ArchiveRiskSummary {
   at_risk_items: string[];
 }
 
+export interface SessionErrorDomains {
+  turn?: string | null;
+  history?: string | null;
+  jobs?: string | null;
+  resync?: string | null;
+  systemic?: string | null;
+}
+
+export interface SessionActivitySummary {
+  turn_in_flight: boolean;
+  active_job_count: number;
+  active_service_count: number;
+  waiting_interrogative: {
+    id: string;
+    kind: InterrogativeKindTag;
+    summary?: string;
+  } | null;
+  unread_completion: boolean;
+  unread_error?: boolean;
+  discreet_error: string | null;
+  error_domains?: SessionErrorDomains;
+}
+
 export interface SessionSummary {
   session_key: SessionKey;
   host_id: HostId;
@@ -105,19 +128,7 @@ export interface SessionSummary {
   last_active_at_ms?: number | null;
   latest_fyi?: string | null;
   lifecycle: "live" | "stopping" | "stopped" | "disconnected" | "error";
-  activity: {
-    turn_in_flight: boolean;
-    active_job_count: number;
-    active_service_count: number;
-    waiting_interrogative: {
-      id: string;
-      kind: InterrogativeKindTag;
-      summary?: string;
-    } | null;
-    unread_completion: boolean;
-    unread_error?: boolean;
-    discreet_error: string | null;
-  };
+  activity: SessionActivitySummary;
   warm_cache: WarmCacheStatus;
   archive_risk: ArchiveRiskSummary;
 }

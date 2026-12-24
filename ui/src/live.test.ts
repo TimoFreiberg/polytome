@@ -2130,4 +2130,151 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       client.dispose();
     }
   });
+
+  it("R55: non-turn error domains (history/jobs/resync) do not fire turn-failure notifications or suppress completion notifications", async () => {
+    let onEvent: ((ev: Record<string, unknown>) => void) | undefined;
+    connectMock.mockImplementationOnce((events?: unknown) => {
+      onEvent = events as ((ev: Record<string, unknown>) => void) | undefined;
+      return rpcCallMock;
+    });
+
+    const makeSession = (
+      activityOverrides: Record<string, unknown> = {},
+    ) => ({
+      session_key: "local:notif-1",
+      host_id: "local",
+      remote_host_label: null,
+      session_id: "notif-1",
+      project_path: "/work/notif",
+      project_name: "notif",
+      title: "Notif Session",
+      starred: false,
+      lifecycle: "live",
+      activity: {
+        turn_in_flight: false,
+        active_job_count: 0,
+        active_service_count: 0,
+        waiting_interrogative: null,
+        unread_completion: false,
+        unread_error: false,
+        discreet_error: null,
+        ...activityOverrides,
+      },
+      warm_cache: { state: "unknown_or_cold" },
+      archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    });
+
+    rpcCallMock.mockImplementationOnce(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 7,
+          sessions: [makeSession({ turn_in_flight: true })],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: { notifications_turn_mode: "always" },
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      return { ok: true };
+    });
+
+    const emitted: Array<{ kind: string; subtitle?: string; body: string }> =
+      [];
+    const win = window as Window & {
+      __PT_NOTIFICATION_SINK__?: (item: {
+        kind: string;
+        subtitle?: string;
+        body: string;
+      }) => void;
+    };
+    const prevSink = win.__PT_NOTIFICATION_SINK__;
+    win.__PT_NOTIFICATION_SINK__ = (item) => {
+      emitted.push({
+        kind: item.kind,
+        subtitle: item.subtitle,
+        body: item.body,
+      });
+    };
+
+    const client = await live();
+    try {
+      expect(onEvent).toBeTypeOf("function");
+
+      // Non-turn errors (history, jobs, resync) appear in discreet_error while turn completes:
+      // must NOT emit a turn-failure notification and must NOT suppress the completion notification!
+      onEvent!({
+        type: "sessions_updated",
+        sessions: [
+          makeSession({
+            turn_in_flight: false,
+            unread_completion: true,
+            unread_error: true,
+            discreet_error: "jobs fetch failed: timeout",
+            error_domains: {
+              history: "history tail fetch failed: timeout",
+              jobs: "jobs fetch failed: timeout",
+              resync: "resync failed",
+            },
+          }),
+        ],
+        archived_recent: [],
+      });
+
+      expect(emitted).toHaveLength(1);
+      expect(emitted[0]).toMatchObject({
+        kind: "completed",
+        subtitle: "Completed",
+      });
+
+      // A genuine terminal turn error in error_domains.turn DOES emit a turn-failure notification.
+      onEvent!({
+        type: "sessions_updated",
+        sessions: [
+          makeSession({
+            turn_in_flight: true,
+            unread_completion: false,
+            unread_error: false,
+            discreet_error: "jobs fetch failed: timeout",
+            error_domains: {
+              jobs: "jobs fetch failed: timeout",
+            },
+          }),
+        ],
+        archived_recent: [],
+      });
+      onEvent!({
+        type: "sessions_updated",
+        sessions: [
+          makeSession({
+            turn_in_flight: false,
+            unread_completion: false,
+            unread_error: true,
+            discreet_error: "Turn failed",
+            error_domains: {
+              turn: "Turn failed",
+              jobs: "jobs fetch failed: timeout",
+            },
+          }),
+        ],
+        archived_recent: [],
+      });
+
+      expect(emitted).toHaveLength(2);
+      expect(emitted[1]).toMatchObject({
+        kind: "failure",
+        subtitle: "Turn failed",
+        body: "Turn failed",
+      });
+    } finally {
+      win.__PT_NOTIFICATION_SINK__ = prevSink;
+      client.dispose();
+    }
+  });
 });

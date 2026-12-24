@@ -1144,7 +1144,10 @@ export async function live(): Promise<Live> {
       const inFlight = !!s.activity?.turn_in_flight;
       const waiting = s.activity?.waiting_interrogative ?? null;
       const waitingId = waiting?.id || "";
-      const error = s.activity?.discreet_error || "";
+      // Base turn-failure desktop notifications and completion suppression strictly on the
+      // terminal turn error domain, not aggregate `discreet_error` (which includes non-turn
+      // history/jobs/resync/systemic diagnostics).
+      const turnError = s.activity?.error_domains?.turn || "";
       const unread = !!s.activity?.unread_completion;
       const prev = prevSessionActivity.get(key);
       let completionSeq = prev?.completionSeq ?? 0;
@@ -1157,8 +1160,8 @@ export async function live(): Promise<Live> {
       }
       const turnStarted = !isInitialSeed && inFlight && !prev?.inFlight;
       let failureNotified =
-        prev?.failureNotified ?? (isInitialSeed && !!error);
-      if ((!error && !inFlight) || turnStarted) {
+        prev?.failureNotified ?? (isInitialSeed && !!turnError);
+      if ((!turnError && !inFlight) || turnStarted) {
         failureNotified = false;
       }
 
@@ -1186,9 +1189,9 @@ export async function live(): Promise<Live> {
             });
           }
         } else if (
-          error &&
+          turnError &&
           !failureNotified &&
-          (error !== (prev?.error || "") ||
+          (turnError !== (prev?.error || "") ||
             (!inFlight && !!prev?.inFlight))
         ) {
           failureNotified = true;
@@ -1205,14 +1208,14 @@ export async function live(): Promise<Live> {
               kind: "failure",
               title: label,
               subtitle: "Turn failed",
-              body: error,
-              tag: `${key}:failure:${failureSeq}:${error}`,
+              body: turnError,
+              tag: `${key}:failure:${failureSeq}:${turnError}`,
             });
           }
         } else if (
           !inFlight &&
           !waitingId &&
-          !error &&
+          !turnError &&
           unread &&
           !completionNotified &&
           (prev?.inFlight || !(prev?.unread ?? false))
@@ -1243,7 +1246,7 @@ export async function live(): Promise<Live> {
       prevSessionActivity.set(key, {
         inFlight,
         waitingId,
-        error,
+        error: turnError,
         unread,
         completionNotified,
         completionSeq,
