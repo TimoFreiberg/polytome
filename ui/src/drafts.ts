@@ -2425,11 +2425,57 @@ export function clearCommentDraft(key: string): void {
     clearTimeout(pending.timer);
   }
   commentPending.delete(key);
-  clearFailureForQueueKey(writeQueueKey("comment_drafts", key));
   const hadDraft = commentDrafts.delete(key);
   if (hadDraft || pending) {
     void enqueueDurableWrite("comment_drafts", key, null).catch(() => {});
   }
+}
+
+// A failed copy stays pending until a retry or a superseding edit succeeds.
+export async function migrateSessionCommentDrafts(
+  source: string,
+  destination: string,
+): Promise<void> {
+  if (!source || !destination || source === destination) return;
+  const copies: Promise<void>[] = [];
+  for (const [key, text] of commentDrafts) {
+    if (extractCommentDraftSessionKey(key) !== source) continue;
+    let target: string;
+    if (key.startsWith("tray:")) {
+      const uid = key.slice(key.lastIndexOf(":") + 1);
+      target = trayCommentDraftKey(destination, uid);
+    } else {
+      const prefix = key.slice(0, key.indexOf(":") + 1);
+      const parts = JSON.parse(key.slice(prefix.length));
+      parts[0] = destination;
+      target = prefix + JSON.stringify(parts);
+    }
+
+    // Keep the latest debounced text recoverable under the old descriptor.
+    const pending = commentPending.get(key);
+    if (pending?.timer !== undefined) clearTimeout(pending.timer);
+    pending?.flush?.();
+    recordCommentDraftEdit(target, text, { immediate: true });
+    if (!canonicalWriter) {
+      clearCommentDraft(key);
+      continue;
+    }
+    const seq = getLatestDraftWriteSeq("comment_drafts", target);
+    copies.push(
+      new Promise<void>((resolve) => {
+        onNextDraftWriteSuccess(
+          "comment_drafts",
+          target,
+          () => {
+            clearCommentDraft(key);
+            resolve();
+          },
+          seq,
+        );
+      }),
+    );
+  }
+  await Promise.all(copies);
 }
 
 function clearSessionTrayCommentDrafts(sessionKey: string): void {
@@ -2782,7 +2828,14 @@ export function hydrateDraftRegistry(
   //     only after the restored draft write succeeds.
   const importPromises: Promise<void>[] = [];
   for (const [sessionKey, recovered] of pendingRecallRecoveries.entries()) {
-    recallRecoveryPayloads.set(sessionKey, cloneDraftBasePayload(recovered));
+    // Every new recall installs a fresh clone, even for identical content.
+    const generation = cloneDraftBasePayload(recovered);
+    recallRecoveryPayloads.set(sessionKey, generation);
+    const clearIfCurrent = () => {
+      if (recallRecoveryPayloads.get(sessionKey) === generation) {
+        return clearRecallRecoveryPayload(sessionKey);
+      }
+    };
     const existing = promptDrafts.get(sessionKey);
     if (!existing || !isDraftPayloadNonEmpty(existing)) {
       const restored: DraftPayload = {
@@ -2796,7 +2849,7 @@ export function hydrateDraftRegistry(
         syncSessionReferencesFromDraft(sessionKey, refs);
       }
       const p = enqueueDurableWrite("prompt_drafts", sessionKey, restored)
-        .then(() => clearRecallRecoveryPayload(sessionKey))
+        .then(clearIfCurrent)
         .catch(() => {});
       importPromises.push(p);
     } else if (draftAlreadyContainsBase(existing, recovered)) {
@@ -2815,7 +2868,7 @@ export function hydrateDraftRegistry(
         syncSessionReferencesFromDraft(sessionKey, refs);
       }
       const p = enqueueDurableWrite("prompt_drafts", sessionKey, merged)
-        .then(() => clearRecallRecoveryPayload(sessionKey))
+        .then(clearIfCurrent)
         .catch(() => {});
       importPromises.push(p);
     }

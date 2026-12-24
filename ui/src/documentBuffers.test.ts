@@ -934,6 +934,39 @@ describe("DocumentBuffers service", () => {
     }
   });
 
+  it("discards a successful snapshot after a newer queued write fails", async () => {
+    const svc = createDocumentBuffers();
+    const key = fileStateKey("local:s1", "fs:notes.txt");
+    const first = deferred<void>();
+    const writes: (string | null)[] = [];
+    svc.setRecoveryWriter(async (_, snapshot) => {
+      writes.push(snapshot?.content ?? null);
+      if (snapshot?.content === "A") await first.promise;
+      if (snapshot?.content === "B") throw Error("disk full");
+    });
+    for (const content of ["A", "B"]) {
+      svc.setFileBuffer(key, {
+        content,
+        baseSha256: "sha-0",
+        diskContent: "orig",
+        dirty: true,
+        relPath: "notes.txt",
+      });
+      svc.flushPendingRecoveryWrites();
+      await Promise.resolve();
+      expect(writes).toEqual(["A"]);
+    }
+    first.resolve();
+    await Promise.all(svc.getPendingRecoveryWritePromises());
+    expect(svc.getPendingRecoveryWritePromises()).toHaveLength(0);
+    expect(svc.hasRecoveryWriteFailures()).toBe(true);
+
+    svc.discardAllDirtyBuffers();
+    await Promise.all(svc.getPendingRecoveryWritePromises());
+    expect(writes).toEqual(["A", "B", null]);
+    expect(svc.hasRecoveryWriteFailures()).toBe(false);
+  });
+
   it("retains source recovery snapshot across failed migration until destination write succeeds", async () => {
     const svc = createDocumentBuffers({ recoveryDebounceMs: 10 });
     const draftId = "new:draft-mig";

@@ -67,6 +67,7 @@ import {
   isBaseDraftPayloadNonEmpty,
   isDraftPayloadNonEmpty,
   isPasteBlock,
+  migrateSessionCommentDrafts,
   onCommentDraftSessionChange,
   onNextDraftWriteSuccess,
   reconcileAcceptedDraft,
@@ -2447,10 +2448,12 @@ export async function live(): Promise<Live> {
     draftId: string,
     realKey: string,
     sourceEntry: RuntimeDraftSession,
+    commentsPersisted: Promise<void>,
     requiresDestPersistence: boolean,
     migrationWriteSeq?: number,
   ) {
-    const finishWhenRecoverySettled = () => {
+    const finishWhenRecoverySettled = async () => {
+      await commentsPersisted;
       if (hasPendingRecoveryMigrationFrom(draftId)) {
         pendingMigrationSources.set(realKey, {
           ...sourceEntry,
@@ -2473,7 +2476,7 @@ export async function live(): Promise<Live> {
       persistDraftSessions(drafts());
     };
     if (!requiresDestPersistence) {
-      finishWhenRecoverySettled();
+      void finishWhenRecoverySettled();
       return;
     }
     const targetSeq =
@@ -2483,7 +2486,7 @@ export async function live(): Promise<Live> {
       persisted &&
       getConfirmedDraftWriteSeq("prompt_drafts", realKey) >= targetSeq
     ) {
-      finishWhenRecoverySettled();
+      void finishWhenRecoverySettled();
       return;
     }
     // Destination write failed or has not yet been confirmed: retain source draft intact in durable storage & storedDraftSessions
@@ -2495,7 +2498,7 @@ export async function live(): Promise<Live> {
       realKey,
       () => {
         if (pendingMigrationSources.get(realKey)?.id === draftId) {
-          finishWhenRecoverySettled();
+          void finishWhenRecoverySettled();
         }
       },
       targetSeq,
@@ -2931,6 +2934,7 @@ export async function live(): Promise<Live> {
       // while send_prompt or destination persistence is in flight cannot drop the source before crash.
       const sourceEntry = drafts().find((d) => d.id === draftId) ?? cur;
       pendingMigrationSources.set(realKey, { ...sourceEntry, launching: false });
+      const commentsPersisted = migrateSessionCommentDrafts(draftId, realKey);
       migrateSessionBuffers(draftId, realKey);
       setDrafts((prev) => prev.filter((d) => d.id !== draftId));
       disposeSessionTerminal(draftId, call);
@@ -2953,6 +2957,7 @@ export async function live(): Promise<Live> {
           draftId,
           realKey,
           sourceEntry,
+          commentsPersisted,
           true,
           rejectedSeq,
         );
@@ -2994,6 +2999,7 @@ export async function live(): Promise<Live> {
           draftId,
           realKey,
           sourceEntry,
+          commentsPersisted,
           true,
           rejectedSeq,
         );
@@ -3017,6 +3023,7 @@ export async function live(): Promise<Live> {
         draftId,
         realKey,
         sourceEntry,
+        commentsPersisted,
         migratedPostEdit ||
           Boolean(preservedRecallStash) ||
           Boolean(preservedFailedPrompt),

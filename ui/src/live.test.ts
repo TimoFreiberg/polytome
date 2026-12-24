@@ -73,6 +73,9 @@ vi.mock("./transport", () => ({
 import { createSessionViewsStore, live } from "./live";
 import { local, persist } from "./model";
 import {
+  buildPointCommentDraftKey,
+  getCommentDraft,
+  getPendingDraftWritePromises,
   getPromptDraft,
   getQueuedItemPayload,
   getRecallProtectedQueueIds,
@@ -85,7 +88,9 @@ import {
   recordDraftEdit,
   registerMountedDraftEditor,
   resetDraftRegistryForTest,
+  retryAllFailedDraftWrites,
   retrySessionDraftWrite,
+  trayCommentDraftKey,
   saveQueuedItemPayload,
   type DraftPayload,
 } from "./drafts";
@@ -4056,6 +4061,95 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
     } finally {
       client2.dispose();
       resetDocumentBuffersForTests();
+    }
+  });
+
+  it("promotes comment-only drafts and keeps failed copies recoverable until retry", async () => {
+    const real = "local:comments";
+    const diff = (id: string) =>
+      "diff:" + JSON.stringify([id, "", "a.ts", "@", "new", 1, 1]);
+    const point = (id: string) =>
+      buildPointCommentDraftKey(id, {
+        source: "transcript",
+        pane: "chat",
+        title: "Turn",
+        text: "selection",
+        note: "",
+      });
+    const tray = (id: string) => trayCommentDraftKey(id, "ref");
+    const comments: Record<string, unknown> = {};
+    let fail = true;
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: { preferences: {}, comment_drafts: { ...comments } },
+        };
+      }
+      if (req.type === "create_session") {
+        return { session: makeSessionSummary(real, "local", "/tmp/proj", "proj") };
+      }
+      if (req.type === "send_prompt") {
+        return { client_draft_id: req.client_draft_id, disposition: "accepted" };
+      }
+      if (req.type === "put_client_store_entry" && req.namespace === "comment_drafts") {
+        const key = String(req.key);
+        if (fail && key === point(real)) throw Error("disk full");
+        if (req.value === null) delete comments[key];
+        else comments[key] = req.value;
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const id = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/tmp/proj",
+        projectName: "proj",
+      });
+      recordCommentDraftEdit(diff(id), "diff", { immediate: true });
+      recordCommentDraftEdit(point(id), "old", { immediate: true });
+      recordCommentDraftEdit(point(id), "latest");
+      recordCommentDraftEdit(tray(id), "tray");
+      await client.launchDraft(id, {
+        client_draft_id: "cd-comments",
+        text: "hello",
+        images: [],
+      });
+      await Promise.all(getPendingDraftWritePromises());
+      expect(getCommentDraft(diff(real))).toBe("diff");
+      expect(getCommentDraft(point(real))).toBe("latest");
+      expect(getCommentDraft(tray(real))).toBe("tray");
+      expect(comments[diff(id)]).toBeUndefined();
+      expect(comments[point(id)]).toEqual({ text: "latest" });
+      expect(getStoredDraftSessions().some((d) => d.id === id)).toBe(true);
+
+      fail = false;
+      await retryAllFailedDraftWrites();
+      await Promise.all(getPendingDraftWritePromises());
+      expect(getStoredDraftSessions().some((d) => d.id === id)).toBe(false);
+      expect(comments).toEqual({
+        [diff(real)]: { text: "diff" },
+        [point(real)]: { text: "latest" },
+        [tray(real)]: { text: "tray" },
+      });
+    } finally {
+      client.dispose();
+    }
+    const restarted = await live();
+    try {
+      expect(getCommentDraft(diff(real))).toBe("diff");
+      expect(getCommentDraft(point(real))).toBe("latest");
+      expect(getCommentDraft(tray(real))).toBe("tray");
+    } finally {
+      restarted.dispose();
     }
   });
 

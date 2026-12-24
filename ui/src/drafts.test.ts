@@ -35,6 +35,7 @@ import {
   interviewDraftStoreKey,
   isSessionRecallingQueue,
   markRecallProtectionAmbiguous,
+  migrateSessionCommentDrafts,
   onCommentDraftSessionChange,
   protectRecallQueueItems,
   pruneQueuedItemPayloads,
@@ -1469,6 +1470,48 @@ describe("R50 durable draft retry, legacy conflict merging, and deferred legacy 
     expect(single).toEqual({ parts: ["Only one"], images: [] });
   });
 
+  it.each([false, true])(
+    "keeps newer recall recovery when hydration finishes late (existing draft %s)",
+    async (existing) => {
+      const session = "local:late";
+      const key = RECALL_RECOVERY_STORE_PREFIX + session;
+      const first = { parts: ["A"], images: [] };
+      const combined = combineDraftPayloads([first, { parts: ["B"], images: [] }]);
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => (release = resolve));
+      let disk: unknown = first;
+      let attempts = 0;
+      const imports = hydrateDraftRegistry(
+        {
+          prompt_drafts: {
+            [key]: first,
+            ...(existing ? { [session]: { parts: ["original"], images: [] } } : {}),
+          },
+          interview_drafts: {},
+          view_strips: {},
+          workbench_tabs: {},
+          preferences: { keymap_overrides: {}, ssh_hosts: [] },
+        },
+        async (_, k, value) => {
+          if (k === key) disk = value;
+          if (k === session) {
+            if (++attempts > 1) throw Error("draft failed");
+            await pending;
+          }
+        },
+      );
+      expect(attempts).toBe(1);
+      await saveRecallRecoveryPayload(session, combined);
+      recordDraftEdit(session, combined, undefined, { immediate: true });
+      release();
+      await Promise.all(imports);
+      await Promise.all(getPendingDraftWritePromises());
+      expect(getSessionDraftWriteFailure(session)?.error).toBe("draft failed");
+      expect(getRecallRecoveryPayload(session)).toEqual(combined);
+      expect(disk).toEqual(combined);
+    },
+  );
+
   it("persists and recovers incremental recall recovery payloads on reload without losing drafts or references", async () => {
     const writes: Array<{ ns: DraftNamespace; key: string; value: unknown }> =
       [];
@@ -2313,6 +2356,65 @@ describe("R50 durable draft retry, legacy conflict merging, and deferred legacy 
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("waits for the comment copy or a newer save before deleting the source", async () => {
+    const source = trayCommentDraftKey("new:source", "ref");
+    const target = trayCommentDraftKey("local:real", "ref");
+    let release!: () => void;
+    const older = new Promise<void>((resolve) => (release = resolve));
+    let attempts = 0;
+    const deletes: string[] = [];
+    setCanonicalDraftWriter(async (_, key, value) => {
+      if (value === null) deletes.push(key);
+      if (key !== target) return;
+      attempts++;
+      if (attempts === 1) await older;
+      if (attempts === 2) throw Error("copy failed");
+    });
+    recordCommentDraftEdit(target, "earlier", { immediate: true });
+    recordCommentDraftEdit(source, "unsent");
+    const copied = migrateSessionCommentDrafts("new:source", "local:real");
+    expect(getCommentDraft(target)).toBe("unsent");
+    expect(flushPendingDraftWrites()).toBe(0);
+    release();
+    await Promise.all(getPendingDraftWritePromises());
+    expect(attempts).toBe(2);
+    expect(deletes).toEqual([]);
+    expect(getCommentDraft(source)).toBe("unsent");
+
+    recordCommentDraftEdit(target, "updated", { immediate: true });
+    await copied;
+    await Promise.all(getPendingDraftWritePromises());
+    expect(deletes).toEqual([source]);
+    expect(getCommentDraft(source)).toBe("");
+    expect(getCommentDraft(target)).toBe("updated");
+  });
+
+  it("keeps a failed tray deletion retryable across repeated reference removal", async () => {
+    const session = "local:tray";
+    const key = trayCommentDraftKey(session, "ref");
+    let fail = true;
+    let disk: unknown;
+    setCanonicalDraftWriter(async (_, k, value) => {
+      if (k !== key) return;
+      if (value === null && fail) throw Error("delete failed");
+      disk = value;
+    });
+    recordCommentDraftEdit(key, "unsent", { immediate: true });
+    await Promise.all(getPendingDraftWritePromises());
+    removeReference(session, "ref");
+    await Promise.all(getPendingDraftWritePromises());
+    expect(getCommentDraft(key)).toBe("");
+    expect(hasDraftWriteFailures()).toBe(true);
+
+    removeReference(session, "ref");
+    expect(getAllDraftWriteFailures()).toMatchObject([{ key, value: null }]);
+    expect(disk).toEqual({ text: "unsent" });
+    fail = false;
+    await retryAllFailedDraftWrites();
+    expect(hasDraftWriteFailures()).toBe(false);
+    expect(disk).toBeNull();
   });
 
   it("tracks session comment drafts, notifies session listeners, and reports pending/failed draft writes", async () => {

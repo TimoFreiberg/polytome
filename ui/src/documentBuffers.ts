@@ -396,14 +396,13 @@ export function createDocumentBuffers(
         () => {
           if (latestRecoverySeq.get(key) === seq) {
             recoveryFailures.delete(key);
-            if (snapshot !== null) {
-              persistedKeys.add(key);
-            } else {
-              persistedKeys.delete(key);
-            }
           }
+          // Serialized successes describe disk even if a newer write is queued.
           if (snapshot !== null) {
+            persistedKeys.add(key);
             releaseMigratedSourcesFor(key);
+          } else {
+            persistedKeys.delete(key);
           }
         },
         (err) => {
