@@ -1478,17 +1478,39 @@ test("failed markdown images render compact retry placeholder and recover on ret
       raw_json: '{"type":"turn_started","payload":{"priority":"high"}}',
     },
   };
+  const lifecycleMarker = {
+    kind: "lifecycle_marker",
+    id: "marker-lifecycle-1",
+    marker_type: "compaction",
+    label: "Context compacted",
+    detail: { reason: "reconnect" },
+  };
   await setupAuditMock(page, {
-    turns: [turn, unknownWire],
+    turns: [turn, lifecycleMarker, unknownWire],
     failFirstImageRead: true,
   });
 
   await page.goto("/");
   await page.locator(".session.row").first().click();
 
-  await expect(
-    page.locator("[data-unknown-wire-card] .summary-text"),
-  ).toHaveText("Unhandled sync field on turn_started: payload.priority");
+  const unknownCard = page.locator("[data-unknown-wire-card]");
+  await expect(unknownCard.locator(".summary-text")).toHaveText(
+    "Unhandled sync field on turn_started: payload.priority",
+  );
+  await unknownCard.locator("summary").click();
+  const unknownPre = await unknownCard.locator("pre").textContent();
+  expect(unknownPre).toContain('"priority": "high"');
+  expect(unknownPre).not.toContain('\\"priority\\"');
+
+  const markerSummary = page.locator(
+    'details > summary.tool-summary:has-text("Context compacted")',
+  );
+  await expect(markerSummary).toBeVisible();
+  await expect(markerSummary.locator("svg.disclosure")).toHaveCount(1);
+  const markerListStyle = await markerSummary.evaluate(
+    (el) => getComputedStyle(el).listStyleType,
+  );
+  expect(markerListStyle).toBe("none");
 
   const failedBox = page.locator('[data-md-image-state="failed"]');
   await expect(failedBox).toBeVisible({ timeout: 10_000 });

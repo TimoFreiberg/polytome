@@ -585,3 +585,29 @@ export function formatUnknownWireSummary(
   if (fieldsText) parts.push(fieldsText);
   return parts.join(": ");
 }
+
+/**
+ * Prepare an unknown-wire transcript item for pretty-printed JSON display by
+ * parsing `diagnostic.raw_json` into a structured value when it is valid JSON,
+ * falling back to the original string if parsing fails.
+ */
+export function formatUnknownWireValue<
+  T extends { diagnostic: Pick<UnknownWireDiagnostic, "raw_json"> },
+>(item: T) {
+  const raw = item.diagnostic.raw_json;
+  let parsedRaw: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      parsedRaw = JSON.parse(raw);
+    } catch {
+      parsedRaw = raw;
+    }
+  }
+  return {
+    ...item,
+    diagnostic: {
+      ...item.diagnostic,
+      raw_json: parsedRaw,
+    },
+  };
+}

@@ -643,23 +643,23 @@ small svg.lucide {
   gap: 6px;
   padding: 6px 8px;
   border-radius: 6px;
-  background: color-mix(in srgb, var(--acc, #78c8ff) 14%, transparent);
-  color: var(--acc, #78c8ff);
-  border: 1px solid color-mix(in srgb, var(--acc, #78c8ff) 32%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
   font-weight: 500;
   min-width: 0;
 }
 .sidebar-update-btn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--acc, #78c8ff) 22%, transparent);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
 }
 .sidebar-update-btn.is-busy {
   opacity: 0.85;
   cursor: wait;
 }
 .sidebar-update-btn.is-error {
-  background: color-mix(in srgb, var(--err, #f14c4c) 14%, transparent);
-  color: var(--err, #f14c4c);
-  border-color: color-mix(in srgb, var(--err, #f14c4c) 32%, transparent);
+  background: color-mix(in srgb, var(--error) 14%, transparent);
+  color: var(--error);
+  border-color: color-mix(in srgb, var(--error) 32%, transparent);
 }
 .updates-meta-list {
   display: flex;
@@ -672,7 +672,7 @@ small svg.lucide {
   gap: 12px;
 }
 .updates-status-text.is-error {
-  color: var(--err, #f14c4c);
+  color: var(--error);
 }
 .updates-actions {
   gap: 8px;
@@ -7289,7 +7289,7 @@ mark.diff-find-hit.diff-find-hit-current {
 .cm-editor .cm-md-img-wrap { display: inline-block; vertical-align: middle; margin: 4px 0; }
 .cm-editor .cm-md-img { max-width: 100%; max-height: 320px; height: auto; display: block; border: 1px solid var(--line); border-radius: var(--radius); background: var(--box); }
 .cm-editor .cm-md-img-blocked { display: inline-block; padding: 1px 6px; border: 1px dashed var(--line); border-radius: var(--radius); font-size: calc(11.5px * var(--pt-font-scale, 1)); }
-.cm-editor .cm-md-table-wrap { margin: 6px 12px 6px 8px; overflow-x: auto; cursor: text; border-radius: var(--radius); }
+.cm-editor .cm-md-table-wrap { margin: 0 12px 0 8px; padding: 6px 0; overflow-x: auto; cursor: text; border-radius: var(--radius); }
 .cm-editor .cm-md-table-wrap:hover .cm-md-table { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
 .cm-editor .cm-md-table { width: max-content; max-width: 100%; border-collapse: collapse; font-family: var(--sans); font-size: calc(13px * var(--pt-font-scale, 1)); line-height: 1.5; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); }
 .cm-editor .cm-md-table thead { background: var(--rail); }

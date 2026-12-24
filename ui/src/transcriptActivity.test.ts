@@ -8,6 +8,7 @@ import {
   formatCompletedTurnSummary,
   formatStepCountLabel,
   formatUnknownWireSummary,
+  formatUnknownWireValue,
   isTurnActivityExpanded,
   isTurnActivityVisible,
   resolveTranscriptJumpTarget,
@@ -692,5 +693,45 @@ describe("formatUnknownWireSummary", () => {
         reason: "unknown_variant",
       }),
     ).toBe("Unknown wire message variant");
+  });
+});
+
+describe("formatUnknownWireValue", () => {
+  it("parses valid JSON raw_json so pretty-printing renders structured JSON", () => {
+    const item = {
+      kind: "unknown_wire" as const,
+      diagnostic: {
+        id: "diag-1",
+        stream: "sync" as const,
+        reason: "unhandled_fields" as const,
+        wire_type: "turn_started",
+        unhandled_field_paths: ["payload.priority"],
+        raw_json: '{"type":"turn_started","payload":{"priority":"high"}}',
+      },
+    };
+    const formatted = formatUnknownWireValue(item);
+    expect(formatted.diagnostic.raw_json).toEqual({
+      type: "turn_started",
+      payload: { priority: "high" },
+    });
+    const rendered = JSON.stringify(formatted, null, 2);
+    expect(rendered).toContain('"priority": "high"');
+    expect(rendered).not.toContain('\\"priority\\"');
+  });
+
+  it("falls back to the original string when raw_json is not valid JSON", () => {
+    const item = {
+      kind: "unknown_wire" as const,
+      diagnostic: {
+        id: "diag-2",
+        stream: "http_response" as const,
+        reason: "decode_error" as const,
+        wire_type: null,
+        unhandled_field_paths: [],
+        raw_json: "{not valid json",
+      },
+    };
+    const formatted = formatUnknownWireValue(item);
+    expect(formatted.diagnostic.raw_json).toBe("{not valid json");
   });
 });

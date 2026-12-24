@@ -59,6 +59,7 @@ import {
   formatCompletedTurnSummary,
   formatStepCountLabel,
   formatUnknownWireSummary,
+  formatUnknownWireValue,
   isTurnActivityExpanded,
   isTurnActivityVisible,
   resolveTranscriptJumpTarget,
@@ -4743,11 +4744,11 @@ export function Transcript(p: {
                           </span>
                         </summary>
                         <Json
-                          value={
+                          value={formatUnknownWireValue(
                             (
                               e() as Extract<DisplayEntry, { kind: "unknown" }>
-                            ).item
-                          }
+                            ).item,
+                          )}
                         />
                       </details>
                     )
@@ -4927,7 +4928,10 @@ function MarkerEntry(p: { marker: () => Marker; findOpen: () => boolean }) {
   useTemporaryDetailsOpen(() => detailsEl, p.findOpen);
   return (
     <details ref={detailsEl}>
-      <summary>{p.marker().label}</summary>
+      <summary class="tool-summary">
+        <ChevronRight class="disclosure" />
+        <span class="summary-text">{p.marker().label}</span>
+      </summary>
       <NoticeDetail detail={p.marker().detail} label={p.marker().label} />
     </details>
   );

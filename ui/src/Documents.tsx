@@ -91,11 +91,13 @@ import {
   isFileDirty,
   isFileSaving,
   isTabDirty,
+  loadWordWrapPref,
   releaseFileMetadataIfUnused,
   retainFileViewer,
   runQueuedSave,
   saveAllDirtyBuffers,
   saveFileBuffer,
+  saveWordWrapPref,
   setFileBuffer,
   setFileDirty,
   updateFileBuffer,
@@ -1714,7 +1716,9 @@ function FileViewer(
   const [activeLine, setActiveLine] = createSignal<number | null>(null);
   const [gotoInput, setGotoInput] = createSignal("");
   const [gotoOpen, setGotoOpen] = createSignal(false);
-  const [wordWrap, setWordWrap] = createSignal(false);
+  const [wordWrap, setWordWrap] = createSignal(
+    loadWordWrapPref(isMarkdownRelPath(p.relPath)),
+  );
   const [externalChange, setExternalChange] = createSignal(false);
   const [saveError, setSaveError] = createSignal("");
   const [compareOpen, setCompareOpen] = createSignal(false);
@@ -1766,6 +1770,22 @@ function FileViewer(
   };
   const alternatives = () => resolution()?.alternatives ?? [];
   const isMarkdown = () => isMarkdownRelPath(p.relPath);
+  let lastWrapIsMarkdown = isMarkdownRelPath(p.relPath);
+  createEffect(() => {
+    const md = isMarkdown();
+    if (md !== lastWrapIsMarkdown) {
+      lastWrapIsMarkdown = md;
+      setWordWrap(loadWordWrapPref(md));
+    }
+  });
+  function toggleWordWrap(): void {
+    const md = isMarkdown();
+    setWordWrap((prev) => {
+      const next = !prev;
+      saveWordWrapPref(md, next);
+      return next;
+    });
+  }
   const isReadMode = () => isMarkdown() && mdMode() === "read";
   const compactToolbar = () => {
     const w = toolbarWidth();
@@ -2820,7 +2840,7 @@ function FileViewer(
           label: wordWrap() ? "Disable word wrap" : "Enable word wrap",
           icon: () => <WrapText />,
           attrs: { "data-file-word-wrap": "" },
-          onSelect: () => setWordWrap((v) => !v),
+          onSelect: toggleWordWrap,
         },
         {
           label: "Go to line",
@@ -3079,7 +3099,7 @@ function FileViewer(
                   aria-pressed={wordWrap()}
                   title={wordWrap() ? "Disable word wrap" : "Enable word wrap"}
                   aria-label="Toggle word wrap"
-                  onClick={() => setWordWrap((v) => !v)}
+                  onClick={toggleWordWrap}
                 >
                   <WrapText />
                 </button>

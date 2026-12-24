@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import {
   createDocumentBuffers,
   fileStateKey,
+  loadWordWrapPref,
+  saveWordWrapPref,
+  wordWrapPrefKey,
   type FileBufferEntry,
 } from "./documentBuffers";
 import { RpcCallError } from "./transport";
@@ -1111,5 +1114,24 @@ describe("DocumentBuffers service", () => {
 
     expect(sessions).toEqual(["new:draft-sub"]);
     unsub();
+  });
+});
+
+describe("FileViewer word-wrap preferences", () => {
+  it("defaults word wrap ON for Markdown and OFF for code, and persists toggles independently", () => {
+    localStorage.clear();
+    expect(loadWordWrapPref(true)).toBe(true);
+    expect(loadWordWrapPref(false)).toBe(false);
+
+    saveWordWrapPref(true, false);
+    expect(loadWordWrapPref(true)).toBe(false);
+    expect(loadWordWrapPref(false)).toBe(false);
+
+    saveWordWrapPref(false, true);
+    expect(loadWordWrapPref(true)).toBe(false);
+    expect(loadWordWrapPref(false)).toBe(true);
+
+    localStorage.setItem(wordWrapPrefKey(true), "{corrupt");
+    expect(loadWordWrapPref(true)).toBe(true);
   });
 });

@@ -1769,3 +1769,31 @@ export const retryFailedRecoveryWrites =
 export const clearRecoveryWriteFailures =
   documentBuffers.clearRecoveryWriteFailures;
 export const resetDocumentBuffersForTests = documentBuffers.reset;
+
+export function wordWrapPrefKey(isMarkdown: boolean): string {
+  return isMarkdown
+    ? "pt:file-viewer-wrap:markdown"
+    : "pt:file-viewer-wrap:code";
+}
+
+export function loadWordWrapPref(isMarkdown: boolean): boolean {
+  try {
+    const raw = JSON.parse(
+      localStorage.getItem(wordWrapPrefKey(isMarkdown)) ?? "null",
+    );
+    return typeof raw === "boolean" ? raw : isMarkdown;
+  } catch {
+    return isMarkdown;
+  }
+}
+
+export function saveWordWrapPref(isMarkdown: boolean, enabled: boolean): void {
+  try {
+    localStorage.setItem(
+      wordWrapPrefKey(isMarkdown),
+      JSON.stringify(enabled),
+    );
+  } catch {
+    // Ignore storage errors (private mode / quota).
+  }
+}

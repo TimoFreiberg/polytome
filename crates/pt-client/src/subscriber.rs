@@ -2576,8 +2576,11 @@ mod tests {
         let writer_sub = shared.clone();
         let done = Arc::new(AtomicBool::new(false));
         let writer_done = done.clone();
+        let start_barrier = Arc::new(std::sync::Barrier::new(2));
+        let writer_barrier = start_barrier.clone();
 
         let writer = std::thread::spawn(move || {
+            writer_barrier.wait();
             let mut use_b = true;
             while !writer_done.load(Ordering::Relaxed) {
                 let (sync, state, daemon_state, items) = if use_b {
@@ -2613,12 +2616,18 @@ mod tests {
                 };
                 let mut reducer = writer_sub.lock_reducer();
                 let _ = reducer.replace_baseline(input, SnapshotReplaceReason::Resync);
+                drop(reducer);
+                std::thread::yield_now();
             }
         });
 
+        start_barrier.wait();
         let mut saw_a = 0usize;
         let mut saw_b = 0usize;
-        for _ in 0..500 {
+        let mut reads = 0usize;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while reads < 500 || ((saw_a == 0 || saw_b == 0) && std::time::Instant::now() < deadline) {
+            reads += 1;
             let snap = shared.handoff_snapshot();
             if snap.daemon_epoch == snap_a.daemon_epoch {
                 saw_a += 1;
@@ -2643,14 +2652,18 @@ mod tests {
             } else {
                 panic!("unexpected daemon_epoch: {}", snap.daemon_epoch);
             }
-            std::thread::yield_now();
+            if reads >= 500 && (saw_a == 0 || saw_b == 0) {
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            } else {
+                std::thread::yield_now();
+            }
         }
 
         done.store(true, Ordering::Relaxed);
         writer.join().expect("writer thread");
         assert!(
-            saw_a > 0 || saw_b > 0,
-            "handoff_snapshot must observe consistent snapshots"
+            saw_a > 0 && saw_b > 0,
+            "handoff_snapshot must observe both states across concurrent rewinds (saw_a={saw_a}, saw_b={saw_b})"
         );
 
         sim_a.shutdown().await;
