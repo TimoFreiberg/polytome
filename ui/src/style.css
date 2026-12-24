@@ -2173,6 +2173,17 @@ iframe {
   width: 100%;
   padding: 3px 0;
 }
+.duration:disabled {
+  opacity: 1;
+  cursor: default;
+}
+.duration:disabled:hover {
+  background: transparent;
+  color: var(--mut);
+}
+.duration:disabled > svg:first-child {
+  opacity: 0.35;
+}
 .duration > svg:first-child {
   flex: none;
   transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1);

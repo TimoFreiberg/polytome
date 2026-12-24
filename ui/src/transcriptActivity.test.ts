@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { DeterministicActivityGroup } from "./bridge-contract";
 import {
+  canToggleTurnActivity,
+  computeTurnActivityToggle,
   countTurnActivitySteps,
   formatCompletedTurnSummary,
   formatStepCountLabel,
   isTurnActivityExpanded,
+  isTurnActivityVisible,
+  shouldRevealActivityForTranscriptJump,
 } from "./transcriptActivity";
 
 function makeGroup(
@@ -229,5 +233,103 @@ describe("isTurnActivityExpanded", () => {
         { t1: true },
       ),
     ).toBe(true);
+  });
+});
+
+describe("shouldRevealActivityForTranscriptJump", () => {
+  it("reveals activity when matchedText only appears in pre_answer_prose", () => {
+    const turn = {
+      user_prompt: { text: "Inspect the server startup path" },
+      pre_answer_prose: ["Checking `cobalt_quantum_telemetry` before serving."],
+      final_answer_markdown: "Startup runs config::load() first.",
+    };
+
+    expect(
+      shouldRevealActivityForTranscriptJump(turn, "cobalt_quantum_telemetry"),
+    ).toBe(true);
+    expect(
+      shouldRevealActivityForTranscriptJump(
+        turn,
+        "checking cobalt_quantum_telemetry before",
+      ),
+    ).toBe(true);
+  });
+
+  it("does not reveal activity when matchedText is empty or already visible in prompt/answer", () => {
+    const turn = {
+      user_prompt: { text: "Inspect startup config" },
+      pre_answer_prose: ["Checking startup config files."],
+      final_answer_markdown: "Startup config is valid.",
+    };
+
+    expect(shouldRevealActivityForTranscriptJump(turn, "")).toBe(false);
+    expect(shouldRevealActivityForTranscriptJump(turn, "   ")).toBe(false);
+    expect(shouldRevealActivityForTranscriptJump(turn, "startup config")).toBe(
+      false,
+    );
+    expect(shouldRevealActivityForTranscriptJump(turn, "is valid")).toBe(false);
+  });
+});
+
+describe("turn activity disclosure reconciliation", () => {
+  it("disables toggle and ignores clicks for empty in_progress turns", () => {
+    const input = {
+      state: "in_progress" as const,
+      hasActivityContent: false,
+      storedExpanded: true,
+      findRevealed: false,
+      findDismissed: false,
+      searchJumpRevealed: false,
+    };
+
+    expect(canToggleTurnActivity(input.state, input.hasActivityContent)).toBe(
+      false,
+    );
+    expect(isTurnActivityVisible(input)).toBe(false);
+    expect(computeTurnActivityToggle(input)).toBeNull();
+  });
+
+  it("collapses a Find-forced expanded completed turn without persisting expansion", () => {
+    const input = {
+      state: "completed_collapsed" as const,
+      hasActivityContent: true,
+      storedExpanded: false,
+      findRevealed: true,
+      findDismissed: false,
+      searchJumpRevealed: false,
+    };
+
+    expect(isTurnActivityVisible(input)).toBe(true);
+    expect(computeTurnActivityToggle(input)).toEqual({
+      nextStoredExpanded: false,
+      dismissFindReveal: true,
+      clearSearchJumpReveal: false,
+    });
+
+    const afterDismiss = { ...input, findDismissed: true };
+    expect(isTurnActivityVisible(afterDismiss)).toBe(false);
+    expect(computeTurnActivityToggle(afterDismiss)).toEqual({
+      nextStoredExpanded: true,
+      dismissFindReveal: false,
+      clearSearchJumpReveal: false,
+    });
+  });
+
+  it("collapses a search-jump-revealed completed turn without persisting expansion", () => {
+    const input = {
+      state: "completed_collapsed" as const,
+      hasActivityContent: true,
+      storedExpanded: false,
+      findRevealed: false,
+      findDismissed: false,
+      searchJumpRevealed: true,
+    };
+
+    expect(isTurnActivityVisible(input)).toBe(true);
+    expect(computeTurnActivityToggle(input)).toEqual({
+      nextStoredExpanded: false,
+      dismissFindReveal: false,
+      clearSearchJumpReveal: true,
+    });
   });
 });

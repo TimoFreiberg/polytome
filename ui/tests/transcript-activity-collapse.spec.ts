@@ -35,7 +35,13 @@ const HEADER = {
   notification_autodrain: false,
 };
 
-async function setupMock(page: Page, initialTranscript: unknown[]) {
+async function setupMock(
+  page: Page,
+  initialTranscript: unknown[],
+  options?: {
+    searchHits?: Array<Record<string, unknown>>;
+  },
+) {
   let emit!: (ev: Record<string, unknown>) => void;
   await page.routeWebSocket("**/api/bridge*", (ws) => {
     emit = (ev) => ws.send(JSON.stringify({ event: ev }));
@@ -88,6 +94,13 @@ async function setupMock(page: Page, initialTranscript: unknown[]) {
             plugins: [],
           },
         };
+      } else if (req.type === "search_conversations") {
+        const q = String(req.query ?? "").trim().toLowerCase();
+        const hits = (options?.searchHits ?? []).filter((h) => {
+          const hay = `${h.matched_text ?? ""} ${h.snippet ?? ""}`.toLowerCase();
+          return !q || hay.includes(q);
+        });
+        data = { hits, warnings: [] };
       } else if (req.type === "session_evidence") {
         data = { session_key: "local:ux-collapse", entries: [] };
       } else if (req.type === "list_dir") {
@@ -490,4 +503,341 @@ test("failed and cancelled turns collapse activity behind a summary line with re
   await expect(cancelToggle).toContainText("2 steps");
   await expect(cancelToggle).toContainText("2s");
   await expect(cancelTurn.locator(".activity")).toHaveCount(0);
+});
+
+test("global search jump to pre_answer_prose temporarily reveals collapsed activity without overwriting user preference", async ({
+  page,
+}) => {
+  page.on("pageerror", (err) => {
+    throw err;
+  });
+
+  await setupMock(
+    page,
+    [
+      {
+        kind: "turn",
+        turn_id: "t-prose-hit",
+        prompt_id: "p-prose-hit",
+        user_prompt: { text: "Check telemetry ingestion" },
+        pre_answer_prose: [
+          "Inspecting cobalt_quantum_telemetry_prose_needle in worker queue.",
+        ],
+        activity_groups: [
+          {
+            group_id: "g-prose-read",
+            kind: "read",
+            label: "Read queue.rs",
+            in_progress: false,
+            items: [
+              {
+                tool_use_id: "pr-1",
+                tool_name: "read_file",
+                category: "read",
+                status: "ok",
+                summary_label: "Read queue.rs",
+                input_json: { path: "src/queue.rs" },
+              },
+            ],
+          },
+        ],
+        final_answer_markdown: "Ingestion is healthy.",
+        completion: { state: "completed_collapsed", duration_ms: 5_000 },
+      },
+      {
+        kind: "turn",
+        turn_id: "t-answer-hit",
+        prompt_id: "p-answer-hit",
+        user_prompt: { text: "Summarize status" },
+        pre_answer_prose: ["Double checking metrics."],
+        activity_groups: [],
+        final_answer_markdown: "All amber_answer_needle checks passed.",
+        completion: { state: "completed_collapsed", duration_ms: 3_000 },
+      },
+    ],
+    {
+      searchHits: [
+        {
+          session_id: "ux-collapse",
+          session_key: "local:ux-collapse",
+          title: "Transcript collapse UX",
+          project_cwd: "/repo",
+          turn_index: 0,
+          prompt_id: "p-prose-hit",
+          role: "assistant",
+          snippet:
+            "Inspecting cobalt_quantum_telemetry_prose_needle in worker queue.",
+          matched_text: "cobalt_quantum_telemetry_prose_needle",
+        },
+        {
+          session_id: "ux-collapse",
+          session_key: "local:ux-collapse",
+          title: "Transcript collapse UX",
+          project_cwd: "/repo",
+          turn_index: 1,
+          prompt_id: "p-answer-hit",
+          role: "assistant",
+          snippet: "All amber_answer_needle checks passed.",
+          matched_text: "amber_answer_needle",
+        },
+      ],
+    },
+  );
+
+  await page.goto("/?pt_token=test");
+
+  const proseTurn = page.locator('[data-turn="t-prose-hit"]');
+  const proseToggle = proseTurn.locator("[data-turn-activity-toggle]");
+  await expect(proseToggle).toHaveAttribute("aria-expanded", "false");
+  await expect(proseTurn.locator(".activity")).toHaveCount(0);
+
+  // Jump via Cmd+K global search to the match inside pre_answer_prose.
+  await page.keyboard.press("Meta+KeyK");
+  const palette = page.locator("[data-command-palette]");
+  await expect(palette).toBeVisible();
+  const input = palette.getByRole("combobox", { name: "Search" });
+  await input.fill("cobalt_quantum_telemetry_prose_needle");
+  const hitRow = palette.locator(".palette-item", {
+    hasText: "cobalt_quantum_telemetry_prose_needle",
+  });
+  await expect(hitRow).toBeVisible();
+  await hitRow.click();
+
+  // Collapsed turn activity is temporarily revealed so the matching prose is visible.
+  await expect(proseToggle).toHaveAttribute("aria-expanded", "true");
+  await expect(proseTurn.locator(".activity")).toBeVisible();
+  await expect(
+    proseTurn.locator(".activity").getByText("cobalt_quantum_telemetry_prose_needle"),
+  ).toBeVisible();
+
+  // Jumping to another turn's final_answer_markdown clears the temporary reveal,
+  // proving the user's collapsed preference on t-prose-hit was never overwritten.
+  await page.keyboard.press("Meta+KeyK");
+  await expect(palette).toBeVisible();
+  await input.fill("amber_answer_needle");
+  const secondHit = palette.locator(".palette-item", {
+    hasText: "amber_answer_needle",
+  });
+  await expect(secondHit).toBeVisible();
+  await secondHit.click();
+
+  await expect(proseToggle).toHaveAttribute("aria-expanded", "false");
+  await expect(proseTurn.locator(".activity")).toHaveCount(0);
+});
+
+test("clicking a Find-forced expanded summary collapses without persisting, and empty running turn toggle is disabled", async ({
+  page,
+}) => {
+  page.on("pageerror", (err) => {
+    throw err;
+  });
+
+  const emptyRunningTurn = {
+    kind: "turn",
+    turn_id: "t-empty-running",
+    user_prompt: { text: "Start background task" },
+    pre_answer_prose: [],
+    activity_groups: [],
+    final_answer_markdown: null,
+    completion: { state: "in_progress", started_at_ms: Date.now() - 1_000 },
+  };
+
+  const { emit } = await setupMock(page, [
+    {
+      kind: "turn",
+      turn_id: "t-find-collapse",
+      user_prompt: { text: "Check build logs" },
+      pre_answer_prose: ["Investigating find_toggle_reconcile_needle output."],
+      activity_groups: [
+        {
+          group_id: "g-find-1",
+          kind: "shell",
+          label: "Ran build",
+          in_progress: false,
+          items: [
+            {
+              tool_use_id: "ft-1",
+              tool_name: "shell",
+              category: "shell",
+              status: "ok",
+              summary_label: "pnpm build",
+              input_json: { command: "pnpm build" },
+              output_text: "ok",
+            },
+          ],
+        },
+      ],
+      final_answer_markdown: "Build succeeded.",
+      completion: { state: "completed_collapsed", duration_ms: 4_000 },
+    },
+    emptyRunningTurn,
+  ]);
+
+  await page.goto("/?pt_token=test");
+
+  // 1. Find forces the collapsed completed turn's activity open.
+  const findTurn = page.locator('[data-turn="t-find-collapse"]');
+  const findToggle = findTurn.locator("[data-turn-activity-toggle]");
+  await expect(findToggle).toHaveAttribute("aria-expanded", "false");
+  await expect(findTurn.locator(".activity")).toHaveCount(0);
+
+  await page.keyboard.press("Meta+f");
+  const findInput = page.locator("[data-find-input]");
+  await expect(findInput).toBeVisible();
+  await findInput.fill("find_toggle_reconcile_needle");
+
+  await expect(findToggle).toHaveAttribute("aria-expanded", "true");
+  await expect(findTurn.locator(".activity")).toBeVisible();
+
+  // Clicking the Find-forced expanded summary collapses it immediately rather than persisting expansion.
+  await findToggle.click();
+  await expect(findToggle).toHaveAttribute("aria-expanded", "false");
+  await expect(findTurn.locator(".activity")).toHaveCount(0);
+
+  // Closing Find leaves the turn collapsed (expansion was not persisted).
+  await page.locator("[data-find-close]").click();
+  await expect(page.locator("[data-find-bar]")).toHaveCount(0);
+  await expect(findToggle).toHaveAttribute("aria-expanded", "false");
+  await expect(findTurn.locator(".activity")).toHaveCount(0);
+
+  // 2. Empty running turn has nothing to disclose: toggle is disabled and cannot disable auto-expansion.
+  const runTurn = page.locator('[data-turn="t-empty-running"]');
+  const runToggle = runTurn.locator("[data-turn-activity-toggle]");
+  await expect(runToggle).toBeDisabled();
+  await expect(runToggle).toHaveAttribute("aria-expanded", "false");
+  await expect(runTurn.locator(".activity")).toHaveCount(0);
+  await runToggle.click({ force: true });
+
+  // Once activity arrives while still running, it auto-expands and the toggle becomes enabled.
+  emit({
+    type: "session_turn_delta",
+    session_key: "local:ux-collapse",
+    fyi_updates: [],
+    queued_inputs: [],
+    turn: {
+      ...emptyRunningTurn,
+      activity_groups: [
+        {
+          group_id: "g-late-tool",
+          kind: "read",
+          label: "Read Cargo.toml",
+          in_progress: true,
+          items: [
+            {
+              tool_use_id: "lt-1",
+              tool_name: "read_file",
+              category: "read",
+              status: "running",
+              summary_label: "Read Cargo.toml",
+              input_json: { path: "Cargo.toml" },
+            },
+          ],
+        },
+      ],
+    },
+  });
+
+  await expect(runToggle).toBeEnabled();
+  await expect(runToggle).toHaveAttribute("aria-expanded", "true");
+  await expect(runTurn.locator(".activity")).toBeVisible();
+});
+
+test("Find matching diagnostics in failed/cancelled turns temporarily opens nested diagnostics details and restores prior state", async ({
+  page,
+}) => {
+  page.on("pageerror", (err) => {
+    throw err;
+  });
+
+  await setupMock(page, [
+    {
+      kind: "turn",
+      turn_id: "t-fail-diag",
+      user_prompt: { text: "Run failing job" },
+      pre_answer_prose: [],
+      activity_groups: [],
+      final_answer_markdown: null,
+      completion: {
+        state: "failed",
+        duration_ms: 3_000,
+        error_message: "diag_sentinel_rate_limit",
+      },
+    },
+    {
+      kind: "turn",
+      turn_id: "t-cancel-diag",
+      user_prompt: { text: "Run cancellable job" },
+      pre_answer_prose: [],
+      activity_groups: [],
+      final_answer_markdown: null,
+      completion: {
+        state: "cancelled",
+        duration_ms: 2_000,
+        reason: "diag_sentinel_cancelled_reason",
+      },
+    },
+  ]);
+
+  await page.goto("/?pt_token=test");
+
+  // 1. Collapsed failed turn: Find reveals activity AND opens nested Diagnostics <details>.
+  const failTurn = page.locator('[data-turn="t-fail-diag"]');
+  const failToggle = failTurn.locator("[data-turn-activity-toggle]");
+  await expect(failToggle).toHaveAttribute("aria-expanded", "false");
+
+  await page.keyboard.press("Meta+f");
+  const findInput = page.locator("[data-find-input]");
+  await findInput.fill("diag_sentinel_rate_limit");
+
+  const failDiag = failTurn.locator("[data-diagnostic-details]");
+  await expect(failDiag).toBeVisible();
+  expect(
+    await failDiag.evaluate((el) => (el as HTMLDetailsElement).open),
+  ).toBe(true);
+  const failPreBox = await failDiag.locator("pre").boundingBox();
+  expect(failPreBox).not.toBeNull();
+  expect(failPreBox!.height).toBeGreaterThan(0);
+
+  // Closing Find collapses the failed turn back to its prior collapsed state.
+  await page.locator("[data-find-close]").click();
+  await expect(page.locator("[data-find-bar]")).toHaveCount(0);
+  await expect(failTurn.locator(".activity")).toHaveCount(0);
+
+  // 2. Already-expanded cancelled turn with closed Diagnostics: Find opens it, then restores closed on close.
+  const cancelTurn = page.locator('[data-turn="t-cancel-diag"]');
+  const cancelToggle = cancelTurn.locator("[data-turn-activity-toggle]");
+  await cancelToggle.click();
+  const cancelDiag = cancelTurn.locator("[data-diagnostic-details]");
+  await expect(cancelDiag).toBeVisible();
+  expect(
+    await cancelDiag.evaluate((el) => (el as HTMLDetailsElement).open),
+  ).toBe(false);
+
+  await page.keyboard.press("Meta+f");
+  await page.locator("[data-find-input]").fill("diag_sentinel_cancelled_reason");
+  expect(
+    await cancelDiag.evaluate((el) => (el as HTMLDetailsElement).open),
+  ).toBe(true);
+  const cancelPreBox = await cancelDiag.locator("pre").boundingBox();
+  expect(cancelPreBox).not.toBeNull();
+  expect(cancelPreBox!.height).toBeGreaterThan(0);
+
+  await page.locator("[data-find-close]").click();
+  await expect(page.locator("[data-find-bar]")).toHaveCount(0);
+  await expect(cancelDiag).toBeVisible();
+  expect(
+    await cancelDiag.evaluate((el) => (el as HTMLDetailsElement).open),
+  ).toBe(false);
+
+  // 3. If the user manually opened Diagnostics before Find, closing Find preserves it open.
+  await cancelDiag.locator("> summary").click();
+  expect(
+    await cancelDiag.evaluate((el) => (el as HTMLDetailsElement).open),
+  ).toBe(true);
+  await page.keyboard.press("Meta+f");
+  await page.locator("[data-find-input]").fill("diag_sentinel_cancelled_reason");
+  await page.locator("[data-find-close]").click();
+  expect(
+    await cancelDiag.evaluate((el) => (el as HTMLDetailsElement).open),
+  ).toBe(true);
 });

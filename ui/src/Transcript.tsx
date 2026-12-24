@@ -52,11 +52,17 @@ import { decorateFencedCodeBlocks, highlightCodeElement } from "./codeHighlight"
 import { mountMermaidBlock } from "./mermaidBlock";
 import { copyTextWithNotice, formatRelativeTime, writeClipboard } from "./model";
 import {
+  canToggleTurnActivity,
+  computeTurnActivityToggle,
   fmtElapsed,
   formatCompletedTurnSummary,
   formatStepCountLabel,
   isTurnActivityExpanded,
+  isTurnActivityVisible,
+  shouldRevealActivityForTranscriptJump,
   summarizeActivityGroups,
+  type TurnActivityToggleResult,
+  type TurnActivityVisibilityInput,
 } from "./transcriptActivity";
 import {
   buildTurnEdits,
@@ -2449,6 +2455,23 @@ function TurnEditsCard(p: {
   );
 }
 
+function DiagnosticDetails(p: {
+  completion: () => Turn["completion"];
+  findOpen: () => boolean;
+}) {
+  let detailsEl: HTMLDetailsElement | undefined;
+  useTemporaryDetailsOpen(() => detailsEl, p.findOpen);
+  return (
+    <details ref={detailsEl} data-diagnostic-details>
+      <summary class="tool-summary">
+        <ChevronRight class="disclosure" />
+        <span class="summary-text">Diagnostics</span>
+      </summary>
+      <Json value={p.completion()} />
+    </details>
+  );
+}
+
 function TurnView(p: {
   t: () => Turn;
   sessionKey?: string;
@@ -2462,8 +2485,10 @@ function TurnView(p: {
   notices: () => Marker[];
   editedFiles: () => TurnEditFile[];
   expanded: () => boolean;
-  setExpanded: (v: boolean) => void;
+  onToggleActivity: (next: TurnActivityToggleResult) => void;
   findRevealActivity: () => boolean;
+  findDismissedActivity: () => boolean;
+  searchJumpRevealActivity: () => boolean;
   findRevealPrompt: () => boolean;
   findOpenIds: () => ReadonlySet<string>;
   searchHighlighted?: () => boolean;
@@ -2673,12 +2698,19 @@ function TurnView(p: {
   const hasActivityContent = () =>
     activityKeys().length > 0 || p.notices().length > 0 || failedOrCancelled();
 
-  const showActivity = () => {
-    const want = p.expanded() || p.findRevealActivity();
-    if (!want) return false;
-    if (inProg() && !hasActivityContent()) return false;
-    return true;
-  };
+  const activityVisibilityInput = (): TurnActivityVisibilityInput => ({
+    state: state(),
+    hasActivityContent: hasActivityContent(),
+    storedExpanded: p.expanded(),
+    findRevealed: p.findRevealActivity(),
+    findDismissed: p.findDismissedActivity(),
+    searchJumpRevealed: p.searchJumpRevealActivity(),
+  });
+
+  const canToggleActivity = () =>
+    canToggleTurnActivity(state(), hasActivityContent());
+
+  const showActivity = () => isTurnActivityVisible(activityVisibilityInput());
 
   return (
     <article
@@ -2827,8 +2859,13 @@ function TurnView(p: {
           "terminal-error": failedOrCancelled(),
         }}
         data-turn-activity-toggle
+        disabled={!canToggleActivity()}
         aria-expanded={showActivity()}
-        onClick={() => p.setExpanded(!p.expanded())}
+        onClick={() => {
+          const next = computeTurnActivityToggle(activityVisibilityInput());
+          if (!next) return;
+          p.onToggleActivity(next);
+        }}
       >
         <ChevronRight />
         <Show
@@ -2920,13 +2957,12 @@ function TurnView(p: {
             }
           </For>
           <Show when={failedOrCancelled()}>
-            <details data-diagnostic-details>
-              <summary class="tool-summary">
-                <ChevronRight class="disclosure" />
-                <span class="summary-text">Diagnostics</span>
-              </summary>
-              <Json value={p.t().completion} />
-            </details>
+            <DiagnosticDetails
+              completion={() => p.t().completion}
+              findOpen={() =>
+                p.findOpenIds().has("diagnostics:" + p.t().turn_id)
+              }
+            />
           </Show>
           <Show
             when={
@@ -3208,7 +3244,12 @@ export function Transcript(p: {
   >(p.sessionKey ? { ...(savedTerminalExpanded.get(p.sessionKey) ?? {}) } : {});
   const [activeTurnId, setActiveTurnId] = createSignal("");
   const [searchHighlightTurnId, setSearchHighlightTurnId] = createSignal<string | null>(null);
+  const [searchJumpRevealTurnId, setSearchJumpRevealTurnId] = createSignal<string | null>(null);
   const [minimapFlashTurnId, setMinimapFlashTurnId] = createSignal<string | null>(null);
+  createEffect(() => {
+    void p.sessionKey;
+    setSearchJumpRevealTurnId(null);
+  });
   let searchHighlightTimer: number | undefined;
   let minimapFlashTimer: number | undefined;
   let searchJumpRaf: number | undefined;
@@ -3225,6 +3266,17 @@ export function Transcript(p: {
   const [findOpen, setFindOpen] = createSignal(false);
   const [findQuery, setFindQuery] = createSignal("");
   const [findCaseSensitive, setFindCaseSensitive] = createSignal(false);
+  const [findDismissedTurns, setFindDismissedTurns] = createSignal<
+    ReadonlySet<string>
+  >(new Set());
+  createEffect(() => {
+    void findOpen();
+    void findQuery();
+    void findCaseSensitive();
+    setFindDismissedTurns((prev) =>
+      prev.size === 0 ? prev : new Set<string>(),
+    );
+  });
   const [findIdx, setFindIdx] = createSignal(0);
   const [findTotal, setFindTotal] = createSignal(0);
   let findRanges: Range[] = [];
@@ -3619,6 +3671,11 @@ export function Transcript(p: {
     }
 
     const targetTurnId = target.turn.turn_id;
+    const revealActivity = shouldRevealActivityForTranscriptJump(
+      target.turn,
+      jump.matchedText,
+    );
+    setSearchJumpRevealTurnId(revealActivity ? targetTurnId : null);
     follow = false;
     updateJumpPill();
     setActiveTurnId(targetTurnId);
@@ -3638,7 +3695,10 @@ export function Transcript(p: {
       const node = content?.querySelector<HTMLElement>(
         `article[data-turn="${CSS.escape(targetTurnId)}"]`,
       );
-      node?.scrollIntoView({ block: "center" });
+      const scrollTarget =
+        (revealActivity ? node?.querySelector<HTMLElement>(".activity") : null) ??
+        node;
+      scrollTarget?.scrollIntoView({ block: "center" });
     });
 
     setPendingTranscriptJump((cur) => (cur?.nonce === jump.nonce ? null : cur));
@@ -3752,6 +3812,7 @@ export function Transcript(p: {
           has(t.completion)
         ) {
           inAct = true;
+          openIds.add("diagnostics:" + t.turn_id);
         }
         if (inAct) activityTurns.add(t.turn_id);
       } else if (entry.kind === "context_only") {
@@ -3910,6 +3971,7 @@ export function Transcript(p: {
       }
     }
     findReveals();
+    findDismissedTurns();
     void q;
     void cs;
     queueMicrotask(() => recomputeFindMatches(false));
@@ -4455,7 +4517,7 @@ export function Transcript(p: {
                             terminalExpanded(),
                           );
                         }}
-                        setExpanded={(v) => {
+                        onToggleActivity={(next) => {
                           const wasAtBottom =
                             follow ||
                             (!!el &&
@@ -4464,18 +4526,52 @@ export function Transcript(p: {
                           const turn = (
                             e() as Extract<DisplayEntry, { kind: "turn" }>
                           ).turn;
-                          if (turn.completion.state === "in_progress") {
-                            setLiveExpanded((prev) => ({
-                              ...prev,
-                              [turn.turn_id]: v,
-                            }));
-                          } else {
-                            setTerminalExpanded((prev) => {
-                              const next = { ...prev, [turn.turn_id]: v };
-                              if (p.sessionKey)
-                                savedTerminalExpanded.set(p.sessionKey, next);
-                              return next;
+                          const currentlyStored = isTurnActivityExpanded(
+                            turn.completion.state,
+                            turn.turn_id,
+                            liveExpanded(),
+                            terminalExpanded(),
+                          );
+                          if (next.dismissFindReveal) {
+                            setFindDismissedTurns((prev) => {
+                              if (prev.has(turn.turn_id)) return prev;
+                              const copy = new Set(prev);
+                              copy.add(turn.turn_id);
+                              return copy;
                             });
+                          } else {
+                            setFindDismissedTurns((prev) => {
+                              if (!prev.has(turn.turn_id)) return prev;
+                              const copy = new Set(prev);
+                              copy.delete(turn.turn_id);
+                              return copy;
+                            });
+                          }
+                          if (next.clearSearchJumpReveal) {
+                            setSearchJumpRevealTurnId((cur) =>
+                              cur === turn.turn_id ? null : cur,
+                            );
+                          }
+                          if (next.nextStoredExpanded !== currentlyStored) {
+                            if (turn.completion.state === "in_progress") {
+                              setLiveExpanded((prev) => ({
+                                ...prev,
+                                [turn.turn_id]: next.nextStoredExpanded,
+                              }));
+                            } else {
+                              setTerminalExpanded((prev) => {
+                                const updated = {
+                                  ...prev,
+                                  [turn.turn_id]: next.nextStoredExpanded,
+                                };
+                                if (p.sessionKey)
+                                  savedTerminalExpanded.set(
+                                    p.sessionKey,
+                                    updated,
+                                  );
+                                return updated;
+                              });
+                            }
                           }
                           if (el && wasAtBottom) {
                             follow = true;
@@ -4489,6 +4585,19 @@ export function Transcript(p: {
                               e() as Extract<DisplayEntry, { kind: "turn" }>
                             ).turn.turn_id,
                           )
+                        }
+                        findDismissedActivity={() =>
+                          findDismissedTurns().has(
+                            (
+                              e() as Extract<DisplayEntry, { kind: "turn" }>
+                            ).turn.turn_id,
+                          )
+                        }
+                        searchJumpRevealActivity={() =>
+                          searchJumpRevealTurnId() ===
+                          (
+                            e() as Extract<DisplayEntry, { kind: "turn" }>
+                          ).turn.turn_id
                         }
                         findRevealPrompt={() =>
                           findReveals().promptTurns.has(

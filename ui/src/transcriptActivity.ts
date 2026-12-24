@@ -227,3 +227,101 @@ export function isTurnActivityExpanded(
   }
   return liveExpanded[turnId] === true;
 }
+
+function stripInlineMarkdown(raw: string): string {
+  return raw
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/(\*\*|__|~~|`|\*)/g, "")
+    .replace(/(^|[^\w])_+|_+(?=[^\w]|$)/g, "$1");
+}
+
+function textIncludesNeedle(text: string | null | undefined, needle: string): boolean {
+  if (!text) return false;
+  const lower = text.toLowerCase();
+  if (lower.includes(needle)) return true;
+  const stripped = stripInlineMarkdown(lower);
+  return stripped.includes(needle) || stripped.includes(stripInlineMarkdown(needle));
+}
+
+/**
+ * Determine whether a global-search jump targets text hidden inside
+ * `pre_answer_prose` (which lives inside the collapsible activity container)
+ * rather than already-visible prompt or final-answer text.
+ */
+export function shouldRevealActivityForTranscriptJump(
+  turn: Pick<
+    Turn,
+    "pre_answer_prose" | "user_prompt" | "final_answer_markdown"
+  >,
+  matchedText?: string,
+): boolean {
+  const needle = matchedText?.trim().toLowerCase() ?? "";
+  if (!needle) return false;
+  const inProse = turn.pre_answer_prose.some((prose) =>
+    textIncludesNeedle(prose, needle),
+  );
+  if (!inProse) return false;
+  const inVisible =
+    textIncludesNeedle(turn.user_prompt?.text, needle) ||
+    textIncludesNeedle(turn.final_answer_markdown, needle);
+  return !inVisible;
+}
+
+export interface TurnActivityVisibilityInput {
+  readonly state: TurnCompletionState["state"];
+  readonly hasActivityContent: boolean;
+  readonly storedExpanded: boolean;
+  readonly findRevealed: boolean;
+  readonly findDismissed: boolean;
+  readonly searchJumpRevealed: boolean;
+}
+
+export function canToggleTurnActivity(
+  state: TurnCompletionState["state"],
+  hasActivityContent: boolean,
+): boolean {
+  return state !== "in_progress" || hasActivityContent;
+}
+
+export function isTurnActivityVisible(
+  input: TurnActivityVisibilityInput,
+): boolean {
+  if (!canToggleTurnActivity(input.state, input.hasActivityContent)) {
+    return false;
+  }
+  const forcedByFind = input.findRevealed && !input.findDismissed;
+  return input.storedExpanded || forcedByFind || input.searchJumpRevealed;
+}
+
+export interface TurnActivityToggleResult {
+  readonly nextStoredExpanded: boolean;
+  readonly dismissFindReveal: boolean;
+  readonly clearSearchJumpReveal: boolean;
+}
+
+/**
+ * Reconcile a user click on the turn-activity disclosure button against the
+ * effective visibility (not just stored expansion) and ignore clicks when
+ * there is nothing to disclose.
+ */
+export function computeTurnActivityToggle(
+  input: TurnActivityVisibilityInput,
+): TurnActivityToggleResult | null {
+  if (!canToggleTurnActivity(input.state, input.hasActivityContent)) {
+    return null;
+  }
+  const currentlyVisible = isTurnActivityVisible(input);
+  const nextVisible = !currentlyVisible;
+  if (nextVisible) {
+    return {
+      nextStoredExpanded: true,
+      dismissFindReveal: false,
+      clearSearchJumpReveal: false,
+    };
+  }
+  return {
+    nextStoredExpanded: false,
+    dismissFindReveal: input.findRevealed,
+    clearSearchJumpReveal: input.searchJumpRevealed,
+  };
+}
