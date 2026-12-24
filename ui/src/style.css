@@ -4934,6 +4934,7 @@ input.jj-rev-input,
 }
 .workbench-main.floating .workbench-bar,
 .workbench-main.floating .connection-banner,
+.workbench-main.floating .store-recovery-banner-stack,
 .workbench-main.floating .thread-wrap,
 .workbench-main.floating .thread,
 .workbench-main.floating .empty-session-landing,
@@ -7232,6 +7233,65 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
 }
 .connection-banner-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .connection-banner-btn { flex: none; padding: 3px 9px; font-size: calc(11.5px * var(--pt-font-scale, 1)); }
+
+.store-recovery-banner-stack {
+  flex: none;
+  width: min(var(--thread-max-width), 94%);
+  margin: 8px auto 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.store-recovery-banner {
+  padding: 8px 10px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  border: 1px solid color-mix(in srgb, var(--warning) 50%, var(--line));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warning) 12%, var(--box));
+  color: var(--fg);
+  font-size: calc(12px * var(--pt-font-scale, 1));
+}
+.store-recovery-banner-icon {
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  flex: none;
+  color: var(--warning);
+}
+.store-recovery-banner-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.store-recovery-banner-title {
+  font-weight: 600;
+}
+.store-recovery-banner-message {
+  color: var(--fg);
+  line-height: 1.35;
+}
+.store-recovery-banner-path {
+  color: var(--mut);
+  font-size: calc(11.5px * var(--pt-font-scale, 1));
+  word-break: break-all;
+}
+.store-recovery-banner-dismiss {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  font-size: calc(11.5px * var(--pt-font-scale, 1));
+}
+.store-recovery-banner-dismiss svg.lucide {
+  width: 12px;
+  height: 12px;
+}
 
 .fs-notice-actions,
 .diff-error-actions {

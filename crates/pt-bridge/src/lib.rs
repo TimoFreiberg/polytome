@@ -146,6 +146,13 @@ impl ConfigWatcherStatus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreRecoveryWarning {
+    pub affected_data: String,
+    pub message: String,
+    pub quarantine_path: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BootstrapSnapshot {
     pub app_mode: AppMode,
@@ -162,6 +169,8 @@ pub struct BootstrapSnapshot {
     pub configured_theme_variant: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_watcher_status: Option<ConfigWatcherStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub store_recovery_warnings: Vec<StoreRecoveryWarning>,
     pub slash_commands: Vec<SlashCommandMeta>,
     pub tui_actions: Vec<TuiActionMeta>,
     pub tools: Vec<ToolMeta>,

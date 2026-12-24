@@ -697,6 +697,9 @@ export function Shell(p: {
     ),
     [snoozedCollapsed, setSnoozedCollapsed] = createSignal(false),
     [reconnectingBanner, setReconnectingBanner] = createSignal(false),
+    [dismissedRecoveryWarnings, setDismissedRecoveryWarnings] = createSignal<
+      ReadonlySet<string>
+    >(new Set()),
     [filterMenuOpen, setFilterMenuOpen] = createSignal(false),
     [renamingId, setRenamingId] = createSignal(""),
     [renameDraft, setRenameDraft] = createSignal(""),
@@ -3832,6 +3835,82 @@ export function Shell(p: {
     window.removeEventListener("blur", blur);
     window.removeEventListener("pointerdown", closeMenu);
   });
+  const visibleStoreRecoveryWarnings = createMemo(() => {
+    const dismissed = dismissedRecoveryWarnings();
+    return (c.storeRecoveryWarnings?.() ?? []).filter(
+      (w) => !dismissed.has(w.quarantine_path),
+    );
+  });
+  function dismissStoreRecoveryWarning(quarantinePath: string) {
+    setDismissedRecoveryWarnings((prev) => {
+      const next = new Set(prev);
+      next.add(quarantinePath);
+      return next;
+    });
+  }
+  function renderStoreRecoveryBanner() {
+    return (
+      <Show when={visibleStoreRecoveryWarnings().length > 0}>
+        <div
+          class="store-recovery-banner-stack"
+          data-store-recovery-banner
+          role="alert"
+        >
+          <For each={visibleStoreRecoveryWarnings()}>
+            {(warning) => (
+              <div
+                class="store-recovery-banner"
+                data-store-recovery-item
+                data-store-recovery-partition={warning.affected_data}
+              >
+                <CircleAlert
+                  class="store-recovery-banner-icon"
+                  aria-hidden="true"
+                />
+                <div class="store-recovery-banner-body">
+                  <div class="store-recovery-banner-title">
+                    Recovered corrupted{" "}
+                    <code class="store-recovery-banner-partition">
+                      {warning.affected_data}
+                    </code>
+                  </div>
+                  <div class="store-recovery-banner-message">
+                    {warning.message}
+                  </div>
+                  <div class="store-recovery-banner-path">
+                    Quarantined file:{" "}
+                    <code data-store-recovery-path>
+                      {warning.quarantine_path}
+                    </code>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="store-recovery-banner-dismiss"
+                  data-store-recovery-dismiss
+                  aria-label={`Dismiss ${warning.affected_data} recovery warning`}
+                  onClick={() =>
+                    dismissStoreRecoveryWarning(warning.quarantine_path)
+                  }
+                >
+                  <X aria-hidden="true" />
+                  <span>Dismiss</span>
+                </button>
+              </div>
+            )}
+          </For>
+        </div>
+      </Show>
+    );
+  }
+  function renderTopBanners() {
+    return (
+      <>
+        {renderStoreRecoveryBanner()}
+        {renderConnectionBanner()}
+      </>
+    );
+  }
   function renderConnectionBanner() {
     return (
       <Show when={connectionBanner()}>
@@ -4676,7 +4755,7 @@ export function Shell(p: {
           fallback={
             <>
               <div class="bar workbench-bar" data-tauri-drag-region />
-              {renderConnectionBanner()}
+              {renderTopBanners()}
               <div class="empty session-empty" data-session-empty>
               <div class="session-empty-card">
                 <h2 class="session-empty-title">No open sessions</h2>
@@ -4726,7 +4805,7 @@ export function Shell(p: {
             <Workbench
               session={c.sessions().find((x) => x.id === sid)!}
               client={c}
-              banner={renderConnectionBanner()}
+              banner={renderTopBanners()}
               register={(a) => (api = a)}
               renderPane={(pane, opts) =>
                 p.render(current()!, pane, () => api, {

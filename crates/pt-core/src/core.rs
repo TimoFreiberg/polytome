@@ -27,7 +27,7 @@ use pt_bridge::{
     SessionHeaderState, SessionLifecycleState, SessionReloadPhase, SessionReloadStatus,
     SessionSearchEntry,
     SessionSearchEntryKind, SessionSummary, SessionViewSnapshot, ShowDesktopNotificationResponse,
-    SnapshotReplaceReason, SshHostConfig, TerminalListResponse,
+    SnapshotReplaceReason, SshHostConfig, StoreRecoveryWarning, TerminalListResponse,
     UndoArchiveSessionResponse, UnsubscribeSessionResponse, WaitingInterrogativeSummary,
     WarmCacheStatus,
 };
@@ -563,6 +563,8 @@ impl Core {
             .with_config_dir_override(options.polytoken_config_dir_override.clone());
         let store = AsyncClientStore::load(state_dir.clone()).await?;
         let membership = SidebarMembershipStore::load(&state_dir)?;
+        let mut store_recovery_warnings = store.recovery_warnings().to_vec();
+        store_recovery_warnings.extend(membership.recovery_warnings().iter().cloned());
         let initial_order = membership.snapshot().working_order.clone();
         let ssh_hosts = store.ssh_hosts();
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -607,6 +609,7 @@ impl Core {
             ssh_runner,
             store,
             membership: StdMutex::new(membership),
+            store_recovery_warnings,
             events,
             event_coalescer: Arc::clone(&event_coalescer),
             streams,
@@ -742,6 +745,10 @@ impl Core {
 
     pub fn config_watcher_status(&self) -> ConfigWatcherStatus {
         self.inner.auto_reload.watcher_status()
+    }
+
+    pub fn store_recovery_warnings(&self) -> &[StoreRecoveryWarning] {
+        &self.inner.store_recovery_warnings
     }
 
     pub fn evidence_sync_error(&self, session_key: &str) -> Option<String> {
@@ -1091,6 +1098,7 @@ pub(crate) struct Inner {
     ssh_runner: Arc<dyn SshRunner>,
     store: AsyncClientStore,
     membership: StdMutex<SidebarMembershipStore>,
+    store_recovery_warnings: Vec<StoreRecoveryWarning>,
     events: broadcast::Sender<Value>,
     event_coalescer: Arc<TurnDeltaCoalescer>,
     streams: StreamHub,
@@ -7206,6 +7214,7 @@ async fn build_bootstrap(inner: &Arc<Inner>) -> Result<BootstrapSnapshot, RpcErr
         configured_theme_id: resolved_themes.configured_theme_id,
         configured_theme_variant: resolved_themes.configured_theme_variant,
         config_watcher_status: Some(inner.auto_reload.watcher_status()),
+        store_recovery_warnings: inner.store_recovery_warnings.clone(),
         slash_commands: pt_wire::builtin_slash_commands(),
         tui_actions: pt_wire::builtin_tui_actions(),
         tools: pt_wire::builtin_tools(),
@@ -13066,6 +13075,67 @@ mod tests {
 
         drop(core);
         handle2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_surfaces_store_recovery_warnings_and_membership_recovery_does_not_resume_sessions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-store-recovery-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&state_dir).expect("create state_dir");
+        std::fs::create_dir_all(&data_dir).expect("create data_dir");
+
+        // Write malformed client-store.json and malformed sidebar-membership.json; keep session-evidence.json healthy.
+        std::fs::write(state_dir.join("client-store.json"), b"{bad json")
+            .expect("write corrupt client-store");
+        std::fs::write(state_dir.join("sidebar-membership.json"), b"not-json")
+            .expect("write corrupt sidebar-membership");
+        std::fs::write(state_dir.join("session-evidence.json"), b"{}")
+            .expect("write healthy session-evidence");
+
+        let core = Core::with_options(CoreOptions {
+            state_dir_override: Some(state_dir.clone()),
+            polytoken_data_dir_override: Some(data_dir),
+            polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+            ..CoreOptions::default()
+        })
+        .await
+        .expect("Core should recover from corrupt store partitions");
+
+        let resp = core.rpc(json!({ "type": "get_bootstrap" })).await;
+        assert_eq!(resp["ok"], json!(true), "get_bootstrap failed: {resp}");
+        let warnings = resp["data"]["store_recovery_warnings"]
+            .as_array()
+            .expect("store_recovery_warnings array");
+        assert_eq!(warnings.len(), 2);
+
+        let affected: Vec<&str> = warnings
+            .iter()
+            .filter_map(|w| w["affected_data"].as_str())
+            .collect();
+        assert_eq!(affected, vec!["client_store", "sidebar_membership"]);
+        for w in warnings {
+            let qpath = w["quarantine_path"]
+                .as_str()
+                .expect("quarantine_path string");
+            assert!(
+                Path::new(qpath).is_file(),
+                "quarantine file should exist at {qpath}"
+            );
+        }
+
+        // Membership recovery must start empty and must NOT spawn or resume any stopped sessions.
+        let sessions = resp["data"]["sessions"].as_array().expect("sessions array");
+        assert!(
+            sessions.is_empty(),
+            "membership recovery must not start or resume stopped sessions"
+        );
+
+        drop(core);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

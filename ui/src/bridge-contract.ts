@@ -26,6 +26,12 @@ export interface ConfigWatcherStatus {
   error?: string | null;
 }
 
+export interface StoreRecoveryWarning {
+  affected_data: string;
+  message: string;
+  quarantine_path: string;
+}
+
 export interface BootstrapSnapshot {
   app_mode: "desktop" | "headless_dev";
   polytoken_binary_version: string;
@@ -37,6 +43,7 @@ export interface BootstrapSnapshot {
   configured_theme_id?: string | null;
   configured_theme_variant?: string | null;
   config_watcher_status?: ConfigWatcherStatus | null;
+  store_recovery_warnings?: StoreRecoveryWarning[];
   slash_commands: SlashCommandMeta[];
   tui_actions: TuiActionMeta[];
   tools: ToolMeta[];

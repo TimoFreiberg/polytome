@@ -8,11 +8,107 @@ use std::sync::{Arc, Mutex as StdMutex};
 use anyhow::{Context, Result};
 use pt_bridge::{
     ClientStoreNamespace, ClientStoreSnapshot, EvidenceEntry, PartialClientPreferences,
-    RecentProjectEntry, SshHostConfig,
+    RecentProjectEntry, SshHostConfig, StoreRecoveryWarning,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
+
+pub const CURRENT_STORE_SCHEMA_VERSION: u64 = 1;
+
+enum PartitionReadOutcome<T> {
+    Loaded(T),
+    Missing,
+    Malformed,
+}
+
+fn check_schema_version(value: &Value, path: &Path, label: &str) -> Result<bool> {
+    let Some(obj) = value.as_object() else {
+        return Ok(true);
+    };
+    let Some(version_val) = obj.get("schema_version") else {
+        return Ok(true);
+    };
+    match version_val.as_u64() {
+        Some(v) if v == CURRENT_STORE_SCHEMA_VERSION => Ok(true),
+        Some(v) if v > CURRENT_STORE_SCHEMA_VERSION => Err(anyhow::anyhow!(
+            "unsupported {label} schema_version {v} in {} (maximum supported: {CURRENT_STORE_SCHEMA_VERSION})",
+            path.display()
+        )),
+        _ => Ok(false),
+    }
+}
+
+fn read_json_partition<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    label: &str,
+    strip_schema_version: bool,
+) -> Result<PartitionReadOutcome<T>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PartitionReadOutcome::Missing);
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("read {label} {}", path.display()));
+        }
+    };
+    let mut value: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => return Ok(PartitionReadOutcome::Malformed),
+    };
+    if !check_schema_version(&value, path, label)? {
+        return Ok(PartitionReadOutcome::Malformed);
+    }
+    if strip_schema_version {
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("schema_version");
+        }
+    }
+    match serde_json::from_value::<T>(value) {
+        Ok(parsed) => Ok(PartitionReadOutcome::Loaded(parsed)),
+        Err(_) => Ok(PartitionReadOutcome::Malformed),
+    }
+}
+
+fn quarantine_corrupt_file(path: &Path, label: &str) -> Result<PathBuf> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("{label} path has no parent directory"))?;
+    let stem = path
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("store");
+    let ts_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let unique = uuid::Uuid::new_v4().simple();
+    let quarantine_path = parent.join(format!("{stem}.corrupt-{ts_secs}-{unique}.json"));
+
+    std::fs::rename(path, &quarantine_path).with_context(|| {
+        format!(
+            "quarantine corrupt {label} from {} to {} (refusing to overwrite original file)",
+            path.display(),
+            quarantine_path.display()
+        )
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&quarantine_path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| {
+                format!(
+                    "chmod 0600 quarantined {label} {}",
+                    quarantine_path.display()
+                )
+            })?;
+    }
+
+    Ok(quarantine_path)
+}
 
 fn atomic_write_0600(target_path: &Path, label: &str, bytes: &[u8]) -> Result<()> {
     let parent = target_path
@@ -78,30 +174,59 @@ pub struct ClientStore {
     evidence_path: PathBuf,
     snapshot: ClientStoreSnapshot,
     session_evidence: BTreeMap<String, Vec<EvidenceEntry>>,
+    recovery_warnings: Vec<StoreRecoveryWarning>,
 }
 
 impl ClientStore {
     /// Load the store from `state_dir`, falling back to defaults when absent.
     ///
+    /// Malformed JSON partitions are quarantined independently with `0600` permissions
+    /// and reset to clean defaults with a structured [`StoreRecoveryWarning`].
+    /// Permission, I/O, and unsupported `schema_version` errors fail load without
+    /// quarantining or overwriting the file.
+    ///
     /// Transparently migrates any legacy `session_evidence` embedded in `client-store.json`
     /// into `session-evidence.json` when the separate evidence partition does not yet exist.
     pub fn load(state_dir: &Path) -> Result<Self> {
+        Self::load_with_quarantine(state_dir, quarantine_corrupt_file)
+    }
+
+    fn load_with_quarantine<F>(state_dir: &Path, quarantine: F) -> Result<Self>
+    where
+        F: Fn(&Path, &str) -> Result<PathBuf>,
+    {
         let path = state_dir.join("client-store.json");
         let evidence_path = state_dir.join("session-evidence.json");
-        let legacy: LegacyClientStoreFile = match std::fs::read_to_string(&path) {
-            Ok(raw) => serde_json::from_str(&raw)
-                .with_context(|| format!("parse client store {}", path.display()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+
+        let client_outcome =
+            read_json_partition::<LegacyClientStoreFile>(&path, "client store", false)?;
+        let evidence_outcome = read_json_partition::<BTreeMap<String, Vec<EvidenceEntry>>>(
+            &evidence_path,
+            "session evidence",
+            true,
+        )?;
+
+        let mut recovery_warnings = Vec::new();
+        let legacy = match client_outcome {
+            PartitionReadOutcome::Loaded(parsed) => parsed,
+            PartitionReadOutcome::Missing => LegacyClientStoreFile::default(),
+            PartitionReadOutcome::Malformed => {
+                let quarantine_path = quarantine(&path, "client store")?;
+                let quarantine_str = quarantine_path.to_string_lossy().into_owned();
+                recovery_warnings.push(StoreRecoveryWarning {
+                    affected_data: "client_store".to_string(),
+                    message: format!(
+                        "Client preferences and drafts (client-store.json) were corrupted and reset to defaults. The unreadable file was quarantined at {quarantine_str}."
+                    ),
+                    quarantine_path: quarantine_str,
+                });
                 LegacyClientStoreFile::default()
             }
-            Err(error) => {
-                return Err(error).with_context(|| format!("read client store {}", path.display()));
-            }
         };
-        let session_evidence = match std::fs::read_to_string(&evidence_path) {
-            Ok(raw) => serde_json::from_str(&raw)
-                .with_context(|| format!("parse session evidence {}", evidence_path.display()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+
+        let session_evidence = match evidence_outcome {
+            PartitionReadOutcome::Loaded(parsed) => parsed,
+            PartitionReadOutcome::Missing => {
                 if !legacy.session_evidence.is_empty() {
                     let bytes = serde_json::to_vec_pretty(&legacy.session_evidence)
                         .context("serialize migrated session evidence")?;
@@ -109,17 +234,31 @@ impl ClientStore {
                 }
                 legacy.session_evidence
             }
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("read session evidence {}", evidence_path.display()));
+            PartitionReadOutcome::Malformed => {
+                let quarantine_path = quarantine(&evidence_path, "session evidence")?;
+                let quarantine_str = quarantine_path.to_string_lossy().into_owned();
+                recovery_warnings.push(StoreRecoveryWarning {
+                    affected_data: "session_evidence".to_string(),
+                    message: format!(
+                        "Session file evidence (session-evidence.json) was corrupted and reset to empty. The unreadable file was quarantined at {quarantine_str}."
+                    ),
+                    quarantine_path: quarantine_str,
+                });
+                BTreeMap::new()
             }
         };
+
         Ok(Self {
             path,
             evidence_path,
             snapshot: legacy.snapshot,
             session_evidence,
+            recovery_warnings,
         })
+    }
+
+    pub fn recovery_warnings(&self) -> &[StoreRecoveryWarning] {
+        &self.recovery_warnings
     }
 
     pub fn snapshot(&self) -> ClientStoreSnapshot {
@@ -413,6 +552,7 @@ fn run_store_worker(
 pub struct AsyncClientStore {
     cache: Arc<StdMutex<ClientStoreReadCache>>,
     tx: mpsc::UnboundedSender<StoreWriteOp>,
+    recovery_warnings: Vec<StoreRecoveryWarning>,
 }
 
 impl AsyncClientStore {
@@ -424,6 +564,7 @@ impl AsyncClientStore {
     }
 
     pub fn from_store(store: ClientStore) -> Self {
+        let recovery_warnings = store.recovery_warnings.clone();
         let cache = Arc::new(StdMutex::new(ClientStoreReadCache {
             snapshot: store.snapshot.clone(),
             session_evidence: store.session_evidence.clone(),
@@ -431,7 +572,15 @@ impl AsyncClientStore {
         let (tx, rx) = mpsc::unbounded_channel();
         let worker_cache = Arc::clone(&cache);
         tokio::task::spawn_blocking(move || run_store_worker(store, worker_cache, rx));
-        Self { cache, tx }
+        Self {
+            cache,
+            tx,
+            recovery_warnings,
+        }
+    }
+
+    pub fn recovery_warnings(&self) -> &[StoreRecoveryWarning] {
+        &self.recovery_warnings
     }
 
     pub fn snapshot(&self) -> ClientStoreSnapshot {
@@ -546,27 +695,51 @@ pub struct SidebarMembershipStore {
     path: PathBuf,
     snapshot: SidebarMembershipSnapshot,
     dirty: bool,
+    recovery_warnings: Vec<StoreRecoveryWarning>,
 }
 
 impl SidebarMembershipStore {
     pub fn load(state_dir: &Path) -> Result<Self> {
+        Self::load_with_quarantine(state_dir, quarantine_corrupt_file)
+    }
+
+    fn load_with_quarantine<F>(state_dir: &Path, quarantine: F) -> Result<Self>
+    where
+        F: Fn(&Path, &str) -> Result<PathBuf>,
+    {
         let path = state_dir.join("sidebar-membership.json");
-        let snapshot = match std::fs::read_to_string(&path) {
-            Ok(raw) => serde_json::from_str(&raw)
-                .with_context(|| format!("parse sidebar membership {}", path.display()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        let outcome = read_json_partition::<SidebarMembershipSnapshot>(
+            &path,
+            "sidebar membership",
+            false,
+        )?;
+        let mut recovery_warnings = Vec::new();
+        let snapshot = match outcome {
+            PartitionReadOutcome::Loaded(parsed) => parsed,
+            PartitionReadOutcome::Missing => SidebarMembershipSnapshot::default(),
+            PartitionReadOutcome::Malformed => {
+                let quarantine_path = quarantine(&path, "sidebar membership")?;
+                let quarantine_str = quarantine_path.to_string_lossy().into_owned();
+                recovery_warnings.push(StoreRecoveryWarning {
+                    affected_data: "sidebar_membership".to_string(),
+                    message: format!(
+                        "Sidebar session membership (sidebar-membership.json) was corrupted and reset to empty. Live sessions will be rediscovered automatically without resuming stopped sessions. The unreadable file was quarantined at {quarantine_str}."
+                    ),
+                    quarantine_path: quarantine_str,
+                });
                 SidebarMembershipSnapshot::default()
-            }
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("read sidebar membership {}", path.display()));
             }
         };
         Ok(Self {
             path,
             snapshot,
             dirty: false,
+            recovery_warnings,
         })
+    }
+
+    pub fn recovery_warnings(&self) -> &[StoreRecoveryWarning] {
+        &self.recovery_warnings
     }
 
     pub fn snapshot(&self) -> &SidebarMembershipSnapshot {
@@ -1154,6 +1327,381 @@ mod tests {
         assert_eq!(store.session_evidence("local:s1"), vec![entry]);
 
         std::fs::remove_dir(&store_path).expect("unblock store path");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn assert_mode_0600(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .expect("stat quarantined file")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600 permissions on {}, got {mode:o}", path.display());
+    }
+
+    fn list_corrupt_files(dir: &Path, stem: &str) -> Vec<PathBuf> {
+        let prefix = format!("{stem}.corrupt-");
+        std::fs::read_dir(dir)
+            .expect("read state dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".json"))
+            })
+            .collect()
+    }
+
+    fn sample_evidence_entry(abs_path: &str) -> EvidenceEntry {
+        EvidenceEntry {
+            call_id: Some("call-1".to_string()),
+            prompt_id: Some("prompt-1".to_string()),
+            turn_index: 1,
+            kind: pt_bridge::EvidenceKind::Edit,
+            abs_path: abs_path.to_string(),
+            diff_preview: None,
+            subagent_id: None,
+        }
+    }
+
+    #[test]
+    fn malformed_client_store_is_quarantined_0600_while_other_partitions_load_intact() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-corrupt-client-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        // Write healthy session-evidence.json and sidebar-membership.json.
+        let evidence_entry = sample_evidence_entry("/tmp/repo/keep.rs");
+        let mut evidence_map = BTreeMap::new();
+        evidence_map.insert("local:s1".to_string(), vec![evidence_entry.clone()]);
+        std::fs::write(
+            dir.join("session-evidence.json"),
+            serde_json::to_vec_pretty(&evidence_map).expect("serialize evidence"),
+        )
+        .expect("write healthy session-evidence");
+
+        let mut healthy_membership = SidebarMembershipStore::load(&dir).expect("init membership");
+        healthy_membership
+            .admit_working("local:s1")
+            .expect("admit s1");
+
+        // Write malformed client-store.json with looser permissions (0644) to verify quarantine tightens to 0600.
+        let corrupt_bytes = b"{\"preferences\": { truncated";
+        let client_path = dir.join("client-store.json");
+        std::fs::write(&client_path, corrupt_bytes).expect("write corrupt client-store");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&client_path, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 0644 corrupt client-store");
+        }
+
+        let store = ClientStore::load(&dir).expect("recover corrupt client store");
+        assert_eq!(store.snapshot(), ClientStoreSnapshot::default());
+        assert_eq!(store.session_evidence("local:s1"), vec![evidence_entry]);
+        assert!(!client_path.exists(), "corrupt client-store.json should be moved to quarantine");
+
+        assert_eq!(store.recovery_warnings().len(), 1);
+        let warning = &store.recovery_warnings()[0];
+        assert_eq!(warning.affected_data, "client_store");
+        assert!(warning.message.contains("client-store.json"));
+        assert!(warning.message.contains(&warning.quarantine_path));
+
+        let quarantine_path = PathBuf::from(&warning.quarantine_path);
+        assert!(quarantine_path.is_file(), "quarantine file must exist");
+        assert_eq!(
+            std::fs::read(&quarantine_path).expect("read quarantine file"),
+            corrupt_bytes
+        );
+        #[cfg(unix)]
+        assert_mode_0600(&quarantine_path);
+
+        // Other two partitions were NOT quarantined and load intact.
+        assert!(list_corrupt_files(&dir, "session-evidence").is_empty());
+        assert!(list_corrupt_files(&dir, "sidebar-membership").is_empty());
+        let membership = SidebarMembershipStore::load(&dir).expect("load healthy membership");
+        assert!(membership.recovery_warnings().is_empty());
+        assert!(membership.snapshot().working_set.contains("local:s1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_session_evidence_and_sidebar_membership_recover_independently() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-corrupt-independent-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        // Seed healthy client-store.json and sidebar-membership.json.
+        let mut initial_store = ClientStore::load(&dir).expect("init client store");
+        initial_store
+            .save_preferences(PartialClientPreferences {
+                theme_id: Some("rose-pine".to_string()),
+                ..PartialClientPreferences::default()
+            })
+            .expect("save theme");
+        let mut initial_membership = SidebarMembershipStore::load(&dir).expect("init membership");
+        initial_membership
+            .admit_working("local:keep-me")
+            .expect("admit session");
+
+        // 1. Corrupt ONLY session-evidence.json.
+        let corrupt_evidence = b"not valid json at all";
+        std::fs::write(dir.join("session-evidence.json"), corrupt_evidence)
+            .expect("write corrupt evidence");
+
+        let recovered_store = ClientStore::load(&dir).expect("recover corrupt session evidence");
+        assert_eq!(
+            recovered_store.snapshot().preferences.theme_id.as_deref(),
+            Some("rose-pine"),
+            "healthy client-store.json must remain intact"
+        );
+        assert!(recovered_store.session_evidence("local:keep-me").is_empty());
+        assert_eq!(recovered_store.recovery_warnings().len(), 1);
+        let ev_warning = &recovered_store.recovery_warnings()[0];
+        assert_eq!(ev_warning.affected_data, "session_evidence");
+        let ev_quarantine = PathBuf::from(&ev_warning.quarantine_path);
+        assert_eq!(
+            std::fs::read(&ev_quarantine).expect("read quarantined evidence"),
+            corrupt_evidence
+        );
+        #[cfg(unix)]
+        assert_mode_0600(&ev_quarantine);
+
+        let intact_membership = SidebarMembershipStore::load(&dir).expect("membership still intact");
+        assert!(intact_membership.recovery_warnings().is_empty());
+        assert!(intact_membership.snapshot().working_set.contains("local:keep-me"));
+
+        // 2. Now restore healthy session-evidence.json and corrupt ONLY sidebar-membership.json.
+        let mut store_for_evidence = recovered_store;
+        let entry = sample_evidence_entry("/tmp/repo/evidence.rs");
+        store_for_evidence
+            .set_session_evidence("local:keep-me", vec![entry.clone()])
+            .expect("persist healthy evidence");
+
+        let corrupt_membership = b"[1, 2, 3]"; // wrong JSON shape for SidebarMembershipSnapshot
+        std::fs::write(dir.join("sidebar-membership.json"), corrupt_membership)
+            .expect("write corrupt membership");
+
+        let recovered_membership =
+            SidebarMembershipStore::load(&dir).expect("recover corrupt sidebar membership");
+        assert!(recovered_membership.snapshot().working_order.is_empty());
+        assert!(recovered_membership.snapshot().working_set.is_empty());
+        assert!(recovered_membership.snapshot().archived.is_empty());
+        assert!(!recovered_membership.is_dirty());
+        assert_eq!(recovered_membership.recovery_warnings().len(), 1);
+        let mem_warning = &recovered_membership.recovery_warnings()[0];
+        assert_eq!(mem_warning.affected_data, "sidebar_membership");
+        let mem_quarantine = PathBuf::from(&mem_warning.quarantine_path);
+        assert_eq!(
+            std::fs::read(&mem_quarantine).expect("read quarantined membership"),
+            corrupt_membership
+        );
+        #[cfg(unix)]
+        assert_mode_0600(&mem_quarantine);
+
+        // ClientStore + session-evidence remain completely intact.
+        let reloaded_store = ClientStore::load(&dir).expect("reload healthy client & evidence");
+        assert!(reloaded_store.recovery_warnings().is_empty());
+        assert_eq!(
+            reloaded_store.snapshot().preferences.theme_id.as_deref(),
+            Some("rose-pine")
+        );
+        assert_eq!(reloaded_store.session_evidence("local:keep-me"), vec![entry]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsupported_schema_version_fails_without_quarantine_or_overwrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-future-schema-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        // client-store.json with future schema_version
+        let future_client = serde_json::to_vec_pretty(&json!({
+            "schema_version": 99,
+            "preferences": { "theme_id": "future-theme" }
+        }))
+        .expect("serialize future client");
+        let client_path = dir.join("client-store.json");
+        std::fs::write(&client_path, &future_client).expect("write future client");
+        let err = ClientStore::load(&dir)
+            .err()
+            .expect("future client-store schema_version must fail");
+        assert!(err.to_string().contains("schema_version"));
+        assert_eq!(std::fs::read(&client_path).expect("read client"), future_client);
+        assert!(list_corrupt_files(&dir, "client-store").is_empty());
+        std::fs::remove_file(&client_path).expect("cleanup client-store");
+
+        // session-evidence.json with future schema_version
+        let future_evidence = serde_json::to_vec_pretty(&json!({
+            "schema_version": 42,
+            "local:s1": []
+        }))
+        .expect("serialize future evidence");
+        let evidence_path = dir.join("session-evidence.json");
+        std::fs::write(&evidence_path, &future_evidence).expect("write future evidence");
+        let err = ClientStore::load(&dir)
+            .err()
+            .expect("future session-evidence schema_version must fail");
+        assert!(err.to_string().contains("schema_version"));
+        assert_eq!(
+            std::fs::read(&evidence_path).expect("read evidence"),
+            future_evidence
+        );
+        assert!(list_corrupt_files(&dir, "session-evidence").is_empty());
+        std::fs::remove_file(&evidence_path).expect("cleanup session-evidence");
+
+        // sidebar-membership.json with future schema_version
+        let future_membership = serde_json::to_vec_pretty(&json!({
+            "schema_version": 7,
+            "working_order": ["local:s1"]
+        }))
+        .expect("serialize future membership");
+        let membership_path = dir.join("sidebar-membership.json");
+        std::fs::write(&membership_path, &future_membership).expect("write future membership");
+        let err = SidebarMembershipStore::load(&dir)
+            .err()
+            .expect("future sidebar-membership schema_version must fail");
+        assert!(err.to_string().contains("schema_version"));
+        assert_eq!(
+            std::fs::read(&membership_path).expect("read membership"),
+            future_membership
+        );
+        assert!(list_corrupt_files(&dir, "sidebar-membership").is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_and_io_errors_do_not_quarantine_or_overwrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-io-perm-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        // I/O error: target path is a directory (IsADirectory).
+        let client_dir = dir.join("client-store.json");
+        std::fs::create_dir(&client_dir).expect("create blocking dir");
+        assert!(ClientStore::load(&dir).is_err(), "IsADirectory must fail load");
+        assert!(client_dir.is_dir(), "blocking directory must remain untouched");
+        assert!(list_corrupt_files(&dir, "client-store").is_empty());
+        std::fs::remove_dir(&client_dir).expect("remove blocking dir");
+
+        // PermissionDenied on Unix when not running as root.
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+
+            for (filename, stem, is_membership) in [
+                ("client-store.json", "client-store", false),
+                ("session-evidence.json", "session-evidence", false),
+                ("sidebar-membership.json", "sidebar-membership", true),
+            ] {
+                let path = dir.join(filename);
+                let original = b"{\"preserved\":true}";
+                std::fs::write(&path, original).expect("write file");
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+                    .expect("chmod 0000");
+
+                let res = if is_membership {
+                    SidebarMembershipStore::load(&dir).map(|_| ())
+                } else {
+                    ClientStore::load(&dir).map(|_| ())
+                };
+                assert!(res.is_err(), "PermissionDenied on {filename} must fail load");
+                assert!(
+                    list_corrupt_files(&dir, stem).is_empty(),
+                    "PermissionDenied on {filename} must NOT create quarantine file"
+                );
+
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                    .expect("restore 0600");
+                assert_eq!(
+                    std::fs::read(&path).expect("read original"),
+                    original,
+                    "{filename} must remain untouched after PermissionDenied"
+                );
+                std::fs::remove_file(&path).expect("remove test file");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_quarantine_refuses_to_overwrite_original_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-failed-quarantine-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let corrupt_client = b"{corrupt client}";
+        let corrupt_evidence = b"{corrupt evidence}";
+        let corrupt_membership = b"{corrupt membership}";
+
+        let client_path = dir.join("client-store.json");
+        let evidence_path = dir.join("session-evidence.json");
+        let membership_path = dir.join("sidebar-membership.json");
+
+        std::fs::write(&client_path, corrupt_client).expect("write corrupt client");
+        std::fs::write(&evidence_path, corrupt_evidence).expect("write corrupt evidence");
+        std::fs::write(&membership_path, corrupt_membership).expect("write corrupt membership");
+
+        // Deterministic quarantine failure via seam: must fail load and leave original files intact.
+        let fail_quarantine = |_path: &Path, label: &str| -> Result<PathBuf> {
+            Err(anyhow::anyhow!("simulated quarantine rename failure for {label}"))
+        };
+        assert!(ClientStore::load_with_quarantine(&dir, fail_quarantine).is_err());
+        assert!(SidebarMembershipStore::load_with_quarantine(&dir, fail_quarantine).is_err());
+        assert_eq!(std::fs::read(&client_path).expect("read client"), corrupt_client);
+        assert_eq!(std::fs::read(&evidence_path).expect("read evidence"), corrupt_evidence);
+        assert_eq!(
+            std::fs::read(&membership_path).expect("read membership"),
+            corrupt_membership
+        );
+
+        // Real filesystem quarantine failure on Unix (read-only state_dir 0500) when not root.
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500))
+                .expect("chmod 0500 state_dir");
+
+            let client_res = ClientStore::load(&dir);
+            let membership_res = SidebarMembershipStore::load(&dir);
+
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .expect("restore 0700 state_dir");
+
+            assert!(
+                client_res.is_err(),
+                "ClientStore::load must fail when quarantine rename is denied"
+            );
+            assert!(
+                membership_res.is_err(),
+                "SidebarMembershipStore::load must fail when quarantine rename is denied"
+            );
+            assert_eq!(std::fs::read(&client_path).expect("read client"), corrupt_client);
+            assert_eq!(std::fs::read(&evidence_path).expect("read evidence"), corrupt_evidence);
+            assert_eq!(
+                std::fs::read(&membership_path).expect("read membership"),
+                corrupt_membership
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

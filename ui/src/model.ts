@@ -7,6 +7,7 @@ import type {
   ProjectCandidateEntry,
   SessionReloadStatus,
   SessionViewSnapshot,
+  StoreRecoveryWarning,
   ThemeCatalogEntry,
 } from "./bridge-contract";
 import type { BridgeConnectionState } from "./transport";
@@ -154,6 +155,7 @@ export interface Client {
   isSubscriptionReady?: (id: string) => boolean;
   loadOlder?: (id: string) => Promise<void>;
   configWatcherStatus?: () => ConfigWatcherStatus | null;
+  storeRecoveryWarnings?: () => StoreRecoveryWarning[];
   configure?: (
     hosts: SshHostInput[],
     opts?: { writeId?: number },

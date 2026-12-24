@@ -408,4 +408,41 @@ describe("live() local draft archive/restore (H1) and retarget (M6)", () => {
       client.dispose();
     }
   });
+
+  it("surfaces store_recovery_warnings from get_bootstrap", async () => {
+    const warnings = [
+      {
+        affected_data: "client_store",
+        message: "Client preferences were corrupted and reset to defaults.",
+        quarantine_path: "/tmp/state/client-store.corrupt-123-abc.json",
+      },
+    ];
+    rpcCallMock.mockImplementationOnce(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          store_recovery_warnings: warnings,
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      expect(client.storeRecoveryWarnings?.()).toEqual(warnings);
+    } finally {
+      client.dispose();
+    }
+  });
 });

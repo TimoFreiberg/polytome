@@ -10,6 +10,7 @@ import type {
   SessionSummary,
   HostSummary,
   ArchivedSessionEntry,
+  StoreRecoveryWarning,
   TranscriptItem,
 } from "./bridge-contract";
 import type { ArchiveSessionResponse } from "./responses";
@@ -1094,6 +1095,9 @@ export async function live(): Promise<Live> {
   let fleetEventEpoch = 0;
   const [configWatcherStatus, setConfigWatcherStatus] =
     createSignal<ConfigWatcherStatus | null>(null);
+  const [storeRecoveryWarnings, setStoreRecoveryWarnings] = createSignal<
+    StoreRecoveryWarning[]
+  >([]);
   let hostsEventEpoch = 0;
   let configWatcherEventEpoch = 0;
   const inFlightSnapshotBuffers = new Map<
@@ -1227,6 +1231,9 @@ export async function live(): Promise<Live> {
             if (configWatcherEventEpoch === configWatcherStart) {
               configWatcherEventEpoch += 1;
               setConfigWatcherStatus(res.config_watcher_status ?? null);
+            }
+            if (Array.isArray(res.store_recovery_warnings)) {
+              setStoreRecoveryWarnings(res.store_recovery_warnings);
             }
           });
           notifyArchiveSettled(settled);
@@ -1780,6 +1787,7 @@ export async function live(): Promise<Live> {
     ) {
       setConfigWatcherStatus(boot.config_watcher_status ?? null);
     }
+    setStoreRecoveryWarnings(boot.store_recovery_warnings ?? []);
   });
   hydrateClientStore(boot.client_store);
   refreshUnsentDraftFlags();
@@ -2747,6 +2755,7 @@ export async function live(): Promise<Live> {
     ],
     hosts: () => rows.hosts,
     configWatcherStatus,
+    storeRecoveryWarnings,
     themes: () => boot.themes ?? [],
     configuredTheme: () => {
       const v = (boot.configured_theme_variant || "auto").toLowerCase();
