@@ -608,6 +608,20 @@ test("FR #6 & FR #7: no cwd dropdown, PTY closed frame disposes and closes tab, 
           rows: req.rows ?? 24,
           alive: true,
         };
+      } else if (req.type === "terminal_attach") {
+        const terminalId = String(req.terminal_id ?? `term-${nextTermSeq}`);
+        data = {
+          terminal: {
+            terminal_id: terminalId,
+            stream_name: terminalId.replace(/^term-/, "term-stream-"),
+            cwd: "/tmp/term-repo",
+            cols: 80,
+            rows: 24,
+            alive: true,
+          },
+          scrollback_base64: "",
+          scrollback_seq: 0,
+        };
       } else if (req.type === "terminal_resize" || req.type === "terminal_close" || req.type === "terminal_write") {
         data = { ok: true };
       } else if (req.type === "get_workbench_state") {
@@ -865,6 +879,20 @@ test("Terminal EOF ownership: collapse, session switch, repeated EOF, late EOF a
         };
         aliveTerminals.set(terminalId, info);
         data = info;
+      } else if (req.type === "terminal_attach") {
+        const info = aliveTerminals.get(String(req.terminal_id)) ?? {
+          terminal_id: String(req.terminal_id),
+          stream_name: String(req.terminal_id).replace(/^term-/, "term-stream-"),
+          cwd: "/tmp/term-repo",
+          cols: 80,
+          rows: 24,
+          alive: true,
+        };
+        data = {
+          terminal: info,
+          scrollback_base64: "",
+          scrollback_seq: 0,
+        };
       } else if (req.type === "terminal_close") {
         aliveTerminals.delete(req.terminal_id);
         data = { ok: true };
@@ -1109,6 +1137,20 @@ test("Terminal EOF reconciliation: missed exit on reload/reconnect closes persis
           cols: req.cols ?? 80,
           rows: req.rows ?? 24,
           alive: true,
+        };
+      } else if (req.type === "terminal_attach") {
+        const tid = String(req.terminal_id ?? `term-${nextTermSeq}`);
+        data = {
+          terminal: {
+            terminal_id: tid,
+            stream_name: tid.replace(/^term-/, "term-stream-"),
+            cwd: "/tmp/term-repo",
+            cols: 80,
+            rows: 24,
+            alive: aliveInRust,
+          },
+          scrollback_base64: "",
+          scrollback_seq: 0,
         };
       } else if (req.type === "terminal_resize" || req.type === "terminal_close" || req.type === "terminal_write") {
         data = { ok: true };
@@ -1697,6 +1739,20 @@ test("Integrated Terminal polish: cwd label, Clear/Kill/Restart controls, Cmd+F 
           rows: req.rows ?? 24,
           alive: true,
         };
+      } else if (req.type === "terminal_attach") {
+        const tid = String(req.terminal_id ?? `term-${nextTermSeq}`);
+        data = {
+          terminal: {
+            terminal_id: tid,
+            stream_name: tid.replace(/^term-/, "term-stream-"),
+            cwd: "/tmp/my-project",
+            cols: 80,
+            rows: 24,
+            alive: true,
+          },
+          scrollback_base64: "",
+          scrollback_seq: 0,
+        };
       } else if (req.type === "terminal_close") {
         closeCalls.push(String(req.terminal_id));
         data = { ok: true };
@@ -1896,6 +1952,20 @@ test("Terminal Kill awaits confirmation, retains recoverable state on failure, h
           rows: req.rows ?? 24,
           alive: true,
         };
+      } else if (req.type === "terminal_attach") {
+        const tid = String(req.terminal_id ?? `term-${nextTermSeq}`);
+        data = {
+          terminal: {
+            terminal_id: tid,
+            stream_name: tid.replace(/^term-/, "term-stream-"),
+            cwd: "/tmp/kill-proj",
+            cols: 80,
+            rows: 24,
+            alive: true,
+          },
+          scrollback_base64: "",
+          scrollback_seq: 0,
+        };
       } else if (req.type === "terminal_resize" || req.type === "terminal_write") {
         data = { ok: true };
       } else if (req.type === "put_client_store_entry") {
@@ -1960,5 +2030,329 @@ test("Terminal Kill awaits confirmation, retains recoverable state on failure, h
   releasePendingClose!();
   await page.waitForTimeout(100);
   await expect(pane).toHaveAttribute("data-terminal-status", "exited");
+  expect(pageErrors).toEqual([]);
+});
+
+test("New terminal uses unified subscribe -> attach -> replay/dedupe path without losing initial prompt", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const order: string[] = [];
+  const streamIds = new Map<string, number>();
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const parsed = JSON.parse(String(raw));
+      if (parsed.stream_sub) {
+        order.push(`stream_sub:${parsed.stream_sub.stream}`);
+        streamIds.set(parsed.stream_sub.stream, parsed.stream_sub.id);
+        return;
+      }
+      if (parsed.stream_unsub) return;
+      const { req, id } = parsed;
+      if (!req || typeof req.type !== "string") return;
+
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:sess-new-replay",
+              host_id: "local",
+              session_id: "sess-new-replay",
+              title: "New Terminal Replay",
+              project_path: "/tmp/replay-proj",
+              lifecycle: "live",
+              activity: "idle",
+              active_model: "Model",
+              active_facet: "execute",
+              updated_at: "2026-12-23T00:00:00Z",
+              unread: false,
+              pinned: false,
+              pending_interrogatives: 0,
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          header: {
+            active_model: "Model",
+            permission_monitor: "ask",
+            active_facet: "execute",
+            project_cwd: "/tmp/replay-proj",
+            cwd: "/tmp/replay-proj",
+          },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "terminal_list") {
+        data = { terminals: [] };
+      } else if (req.type === "terminal_create") {
+        order.push("terminal_create");
+        data = {
+          terminal_id: "term-new-1",
+          stream_name: "term-stream-new-1",
+          cwd: "/tmp/replay-proj",
+          cols: req.cols ?? 80,
+          rows: req.rows ?? 24,
+          alive: true,
+        };
+      } else if (req.type === "terminal_attach") {
+        order.push(`terminal_attach:${req.terminal_id}`);
+        const sid = streamIds.get("term-stream-new-1");
+        expect(sid).toBeDefined();
+        // Inject overlapping frame (seq 2 <= scrollback_seq 2) and post-snapshot live frame (seq 3)
+        // while terminal_attach is in flight, before sending the attach response.
+        ws.send(
+          JSON.stringify({
+            stream_id: sid,
+            frame: {
+              kind: "bytes",
+              seq: 2,
+              data_base64: Buffer.from("OVERLAP_PROMPT$\r\n", "utf8").toString("base64"),
+            },
+          }),
+        );
+        ws.send(
+          JSON.stringify({
+            stream_id: sid,
+            frame: {
+              kind: "bytes",
+              seq: 3,
+              data_base64: Buffer.from("LIVE_AFTER_ATTACH\r\n", "utf8").toString("base64"),
+            },
+          }),
+        );
+        data = {
+          terminal: {
+            terminal_id: "term-new-1",
+            stream_name: "term-stream-new-1",
+            cwd: "/tmp/replay-proj",
+            cols: 80,
+            rows: 24,
+            alive: true,
+          },
+          scrollback_base64: Buffer.from(
+            "INITIAL_PROMPT_BEFORE_SUB$\r\nOVERLAP_PROMPT$\r\n",
+            "utf8",
+          ).toString("base64"),
+          scrollback_seq: 2,
+        };
+      } else if (req.type === "terminal_resize" || req.type === "terminal_close" || req.type === "terminal_write") {
+        data = { ok: true };
+      } else if (req.type === "put_client_store_entry") {
+        data = { saved: true };
+      } else if (req.type === "get_prompt_history") {
+        data = { entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.setViewportSize({ width: 1340, height: 870 });
+  await page.goto("/?pt_token=test");
+  await expect(page.locator(".session", { hasText: "New Terminal Replay" })).toBeVisible({ timeout: 10_000 });
+  await page.locator(".session", { hasText: "New Terminal Replay" }).locator("button.fill").click();
+
+  await page.keyboard.press("Meta+j");
+  const pane = page.locator("[data-terminal-pane]");
+  await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 10_000 });
+  await expect(pane).toHaveAttribute("data-terminal-id", "term-new-1");
+
+  expect(order).toEqual([
+    "terminal_create",
+    "stream_sub:term-stream-new-1",
+    "terminal_attach:term-new-1",
+  ]);
+  await expect.poll(() => terminalText(page), { timeout: 5_000 }).toContain("LIVE_AFTER_ATTACH");
+  const text = await terminalText(page);
+  expect(text).toContain("INITIAL_PROMPT_BEFORE_SUB$");
+  expect(text.match(/OVERLAP_PROMPT\$/g)?.length ?? 0).toBe(1);
+  expect(text.match(/LIVE_AFTER_ATTACH/g)?.length ?? 0).toBe(1);
+  expect(pageErrors).toEqual([]);
+});
+
+test("Terminal writes are serialized FIFO and surface delivery failures without double-executing", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const receivedWrites: string[] = [];
+  let inFlightWrites = 0;
+  let maxConcurrentWrites = 0;
+  let failNextWrite = false;
+  let releaseFirstWrite: (() => void) | null = null;
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const parsed = JSON.parse(String(raw));
+      if (parsed.stream_sub || parsed.stream_unsub) return;
+      const { req, id } = parsed;
+      if (!req || typeof req.type !== "string") return;
+
+      if (req.type === "terminal_write") {
+        const chunk = String(req.data ?? "");
+        receivedWrites.push(chunk);
+        inFlightWrites += 1;
+        maxConcurrentWrites = Math.max(maxConcurrentWrites, inFlightWrites);
+        const finish = (ok: boolean) => {
+          inFlightWrites -= 1;
+          if (ok) {
+            ws.send(JSON.stringify({ id, res: { ok: true, data: { ok: true } } }));
+          } else {
+            ws.send(
+              JSON.stringify({
+                id,
+                res: { ok: false, error: { code: "io_error", message: "pty write broken pipe" } },
+              }),
+            );
+          }
+        };
+        if (receivedWrites.length === 1) {
+          // Hold the first write open briefly to prove subsequent writes queue strictly FIFO.
+          releaseFirstWrite = () => finish(true);
+          return;
+        }
+        if (failNextWrite) {
+          failNextWrite = false;
+          finish(false);
+          return;
+        }
+        finish(true);
+        return;
+      }
+
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:sess-write-err",
+              host_id: "local",
+              session_id: "sess-write-err",
+              title: "Terminal Write Queue",
+              project_path: "/tmp/write-proj",
+              lifecycle: "live",
+              activity: "idle",
+              active_model: "Model",
+              active_facet: "execute",
+              updated_at: "2026-12-23T00:00:00Z",
+              unread: false,
+              pinned: false,
+              pending_interrogatives: 0,
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          header: {
+            active_model: "Model",
+            permission_monitor: "ask",
+            active_facet: "execute",
+            project_cwd: "/tmp/write-proj",
+            cwd: "/tmp/write-proj",
+          },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "terminal_list") {
+        data = { terminals: [] };
+      } else if (req.type === "terminal_create") {
+        data = {
+          terminal_id: "term-wq-1",
+          stream_name: "term-stream-wq-1",
+          cwd: "/tmp/write-proj",
+          cols: req.cols ?? 80,
+          rows: req.rows ?? 24,
+          alive: true,
+        };
+      } else if (req.type === "terminal_attach") {
+        data = {
+          terminal: {
+            terminal_id: "term-wq-1",
+            stream_name: "term-stream-wq-1",
+            cwd: "/tmp/write-proj",
+            cols: 80,
+            rows: 24,
+            alive: true,
+          },
+          scrollback_base64: "",
+          scrollback_seq: 0,
+        };
+      } else if (req.type === "terminal_resize" || req.type === "terminal_close") {
+        data = { ok: true };
+      } else if (req.type === "put_client_store_entry") {
+        data = { saved: true };
+      } else if (req.type === "get_prompt_history") {
+        data = { entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.setViewportSize({ width: 1340, height: 870 });
+  await page.goto("/?pt_token=test");
+  await expect(page.locator(".session", { hasText: "Terminal Write Queue" })).toBeVisible({ timeout: 10_000 });
+  await page.locator(".session", { hasText: "Terminal Write Queue" }).locator("button.fill").click();
+
+  await page.keyboard.press("Meta+j");
+  const pane = page.locator("[data-terminal-pane]");
+  await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 10_000 });
+  await page.locator("[data-terminal-viewport]").click();
+
+  // Type 'a' then 'b' while 'a' is held in flight -> 'b' must wait until 'a' resolves.
+  await page.keyboard.press("KeyA");
+  await expect.poll(() => releaseFirstWrite !== null, { timeout: 5_000 }).toBe(true);
+  await page.keyboard.press("KeyB");
+  await page.waitForTimeout(80);
+  expect(receivedWrites).toEqual(["a"]);
+  expect(maxConcurrentWrites).toBe(1);
+
+  releaseFirstWrite!();
+  await expect.poll(() => receivedWrites, { timeout: 5_000 }).toEqual(["a", "b"]);
+  expect(maxConcurrentWrites).toBe(1);
+
+  // Inject a write failure -> banner surfaces visibly and failed keystroke is NOT blindly replayed.
+  failNextWrite = true;
+  await page.keyboard.press("KeyX");
+  const errBanner = page.locator("[data-terminal-write-error]");
+  await expect(errBanner).toBeVisible({ timeout: 5_000 });
+  await expect(errBanner).toContainText("pty write broken pipe");
+  await expect(pane).toHaveAttribute("data-terminal-status", "running");
+  await page.waitForTimeout(100);
+  expect(receivedWrites).toEqual(["a", "b", "x"]);
+
+  // Subsequent write succeeds in order and clears the error banner.
+  await page.keyboard.press("KeyY");
+  await expect.poll(() => receivedWrites, { timeout: 5_000 }).toEqual(["a", "b", "x", "y"]);
+  await expect(errBanner).toHaveCount(0);
+
+  // Another write failure can be dismissed manually via Dismiss button.
+  failNextWrite = true;
+  await page.keyboard.press("KeyZ");
+  await expect(errBanner).toBeVisible({ timeout: 5_000 });
+  await page.locator("[data-terminal-write-error-dismiss]").click();
+  await expect(errBanner).toHaveCount(0);
   expect(pageErrors).toEqual([]);
 });

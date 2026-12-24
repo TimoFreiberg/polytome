@@ -231,6 +231,20 @@ test.describe("R20 regressions: sandbox closeTab, Xterm IME keyCodes, FileTree c
             alive: true,
           });
         }
+        if (req.type === "terminal_attach") {
+          return reply({
+            terminal: {
+              terminal_id: String(req.terminal_id ?? "term-ime-r20"),
+              stream_name: "term-stream-ime-r20",
+              cwd: "/repo/atlas",
+              cols: 80,
+              rows: 24,
+              alive: true,
+            },
+            scrollback_base64: "",
+            scrollback_seq: 0,
+          });
+        }
         if (req.type === "terminal_write") {
           if (typeof req.data === "string") {
             writtenChunks.push(req.data);

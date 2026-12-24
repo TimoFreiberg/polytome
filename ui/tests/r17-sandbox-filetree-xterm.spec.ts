@@ -403,6 +403,20 @@ test.describe("R17 regressions: SandboxFrame security, FileTree filter refresh, 
             alive: true,
           });
         }
+        if (req.type === "terminal_attach") {
+          return reply({
+            terminal: {
+              terminal_id: String(req.terminal_id ?? "term-ime-1"),
+              stream_name: "term-stream-ime-1",
+              cwd: "/repo/atlas",
+              cols: 80,
+              rows: 24,
+              alive: true,
+            },
+            scrollback_base64: "",
+            scrollback_seq: 0,
+          });
+        }
         if (req.type === "terminal_write") {
           if (typeof req.data === "string") {
             writtenChunks.push(req.data);

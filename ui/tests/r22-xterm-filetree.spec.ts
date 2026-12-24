@@ -98,6 +98,20 @@ test.describe("R22 regressions: XtermAdapter composing keypress guard and FileTr
             alive: true,
           });
         }
+        if (req.type === "terminal_attach") {
+          return reply({
+            terminal: {
+              terminal_id: String(req.terminal_id ?? "term-ime-r22"),
+              stream_name: "term-stream-ime-r22",
+              cwd: "/repo/r22",
+              cols: 80,
+              rows: 24,
+              alive: true,
+            },
+            scrollback_base64: "",
+            scrollback_seq: 0,
+          });
+        }
         if (req.type === "terminal_write") {
           if (typeof req.data === "string") {
             writtenChunks.push(req.data);

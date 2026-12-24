@@ -128,6 +128,21 @@ async function setupMockBridge(
           alive: true,
         });
       }
+      if (req.type === "terminal_attach") {
+        const tid = String(req.terminal_id ?? `term-${termSeq}`);
+        return reply({
+          terminal: {
+            terminal_id: tid,
+            stream_name: tid.replace(/^term-/, "term-stream-"),
+            cwd: "/tmp/repo-a",
+            cols: 80,
+            rows: 24,
+            alive: true,
+          },
+          scrollback_base64: "",
+          scrollback_seq: 0,
+        });
+      }
       if (req.type === "get_store" || req.type === "get_store_namespace") {
         return reply({ entries: {}, value: null });
       }

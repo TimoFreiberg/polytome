@@ -6,6 +6,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 import { activeKeysFor, isImeEvent } from "../keys";
 import { writeClipboard } from "../model";
+import { themeRootOf } from "../themeVars";
 import { openExternalUrl } from "../transport";
 
 export function isSafeExternalUrl(uri: string): boolean {
@@ -71,15 +72,6 @@ function shiftLuminance(color: string, amount: number): string {
   const mix = (c: number) => Math.round(c + (target - c) * t);
   const hex = (c: number) => Math.max(0, Math.min(255, c)).toString(16).padStart(2, "0");
   return `#${hex(mix(r))}${hex(mix(g))}${hex(mix(b))}`;
-}
-
-function themeRootOf(anchor: HTMLElement | null): HTMLElement {
-  return (
-    anchor?.closest<HTMLElement>(".shell") ??
-    document.querySelector<HTMLElement>(".shell") ??
-    anchor ??
-    document.documentElement
-  );
 }
 
 function readThemeOptions(anchor: HTMLElement | null): {

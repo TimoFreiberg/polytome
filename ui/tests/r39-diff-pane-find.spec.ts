@@ -167,6 +167,21 @@ async function setupMockBridge(p: Page) {
           cols: Number(req.cols ?? 80),
           rows: Number(req.rows ?? 24),
           stream_name: "terminal:term-r39",
+          alive: true,
+        });
+      }
+      if (req.type === "terminal_attach") {
+        return reply({
+          terminal: {
+            terminal_id: String(req.terminal_id ?? "term-r39"),
+            cwd: "/tmp/r39-demo",
+            cols: 80,
+            rows: 24,
+            stream_name: `terminal:${String(req.terminal_id ?? "term-r39")}`,
+            alive: true,
+          },
+          scrollback_base64: "",
+          scrollback_seq: 0,
         });
       }
       if (

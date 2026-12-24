@@ -136,6 +136,22 @@ async function setupMockBridge(
           alive: true,
         });
       }
+      if (req.type === "terminal_attach") {
+        const terminalId = String(req.terminal_id ?? `term-${termSeq}`);
+        const streamName = terminalId.replace(/^term-/, "term-stream-");
+        return reply({
+          terminal: {
+            terminal_id: terminalId,
+            stream_name: streamName,
+            cwd: "/tmp/atlas",
+            cols: 80,
+            rows: 24,
+            alive: true,
+          },
+          scrollback_base64: "",
+          scrollback_seq: 0,
+        });
+      }
       if (
         req.type === "terminal_resize" ||
         req.type === "terminal_write" ||

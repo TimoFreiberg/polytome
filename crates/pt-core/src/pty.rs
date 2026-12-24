@@ -1278,4 +1278,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[tokio::test]
+    async fn new_terminal_subscribe_then_attach_replays_early_output_and_dedupes() {
+        let (root, home) = (temp_dir("new-attach"), temp_dir("new-attach-home"));
+        let hub = StreamHub::new();
+        let mgr = PtyManager::new(hub.clone());
+        // Emit a deterministic initial banner via ENV/profile or immediate write before subscribing.
+        mgr.set_env_overrides(isolated_env(&home));
+
+        let info = mgr
+            .create("local:sess-new-attach", &root, None, Some(80), Some(24))
+            .expect("create pty");
+
+        // Produce output BEFORE any subscriber connects (simulating shell prompt emitted during create->subscribe gap).
+        // Split the printf args so PTY echo does not match the printed token.
+        mgr.write(&info.terminal_id, b"printf '%s%s\\n' 'EARLY_' 'PROMPT_TOKEN'\r")
+            .expect("write early token");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let probe = mgr.attach(&info.terminal_id).expect("probe attach");
+            let text = String::from_utf8_lossy(
+                &BASE64
+                    .decode(&probe.scrollback_base64)
+                    .expect("decode probe scrollback"),
+            )
+            .into_owned();
+            if text.contains("EARLY_PROMPT_TOKEN") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for early output in scrollback; got: {text:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Unified startup path: subscribe first, then attach, replay scrollback, dedupe seq <= scrollback_seq.
+        let mut sub = hub.subscribe(info.stream_name.clone());
+        let attached = mgr.attach(&info.terminal_id).expect("attach new pty");
+        assert!(attached.terminal.alive);
+        assert!(attached.scrollback_seq > 0);
+        let mut rendered = String::from_utf8_lossy(
+            &BASE64
+                .decode(&attached.scrollback_base64)
+                .expect("decode scrollback"),
+        )
+        .into_owned();
+        assert!(
+            rendered.contains("EARLY_PROMPT_TOKEN"),
+            "attach must replay output produced before subscribe, got: {rendered:?}"
+        );
+
+        // Emit subsequent output after attach and verify dedupe keeps each token once.
+        mgr.write(&info.terminal_id, b"printf '%s%s\\n' 'POST_' 'SUBSCRIBE_TOKEN'\r")
+            .expect("write post-subscribe token");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !rendered.contains("POST_SUBSCRIBE_TOKEN") {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, sub.recv()).await {
+                Ok(Some(StreamFrame::Bytes { seq, data_base64 })) => {
+                    if seq <= attached.scrollback_seq {
+                        continue;
+                    }
+                    rendered.push_str(&String::from_utf8_lossy(
+                        &BASE64.decode(data_base64).expect("decode live frame"),
+                    ));
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(rendered.contains("POST_SUBSCRIBE_TOKEN"));
+        assert_eq!(
+            rendered.matches("EARLY_PROMPT_TOKEN").count(),
+            1,
+            "early output must not be duplicated, got: {rendered:?}"
+        );
+
+        mgr.close(&info.terminal_id).expect("close");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

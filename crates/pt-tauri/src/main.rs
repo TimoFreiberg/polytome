@@ -316,7 +316,7 @@ const CUSTOM_MENU_ITEMS: &[CustomMenuItemSpec] = &[
     },
     CustomMenuItemSpec {
         id: "toggleTerminal",
-        label: "New Terminal",
+        label: "Toggle Terminal",
         accelerator: None,
     },
     CustomMenuItemSpec {
@@ -655,7 +655,7 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
     let command_palette = custom_menu_item(app, "search")?;
     let toggle_sidebar = custom_menu_item(app, "toggleSidebar")?;
     let toggle_drawer = custom_menu_item(app, "toggleDrawer")?;
-    let new_terminal = custom_menu_item(app, "toggleTerminal")?;
+    let toggle_terminal = custom_menu_item(app, "toggleTerminal")?;
     let back_item = custom_menu_item(app, "back")?;
     let forward_item = custom_menu_item(app, "forward")?;
     let zoom_in = custom_menu_item(app, "zoomIn")?;
@@ -670,7 +670,7 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
             &PredefinedMenuItem::separator(app)?,
             &toggle_sidebar,
             &toggle_drawer,
-            &new_terminal,
+            &toggle_terminal,
             &PredefinedMenuItem::separator(app)?,
             &back_item,
             &forward_item,
@@ -1738,7 +1738,7 @@ mod tests {
             ("search", "Command Palette"),
             ("toggleSidebar", "Toggle Sidebar"),
             ("toggleDrawer", "Toggle Right Sidebar"),
-            ("toggleTerminal", "New Terminal"),
+            ("toggleTerminal", "Toggle Terminal"),
             ("back", "Back"),
             ("forward", "Forward"),
             ("zoomIn", "Zoom In"),
