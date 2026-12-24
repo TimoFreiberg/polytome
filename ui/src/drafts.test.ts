@@ -575,4 +575,56 @@ describe("Lossless recalled prompt rules (#8)", () => {
     ]);
     expect(afterOk?.recall_stash).toBeNull();
   });
+
+  it("Slice 5 (#9): ignores unmarked legacy model/facet/reasoningEffort on persisted drafts while preserving explicit* fields", async () => {
+    const writer = vi.fn(async () => {});
+    const store = emptyStoreSnapshot({
+      prompt_drafts: {
+        __draft_sessions__: [
+          {
+            id: "new:legacy-unmarked",
+            hostId: "local",
+            hostLabel: "local",
+            projectPath: "/tmp/legacy",
+            projectName: "legacy",
+            title: "Legacy draft",
+            model: "anthropic/claude-opus-4-6",
+            facet: "plan",
+            reasoningEffort: "high",
+            explicitEffort: false,
+          },
+          {
+            id: "new:explicit-marked",
+            hostId: "local",
+            hostLabel: "local",
+            projectPath: "/tmp/explicit",
+            projectName: "explicit",
+            title: "Explicit draft",
+            explicitModel: "openai/gpt-5.4",
+            explicitEffort: "medium",
+            explicitFacet: "review",
+          },
+        ],
+      },
+    });
+
+    await Promise.all(hydrateDraftRegistry(store, writer));
+
+    const sessions = getStoredDraftSessions();
+    const legacy = sessions.find((d) => d.id === "new:legacy-unmarked");
+    const explicit = sessions.find((d) => d.id === "new:explicit-marked");
+
+    expect(legacy).toBeDefined();
+    expect(legacy?.explicitModel).toBeUndefined();
+    expect(legacy?.explicitEffort).toBeUndefined();
+    expect(legacy?.explicitFacet).toBeUndefined();
+    expect("model" in (legacy as Record<string, unknown>)).toBe(false);
+    expect("facet" in (legacy as Record<string, unknown>)).toBe(false);
+    expect("reasoningEffort" in (legacy as Record<string, unknown>)).toBe(false);
+
+    expect(explicit).toBeDefined();
+    expect(explicit?.explicitModel).toBe("openai/gpt-5.4");
+    expect(explicit?.explicitEffort).toBe("medium");
+    expect(explicit?.explicitFacet).toBe("review");
+  });
 });

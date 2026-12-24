@@ -7979,3 +7979,159 @@ test("remote project status follows host updates and retries through bootstrap",
   await page.getByRole("menuitem", { name: "Edit connection…" }).click();
   await expect(page.getByLabel("SSH host alias")).toHaveValue("dev");
 });
+
+test("Slice 5 (#9): new draft shows Project default on unknown destination and omits unset settings at launch", async ({
+  page,
+}) => {
+  const calls: Array<Record<string, unknown>> = [];
+  const alphaSession = {
+    ...session,
+    session_key: "local:alpha-1",
+    session_id: "alpha-1",
+    host_id: "local",
+    project_path: "/work/alpha",
+    project_name: "alpha",
+    title: "Alpha Session",
+  };
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      calls.push(req);
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [alphaSession],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [
+            {
+              host_id: "local",
+              label: "local",
+              is_local: true,
+              connection_state: "connected",
+            },
+          ],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          ...view,
+          session_key: req.session_key,
+          header: {
+            ...view.header,
+            cwd: "/work/alpha",
+            project_cwd: "/work/alpha",
+            active_model: "anthropic/claude-opus-4-6",
+            active_facet: "plan",
+            reasoning_effort: "high",
+          },
+          catalog: {
+            ...view.catalog,
+            models: [
+              {
+                locator: "anthropic/claude-opus-4-6",
+                provider: "anthropic",
+                reasoning_efforts: ["low", "medium", "high"],
+              },
+            ],
+            facets: [
+              { name: "execute", description: "Execute" },
+              { name: "plan", description: "Plan" },
+            ],
+          },
+        };
+      } else if (req.type === "list_projects") {
+        data = {
+          projects: [
+            {
+              host_id: "local",
+              host_label: "local",
+              project_path: "/work/alpha",
+              project_name: "alpha",
+            },
+            {
+              host_id: "local",
+              host_label: "local",
+              project_path: "/work/beta",
+              project_name: "beta",
+            },
+          ],
+        };
+      } else if (req.type === "create_session") {
+        data = {
+          session: {
+            ...session,
+            session_key: "local:beta-1",
+            session_id: "beta-1",
+            host_id: req.host_id,
+            project_path: req.project_path,
+            project_name: "beta",
+            title: "Beta Session",
+          },
+        };
+      } else if (req.type === "send_prompt") {
+        data = {
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.goto("/?pt_token=test");
+  await expect(page.locator("[data-composer]")).toBeVisible();
+
+  // Open new draft in alpha (catalog is cached, but no settings are explicitly chosen -> Project default).
+  await page.getByRole("button", { name: "New session in alpha" }).click();
+  await expect(page.locator("[data-composer-project]")).toHaveText("alpha");
+  await expect(page.locator('[data-popup-trigger="model"]')).toContainText(
+    "Project default",
+  );
+  await expect(page.locator('[data-popup-trigger="facet"]')).toHaveText(
+    "Project default",
+  );
+
+  // Retarget to /work/beta (unknown catalog) -> must NOT seed alpha's catalog or model/facet.
+  await page.locator("[data-composer-project]").click();
+  await page.getByLabel("Search projects or enter path").fill("beta");
+  await page.keyboard.press("Enter");
+  await expect(page.locator("[data-composer-project]")).toHaveText("beta");
+  await expect(page.locator('[data-popup-trigger="model"]')).toContainText(
+    "Project default",
+  );
+  await expect(page.locator('[data-popup-trigger="facet"]')).toHaveText(
+    "Project default",
+  );
+
+  // Opening model popup on unknown destination shows Project default fallback (no models from alpha).
+  await page.locator('[data-popup-trigger="model"]').click();
+  await expect(page.locator('[data-session-popup="model"]')).toContainText(
+    "Project default",
+  );
+  await expect(page.locator('[data-session-popup="model"]')).not.toContainText(
+    "claude-opus-4-6",
+  );
+  await page.keyboard.press("Escape");
+
+  // Send first prompt -> create_session omits model, facet, and reasoning_effort!
+  const composer = page.locator("[data-composer]");
+  await composer.click();
+  await composer.fill("Start beta with project defaults");
+  await composer.press("Enter");
+
+  await expect
+    .poll(() => calls.find((c) => c.type === "create_session"))
+    .toBeTruthy();
+  const createReq = calls.find((c) => c.type === "create_session")!;
+  expect(createReq.project_path).toBe("/work/beta");
+  expect("model" in createReq).toBe(false);
+  expect("facet" in createReq).toBe(false);
+  expect("reasoning_effort" in createReq).toBe(false);
+});

@@ -174,6 +174,7 @@ export function SessionFooter(p: {
   trailing?: JSX.Element;
 }) {
   const key = () => p.view.session_key;
+  const isDraft = () => key().startsWith("new:");
   const h = () => p.view.header;
   const c = () => p.view.catalog;
   const [cacheNow, setCacheNow] = createSignal(Date.now());
@@ -990,9 +991,48 @@ export function SessionFooter(p: {
             <span class="fill">Facet</span>
             <small class="muted">Resets context on next prompt</small>
           </div>
+          <Show when={isDraft() && c().facets.length > 0}>
+            <button
+              type="button"
+              class="pop-item"
+              classList={{ chosen: !h().active_facet }}
+              disabled={off()}
+              onClick={() => {
+                if (!h().active_facet) {
+                  openPopup("", true);
+                  return;
+                }
+                void run(
+                  "facet",
+                  {
+                    type: "set_facet",
+                    session_key: key(),
+                    facet: "",
+                  },
+                  true,
+                );
+              }}
+            >
+              <div class="fill truncate">
+                <div>Project default</div>
+                <small class="muted truncate">
+                  Use the project&apos;s configured default facet
+                </small>
+              </div>
+              <Show when={!h().active_facet}>
+                <Check />
+              </Show>
+            </button>
+          </Show>
           <For
             each={c().facets}
-            fallback={<div class="muted">No facets reported.</div>}
+            fallback={
+              <div class="muted">
+                {isDraft()
+                  ? "Project default — start a session in this project to load available facets."
+                  : "No facets reported."}
+              </div>
+            }
           >
             {(f) => (
               <button
@@ -1051,6 +1091,26 @@ export function SessionFooter(p: {
           >
             <div class="pop-head row">
               <span class="fill">Model</span>
+              <Show when={isDraft() && !!h().active_model}>
+                <button
+                  type="button"
+                  disabled={off()}
+                  onClick={() =>
+                    void run(
+                      "model",
+                      {
+                        type: "set_model",
+                        session_key: key(),
+                        model: "",
+                        reasoning_effort: null,
+                      },
+                      true,
+                    )
+                  }
+                >
+                  Project default
+                </button>
+              </Show>
               <button
                 type="button"
                 title="Close"
@@ -1074,7 +1134,13 @@ export function SessionFooter(p: {
           <div class="pop-list scroll">
             <For
               each={filteredModels()}
-              fallback={<div class="muted">No matching models.</div>}
+              fallback={
+                <div class="muted">
+                  {isDraft() && !modelQuery().trim()
+                    ? "Project default — start a session in this project to load available models."
+                    : "No matching models."}
+                </div>
+              }
             >
               {(m, idx) => {
                 const isActive = () => isModelActive(m);
@@ -1831,18 +1897,22 @@ export function SessionFooter(p: {
           classList={{
             chosen: popup() === "facet",
             gold: h().active_facet === "plan",
+            muted: isDraft() && !h().active_facet,
           }}
           data-popup-trigger="facet"
           title={shortcutTitle("Switch facet", pretty(binding("facetMenu")))}
           onClick={() => togglePopup("facet")}
         >
-          {h().active_facet}
+          {h().active_facet || "Project default"}
         </button>
 
         <button
           type="button"
           class="foot-pill compose-model-btn truncate"
-          classList={{ chosen: popup() === "model" }}
+          classList={{
+            chosen: popup() === "model",
+            muted: isDraft() && !h().active_model,
+          }}
           data-popup-trigger="model"
           title={shortcutTitle(
             "Switch model & effort",
@@ -1850,7 +1920,9 @@ export function SessionFooter(p: {
           )}
           onClick={() => togglePopup("model")}
         >
-          <span class="compose-model-name truncate">{h().active_model}</span>
+          <span class="compose-model-name truncate">
+            {h().active_model || "Project default"}
+          </span>
           <Show when={h().reasoning_effort}>
             <span class="compose-model-effort">{h().reasoning_effort}</span>
           </Show>

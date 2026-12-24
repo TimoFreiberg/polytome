@@ -532,3 +532,495 @@ describe("live() local draft archive/restore (H1) and retarget (M6)", () => {
     }
   });
 });
+
+describe("Slice 5 (#9): explicit new-conversation settings and scoped project catalogs", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    disposeSessionTerminalMock.mockClear();
+    rpcCallMock.mockClear();
+    connectMock.mockClear();
+  });
+
+  function makeSessionSummary(
+    sessionKey: string,
+    hostId: string,
+    projectPath: string,
+    projectName: string,
+  ) {
+    return {
+      session_key: sessionKey,
+      host_id: hostId,
+      remote_host_label: hostId === "local" ? null : hostId.replace(/^ssh:/, ""),
+      session_id: sessionKey.split(":").at(-1) ?? sessionKey,
+      project_path: projectPath,
+      project_name: projectName,
+      title: `Session ${sessionKey}`,
+      starred: false,
+      lifecycle: "live",
+      activity: {
+        turn_in_flight: false,
+        active_job_count: 0,
+        active_service_count: 0,
+        waiting_interrogative: null,
+        unread_completion: false,
+        discreet_error: null,
+      },
+      warm_cache: { state: "unknown_or_cold" },
+      archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    };
+  }
+
+  it("omits model, facet, and reasoning_effort at launch when no explicit choices were made, even when same-project catalog is cached", async () => {
+    const projASession = makeSessionSummary(
+      "local:s-a",
+      "local",
+      "/work/proj-a",
+      "proj-a",
+    );
+    const projASnap = makeSnapshot("local:s-a", {
+      cwd: "/work/proj-a",
+      project_cwd: "/work/proj-a",
+      active_model: "anthropic/claude-opus-4-6",
+      active_facet: "plan",
+      reasoning_effort: "high",
+    });
+    projASnap.catalog = {
+      ...projASnap.catalog,
+      models: [
+        {
+          locator: "anthropic/claude-opus-4-6",
+          provider: "anthropic",
+          reasoning_efforts: ["low", "medium", "high"],
+        },
+      ],
+      facets: [
+        { name: "execute", description: "Execute" },
+        { name: "plan", description: "Plan" },
+      ],
+    };
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [projASession],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "subscribe_session") {
+        return projASnap;
+      }
+      if (req.type === "create_session") {
+        return {
+          session: makeSessionSummary(
+            "local:created-1",
+            String(req.host_id),
+            String(req.project_path),
+            "proj-a",
+          ),
+        };
+      }
+      if (req.type === "send_prompt") {
+        return {
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        };
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      // Load local:/work/proj-a's snapshot so its catalog is cached.
+      const unsub = client.subscribe("local:s-a");
+      await vi.waitFor(() => {
+        expect(client.view("local:s-a")).toBeDefined();
+      });
+      unsub();
+
+      // Create a draft in the same project (with trailing slash to test canonicalization).
+      const draftId = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/proj-a/",
+        projectName: "proj-a",
+      });
+
+      const dv = client.view(draftId);
+      // Catalog is cached for exact (local, /work/proj-a), but no settings are pre-selected!
+      expect(dv?.catalog.models.map((m) => m.locator)).toEqual([
+        "anthropic/claude-opus-4-6",
+      ]);
+      expect(dv?.header.active_model).toBe("");
+      expect(dv?.header.active_facet).toBe("");
+      expect(dv?.header.reasoning_effort).toBeNull();
+
+      rpcCallMock.mockClear();
+      await client.launchDraft(draftId, {
+        text: "Hello project default",
+        images: [],
+        client_draft_id: "cd-1",
+      });
+
+      const createReq = rpcCallMock.mock.calls
+        .map(([r]) => r as Record<string, unknown>)
+        .find((r) => r.type === "create_session");
+      expect(createReq).toEqual({
+        type: "create_session",
+        host_id: "local",
+        project_path: "/work/proj-a/",
+      });
+      expect("model" in createReq!).toBe(false);
+      expect("facet" in createReq!).toBe(false);
+      expect("reasoning_effort" in createReq!).toBe(false);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("treats unmarked model/facet/reasoningEffort on existing persisted drafts as unset and omits them at launch", async () => {
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {
+              "new:legacy-1": {
+                parts: ["Persisted draft prompt"],
+                images: [],
+              },
+              __draft_sessions__: [
+                {
+                  id: "new:legacy-1",
+                  hostId: "local",
+                  hostLabel: "local",
+                  projectPath: "/work/legacy",
+                  projectName: "legacy",
+                  title: "Persisted draft prompt",
+                  model: "anthropic/claude-opus-4-6",
+                  facet: "plan",
+                  reasoningEffort: "high",
+                  explicitEffort: false,
+                },
+              ],
+            },
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "create_session") {
+        return {
+          session: makeSessionSummary(
+            "local:created-legacy",
+            String(req.host_id),
+            String(req.project_path),
+            "legacy",
+          ),
+        };
+      }
+      if (req.type === "send_prompt") {
+        return {
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        };
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const dv = client.view("new:legacy-1");
+      expect(dv).toBeDefined();
+      expect(dv?.header.active_model).toBe("");
+      expect(dv?.header.active_facet).toBe("");
+      expect(dv?.header.reasoning_effort).toBeNull();
+
+      rpcCallMock.mockClear();
+      await client.launchDraft("new:legacy-1", {
+        text: "Persisted draft prompt",
+        images: [],
+        client_draft_id: "cd-legacy",
+      });
+
+      const createReq = rpcCallMock.mock.calls
+        .map(([r]) => r as Record<string, unknown>)
+        .find((r) => r.type === "create_session");
+      expect(createReq).toEqual({
+        type: "create_session",
+        host_id: "local",
+        project_path: "/work/legacy",
+      });
+      expect("model" in createReq!).toBe(false);
+      expect("facet" in createReq!).toBe(false);
+      expect("reasoning_effort" in createReq!).toBe(false);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("never seeds catalog or settings from a different project, same basename at different path, or different host", async () => {
+    const otherSession = makeSessionSummary(
+      "local:s-alpha",
+      "local",
+      "/work/a/app",
+      "app",
+    );
+    const otherSnap = makeSnapshot("local:s-alpha", {
+      cwd: "/work/a/app",
+      project_cwd: "/work/a/app",
+      active_model: "anthropic/claude-opus-4-6",
+      active_facet: "plan",
+      reasoning_effort: "high",
+    });
+    otherSnap.catalog = {
+      ...otherSnap.catalog,
+      models: [{ locator: "anthropic/claude-opus-4-6", provider: "anthropic" }],
+      facets: [{ name: "plan", description: "Plan" }],
+    };
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [otherSession],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "subscribe_session") {
+        return otherSnap;
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const unsub = client.subscribe("local:s-alpha");
+      await vi.waitFor(() => {
+        expect(client.view("local:s-alpha")).toBeDefined();
+      });
+      unsub();
+
+      // Different project path with the SAME projectName ("app") on local
+      const sameBasenameDraft = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/b/app",
+        projectName: "app",
+      });
+      const sameBasenameView = client.view(sameBasenameDraft);
+      expect(sameBasenameView?.catalog.models).toEqual([]);
+      expect(sameBasenameView?.catalog.facets).toEqual([]);
+      expect(sameBasenameView?.header.active_model).toBe("");
+      expect(sameBasenameView?.header.active_facet).toBe("");
+      expect(sameBasenameView?.header.reasoning_effort).toBeNull();
+
+      // Same project path on a DIFFERENT host ("ssh:prod")
+      const otherHostDraft = client.createDraft!({
+        hostId: "ssh:prod",
+        hostLabel: "prod",
+        projectPath: "/work/a/app",
+        projectName: "app",
+      });
+      const otherHostView = client.view(otherHostDraft);
+      expect(otherHostView?.catalog.models).toEqual([]);
+      expect(otherHostView?.catalog.facets).toEqual([]);
+      expect(otherHostView?.header.active_model).toBe("");
+      expect(otherHostView?.header.active_facet).toBe("");
+      expect(otherHostView?.header.reasoning_effort).toBeNull();
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("retargetDraft preserves draft content and revalidates explicit model/facet/effort against the new destination catalog", async () => {
+    const sessA = makeSessionSummary("local:s-a", "local", "/work/a", "a");
+    const sessB = makeSessionSummary("local:s-b", "local", "/work/b", "b");
+    const snapA = makeSnapshot("local:s-a", {
+      cwd: "/work/a",
+      project_cwd: "/work/a",
+    });
+    snapA.catalog = {
+      ...snapA.catalog,
+      models: [
+        {
+          locator: "anthropic/claude-opus-4-6",
+          provider: "anthropic",
+          reasoning_efforts: ["low", "medium", "high"],
+        },
+        {
+          locator: "a-only-model",
+          provider: "custom",
+          reasoning_efforts: ["high"],
+        },
+      ],
+      facets: [
+        { name: "execute", description: "Execute" },
+        { name: "plan", description: "Plan" },
+        { name: "review", description: "Review" },
+      ],
+    };
+    const snapB = makeSnapshot("local:s-b", {
+      cwd: "/work/b",
+      project_cwd: "/work/b",
+    });
+    snapB.catalog = {
+      ...snapB.catalog,
+      models: [
+        {
+          locator: "anthropic/claude-opus-4-6",
+          provider: "anthropic",
+          reasoning_efforts: ["low", "medium"],
+        },
+      ],
+      facets: [
+        { name: "execute", description: "Execute" },
+        { name: "plan", description: "Plan" },
+      ],
+    };
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [sessA, sessB],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "subscribe_session") {
+        return req.session_key === "local:s-b" ? snapB : snapA;
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const unsubA = client.subscribe("local:s-a");
+      await vi.waitFor(() => expect(client.view("local:s-a")).toBeDefined());
+      unsubA();
+
+      const unsubB = client.subscribe("local:s-b");
+      await vi.waitFor(() => expect(client.view("local:s-b")).toBeDefined());
+      unsubB();
+
+      // 1. Draft in /work/a with model supported in /work/b, but unsupported effort ("high") and facet ("review").
+      const draftId = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/a",
+        projectName: "a",
+      });
+      recordDraftEdit(
+        draftId,
+        { parts: ["Keep this draft text"], images: [] },
+        async () => {},
+      );
+      client.setDraftControl(draftId, {
+        model: "anthropic/claude-opus-4-6",
+        reasoning_effort: "high",
+        facet: "review",
+      });
+
+      expect(
+        client.retargetDraft!(draftId, {
+          hostId: "local",
+          hostLabel: "local",
+          projectPath: "/work/b",
+          projectName: "b",
+        }),
+      ).toBe(true);
+
+      // Draft content preserved; model kept; unsupported effort & facet cleared!
+      expect(getPromptDraft(draftId)?.parts).toEqual(["Keep this draft text"]);
+      const viewInB = client.view(draftId);
+      expect(viewInB?.header.active_model).toBe("anthropic/claude-opus-4-6");
+      expect(viewInB?.header.reasoning_effort).toBeNull();
+      expect(viewInB?.header.active_facet).toBe("");
+
+      // 2. Choose an effort ("medium") and facet ("plan") supported in /work/b, then retarget to unknown /work/c.
+      client.setDraftControl(draftId, {
+        model: "anthropic/claude-opus-4-6",
+        reasoning_effort: "medium",
+        facet: "plan",
+      });
+      expect(
+        client.retargetDraft!(draftId, {
+          hostId: "ssh:remote",
+          hostLabel: "remote",
+          projectPath: "/work/c",
+          projectName: "c",
+        }),
+      ).toBe(true);
+
+      // Unknown destination catalog preserves explicit choices and does NOT seed another project's catalog.
+      const viewInC = client.view(draftId);
+      expect(viewInC?.catalog.models).toEqual([]);
+      expect(viewInC?.header.active_model).toBe("anthropic/claude-opus-4-6");
+      expect(viewInC?.header.reasoning_effort).toBe("medium");
+      expect(viewInC?.header.active_facet).toBe("plan");
+
+      // 3. Choose an A-only model and retarget from /work/a -> /work/b -> clears unsupported model and its effort, keeps supported facet.
+      client.retargetDraft!(draftId, {
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/a",
+        projectName: "a",
+      });
+      client.setDraftControl(draftId, {
+        model: "a-only-model",
+        reasoning_effort: "high",
+        facet: "plan",
+      });
+      client.retargetDraft!(draftId, {
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/b",
+        projectName: "b",
+      });
+      const viewInBAgain = client.view(draftId);
+      expect(viewInBAgain?.header.active_model).toBe("");
+      expect(viewInBAgain?.header.reasoning_effort).toBeNull();
+      expect(viewInBAgain?.header.active_facet).toBe("plan");
+      expect(getPromptDraft(draftId)?.parts).toEqual(["Keep this draft text"]);
+    } finally {
+      client.dispose();
+    }
+  });
+});

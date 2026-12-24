@@ -163,9 +163,9 @@ export interface Live extends Client {
   setDraftControl: (
     draftId: string,
     patch: {
-      model?: string;
+      model?: string | null;
       reasoning_effort?: string | null;
-      facet?: string;
+      facet?: string | null;
       title?: string | null;
     },
   ) => void;
@@ -493,6 +493,82 @@ export function createSessionViewsStore(opts?: {
   return { views, set, replace, applyEvent, touch, evict, enforceLru, prune };
 }
 
+export function canonicalProjectPath(path: string): string {
+  const trimmed = path.trim();
+  if (!trimmed) return "";
+  if (/^\/+$/.test(trimmed)) return "/";
+  return trimmed.replace(/\/+$/, "");
+}
+
+function projectCatalogKey(hostId: string, projectPath: string): string {
+  const canonical = canonicalProjectPath(projectPath);
+  if (!hostId || !canonical) return "";
+  return `${hostId}\0${canonical}`;
+}
+
+function modelMatchesLocator(
+  m: SessionViewSnapshot["catalog"]["models"][number],
+  locator: string,
+): boolean {
+  const cur = locator.trim();
+  if (!cur) return false;
+  return (
+    m.locator === cur ||
+    m.locator.split("/").at(-1) === cur ||
+    m.locator.toLowerCase() === cur.toLowerCase() ||
+    (!!m.family && m.family.toLowerCase() === cur.toLowerCase())
+  );
+}
+
+function revalidateDraftSettings(
+  draft: Pick<
+    StoredDraftSession,
+    "explicitModel" | "explicitEffort" | "explicitFacet"
+  >,
+  catalog: SessionViewSnapshot["catalog"] | undefined,
+): Pick<
+  StoredDraftSession,
+  "explicitModel" | "explicitEffort" | "explicitFacet"
+> {
+  if (!catalog) {
+    return {
+      explicitModel: draft.explicitModel,
+      explicitEffort: draft.explicitEffort,
+      explicitFacet: draft.explicitFacet,
+    };
+  }
+  const matchedModel = draft.explicitModel
+    ? catalog.models.find((m) => modelMatchesLocator(m, draft.explicitModel!))
+    : undefined;
+  const nextModel = matchedModel ? draft.explicitModel : undefined;
+  let nextEffort: string | undefined;
+  if (draft.explicitEffort) {
+    if (draft.explicitModel) {
+      nextEffort =
+        matchedModel &&
+        matchedModel.reasoning_efforts?.includes(draft.explicitEffort)
+          ? draft.explicitEffort
+          : undefined;
+    } else {
+      nextEffort = catalog.models.some((m) =>
+        m.reasoning_efforts?.includes(draft.explicitEffort!),
+      )
+        ? draft.explicitEffort
+        : undefined;
+    }
+  }
+  const nextFacet =
+    draft.explicitFacet &&
+    catalog.facets.some((f) => f.name === draft.explicitFacet)
+      ? draft.explicitFacet
+      : undefined;
+  return {
+    explicitModel: nextModel,
+    explicitEffort: nextEffort,
+    explicitFacet: nextFacet,
+  };
+}
+
 export async function live(): Promise<Live> {
   const [transportFailure, setTransportFailure] = createSignal("");
   const [recoveryFailure, setRecoveryFailure] = createSignal("");
@@ -560,6 +636,66 @@ export async function live(): Promise<Live> {
     archive: ArchivedSessionEntry[];
     hosts: HostSummary[];
   }>({ sessions: [], archive: [], hosts: [] });
+  const [projectCatalogs, setProjectCatalogs] = createStore<
+    Record<string, SessionViewSnapshot["catalog"]>
+  >({});
+
+  function resolveSessionHostAndPath(
+    sessionKey: string,
+    snapshot?: SessionViewSnapshot,
+  ): { hostId: string; projectPath: string } | null {
+    if (!sessionKey || sessionKey.startsWith("new:")) return null;
+    const summary = rows.sessions.find((s) => s.session_key === sessionKey);
+    const hostId =
+      summary?.host_id ||
+      (sessionKey.startsWith("local:")
+        ? "local"
+        : sessionKey.startsWith("ssh:")
+          ? sessionKey.split(":").slice(0, 2).join(":")
+          : "");
+    const projectPath =
+      summary?.project_path ||
+      snapshot?.header.project_cwd ||
+      snapshot?.header.cwd ||
+      "";
+    const canonical = canonicalProjectPath(projectPath);
+    if (!hostId || !canonical) return null;
+    return { hostId, projectPath: canonical };
+  }
+
+  function cacheProjectCatalog(
+    sessionKey: string,
+    catalog: SessionViewSnapshot["catalog"] | undefined,
+    snapshot?: SessionViewSnapshot,
+  ) {
+    if (!catalog) return;
+    const target = resolveSessionHostAndPath(sessionKey, snapshot);
+    if (!target) return;
+    const key = projectCatalogKey(target.hostId, target.projectPath);
+    if (!key) return;
+    setProjectCatalogs(
+      key,
+      reconcile(cloneJsonValue(catalog), { key: null, merge: true }),
+    );
+  }
+
+  function findProjectCatalog(
+    hostId: string,
+    projectPath: string,
+  ): SessionViewSnapshot["catalog"] | undefined {
+    const key = projectCatalogKey(hostId, projectPath);
+    if (!key) return undefined;
+    const cached = projectCatalogs[key];
+    if (cached) return cached;
+    const canonical = canonicalProjectPath(projectPath);
+    const matching = rows.sessions.find(
+      (s) =>
+        s.host_id === hostId &&
+        canonicalProjectPath(s.project_path) === canonical &&
+        !!views[s.session_key]?.catalog,
+    );
+    return matching ? views[matching.session_key]?.catalog : undefined;
+  }
   // Sessions whose archive RPC is still in flight: fleet updates must not resurrect
   // them as rows while the backend is shutting the daemon down, unless the backend
   // already restored the row with a new shutdown failure. The baseline captures what
@@ -1121,9 +1257,15 @@ export async function live(): Promise<Live> {
       }
       batch(() => {
         replace(targetId, snap);
+        cacheProjectCatalog(targetId, snap.catalog, snap);
         for (const ev of buffer) {
           if ("session_key" in ev && ev.session_key === targetId) {
             applySessionEvent(targetId, ev, true);
+            if (ev.type === "session_snapshot_replaced") {
+              cacheProjectCatalog(targetId, ev.snapshot.catalog, ev.snapshot);
+            } else if (ev.type === "session_catalog_updated") {
+              cacheProjectCatalog(targetId, ev.catalog, views[targetId]);
+            }
           }
         }
         setReadySubscription({ id: targetId, gen: targetGen, epoch: startEpoch });
@@ -1445,6 +1587,11 @@ export async function live(): Promise<Live> {
     }
     if (active() !== e.session_key) return;
     applySessionEvent(e.session_key, e, false);
+    if (e.type === "session_snapshot_replaced") {
+      cacheProjectCatalog(e.session_key, e.snapshot.catalog, e.snapshot);
+    } else if (e.type === "session_catalog_updated") {
+      cacheProjectCatalog(e.session_key, e.catalog, views[e.session_key]);
+    }
   };
   const [bridgeState, setBridgeState] =
     createSignal<BridgeConnectionState>("connected");
@@ -1881,27 +2028,14 @@ export async function live(): Promise<Live> {
         projectName: d.projectName,
         title: d.explicitTitle || draftPayloadHasContent(d.id).snippet || "New conversation",
         explicitTitle: d.explicitTitle ?? null,
-        model: d.model,
-        reasoningEffort: d.reasoningEffort ?? null,
-        explicitEffort: !!d.explicitEffort,
-        facet: d.facet,
+        ...(d.explicitModel ? { explicitModel: d.explicitModel } : {}),
+        ...(d.explicitEffort ? { explicitEffort: d.explicitEffort } : {}),
+        ...(d.explicitFacet ? { explicitFacet: d.explicitFacet } : {}),
       }));
     saveStoredDraftSessions(clean, writeDraftStore);
   }
   function removeDraftStorage(draftId: string) {
     deletePromptDraft(draftId, writeDraftStore);
-  }
-  function findSeedView(dest: DraftDestination): SessionViewSnapshot | undefined {
-    const matching = rows.sessions.find(
-      (s) =>
-        s.host_id === dest.hostId &&
-        (s.project_path === dest.projectPath || s.project_name === dest.projectName),
-    );
-    if (matching && views[matching.session_key]) {
-      return views[matching.session_key];
-    }
-    const firstKey = Object.keys(views)[0];
-    return firstKey ? views[firstKey] : undefined;
   }
   function draftSummary(d: RuntimeDraftSession): SessionSummary {
     return {
@@ -1930,12 +2064,7 @@ export async function live(): Promise<Live> {
     };
   }
   function draftView(d: RuntimeDraftSession): SessionViewSnapshot {
-    const seed = findSeedView({
-      hostId: d.hostId,
-      hostLabel: d.hostLabel,
-      projectPath: d.projectPath,
-      projectName: d.projectName,
-    });
+    const cachedCatalog = findProjectCatalog(d.hostId, d.projectPath);
     return {
       session_key: d.id,
       daemon_epoch: "draft",
@@ -1949,12 +2078,9 @@ export async function live(): Promise<Live> {
         cwd: d.projectPath,
         project_cwd: d.projectPath,
         source_control: null,
-        active_facet: d.facet || seed?.header.active_facet || "execute",
-        active_model: d.model || seed?.header.active_model || "default",
-        reasoning_effort:
-          d.reasoningEffort !== undefined
-            ? d.reasoningEffort
-            : (seed?.header.reasoning_effort ?? null),
+        active_facet: d.explicitFacet ?? "",
+        active_model: d.explicitModel ?? "",
+        reasoning_effort: d.explicitEffort ?? null,
         model_options: {},
         permission_monitor: "standard",
         context_usage: null,
@@ -1963,7 +2089,7 @@ export async function live(): Promise<Live> {
         notification_autodrain_known: true,
         systemic_failure: null,
       },
-      catalog: seed?.catalog ?? {
+      catalog: cachedCatalog ?? {
         catalog_revision: "0",
         context_clear_disabled: false,
         facets: [],
@@ -2131,7 +2257,6 @@ export async function live(): Promise<Live> {
       await call({ type: "reveal_in_finder", path });
     },
     createDraft(dest) {
-      const seed = findSeedView(dest);
       const id = "new:" + crypto.randomUUID();
       const entry: RuntimeDraftSession = {
         id,
@@ -2146,10 +2271,6 @@ export async function live(): Promise<Live> {
           dest.projectPath,
         title: "New conversation",
         explicitTitle: null,
-        model: seed?.header.active_model,
-        reasoningEffort: seed?.header.reasoning_effort ?? null,
-        explicitEffort: false,
-        facet: seed?.header.active_facet,
         launching: false,
       };
       setDrafts((prev) => [...prev, entry]);
@@ -2160,8 +2281,8 @@ export async function live(): Promise<Live> {
       if (!cur || cur.launching) return false;
       const sameDest =
         cur.hostId === dest.hostId &&
-        cur.projectPath.replace(/\/+$/, "") ===
-          dest.projectPath.replace(/\/+$/, "");
+        canonicalProjectPath(cur.projectPath) ===
+          canonicalProjectPath(dest.projectPath);
       if (sameDest) return true;
       if (hasSessionDirtyOrSavingBuffers(draftId)) return false;
       clearSessionFileBuffers(draftId);
@@ -2169,6 +2290,8 @@ export async function live(): Promise<Live> {
         closeTab: true,
         client: { putStore },
       });
+      const destCatalog = findProjectCatalog(dest.hostId, dest.projectPath);
+      const validated = revalidateDraftSettings(cur, destCatalog);
       const next = drafts().map((d) =>
         d.id === draftId
           ? {
@@ -2184,6 +2307,9 @@ export async function live(): Promise<Live> {
                 dest.projectName ||
                 dest.projectPath.split("/").filter(Boolean).at(-1) ||
                 dest.projectPath,
+              explicitModel: validated.explicitModel,
+              explicitEffort: validated.explicitEffort,
+              explicitFacet: validated.explicitFacet,
             }
           : d,
       );
@@ -2196,17 +2322,29 @@ export async function live(): Promise<Live> {
       const next = drafts().map((d) => {
         if (d.id !== draftId) return d;
         const cleanedExplicitTitle =
-          patch.title !== undefined ? (patch.title ?? "").trim() || null : undefined;
+          patch.title !== undefined
+            ? (patch.title ?? "").trim() || null
+            : undefined;
+        const cleanedModel =
+          patch.model !== undefined
+            ? (patch.model ?? "").trim() || undefined
+            : d.explicitModel;
+        const cleanedFacet =
+          patch.facet !== undefined
+            ? (patch.facet ?? "").trim() || undefined
+            : d.explicitFacet;
+        let cleanedEffort =
+          patch.reasoning_effort !== undefined
+            ? (patch.reasoning_effort ?? "").trim() || undefined
+            : d.explicitEffort;
+        if (patch.model !== undefined && !cleanedModel) {
+          cleanedEffort = undefined;
+        }
         return {
           ...d,
-          ...(patch.model !== undefined ? { model: patch.model } : {}),
-          ...(patch.reasoning_effort !== undefined
-            ? {
-                reasoningEffort: patch.reasoning_effort,
-                explicitEffort: true,
-              }
-            : {}),
-          ...(patch.facet !== undefined ? { facet: patch.facet } : {}),
+          explicitModel: cleanedModel,
+          explicitEffort: cleanedEffort,
+          explicitFacet: cleanedFacet,
           ...(cleanedExplicitTitle !== undefined
             ? {
                 explicitTitle: cleanedExplicitTitle,
@@ -2225,13 +2363,9 @@ export async function live(): Promise<Live> {
       // Lock destination & explicit settings at the moment of send so rapid picker changes never send to a mismatched host.
       const lockedHostId = cur.hostId;
       const lockedPath = cur.projectPath;
-      const lockedModel =
-        cur.model && cur.model !== "default" ? cur.model : undefined;
-      const lockedEffort =
-        cur.explicitEffort && cur.reasoningEffort
-          ? cur.reasoningEffort
-          : undefined;
-      const lockedFacet = cur.facet || undefined;
+      const lockedModel = cur.explicitModel?.trim() || undefined;
+      const lockedEffort = cur.explicitEffort?.trim() || undefined;
+      const lockedFacet = cur.explicitFacet?.trim() || undefined;
       const lockedTitle = cur.explicitTitle?.trim() || undefined;
       setDrafts((prev) =>
         prev.map((d) => (d.id === draftId ? { ...d, launching: true } : d)),
@@ -2258,10 +2392,10 @@ export async function live(): Promise<Live> {
           type: "create_session",
           host_id: lockedHostId,
           project_path: lockedPath,
-          model: lockedModel,
-          reasoning_effort: lockedEffort,
-          facet: lockedFacet,
-          title: lockedTitle,
+          ...(lockedModel ? { model: lockedModel } : {}),
+          ...(lockedEffort ? { reasoning_effort: lockedEffort } : {}),
+          ...(lockedFacet ? { facet: lockedFacet } : {}),
+          ...(lockedTitle ? { title: lockedTitle } : {}),
         });
         realKey = created.session.session_key;
         configError = created.config_error ?? null;
@@ -2886,10 +3020,15 @@ export async function live(): Promise<Live> {
               projectName: draft.projectName,
               title: displayTitle,
               explicitTitle: draft.explicitTitle ?? null,
-              model: draft.model,
-              reasoningEffort: draft.reasoningEffort ?? null,
-              explicitEffort: !!draft.explicitEffort,
-              facet: draft.facet,
+              ...(draft.explicitModel
+                ? { explicitModel: draft.explicitModel }
+                : {}),
+              ...(draft.explicitEffort
+                ? { explicitEffort: draft.explicitEffort }
+                : {}),
+              ...(draft.explicitFacet
+                ? { explicitFacet: draft.explicitFacet }
+                : {}),
             },
             payload,
             workbench,

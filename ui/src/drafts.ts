@@ -36,11 +36,58 @@ export type StoredDraftSession = {
   projectName: string;
   title: string;
   explicitTitle?: string | null;
-  model?: string;
-  reasoningEffort?: string | null;
-  explicitEffort?: boolean;
-  facet?: string;
+  explicitModel?: string;
+  explicitEffort?: string;
+  explicitFacet?: string;
 };
+
+export function normalizeStoredDraftSession(
+  raw: unknown,
+): StoredDraftSession | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.id !== "string" || !obj.id) return null;
+  const hostId = typeof obj.hostId === "string" ? obj.hostId : "local";
+  const hostLabel = typeof obj.hostLabel === "string" ? obj.hostLabel : hostId;
+  const projectPath =
+    typeof obj.projectPath === "string" ? obj.projectPath : "";
+  const projectName =
+    typeof obj.projectName === "string" ? obj.projectName : "";
+  const title =
+    typeof obj.title === "string" && obj.title
+      ? obj.title
+      : "New conversation";
+  const explicitTitle =
+    typeof obj.explicitTitle === "string" && obj.explicitTitle.trim()
+      ? obj.explicitTitle.trim()
+      : null;
+  // Only honor explicitly marked settings; unmarked legacy `model`, `facet`,
+  // and `reasoningEffort` fields from pre-Slice-5 drafts are treated as unset.
+  const explicitModel =
+    typeof obj.explicitModel === "string" && obj.explicitModel.trim()
+      ? obj.explicitModel.trim()
+      : undefined;
+  const explicitEffort =
+    typeof obj.explicitEffort === "string" && obj.explicitEffort.trim()
+      ? obj.explicitEffort.trim()
+      : undefined;
+  const explicitFacet =
+    typeof obj.explicitFacet === "string" && obj.explicitFacet.trim()
+      ? obj.explicitFacet.trim()
+      : undefined;
+  return {
+    id: obj.id,
+    hostId,
+    hostLabel,
+    projectPath,
+    projectName,
+    title,
+    explicitTitle,
+    ...(explicitModel ? { explicitModel } : {}),
+    ...(explicitEffort ? { explicitEffort } : {}),
+    ...(explicitFacet ? { explicitFacet } : {}),
+  };
+}
 
 export type DraftNamespace = "prompt_drafts" | "interview_drafts";
 
@@ -460,7 +507,9 @@ export function saveStoredDraftSessions(
   list: StoredDraftSession[],
   writeStore?: DraftStoreWriter,
 ): void {
-  storedDraftSessions = list.map((d) => ({ ...d }));
+  storedDraftSessions = list
+    .map((d) => normalizeStoredDraftSession(d))
+    .filter((d): d is StoredDraftSession => d !== null);
   void enqueueDurableWrite(
     "prompt_drafts",
     DRAFT_SESSIONS_STORE_KEY,
@@ -1401,11 +1450,8 @@ export function hydrateDraftRegistry(
       if (key === DRAFT_SESSIONS_STORE_KEY) {
         if (Array.isArray(value)) {
           storedDraftSessions = value
-            .filter(
-              (d): d is StoredDraftSession =>
-                isPlainObject(d) && typeof d.id === "string",
-            )
-            .map((d) => ({ ...d }));
+            .map((d) => normalizeStoredDraftSession(d))
+            .filter((d): d is StoredDraftSession => d !== null);
         }
         continue;
       }
@@ -1503,10 +1549,9 @@ export function hydrateDraftRegistry(
     if (rawKey === LEGACY_DRAFT_SESSIONS_KEY) {
       const parsed = safeReadLocalStorageJson(rawKey);
       const legacyList = Array.isArray(parsed)
-        ? parsed.filter(
-            (d): d is StoredDraftSession =>
-              isPlainObject(d) && typeof d.id === "string",
-          )
+        ? parsed
+            .map((d) => normalizeStoredDraftSession(d))
+            .filter((d): d is StoredDraftSession => d !== null)
         : [];
       if (legacyList.length === 0) {
         safeRemoveLocalStorageKey(rawKey);
