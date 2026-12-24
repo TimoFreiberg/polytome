@@ -4737,3 +4737,128 @@ async fn repeated_control_refreshes_do_not_starve_inbound_sse_frames_or_outcome_
         .expect("shutdown must still cancel promptly under refresh load");
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn sustained_refresh_traffic_does_not_starve_event_delivery_or_network_progress_and_stop_cancels_immediately()
+{
+    let handle = start_sim("0simrefreshstarve").await;
+    let config = SessionSubscriberConfig {
+        reconnect_delay_ms: 5,
+        outbound_event_capacity: 2,
+        ..SessionSubscriberConfig::default()
+    };
+    let mut sub = start_sub(&handle, config).await;
+    let control = sub.control_handle();
+    let controller = handle.controller();
+
+    let initial = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
+        .await
+        .expect("initial snapshot")
+        .expect("event");
+    assert!(matches!(
+        initial,
+        BridgeEvent::SessionSnapshotReplaced { .. }
+    ));
+
+    // Continuously push >128 RefreshState control messages per yield so any unbounded
+    // control drain or biased select on control_rx deterministically exhausts Tokio's
+    // coop budget before polling event delivery or in-flight network futures.
+    controller.set_state_delay_ms(10);
+    let stop_spam = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_spam_bg = stop_spam.clone();
+    let control_bg = control.clone();
+    let spam_task = tokio::spawn(async move {
+        let mut total_sent: usize = 0;
+        while !stop_spam_bg.load(std::sync::atomic::Ordering::Relaxed) && total_sent < 200_000 {
+            for _ in 0..256 {
+                control_bg.request_refresh_state();
+            }
+            total_sent += 256;
+            tokio::task::yield_now().await;
+        }
+    });
+
+    // Yield once so the control channel is already saturated before emitting work.
+    tokio::task::yield_now().await;
+
+    // 1. Event delivery through forward_events must not be starved.
+    for i in 0..4 {
+        controller.emit_daemon_event(
+            serde_json::from_value(json!({
+                "type": "session_title_changed",
+                "source": "user",
+                "title": format!("Unstarved {i}"),
+                "title_applied": true
+            }))
+            .expect("title"),
+        );
+    }
+
+    let mut seen_titles = Vec::new();
+    let title_deadline = Instant::now() + Duration::from_secs(3);
+    while seen_titles.len() < 4 {
+        let remaining = title_deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "event delivery was starved by sustained refresh traffic; only saw {:?}",
+            seen_titles
+        );
+        let ev = tokio::time::timeout(remaining, sub.next_event())
+            .await
+            .expect("title event under sustained refresh flood")
+            .expect("event");
+        if let BridgeEvent::SessionHeaderUpdated { header, .. } = ev {
+            if header.title.starts_with("Unstarved ")
+                && seen_titles.last() != Some(&header.title)
+            {
+                seen_titles.push(header.title);
+            }
+        }
+    }
+    assert_eq!(
+        seen_titles,
+        vec!["Unstarved 0", "Unstarved 1", "Unstarved 2", "Unstarved 3"]
+    );
+
+    // 2. In-flight network progress (fetch_history_delta inside await_cancellable_with_flush)
+    // must complete promptly while refresh traffic continues.
+    let _run = controller.run_scripted_turn(
+        ScriptedTurn::default().with_prose("Network progress under refresh flood"),
+    );
+    let turn_deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_turn_prose = false;
+    while !saw_turn_prose {
+        let remaining = turn_deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "in-flight history delta network fetch was starved by sustained refresh traffic"
+        );
+        let ev = tokio::time::timeout(remaining, sub.next_event())
+            .await
+            .expect("turn event under sustained refresh flood")
+            .expect("event");
+        if let BridgeEvent::SessionTurnDelta { turn, .. } = ev {
+            if turn
+                .final_answer_markdown
+                .as_deref()
+                .is_some_and(|text| text.contains("Network progress under refresh flood"))
+            {
+                saw_turn_prose = true;
+            }
+        }
+    }
+
+    // 3. Stop must cancel immediately even when an in-flight refresh is stalled and a huge
+    // RefreshState backlog is queued ahead of Stop.
+    controller.set_state_delay_ms(5_000);
+    for _ in 0..4_096 {
+        control.request_refresh_state();
+    }
+    tokio::time::timeout(Duration::from_millis(500), sub.shutdown())
+        .await
+        .expect("Stop must cancel immediately despite stalled refresh and control backlog");
+
+    stop_spam.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = spam_task.await;
+    handle.shutdown().await;
+}
