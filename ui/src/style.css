@@ -332,9 +332,8 @@ small svg.lucide {
 }
 .thread {
   height: 100%;
-  padding: 0 calc(clamp(16px, 4%, 48px) + var(--overview-inset, 0px)) 44px clamp(16px, 4%, 48px);
+  padding: 0 clamp(16px, 4%, 48px) 44px;
   overflow-anchor: none;
-  transition: padding-right 160ms ease;
 }
 .thread::before {
   content: "";
@@ -443,7 +442,6 @@ small svg.lucide {
   position: relative;
 }
 .chat-stage {
-  --overview-inset: 0px;
   position: relative;
   flex: 1;
   min-width: 0;
@@ -1236,15 +1234,12 @@ details.unknown-wire-card > pre {
   );
 }
 .compose-wrap {
-  --stage-w: calc(100% - var(--overview-inset, 0px));
-  --box-w: min(var(--thread-max-width), calc(var(--stage-w) * 0.94));
   flex: none;
-  width: var(--box-w);
-  margin: 0 calc((var(--stage-w) - var(--box-w)) / 2 + var(--overview-inset, 0px)) 12px calc((var(--stage-w) - var(--box-w)) / 2);
+  width: min(var(--thread-max-width), 94%);
+  margin: 0 auto 12px;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  transition: margin 160ms ease, width 160ms ease;
 }
 .compose-draft-bar {
   display: flex;
@@ -1417,14 +1412,12 @@ pre {
   overflow-wrap: anywhere;
 }
 .interview-overlay {
-  --stage-w: calc(100% - var(--overview-inset, 0px));
-  --box-w: min(var(--thread-max-width), calc(var(--stage-w) * 0.94));
   position: relative;
   flex: 0 1 auto;
   min-height: 0;
   z-index: 8;
-  width: var(--box-w);
-  margin: 0 calc((var(--stage-w) - var(--box-w)) / 2 + var(--overview-inset, 0px)) 8px calc((var(--stage-w) - var(--box-w)) / 2);
+  width: min(var(--thread-max-width), 94%);
+  margin: 0 auto 8px;
   max-height: min(58%, calc(100% - 140px));
   display: flex;
   flex-direction: column;
@@ -1557,11 +1550,9 @@ pre {
   margin: 0 auto;
 }
 .interview-collapsed {
-  --stage-w: calc(100% - var(--overview-inset, 0px));
-  --box-w: min(var(--thread-max-width), calc(var(--stage-w) * 0.94));
   flex: none;
-  width: var(--box-w);
-  margin: 0 calc((var(--stage-w) - var(--box-w)) / 2 + var(--overview-inset, 0px)) 8px calc((var(--stage-w) - var(--box-w)) / 2);
+  width: min(var(--thread-max-width), 94%);
+  margin: 0 auto 8px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2703,7 +2694,7 @@ article img {
 }
 .jump-latest {
   position: absolute;
-  left: calc((100% - var(--overview-inset, 0px)) / 2);
+  left: 50%;
   bottom: 12px;
   transform: translate(-50%, 0);
   z-index: 5;
@@ -2714,7 +2705,7 @@ article img {
   border: 1px solid var(--divider);
   box-shadow: var(--shadow);
   opacity: 1;
-  transition: opacity 140ms ease, transform 140ms ease, left 160ms ease;
+  transition: opacity 140ms ease, transform 140ms ease;
 }
 @starting-style {
   .jump-latest {
@@ -7559,11 +7550,6 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
 .overview-popover { position: absolute; top: 8px; right: 14px; z-index: 40; width: min(320px, calc(100% - 28px)); max-height: min(440px, calc(100% - 24px)); display: flex; flex-direction: column; background: var(--popup); border: 1px solid var(--divider); border-radius: var(--panel-radius); box-shadow: var(--shadow); overflow: hidden; transition: top 160ms ease; }
 .overview-popover:focus { outline: none; }
 @container chat-stage (min-width: 720px) {
-  .chat:not(.is-empty-session) .chat-stage.has-overview-open > .thread-wrap,
-  .chat:not(.is-empty-session) .chat-stage.has-overview-open > .todo-bar,
-  .chat:not(.is-empty-session) .chat-stage.has-overview-open > .compose-wrap {
-    --overview-inset: 348px;
-  }
   .chat-stage.has-overview-open .find-bar { right: 348px; width: min(360px, calc(100% - 366px)); }
 }
 @container chat-stage (max-width: 719px) {
@@ -7601,7 +7587,7 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
 .overview-read-toggle:hover, .overview-read-toggle:focus-visible { color: var(--fg); }
 .overview-read-list { padding-left: 16px; }
 
-.todo-bar { --stage-w: calc(100% - var(--overview-inset, 0px)); --box-w: min(var(--thread-max-width), calc(var(--stage-w) * 0.94)); flex: none; width: var(--box-w); margin: 0 calc((var(--stage-w) - var(--box-w)) / 2 + var(--overview-inset, 0px)) 8px calc((var(--stage-w) - var(--box-w)) / 2); border: 1px solid color-mix(in srgb, var(--line) 72%, transparent); border-radius: 18px; background: var(--surface); overflow: hidden; transition: margin 160ms ease, width 160ms ease; }
+.todo-bar { flex: none; width: min(var(--thread-max-width), 94%); margin: 0 auto 8px; border: 1px solid color-mix(in srgb, var(--line) 72%, transparent); border-radius: 18px; background: var(--surface); overflow: hidden; }
 .todo-bar:has(+ .compose-wrap > .compose:first-child) { margin-bottom: 0; border-radius: 18px 18px 0 0; border-bottom: 0; }
 .todo-bar + .compose-wrap > .compose:first-child { border-top-left-radius: 0; border-top-right-radius: 0; }
 .todo-bar-toggle { width: 100%; display: flex; align-items: center; gap: 8px; padding: 6px 12px; border: 0; background: transparent; color: var(--fg); font-size: calc(12px * var(--pt-font-scale, 1)); text-align: left; min-width: 0; }

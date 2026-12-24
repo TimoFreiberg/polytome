@@ -2441,13 +2441,6 @@ test("OverviewPopover and find-bar never overlap in wide or narrow panes, and Tr
     })
     .toBe(false);
 
-  // Right-aligned user prompt must not overlap Overview in wide pane.
-  const operatorBox = await p.locator(".operator").first().boundingBox();
-  const wideOverviewBox = await popover.boundingBox();
-  expect(operatorBox).not.toBeNull();
-  expect(wideOverviewBox).not.toBeNull();
-  expect(boxesOverlap(operatorBox!, wideOverviewBox!)).toBe(false);
-
   // Cmd+G / Shift+Cmd+G navigate through matches.
   await findInput.fill("needle");
   await expect(findCount).toHaveText("1 / 4");
@@ -3058,6 +3051,191 @@ test("R35: narrow pane with stopped banner, open find bar, and open Overview has
   expect(geom.stageWidth).toBeLessThan(720);
   expect(geom.findTop).toBeGreaterThanOrEqual(geom.bannerBottom);
   expect(geom.overviewTop).toBeGreaterThanOrEqual(geom.findBottom);
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("Opening and closing Overview popover does not shift the transcript text column, composer, or todo bar at wide viewports", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:overview-no-shift",
+              host_id: "local",
+              remote_host_label: null,
+              session_id: "overview-no-shift",
+              title: "Overview No Shift",
+              project_path: "/repo/demo",
+              project_name: "demo",
+              starred: false,
+              lifecycle: "live",
+              activity: {},
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+              warm_cache: { state: "unknown_or_cold" },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: "Overview No Shift",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo/demo",
+            project_cwd: "/repo/demo",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [
+            {
+              kind: "turn",
+              turn_id: "t-1",
+              generation: 1,
+              prompt_id: "p-1",
+              rewind_target_id: "rw-1",
+              user_prompt: {
+                text: "Check that opening Overview keeps the transcript column completely stationary.",
+                attachments: [],
+              },
+              activity_groups: [],
+              pre_answer_prose: [],
+              final_answer_markdown:
+                "The transcript column, composer, and todo bar should stay at the exact same horizontal coordinates when Overview opens or closes.",
+              completion: { state: "completed_collapsed", duration_ms: 150 },
+              started_at_ms: Date.now() - 10_000,
+              ended_at_ms: Date.now() - 9_850,
+            },
+          ],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: {
+            jobs: [
+              {
+                handle: "sub-1",
+                job_kind: "subagent",
+                status: "completed",
+                label: "Background check",
+              },
+            ],
+            artifacts: [],
+            surfaces: [],
+            flags: [],
+            todos: [
+              { id: "td-1", content: "Inspect layout", status: "in_progress" },
+              { id: "td-2", content: "Verify 0px shift", status: "pending" },
+            ],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: req.session_key, entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  const measureLayout = () =>
+    p.evaluate(() => {
+      const rectOf = (sel: string) => {
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { left: r.left, right: r.right, width: r.width };
+      };
+      return {
+        thread: rectOf(".thread"),
+        turn: rectOf(".thread article[data-turn]"),
+        composeWrap: rectOf(".compose-wrap"),
+        todoBar: rectOf(".todo-bar"),
+      };
+    });
+
+  await p.setViewportSize({ width: 1280, height: 800 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".thread article[data-turn]").first()).toBeVisible();
+  await expect(p.locator(".todo-bar")).toBeVisible();
+
+  const trigger = p.locator("[data-overview-trigger]");
+  const popover = p.locator("[data-overview-popover]");
+
+  // Overview may auto-open when attached items exist; close it so each viewport starts closed.
+  if ((await popover.count()) > 0) {
+    await trigger.click();
+    await expect(popover).toHaveCount(0);
+  }
+
+  for (const vp of [
+    { width: 1280, height: 800 },
+    { width: 1440, height: 900 },
+  ]) {
+    await p.setViewportSize(vp);
+    await expect(popover).toHaveCount(0);
+    const closedBefore = await measureLayout();
+    expect(closedBefore.thread).not.toBeNull();
+    expect(closedBefore.turn).not.toBeNull();
+    expect(closedBefore.composeWrap).not.toBeNull();
+    expect(closedBefore.todoBar).not.toBeNull();
+
+    await trigger.click();
+    await expect(popover).toBeVisible();
+    await p.waitForTimeout(200);
+    const opened = await measureLayout();
+
+    expect(opened.thread).toEqual(closedBefore.thread);
+    expect(opened.turn).toEqual(closedBefore.turn);
+    expect(opened.composeWrap).toEqual(closedBefore.composeWrap);
+    expect(opened.todoBar).toEqual(closedBefore.todoBar);
+
+    await trigger.click();
+    await expect(popover).toHaveCount(0);
+    await p.waitForTimeout(200);
+    const closedAfter = await measureLayout();
+
+    expect(closedAfter.thread).toEqual(closedBefore.thread);
+    expect(closedAfter.turn).toEqual(closedBefore.turn);
+    expect(closedAfter.composeWrap).toEqual(closedBefore.composeWrap);
+    expect(closedAfter.todoBar).toEqual(closedBefore.todoBar);
+  }
 
   expect(pageErrors).toEqual([]);
 });
