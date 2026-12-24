@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PendingInterrogative } from "./bridge-contract";
 import {
+  createEmptyInterviewDraft,
   interviewDraftStoreKey,
   interviewRequestFingerprint,
   restoreInterviewDraft,
@@ -162,6 +163,42 @@ describe("Interview draft keying, fingerprinting, and validation (H5, M10, M11)"
     });
     expect(restored.feedback).toBe("preserved feedback");
   });
+
+  it("ignores questions and plan_text on unknown interrogatives during draft init and fingerprinting", () => {
+    const unknownWithHostileFields: PendingInterrogative = {
+      id: "unk-hostile",
+      kind: "unknown",
+      question: "Approve custom action?",
+      payload: {
+        interrogative_type: "budget_approval",
+        question: "Approve custom action?",
+        questions: [
+          {
+            id: "q1",
+            question: "Spoofed wizard?",
+            mode: "text",
+          },
+        ],
+        plan_text: "# Spoofed plan",
+      },
+    };
+    const empty = createEmptyInterviewDraft(unknownWithHostileFields);
+    expect(empty.answers).toEqual([]);
+    expect(empty.index).toBe(0);
+
+    const unknownWithoutSpoof: PendingInterrogative = {
+      id: "unk-hostile",
+      kind: "unknown",
+      question: "Approve custom action?",
+      payload: {
+        interrogative_type: "budget_approval",
+        question: "Approve custom action?",
+      },
+    };
+    expect(interviewRequestFingerprint(unknownWithHostileFields)).toBe(
+      interviewRequestFingerprint(unknownWithoutSpoof),
+    );
+  });
 });
 
 describe("Interview human titles, plan labels, and grace period (#1, #11)", () => {
@@ -194,6 +231,25 @@ describe("Interview human titles, plan labels, and grace period (#1, #11)", () =
     expect(interviewPromptTitle("clarification", { title: "Clarify scope" })).toBe(
       "Clarify scope",
     );
+    // Non-string wire fields never throw on .trim().
+    expect(
+      interviewPromptTitle("unknown", {
+        title: { nested: "bad" },
+        interrogativeType: "budget_approval",
+      }),
+    ).toBe("Unsupported request: budget_approval");
+    expect(
+      interviewPromptTitle("unknown", {
+        title: 42,
+        interrogativeType: { type: "budget_approval", limit: 25 },
+      }),
+    ).toBe("Unsupported request");
+    expect(
+      interviewPromptTitle("permission", {
+        title: ["bad"],
+        toolName: 123,
+      }),
+    ).toBe("Allow this action?");
   });
 
   it("formats plan handoff action labels in sentence case without raw snake_case", () => {
@@ -240,27 +296,73 @@ describe("Interview focus ownership, Overview Escape, and scope menu navigation 
       shouldAutoFocusInterview(body, { doc, hasBlockingOverlay: true }),
     ).toBe(false);
 
-    const makeComposer = (text: string, hasChip = false) => {
+    const makeComposer = (
+      text: string,
+      opts?: {
+        hasChip?: boolean;
+        hasDraftAttr?: boolean;
+        wrapHasImage?: boolean;
+        wrapHasPendingImage?: boolean;
+      },
+    ) => {
+      const wrap = {
+        getAttribute: () => null,
+        querySelector: (sel: string) => {
+          if (opts?.wrapHasImage && sel.includes("[data-composer-image]")) {
+            return {} as Element;
+          }
+          if (
+            opts?.wrapHasPendingImage &&
+            sel.includes("[data-composer-image-pending]")
+          ) {
+            return {} as Element;
+          }
+          return null;
+        },
+      } as unknown as Element;
       const composer = {
         textContent: text,
+        getAttribute: (name: string) =>
+          name === "data-composer-has-draft" && opts?.hasDraftAttr
+            ? "true"
+            : null,
         querySelector: (sel: string) =>
-          hasChip && sel.includes(".chip") ? ({} as Element) : null,
-        closest: (sel: string) => (sel === "[data-composer]" ? composer : null),
+          opts?.hasChip && sel.includes(".chip") ? ({} as Element) : null,
+        closest: (sel: string) => {
+          if (sel === "[data-composer]") return composer;
+          if (sel === ".compose-wrap") return wrap;
+          return null;
+        },
       } as unknown as Element;
       return composer;
     };
     const emptyComposer = makeComposer("   \u200b  ");
     const nonEmptyComposer = makeComposer("draft message");
-    const chipComposer = makeComposer("", true);
+    const chipComposer = makeComposer("", { hasChip: true });
+    const imageDraftAttrComposer = makeComposer("", { hasDraftAttr: true });
+    const imageThumbComposer = makeComposer("", { wrapHasImage: true });
+    const pendingUploadComposer = makeComposer("", {
+      wrapHasPendingImage: true,
+    });
 
     expect(isFocusInEmptyComposer(emptyComposer)).toBe(true);
     expect(isFocusInEmptyComposer(nonEmptyComposer)).toBe(false);
     expect(isFocusInEmptyComposer(chipComposer)).toBe(false);
+    expect(isFocusInEmptyComposer(imageDraftAttrComposer)).toBe(false);
+    expect(isFocusInEmptyComposer(imageThumbComposer)).toBe(false);
+    expect(isFocusInEmptyComposer(pendingUploadComposer)).toBe(false);
     expect(isFocusInEmptyComposer(toolbarBtn)).toBe(false);
 
     expect(shouldAutoFocusInterview(emptyComposer, { doc })).toBe(true);
     expect(shouldAutoFocusInterview(nonEmptyComposer, { doc })).toBe(false);
     expect(shouldAutoFocusInterview(chipComposer, { doc })).toBe(false);
+    expect(shouldAutoFocusInterview(imageDraftAttrComposer, { doc })).toBe(
+      false,
+    );
+    expect(shouldAutoFocusInterview(imageThumbComposer, { doc })).toBe(false);
+    expect(shouldAutoFocusInterview(pendingUploadComposer, { doc })).toBe(
+      false,
+    );
   });
 
   it("detects when active focus is inside Overview popover or its trigger", () => {

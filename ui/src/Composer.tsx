@@ -5218,6 +5218,7 @@ export function Composer(p: {
       </Show>
       <div
         data-composer
+        data-composer-has-draft={hasDraftOrPendingImages() ? "true" : undefined}
         contenteditable="true"
         role="combobox"
         aria-multiline="true"

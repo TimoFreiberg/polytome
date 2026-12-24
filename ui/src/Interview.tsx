@@ -223,21 +223,27 @@ function formatToolInputValue(v: unknown): {
   return { text, multiline: text.includes("\n") || text.length > 80 };
 }
 
+function nonEmptyString(v: unknown): string {
+  return typeof v === "string" && v.length > 0 ? v : "";
+}
+
 export function Interview(p: Props) {
-  const data = p.request.payload as {
+  const data = (isPlainRecord(p.request.payload) ? p.request.payload : {}) as {
     questions?: Question[];
     clarification_options?: { label: string; key?: string; id?: string }[];
     plan_text?: string;
-    title?: string;
-    command?: string;
-    text?: string;
-    question?: string;
-    interrogative_type?: string;
-    proposed_summary?: string;
+    title?: unknown;
+    command?: unknown;
+    text?: unknown;
+    question?: unknown;
+    interrogative_type?: unknown;
+    proposed_summary?: unknown;
     action_labels?: PlanHandoffLabels;
     permission_tool_call?: PermissionToolCall;
     permission_candidate_rule?: PermissionCandidateRule;
     permission_classifier_unsure_report?: ClassifierUnsureReport;
+    raw_event?: unknown;
+    raw_payload?: unknown;
   };
   let rootEl: HTMLDivElement | undefined;
   let scopeWrapEl: HTMLDivElement | undefined;
@@ -248,15 +254,20 @@ export function Interview(p: Props) {
   let submittedWithFocus = false;
   function promptText() {
     return (
-      data.proposed_summary ||
-      data.question ||
-      p.request.question ||
-      data.text ||
+      nonEmptyString(data.proposed_summary) ||
+      nonEmptyString(data.question) ||
+      nonEmptyString(p.request.question) ||
+      nonEmptyString(data.text) ||
       JSON.stringify(data, null, 2)
     );
   }
   function permissionPromptSummary() {
-    return data.proposed_summary || data.question || p.request.question || data.text || "";
+    return (
+      nonEmptyString(data.proposed_summary) ||
+      nonEmptyString(data.question) ||
+      nonEmptyString(p.request.question) ||
+      nonEmptyString(data.text)
+    );
   }
   function permissionScopeTargets(): string[] {
     const keepTargets = data.permission_candidate_rule?.keep_targets;
@@ -289,19 +300,25 @@ export function Interview(p: Props) {
   }
   function unknownRequestSummary() {
     return (
-      data.proposed_summary ||
-      data.question ||
-      p.request.question ||
-      data.text ||
-      ""
+      nonEmptyString(data.question) ||
+      nonEmptyString(p.request.question) ||
+      nonEmptyString(data.proposed_summary) ||
+      nonEmptyString(data.text)
     );
+  }
+  function unknownRawPayload(): unknown {
+    if (data.raw_event !== undefined) return data.raw_event;
+    if (data.raw_payload !== undefined) return data.raw_payload;
+    return p.request.payload;
   }
   const mountedAt = Date.now();
   const inGracePeriod = () => Date.now() - mountedAt < KEYBOARD_GRACE_MS;
   const scopeUid = createUniqueId();
   const scopeListboxId = `pt-perm-scope-listbox-${scopeUid}`;
   const scopeOptionId = (idx: number) => `pt-perm-scope-opt-${scopeUid}-${idx}`;
-  const list = data.questions ?? [];
+  const isAskUserQuestion = p.request.kind === "ask_user_question";
+  const list =
+    isAskUserQuestion && Array.isArray(data.questions) ? data.questions : [];
   const [draft, change] = createSignal<InterviewDraft>(
       getInterviewDraft(p.session, p.request),
     ),
@@ -521,7 +538,7 @@ export function Interview(p: Props) {
     }
   }
   function next() {
-    if (pending()) return;
+    if (pending() || !isAskUserQuestion) return;
     if (!q()) {
       const missing = firstUnansweredIndex();
       if (missing !== -1) {
@@ -1116,7 +1133,13 @@ export function Interview(p: Props) {
               fallback={
                 <>
                   <Show
-                    when={data.plan_text}
+                    when={
+                      p.request.kind === "plan_handoff" &&
+                      typeof data.plan_text === "string" &&
+                      data.plan_text
+                        ? data.plan_text
+                        : ""
+                    }
                     fallback={
                       <Show
                         when={
@@ -1151,7 +1174,7 @@ export function Interview(p: Props) {
                               >
                                 <summary>Raw request payload</summary>
                                 <pre data-origin="Request details">
-                                  {JSON.stringify(p.request.payload, null, 2)}
+                                  {JSON.stringify(unknownRawPayload(), null, 2)}
                                 </pre>
                               </details>
                             </div>

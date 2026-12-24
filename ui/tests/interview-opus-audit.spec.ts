@@ -55,7 +55,11 @@ function makeSummary(
   };
 }
 
-function makeTurn(index: number, markdown: string) {
+function makeTurn(
+  index: number,
+  markdown: string,
+  opts?: { inProgress?: boolean },
+) {
   return {
     kind: "turn",
     turn_id: `turn-${index}`,
@@ -69,12 +73,14 @@ function makeTurn(index: number, markdown: string) {
     activity_groups: [],
     pre_answer_prose: [],
     final_answer_markdown: markdown,
-    completion: {
-      state: "completed_collapsed",
-      duration_ms: 200,
-    },
+    completion: opts?.inProgress
+      ? { state: "in_progress" }
+      : {
+          state: "completed_collapsed",
+          duration_ms: 200,
+        },
     started_at_ms: Date.now() - 5000 + index * 100,
-    ended_at_ms: Date.now() - 4800 + index * 100,
+    ended_at_ms: opts?.inProgress ? null : Date.now() - 4800 + index * 100,
   };
 }
 
@@ -84,6 +90,7 @@ async function mountSession(
     sessionKey: string;
     turnInFlight?: boolean;
     interrogatives?: unknown[];
+    promptDrafts?: Record<string, unknown>;
   },
 ) {
   let activeWs: WebSocketRoute | null = null;
@@ -107,7 +114,7 @@ async function mountSession(
           hosts: [],
           themes: [],
           client_store: {
-            prompt_drafts: {},
+            prompt_drafts: opts.promptDrafts ?? {},
             interview_drafts: {},
             view_strips: {},
             workbench_tabs: {},
@@ -120,7 +127,11 @@ async function mountSession(
           daemon_epoch: "epoch-1",
           cursor: "1",
           header: BASE_HEADER,
-          transcript: [makeTurn(1, "Working on your request...")],
+          transcript: [
+            makeTurn(1, "Working on your request...", {
+              inProgress: opts.turnInFlight,
+            }),
+          ],
           has_older_history: false,
           oldest_history_token: null,
           interrogatives: opts.interrogatives ?? [],
@@ -213,6 +224,10 @@ test("Opus #1: empty composer auto-focuses incoming prompt, Escape collapses wit
   await expect(page.locator("[data-interview-collapsed]")).toBeVisible();
   expect(harness.getCancelTurnCalls()).toBe(0);
 
+  // Positive control: once the interview is collapsed, Escape cancels the in-progress turn.
+  await page.keyboard.press("Escape");
+  await expect.poll(() => harness.getCancelTurnCalls()).toBe(1);
+
   // Expand again, wait past grace period, press D -> denies permission, does not type into composer.
   await page.locator("[data-interview-expand]").click();
   await expect(overlay).toBeFocused();
@@ -225,7 +240,7 @@ test("Opus #1: empty composer auto-focuses incoming prompt, Escape collapses wit
     granted: false,
   });
   await expect(composer).toHaveText("");
-  expect(harness.getCancelTurnCalls()).toBe(0);
+  expect(harness.getCancelTurnCalls()).toBe(1);
 });
 
 test("Opus #1 + P2 focus hint: non-empty composer keeps focus on arrival, Escape still collapses without cancel_turn, and clicking Focus prompt focuses the prompt", async ({
@@ -275,6 +290,102 @@ test("Opus #1 + P2 focus hint: non-empty composer keeps focus on arrival, Escape
   await page.keyboard.press("Escape");
   await expect(page.locator("[data-interview-collapsed]")).toBeVisible();
   expect(harness.getCancelTurnCalls()).toBe(0);
+
+  // Positive control: once collapsed, pressing Escape cancels the in-progress turn.
+  await page.keyboard.press("Escape");
+  await expect.poll(() => harness.getCancelTurnCalls()).toBe(1);
+});
+
+test("Astra #3: image-only composer draft retains focus when an interview arrives", async ({
+  page,
+}) => {
+  const sessionKey = "local:astra3-image-draft";
+  const TINY_PNG_BASE64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const harness = await mountSession(page, {
+    sessionKey,
+    promptDrafts: {
+      [sessionKey]: {
+        parts: [],
+        images: [{ media_type: "image/png", data_base64: TINY_PNG_BASE64 }],
+      },
+    },
+  });
+
+  const composer = page.locator("[data-composer]");
+  await expect(page.locator("[data-composer-image]")).toHaveCount(1);
+  await expect(composer).toHaveAttribute("data-composer-has-draft", "true");
+  await composer.click();
+  await expect(composer).toBeFocused();
+
+  harness.sendInterrogatives([
+    {
+      id: "perm-image-draft",
+      kind: "permission",
+      question: "Allow running tests?",
+      payload: {
+        question: "Allow running tests?",
+        permission_tool_call: {
+          tool_name: "shell_exec",
+          input: { command: "cargo test" },
+        },
+      },
+    },
+  ]);
+
+  const overlay = page.locator("[data-interview-expanded]");
+  await expect(overlay).toBeVisible();
+  await expect(composer).toBeFocused();
+  await expect(overlay.locator("[data-interview-focus-hint]")).toBeVisible();
+});
+
+test("Astra #1 + #2: unknown interrogative ignores hostile fields and renders lossless raw_event", async ({
+  page,
+}) => {
+  await mountSession(page, {
+    sessionKey: "local:astra1-unknown-hostile",
+    interrogatives: [
+      {
+        id: "unk-hostile",
+        kind: "unknown",
+        question: "Approve extra $25 spend?",
+        payload: {
+          interrogative_type: "budget_approval",
+          question: "Approve extra $25 spend?",
+          text: "Approve extra $25 spend?",
+          // Even if hostile fields appear on payload, kind === "unknown" must stay in raw-payload view.
+          title: { nested: "non-string" },
+          questions: [
+            { id: "spoof", question: "Spoofed wizard?", mode: "text" },
+          ],
+          plan_text: "# Spoofed plan",
+          raw_event: {
+            type: "interrogative",
+            interrogative_id: "unk-hostile",
+            interrogative_type: { type: "budget_approval", limit: 25 },
+            question: "Approve extra $25 spend?",
+            text: "Original wire text",
+          },
+        },
+      },
+    ],
+  });
+
+  const overlay = page.locator("[data-interview-expanded]");
+  await expect(overlay).toBeVisible();
+  await expect(overlay.locator(".interview-header-title")).toHaveText(
+    "Unsupported request: budget_approval",
+  );
+  await expect(overlay.locator("[data-unknown-interrogative]")).toBeVisible();
+  await expect(
+    overlay.locator("[data-interview-question-footer]"),
+  ).toHaveCount(0);
+  await expect(overlay.locator('[data-origin="Plan handoff"]')).toHaveCount(0);
+
+  const details = overlay.locator("[data-unknown-payload-details]");
+  await details.locator("summary").click();
+  await expect(details.locator("pre")).toContainText('"limit": 25');
+  await expect(details.locator("pre")).toContainText('"Original wire text"');
 });
 
 test("Opus #3: unknown Polytoken interrogative shows unsupported type header and expandable raw JSON even when question exists", async ({

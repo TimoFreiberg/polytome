@@ -2033,10 +2033,10 @@ fn kind_tag_from_str(kind: &str) -> InterrogativeKindTag {
 }
 
 fn pending_interrogative_from_event(
-    event: &DaemonEvent,
+    daemon_event: &DaemonEvent,
     registered_at: Option<&str>,
 ) -> Option<PendingInterrogative> {
-    match event {
+    match daemon_event {
         DaemonEvent::AskUserQuestion(event) => {
             let question = event
                 .payload
@@ -2152,8 +2152,11 @@ fn pending_interrogative_from_event(
                     payload.insert("extension_context".to_string(), value);
                 }
             }
-            for (key, value) in &event.unknown_fields {
-                payload.entry(key.clone()).or_insert_with(|| value.clone());
+            if kind == InterrogativeKindTag::Unknown || !event.unknown_fields.is_empty() {
+                let raw_event = serde_json::to_value(daemon_event)
+                    .or_else(|_| serde_json::to_value(event))
+                    .unwrap_or(serde_json::Value::Null);
+                payload.insert("raw_event".to_string(), raw_event);
             }
             Some(PendingInterrogative {
                 id: event.interrogative_id.clone(),
@@ -9263,13 +9266,17 @@ mod tests {
     }
 
     #[test]
-    fn unknown_interrogative_preserves_type_and_forwards_unrecognized_fields() {
+    fn unknown_interrogative_preserves_raw_event_without_flattening_unknown_fields() {
         let raw_event = serde_json::json!({
             "type": "interrogative",
             "interrogative_id": "req-future-1",
             "prompt_id": "prompt-99",
             "interrogative_type": "budget_approval",
             "question": "Approve extra $25 spend?",
+            "text": "Original wire text field",
+            "title": { "nested": "non-string-title" },
+            "questions": [{ "id": "spoof", "question": "Spoofed wizard?", "mode": "text" }],
+            "plan_text": "# Spoofed plan",
             "estimated_cost_usd": 25.5,
             "budget_context": {
                 "scope": "workspace",
@@ -9287,21 +9294,81 @@ mod tests {
             pending.question.as_deref(),
             Some("Approve extra $25 spend?")
         );
+        // Normalized display fields stay top-level.
         assert_eq!(
             pending.payload.get("interrogative_type").and_then(|v| v.as_str()),
             Some("budget_approval")
         );
         assert_eq!(
-            pending.payload.get("estimated_cost_usd").and_then(|v| v.as_f64()),
+            pending.payload.get("text").and_then(|v| v.as_str()),
+            Some("Approve extra $25 spend?")
+        );
+        // Unknown wire fields are NOT flattened into top-level payload.
+        assert!(pending.payload.get("questions").is_none());
+        assert!(pending.payload.get("plan_text").is_none());
+        assert!(pending.payload.get("title").is_none());
+        assert!(pending.payload.get("estimated_cost_usd").is_none());
+        assert!(pending.payload.get("budget_context").is_none());
+
+        // Original wire fields (including colliding `text`) are preserved losslessly in `raw_event`.
+        let inspected = pending
+            .payload
+            .get("raw_event")
+            .expect("raw_event should be preserved for unknown interrogatives");
+        assert_eq!(
+            inspected.get("text").and_then(|v| v.as_str()),
+            Some("Original wire text field")
+        );
+        assert_eq!(
+            inspected.get("estimated_cost_usd").and_then(|v| v.as_f64()),
             Some(25.5)
         );
         assert_eq!(
-            pending
-                .payload
+            inspected
                 .get("budget_context")
                 .and_then(|v| v.get("scope"))
                 .and_then(|v| v.as_str()),
             Some("workspace")
+        );
+        assert_eq!(
+            inspected.get("plan_text").and_then(|v| v.as_str()),
+            Some("# Spoofed plan")
+        );
+        assert!(inspected.get("questions").and_then(|v| v.as_array()).is_some());
+    }
+
+    #[test]
+    fn unknown_structured_interrogative_type_preserves_full_wire_value() {
+        let raw_event = serde_json::json!({
+            "type": "interrogative",
+            "interrogative_id": "req-future-structured",
+            "prompt_id": "prompt-100",
+            "interrogative_type": {
+                "type": "budget_approval",
+                "limit": 25
+            },
+            "question": "Approve structured budget limit?"
+        });
+        let daemon_event: DaemonEvent =
+            serde_json::from_value(raw_event).expect("decode structured unknown interrogative");
+        let pending = pending_interrogative_from_event(&daemon_event, None)
+            .expect("project structured unknown interrogative");
+
+        assert_eq!(pending.kind, InterrogativeKindTag::Unknown);
+        assert_eq!(
+            pending.payload.get("interrogative_type").and_then(|v| v.as_str()),
+            Some("budget_approval")
+        );
+        let inspected = pending
+            .payload
+            .get("raw_event")
+            .expect("raw_event should be present for structured unknown interrogative");
+        assert_eq!(
+            inspected.get("interrogative_type"),
+            Some(&serde_json::json!({
+                "type": "budget_approval",
+                "limit": 25
+            }))
         );
     }
 }

@@ -2162,25 +2162,33 @@ export function interviewRequestFingerprint(
     proposed_summary?: string;
     text?: string;
   };
-  const questions = Array.isArray(payload.questions)
-    ? payload.questions.map((q) => ({
-        id: q.id,
-        mode: q.mode,
-        allow_free_text: Boolean(q.allow_free_text),
-        options: (q.options ?? []).map((o) => o.id),
-      }))
-    : [];
-  const clarificationOptions = Array.isArray(payload.clarification_options)
-    ? payload.clarification_options.map((o) => o.id ?? o.key ?? o.label)
-    : [];
+  const questions =
+    request.kind === "ask_user_question" && Array.isArray(payload.questions)
+      ? payload.questions.map((q) => ({
+          id: q.id,
+          mode: q.mode,
+          allow_free_text: Boolean(q.allow_free_text),
+          options: (q.options ?? []).map((o) => o.id),
+        }))
+      : [];
+  const clarificationOptions =
+    request.kind === "clarification" &&
+    Array.isArray(payload.clarification_options)
+      ? payload.clarification_options.map((o) => o.id ?? o.key ?? o.label)
+      : [];
   const prompt =
     questions.length > 0
       ? ""
-      : payload.plan_text ||
-        payload.proposed_summary ||
-        payload.question ||
-        request.question ||
-        payload.text ||
+      : (request.kind === "plan_handoff" &&
+        typeof payload.plan_text === "string"
+          ? payload.plan_text
+          : "") ||
+        (typeof payload.proposed_summary === "string"
+          ? payload.proposed_summary
+          : "") ||
+        (typeof payload.question === "string" ? payload.question : "") ||
+        (typeof request.question === "string" ? request.question : "") ||
+        (typeof payload.text === "string" ? payload.text : "") ||
         "";
   return JSON.stringify({
     kind: request.kind,
@@ -2196,7 +2204,10 @@ export function createEmptyInterviewDraft(
   const payload = (request.payload ?? {}) as {
     questions?: InterviewQuestionMeta[];
   };
-  const list = Array.isArray(payload.questions) ? payload.questions : [];
+  const list =
+    request.kind === "ask_user_question" && Array.isArray(payload.questions)
+      ? payload.questions
+      : [];
   return {
     fingerprint: interviewRequestFingerprint(request),
     index: 0,
@@ -2221,7 +2232,10 @@ export function restoreInterviewDraft(
   const payload = (request.payload ?? {}) as {
     questions?: InterviewQuestionMeta[];
   };
-  const list = Array.isArray(payload.questions) ? payload.questions : [];
+  const list =
+    request.kind === "ask_user_question" && Array.isArray(payload.questions)
+      ? payload.questions
+      : [];
 
   const rawIndex = raw.index;
   const index =

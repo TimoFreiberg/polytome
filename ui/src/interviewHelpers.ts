@@ -17,6 +17,27 @@ export function isFocusInEmptyComposer(active: Element | null): boolean {
   const composer = active.closest("[data-composer]");
   if (!composer) return false;
   if (
+    typeof composer.getAttribute === "function" &&
+    composer.getAttribute("data-composer-has-draft") === "true"
+  ) {
+    return false;
+  }
+  const wrap =
+    typeof composer.closest === "function"
+      ? composer.closest(".compose-wrap")
+      : null;
+  if (
+    wrap &&
+    ((typeof wrap.getAttribute === "function" &&
+      wrap.getAttribute("data-composer-has-draft") === "true") ||
+      (typeof wrap.querySelector === "function" &&
+        wrap.querySelector(
+          "[data-composer-image], [data-composer-image-pending]",
+        )))
+  ) {
+    return false;
+  }
+  if (
     typeof composer.querySelector === "function" &&
     composer.querySelector(
       ".chip, [data-composer-code-block], [data-paste-chip]",
@@ -80,21 +101,27 @@ const RAW_INTERNAL_KIND_TITLES = new Set([
 export function interviewPromptTitle(
   kind: string,
   opts?: {
-    title?: string;
-    command?: string;
-    toolName?: string;
-    interrogativeType?: string;
+    title?: unknown;
+    command?: unknown;
+    toolName?: unknown;
+    interrogativeType?: unknown;
   },
 ): string {
-  const rawTitle = opts?.title?.trim();
+  const rawTitle =
+    typeof opts?.title === "string" ? opts.title.trim() : "";
   if (rawTitle && !RAW_INTERNAL_KIND_TITLES.has(rawTitle.toLowerCase())) {
     return rawTitle;
   }
   switch (kind) {
     case "permission": {
-      const toolName = opts?.toolName?.trim() || "";
+      const toolName =
+        typeof opts?.toolName === "string" ? opts.toolName.trim() : "";
+      const hasCommand =
+        typeof opts?.command === "string"
+          ? opts.command.trim().length > 0
+          : Boolean(opts?.command);
       if (
-        opts?.command ||
+        hasCommand ||
         /^(bash|sh|shell|shell_exec|exec|run_command|terminal|command)$/i.test(
           toolName,
         )
@@ -114,7 +141,10 @@ export function interviewPromptTitle(
     case "clarification":
       return "Clarification needed";
     case "unknown": {
-      const wireType = opts?.interrogativeType?.trim();
+      const wireType =
+        typeof opts?.interrogativeType === "string"
+          ? opts.interrogativeType.trim()
+          : "";
       return wireType
         ? `Unsupported request: ${wireType}`
         : "Unsupported request";
@@ -131,11 +161,12 @@ export function interviewPromptTitle(
 export function interviewPlanLabel(
   decision: "implement_new_context" | "implement_current_context",
   actionLabels?: {
-    implement_new_context?: string;
-    implement_current_context?: string;
+    implement_new_context?: unknown;
+    implement_current_context?: unknown;
   },
 ): string {
-  const custom = actionLabels?.[decision]?.trim();
+  const raw = actionLabels?.[decision];
+  const custom = typeof raw === "string" ? raw.trim() : "";
   if (custom) return custom;
   return decision === "implement_new_context"
     ? "Implement in new context"
