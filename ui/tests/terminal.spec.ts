@@ -2356,3 +2356,247 @@ test("Terminal writes are serialized FIFO and surface delivery failures without 
   await expect(errBanner).toHaveCount(0);
   expect(pageErrors).toEqual([]);
 });
+
+test("Stream subscription setup failure preserves live PTY without calling terminal_close and recovers on Retry", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  await page.addInitScript(() => {
+    const callbacks = new Map<number, (payload: unknown) => void>();
+    let nextCbId = 1;
+    let nextSubId = 1;
+    let subscribeAttempts = 0;
+    let terminalCreated = false;
+    const closeCalls: Array<Record<string, unknown>> = [];
+    const createCalls: Array<Record<string, unknown>> = [];
+    const attachCalls: Array<Record<string, unknown>> = [];
+    const activeChannels = new Map<string, (frame: unknown) => void>();
+
+    const win = window as unknown as Record<string, unknown>;
+    win.__ptStreamFailureHarness = {
+      getStats: () => ({
+        subscribeAttempts,
+        closeCalls: closeCalls.slice(),
+        createCalls: createCalls.slice(),
+        attachCalls: attachCalls.slice(),
+      }),
+      emitFrame: (stream: string, frame: unknown) => {
+        const cb = activeChannels.get(stream);
+        if (!cb) throw new Error(`No active channel for ${stream}`);
+        cb(frame);
+      },
+    };
+    win.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: () => {},
+    };
+    win.__TAURI_INTERNALS__ = {
+      transformCallback: (cb: (payload: unknown) => void) => {
+        const id = nextCbId++;
+        callbacks.set(id, cb);
+        return id;
+      },
+      invoke: async (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "plugin:event|listen") return 1;
+        if (cmd === "plugin:event|unlisten") return null;
+        if (cmd === "pt_stream_subscribe") {
+          subscribeAttempts += 1;
+          if (subscribeAttempts === 1) {
+            throw new Error("stream setup failed: IPC busy");
+          }
+          const stream = String(args?.stream ?? "");
+          const channelArg = args?.onFrame as { id?: number } | undefined;
+          const cbId = channelArg?.id;
+          if (typeof cbId === "number") {
+            const cb = callbacks.get(cbId);
+            if (cb) {
+              activeChannels.set(stream, (frame) => cb({ index: 0, message: frame }));
+            }
+          }
+          return nextSubId++;
+        }
+        if (cmd === "pt_stream_unsubscribe") {
+          return null;
+        }
+        if (cmd === "pt_rpc") {
+          const req = (args?.req ?? {}) as Record<string, unknown>;
+          let data: unknown = { applied: true };
+          if (req.type === "get_bootstrap") {
+            data = {
+              sessions: [
+                {
+                  session_key: "local:sess-sub-fail",
+                  host_id: "local",
+                  session_id: "sess-sub-fail",
+                  title: "Stream Setup Failure",
+                  project_path: "/tmp/sub-fail-proj",
+                  lifecycle: "live",
+                  activity: "idle",
+                  active_model: "Model",
+                  active_facet: "execute",
+                  updated_at: "2026-12-24T00:00:00Z",
+                  unread: false,
+                  pinned: false,
+                  pending_interrogatives: 0,
+                },
+              ],
+              archived_recent: [],
+              slash_commands: [],
+              hosts: [],
+            };
+          } else if (req.type === "subscribe_session") {
+            data = {
+              session_key: req.session_key,
+              daemon_epoch: "epoch-1",
+              header: {
+                active_model: "Model",
+                permission_monitor: "ask",
+                active_facet: "execute",
+                project_cwd: "/tmp/sub-fail-proj",
+                cwd: "/tmp/sub-fail-proj",
+              },
+              catalog: { models: [], facets: [], mcp_servers: [] },
+              transcript: [],
+              interrogatives: [],
+              attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+              queued_inputs: [],
+              fyi_updates: [],
+            };
+          } else if (req.type === "terminal_list") {
+            data = {
+              terminals: terminalCreated
+                ? [
+                    {
+                      terminal_id: "term-sub-1",
+                      stream_name: "term-stream-sub-1",
+                      cwd: "/tmp/sub-fail-proj",
+                      cols: 80,
+                      rows: 24,
+                      alive: true,
+                    },
+                  ]
+                : [],
+            };
+          } else if (req.type === "terminal_create") {
+            createCalls.push(req);
+            terminalCreated = true;
+            data = {
+              terminal_id: "term-sub-1",
+              stream_name: "term-stream-sub-1",
+              cwd: "/tmp/sub-fail-proj",
+              cols: req.cols ?? 80,
+              rows: req.rows ?? 24,
+              alive: true,
+            };
+          } else if (req.type === "terminal_attach") {
+            attachCalls.push(req);
+            data = {
+              terminal: {
+                terminal_id: "term-sub-1",
+                stream_name: "term-stream-sub-1",
+                cwd: "/tmp/sub-fail-proj",
+                cols: 80,
+                rows: 24,
+                alive: true,
+              },
+              scrollback_base64: btoa("HEALTHY_PTY_SURVIVED_SUB_FAIL\r\n"),
+              scrollback_seq: 1,
+            };
+          } else if (req.type === "terminal_close") {
+            closeCalls.push(req);
+            data = { ok: true };
+          } else if (req.type === "terminal_resize" || req.type === "terminal_write") {
+            data = { ok: true };
+          } else if (req.type === "put_client_store_entry") {
+            data = { saved: true };
+          } else if (req.type === "get_prompt_history") {
+            data = { entries: [] };
+          }
+          return { ok: true, data };
+        }
+        return null;
+      },
+    };
+  });
+
+  await page.setViewportSize({ width: 1340, height: 870 });
+  await page.goto("/");
+  const row = page.locator(".session", { hasText: "Stream Setup Failure" });
+  await expect(row).toBeVisible({ timeout: 10_000 });
+  await row.locator("button.fill").click();
+
+  // Open terminal: terminal_create succeeds, but first pt_stream_subscribe rejects.
+  await page.keyboard.press("Meta+j");
+  const pane = page.locator("[data-terminal-pane]");
+  await expect(pane).toBeVisible({ timeout: 10_000 });
+  await expect(pane).toHaveAttribute("data-terminal-status", "error", { timeout: 10_000 });
+  await expect(page.locator("[data-terminal-error]")).toContainText("stream setup failed: IPC busy");
+  await expect(page.locator("[data-terminal-exited]")).toHaveCount(0);
+
+  // Healthy PTY must NOT have been killed via terminal_close, and terminal_attach was not called on failed sub.
+  const statsAfterFail = await page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __ptStreamFailureHarness: {
+            getStats: () => {
+              subscribeAttempts: number;
+              closeCalls: Array<Record<string, unknown>>;
+              createCalls: Array<Record<string, unknown>>;
+              attachCalls: Array<Record<string, unknown>>;
+            };
+          };
+        }
+      ).__ptStreamFailureHarness.getStats(),
+  );
+  expect(statsAfterFail.subscribeAttempts).toBe(1);
+  expect(statsAfterFail.createCalls).toHaveLength(1);
+  expect(statsAfterFail.attachCalls).toHaveLength(0);
+  expect(statsAfterFail.closeCalls).toHaveLength(0);
+
+  // Retry reattaches cleanly to the existing live PTY without calling terminal_close or terminal_create again.
+  await page.locator("[data-terminal-error] button", { hasText: "Retry" }).click();
+  await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 10_000 });
+  await expect(pane).toHaveAttribute("data-terminal-id", "term-sub-1");
+  await expect.poll(() => terminalText(page), { timeout: 5_000 }).toContain(
+    "HEALTHY_PTY_SURVIVED_SUB_FAIL",
+  );
+
+  // Live frames continue streaming over the recovered subscription.
+  await page.evaluate(() => {
+    (
+      window as unknown as {
+        __ptStreamFailureHarness: {
+          emitFrame: (stream: string, frame: unknown) => void;
+        };
+      }
+    ).__ptStreamFailureHarness.emitFrame("term-stream-sub-1", {
+      kind: "bytes",
+      seq: 2,
+      data_base64: btoa("RECOVERED_LIVE_OUTPUT\r\n"),
+    });
+  });
+  await expect.poll(() => terminalText(page), { timeout: 5_000 }).toContain("RECOVERED_LIVE_OUTPUT");
+
+  const statsAfterRetry = await page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __ptStreamFailureHarness: {
+            getStats: () => {
+              subscribeAttempts: number;
+              closeCalls: Array<Record<string, unknown>>;
+              createCalls: Array<Record<string, unknown>>;
+              attachCalls: Array<Record<string, unknown>>;
+            };
+          };
+        }
+      ).__ptStreamFailureHarness.getStats(),
+  );
+  expect(statsAfterRetry.subscribeAttempts).toBe(2);
+  expect(statsAfterRetry.createCalls).toHaveLength(1);
+  expect(statsAfterRetry.attachCalls).toHaveLength(1);
+  expect(statsAfterRetry.closeCalls).toHaveLength(0);
+  expect(pageErrors).toEqual([]);
+});

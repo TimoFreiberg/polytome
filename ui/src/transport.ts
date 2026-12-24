@@ -94,12 +94,12 @@ function subscribeTauriStream(
       }
     })
     .catch((err) => {
-      if (!closed) {
-        closed = true;
-        finish();
-        onFrame({ kind: "closed", seq: 0, reason: String(err) });
-      }
+      if (closed) return;
+      closed = true;
+      finish();
+      throw err;
     });
+  ready.catch(() => {});
   return {
     ready,
     unsubscribe() {
@@ -259,7 +259,11 @@ export async function connect(
     const tauriSubscriptions = new Set<StreamSubscription>();
     const streamConnector: StreamConnector = (stream, onFrame) => {
       if (disposed) {
-        return { unsubscribe() {} };
+        const ready = Promise.reject(
+          makeTransportDisconnectError("Bridge connection disposed"),
+        );
+        ready.catch(() => {});
+        return { ready, unsubscribe() {} };
       }
       let sub: StreamSubscription | null = null;
       sub = subscribeTauriStream(stream, onFrame, () => {
@@ -512,6 +516,20 @@ export async function connect(
   }
 
   const streamConnector: StreamConnector = (stream, onFrame) => {
+    if (disposed) {
+      const ready = Promise.reject(
+        makeTransportDisconnectError("Bridge connection disposed"),
+      );
+      ready.catch(() => {});
+      return { ready, unsubscribe() {} };
+    }
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      const ready = Promise.reject(
+        makeTransportDisconnectError("Bridge disconnected"),
+      );
+      ready.catch(() => {});
+      return { ready, unsubscribe() {} };
+    }
     const id = nextStreamSub++;
     const entry = {
       stream,
@@ -524,16 +542,27 @@ export async function connect(
       },
     };
     streamHandlers.set(id, entry);
-    if (!disposed && ws?.readyState === WebSocket.OPEN) {
+    try {
       ws.send(JSON.stringify({ stream_sub: { id, stream } }));
+    } catch (err) {
+      entry.closed = true;
+      streamHandlers.delete(id);
+      const ready = Promise.reject(err);
+      ready.catch(() => {});
+      return { ready, unsubscribe() {} };
     }
     return {
+      ready: Promise.resolve(),
       unsubscribe() {
         if (entry.closed) return;
         entry.closed = true;
         streamHandlers.delete(id);
         if (!disposed && ws?.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ stream_unsub: { id } }));
+          try {
+            ws.send(JSON.stringify({ stream_unsub: { id } }));
+          } catch {
+            // Ignore unsubscribe send errors.
+          }
         }
       },
     };

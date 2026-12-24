@@ -377,7 +377,18 @@ function applyTerminalFrame(
   }
 }
 
+class StreamSubscribeError extends Error {
+  readonly cause: unknown;
+  constructor(cause: unknown) {
+    const msg = cause instanceof Error ? cause.message : String(cause);
+    super(msg || "Terminal stream subscription failed");
+    this.name = "StreamSubscribeError";
+    this.cause = cause;
+  }
+}
+
 function isAuthoritativeTerminalGoneError(err: unknown): boolean {
+  if (err instanceof StreamSubscribeError) return false;
   if (err instanceof RpcCallError) {
     return (
       err.code === "not_found" ||
@@ -473,24 +484,33 @@ async function attachTerminalStream(
   let buffering = true;
   let minLiveSeq = 0;
   const buffered: StreamFrame[] = [];
-  const sub = subscribeStream(target.stream_name, (frame) => {
-    if (entry.generation !== gen || sessionTerminals.get(entry.sessionKey) !== entry) return;
-    if (buffering) {
-      buffered.push(frame);
-    } else {
-      if (
-        (frame.kind === "bytes" || frame.kind === "overflow") &&
-        frame.seq <= minLiveSeq
-      ) {
-        return;
+  let sub: StreamSubscription;
+  try {
+    sub = subscribeStream(target.stream_name, (frame) => {
+      if (entry.generation !== gen || sessionTerminals.get(entry.sessionKey) !== entry) return;
+      if (buffering) {
+        buffered.push(frame);
+      } else {
+        if (
+          (frame.kind === "bytes" || frame.kind === "overflow") &&
+          frame.seq <= minLiveSeq
+        ) {
+          return;
+        }
+        applyTerminalFrame(entry, target.terminal_id, gen, frame);
       }
-      applyTerminalFrame(entry, target.terminal_id, gen, frame);
-    }
-  });
+    });
+  } catch (err) {
+    throw new StreamSubscribeError(err);
+  }
   entry.streamSub = sub;
   try {
     if (sub.ready) {
-      await sub.ready;
+      try {
+        await sub.ready;
+      } catch (err) {
+        throw new StreamSubscribeError(err);
+      }
       if (entry.generation !== gen || sessionTerminals.get(entry.sessionKey) !== entry) {
         sub.unsubscribe();
         if (entry.streamSub === sub) entry.streamSub = null;
@@ -702,10 +722,10 @@ async function startTerminal(
       return;
     }
     const msg = err instanceof Error ? err.message : String(err);
-    if (msg.startsWith("unsupported_remote")) {
+    if (!(err instanceof StreamSubscribeError) && msg.startsWith("unsupported_remote")) {
       entry.setStatus("unsupported_remote");
       entry.setErrorDetail("Not available over SSH yet");
-    } else if (msg.startsWith("session_archived")) {
+    } else if (!(err instanceof StreamSubscribeError) && msg.startsWith("session_archived")) {
       const sessionKey = entry.sessionKey;
       const client = entry.client;
       disposeSessionTerminal(sessionKey);
