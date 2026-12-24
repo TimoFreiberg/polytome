@@ -1256,17 +1256,15 @@ export function reconcileAmbiguousRecallQueueItems(
     ) {
       continue;
     }
-    if (
+    const hasFreshSnapshotStart =
       opts?.snapshotStartTick !== undefined &&
-      opts.snapshotStartTick < claim.markedAtTick
-    ) {
-      if (
-        snapRev === undefined ||
-        claimRev === undefined ||
-        snapRev <= claimRev
-      ) {
-        continue;
-      }
+      opts.snapshotStartTick >= claim.markedAtTick;
+    const hasStrictlyNewerRevision =
+      snapRev !== undefined &&
+      claimRev !== undefined &&
+      snapRev > claimRev;
+    if (!hasFreshSnapshotStart && !hasStrictlyNewerRevision) {
+      continue;
     }
     unprotectRecallQueueItems(sessionKey, active, token);
   }

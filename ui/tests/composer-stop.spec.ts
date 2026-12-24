@@ -1369,7 +1369,11 @@ test("later recall recovery write does not discard earlier recall's pending cach
       prompt_drafts: {
         "__queued__:local:stop-1": {
           q1: { payload: cachedQ1Payload, seen_in_queue: true, saved_at_ms: 1 },
-          q2: { payload: cachedQ2Payload, seen_in_queue: true, saved_at_ms: 2 },
+          q2: {
+            payload: cachedQ2Payload,
+            seen_in_queue: false,
+            saved_at_ms: Date.now(),
+          },
         },
       },
     },
@@ -1390,11 +1394,22 @@ test("later recall recovery write does not discard earlier recall's pending cach
       ?.q1,
   ).toBeDefined();
 
-  // Now Recall B withdraws q2 and succeeds in persisting its own recovery payload
-  // while draft persistence still fails.
+  // Now Recall B queues q2 (confirming q2 is cached and seen before Recall B starts),
+  // then withdraws q2 and succeeds in persisting its recovery payload while draft
+  // persistence still fails.
   delete failStoreKeys["__recall_recovery__:local:stop-1"];
   pushQueueUpdate([{ id: "q2", preview: "Recall B prompt", queue_revision: 4 }]);
   await expect(page.locator("[data-queued-tray]")).toBeVisible();
+  await expect
+    .poll(
+      () =>
+        (
+          promptDraftsStore["__queued__:local:stop-1"] as
+            | Record<string, { seen_in_queue?: boolean }>
+            | undefined
+        )?.q2?.seen_in_queue,
+    )
+    .toBe(true);
 
   await page.getByLabel("Edit queued prompt").click();
   await expect.poll(() => heldRpcs.length).toBe(2);
@@ -1404,6 +1419,10 @@ test("later recall recovery write does not discard earlier recall's pending cach
     dequeued_item: { id: "q2", content: "Recall B prompt", images: [] },
   });
 
+  // Explicitly await persistence of Recall B's recovery payload and deletion of q2.
+  await expect
+    .poll(() => promptDraftsStore["__recall_recovery__:local:stop-1"])
+    .toBeDefined();
   await expect
     .poll(
       () =>
@@ -1415,14 +1434,109 @@ test("later recall recovery write does not discard earlier recall's pending cach
     )
     .toBeUndefined();
 
-  // Recall A's cached payload q1 MUST still be preserved on disk because Recall B's
-  // recovery payload only contains q2, not q1.
+  // Recall A's cached payload q1 MUST still be preserved on disk because Recall A's
+  // recovery write failed and its queued payload cleanup is keyed to Recall A's op.
   pushQueueUpdate([]);
   await page.waitForTimeout(80);
   expect(
     (promptDraftsStore["__queued__:local:stop-1"] as Record<string, unknown>)
       ?.q1,
   ).toBeDefined();
+});
+
+test("sequential recalls with broken draft persistence preserve both payloads in recovery record and across restart", async ({
+  page,
+}) => {
+  const cachedQ1Payload = {
+    parts: ["Recall A prompt"],
+    images: [
+      { media_type: "image/png", data_base64: ONE_PX_PNG.toString("base64") },
+    ],
+  };
+  const cachedQ2Payload = {
+    parts: ["Recall B prompt"],
+    images: [],
+  };
+
+  const { heldRpcs, promptDraftsStore, pushQueueUpdate } =
+    await setupStopHarness(page, {
+      queue: [{ id: "q1", preview: "Recall A prompt", queue_revision: 3 }],
+      holdTypes: ["dequeue_newest_prompt"],
+      failStoreKeys: {
+        "local:stop-1": "draft disk full",
+      },
+      clientStore: {
+        prompt_drafts: {
+          "__queued__:local:stop-1": {
+            q1: { payload: cachedQ1Payload, seen_in_queue: true, saved_at_ms: 1 },
+            q2: {
+              payload: cachedQ2Payload,
+              seen_in_queue: false,
+              saved_at_ms: Date.now(),
+            },
+          },
+        },
+      },
+    });
+
+  // Recall A succeeds in persisting recovery (deleting q1 from __queued__), while draft fails.
+  await page.getByLabel("Edit queued prompt").click();
+  await expect.poll(() => heldRpcs.length).toBe(1);
+  pushQueueUpdate([]);
+  heldRpcs[0].resolve({
+    applied: true,
+    dequeued_item: { id: "q1", content: "Recall A prompt", images: [] },
+  });
+  await expect(page.locator("[data-composer]")).toHaveText("Recall A prompt");
+  await expect(page.locator("[data-draft-save-error]")).toBeVisible();
+  await expect
+    .poll(() => promptDraftsStore["__recall_recovery__:local:stop-1"])
+    .toEqual(cachedQ1Payload);
+  await expect
+    .poll(
+      () =>
+        (
+          promptDraftsStore["__queued__:local:stop-1"] as
+            | Record<string, unknown>
+            | undefined
+        )?.q1,
+    )
+    .toBeUndefined();
+
+  // Recall B runs while draft persistence is STILL broken.
+  pushQueueUpdate([{ id: "q2", preview: "Recall B prompt", queue_revision: 4 }]);
+  await expect(page.locator("[data-queued-tray]")).toBeVisible();
+  await page.getByLabel("Edit queued prompt").click();
+  await expect.poll(() => heldRpcs.length).toBe(2);
+  pushQueueUpdate([]);
+  heldRpcs[1].resolve({
+    applied: true,
+    dequeued_item: { id: "q2", content: "Recall B prompt", images: [] },
+  });
+
+  // Recovery record on disk MUST preserve BOTH Recall A (with image) and Recall B.
+  await expect
+    .poll(() => promptDraftsStore["__recall_recovery__:local:stop-1"])
+    .toEqual({
+      parts: ["Recall A prompt", "\n", "Recall B prompt"],
+      images: cachedQ1Payload.images,
+    });
+  expect(promptDraftsStore["local:stop-1"]).toBeUndefined();
+
+  // Simulated restart with the persisted store recovers BOTH Recall A and Recall B.
+  const persistedOnDisk = JSON.parse(JSON.stringify(promptDraftsStore)) as Record<
+    string,
+    unknown
+  >;
+  await setupStopHarness(page, {
+    queue: [],
+    clientStore: {
+      prompt_drafts: persistedOnDisk,
+    },
+  });
+  await expect(page.locator("[data-composer]")).toContainText("Recall A prompt");
+  await expect(page.locator("[data-composer]")).toContainText("Recall B prompt");
+  await expect(page.getByTitle("Remove image")).toBeVisible();
 });
 
 test("recovery-first persistence clears stale recovery record once draft retry succeeds", async ({
@@ -1599,6 +1713,97 @@ test("stale snapshot replay with buffered QueueItemRemoved does not prematurely 
   await page.waitForTimeout(80);
 
   // Ambiguous protection MUST survive the stale snapshot + buffered removal.
+  expect(
+    (promptDraftsStore["__queued__:local:stop-1"] as Record<string, unknown>)
+      ?.q2,
+  ).toBeDefined();
+  expect(
+    rpcCalls.filter(
+      (c) =>
+        c.type === "put_client_store_entry" &&
+        c.key === "__queued__:local:stop-1",
+    ),
+  ).toHaveLength(0);
+});
+
+test("buffered and unsolicited stale session_snapshot_replaced events do not prematurely release ambiguous protection", async ({
+  page,
+}) => {
+  const cachedQ2Payload = {
+    parts: ["Full rich Q2 prompt"],
+    images: [
+      { media_type: "image/png", data_base64: ONE_PX_PNG.toString("base64") },
+    ],
+  };
+
+  const {
+    heldRpcs,
+    holdSet,
+    rpcCalls,
+    promptDraftsStore,
+    makeSnapshot,
+    pushEvent,
+    pushQueueUpdate,
+  } = await setupStopHarness(page, {
+    queue: [queued],
+    holdTypes: ["dequeue_newest_prompt"],
+    clientStore: {
+      prompt_drafts: {
+        "__queued__:local:stop-1": {
+          q2: {
+            payload: cachedQ2Payload,
+            seen_in_queue: true,
+            saved_at_ms: 2,
+          },
+        },
+      },
+    },
+  });
+
+  // Trigger an in-flight subscribe_session BEFORE dequeue becomes ambiguous.
+  holdSet.add("subscribe_session");
+  pushEvent({ type: "bridge_lagged", dropped: 1 });
+  await expect
+    .poll(() => heldRpcs.some((r) => r.req.type === "subscribe_session"))
+    .toBe(true);
+  const subRpc = heldRpcs.find((r) => r.req.type === "subscribe_session")!;
+
+  // Start dequeue and fail ambiguously while subscribe_session is still in flight.
+  await page.getByLabel("Edit queued prompt").click();
+  await expect
+    .poll(() => heldRpcs.some((r) => r.req.type === "dequeue_newest_prompt"))
+    .toBe(true);
+  const deqRpc = heldRpcs.find((r) => r.req.type === "dequeue_newest_prompt")!;
+  deqRpc.reject("Request timed out", { code: "timeout", retryable: true });
+  await expect(page.locator(".notice")).toContainText(
+    "Could not withdraw queued prompt.",
+  );
+
+  // Buffered session_snapshot_replaced arrives containing q2 while subscribe_session is in flight,
+  // followed by queue removal.
+  pushEvent({
+    type: "session_snapshot_replaced",
+    session_key: "local:stop-1",
+    reason: "resync",
+    snapshot: makeSnapshot("in_progress"),
+  });
+  pushQueueUpdate([]);
+
+  // Resolve subscribe_session with stale snapshot -> post-replay queue is empty.
+  subRpc.resolve(makeSnapshot("in_progress"));
+  await expect(page.locator("[data-queued-tray]")).toHaveCount(0);
+
+  // Unsolicited session_snapshot_replaced at the same revision (no freshness evidence),
+  // followed by queue removal, must ALSO leave q2 protected.
+  pushEvent({
+    type: "session_snapshot_replaced",
+    session_key: "local:stop-1",
+    reason: "resync",
+    snapshot: makeSnapshot("in_progress"),
+  });
+  pushQueueUpdate([]);
+  await page.waitForTimeout(80);
+
   expect(
     (promptDraftsStore["__queued__:local:stop-1"] as Record<string, unknown>)
       ?.q2,

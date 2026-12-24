@@ -433,10 +433,12 @@ export function createSessionViewsStore(opts?: {
     id: string,
     e: Extract<BridgeEvent, { session_key: string }>,
     isReplayAfterSnapshot = false,
+    opts?: { deferAmbiguousReconcile?: boolean },
   ) {
     if (e.type === "session_snapshot_replaced") {
       replace(id, e.snapshot, {
-        deferAmbiguousReconcile: isReplayAfterSnapshot,
+        deferAmbiguousReconcile:
+          isReplayAfterSnapshot || opts?.deferAmbiguousReconcile,
       });
       return;
     }
@@ -1954,11 +1956,14 @@ export async function live(): Promise<Live> {
     }
     if (!("session_key" in e)) return;
     const buffers = inFlightSnapshotBuffers.get(e.session_key);
+    const hasInFlightRefresh = Boolean(buffers && buffers.size > 0);
     if (buffers) {
       for (const buf of buffers) buf.push(e);
     }
     if (active() !== e.session_key) return;
-    applySessionEvent(e.session_key, e, false);
+    applySessionEvent(e.session_key, e, false, {
+      deferAmbiguousReconcile: hasInFlightRefresh,
+    });
     if (e.type === "session_snapshot_replaced") {
       cacheProjectCatalog(e.session_key, e.snapshot.catalog, e.snapshot);
     } else if (e.type === "session_catalog_updated") {

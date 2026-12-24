@@ -93,6 +93,7 @@ import {
   getPromptDraft,
   getQueuedItemPayload,
   getRecallProtectedQueueIds,
+  getRecallRecoveryPayload,
   getSessionDraftWriteFailure,
   isBaseDraftPayloadNonEmpty,
   isDraftPayloadNonEmpty,
@@ -2754,6 +2755,8 @@ export function Composer(p: {
     const releaseRecallLock = acquireSessionQueueRecall(id);
     if (!releaseRecallLock) return;
     let expectedRevision = newest.queue_revision;
+    const priorRecoveryPayload =
+      mode === "edit" ? getRecallRecoveryPayload(id) : null;
     const withdrawnPayloads: DraftBasePayload[] = [];
     const participatingIds = mode === "edit" ? items.map((item) => item.id) : [];
     const unpersistedWithdrawnIds = new Set<string>();
@@ -2824,9 +2827,12 @@ export function Composer(p: {
               };
           withdrawnPayloads.unshift(payload);
           unpersistedWithdrawnIds.add(target.id);
+          const recoveryPayload = priorRecoveryPayload
+            ? combineDraftPayloads([priorRecoveryPayload, ...withdrawnPayloads])
+            : combineDraftPayloads(withdrawnPayloads);
           const recoveryPromise = saveRecallRecoveryPayload(
             id,
-            combineDraftPayloads(withdrawnPayloads),
+            recoveryPayload,
             writeDraftStore,
           );
           const recOpId = getLatestDraftWriteOpId(

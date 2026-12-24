@@ -1742,7 +1742,9 @@ describe("R50 durable draft retry, legacy conflict merging, and deferred legacy 
 
     // Snapshot reconciliation confirming q1 is still queued releases q1's ambiguous
     // protection while leaving absent q2 protected.
-    reconcileAmbiguousRecallQueueItems("local:s1", ["q1"]);
+    reconcileAmbiguousRecallQueueItems("local:s1", ["q1"], {
+      snapshotStartTick: getRecallAmbiguityTick(),
+    });
     expect(getRecallProtectedQueueIds("local:s1").has("q1")).toBe(false);
     expect(getRecallProtectedQueueIds("local:s1").has("q2")).toBe(true);
 
@@ -2043,10 +2045,19 @@ describe("R50 durable draft retry, legacy conflict merging, and deferred legacy 
     });
     expect(getRecallProtectedQueueIds("local:s1").has("q1")).toBe(true);
 
-    // Direct snapshot with older queueRevision (4 < 5) must NOT release q1.
+    // Direct unsolicited snapshot with older queueRevision (4 < 5) must NOT release q1.
     reconcileAmbiguousRecallQueueItems("local:s1", ["q1"], {
       queueRevision: 4,
     });
+    expect(getRecallProtectedQueueIds("local:s1").has("q1")).toBe(true);
+
+    // Unsolicited snapshot (no snapshotStartTick) at the SAME revision (5 === 5)
+    // or missing revision has no freshness evidence and must NOT release q1.
+    reconcileAmbiguousRecallQueueItems("local:s1", ["q1"], {
+      queueRevision: 5,
+    });
+    expect(getRecallProtectedQueueIds("local:s1").has("q1")).toBe(true);
+    reconcileAmbiguousRecallQueueItems("local:s1", ["q1"]);
     expect(getRecallProtectedQueueIds("local:s1").has("q1")).toBe(true);
 
     // Fresh snapshot started at/after ambiguity with rev >= 5 releases q1.
@@ -2055,6 +2066,77 @@ describe("R50 durable draft retry, legacy conflict merging, and deferred legacy 
       queueRevision: 5,
     });
     expect(getRecallProtectedQueueIds("local:s1").has("q1")).toBe(false);
+
+    // Unsolicited snapshot with strictly advancing queueRevision (6 > 5) DOES release q2.
+    const ambToken2 = protectRecallQueueItems("local:s1", ["q2"]);
+    markRecallProtectionAmbiguous("local:s1", ambToken2, { queueRevision: 5 });
+    reconcileAmbiguousRecallQueueItems("local:s1", ["q2"], {
+      queueRevision: 6,
+    });
+    expect(getRecallProtectedQueueIds("local:s1").has("q2")).toBe(false);
+  });
+
+  it("combining prior unpersisted recovery payload with a second recall preserves both across restart", async () => {
+    const disk: Record<string, unknown> = {};
+    const writeStore = vi.fn(async (key: string, value: unknown | null) => {
+      if (key === "local:s1") {
+        throw new Error("draft disk full");
+      }
+      if (value === null) delete disk[key];
+      else disk[key] = value;
+    });
+    setCanonicalDraftWriter(async (_ns, key, value) => writeStore(key, value));
+
+    const refA = { ...sampleRef, id: "ref-a", path: "src/a.ts" };
+    const refB = { ...sampleRef, id: "ref-b", path: "src/b.ts" };
+    const payloadA = {
+      parts: ["Recall A ", refA],
+      images: [{ media_type: "image/png", data_base64: "AAAA" }],
+    };
+    const payloadB = {
+      parts: ["Recall B ", refB],
+      images: [{ media_type: "image/png", data_base64: "BBBB" }],
+    };
+
+    // Recall A persists recovery payload while draft persistence fails.
+    await saveRecallRecoveryPayload("local:s1", payloadA, writeStore);
+
+    // Recall B includes the outstanding recovery payload before persisting.
+    const prior = getRecallRecoveryPayload("local:s1");
+    expect(prior).toEqual(payloadA);
+    const combined = combineDraftPayloads([prior!, payloadB]);
+    await saveRecallRecoveryPayload("local:s1", combined, writeStore);
+    await Promise.all(getPendingDraftWritePromises());
+
+    // Simulate app restart with broken draft persistence (no local:s1 on disk).
+    expect(disk["local:s1"]).toBeUndefined();
+    resetDraftRegistryForTest();
+    setCanonicalDraftWriter(async (_ns, key, value) => writeStore(key, value));
+    await Promise.all(
+      hydrateDraftRegistry(
+        {
+          prompt_drafts: { ...disk },
+          interview_drafts: {},
+          view_strips: {},
+          preferences: { keymap_overrides: {}, ssh_hosts: [] },
+        },
+        async (_ns, key, value) => writeStore(key, value),
+      ),
+    );
+
+    const recovered = getPromptDraft("local:s1");
+    expect(recovered).not.toBeNull();
+    expect(recovered!.parts).toEqual([
+      "Recall A ",
+      refA,
+      "\n",
+      "Recall B ",
+      refB,
+    ]);
+    expect(recovered!.images).toEqual([
+      { media_type: "image/png", data_base64: "AAAA" },
+      { media_type: "image/png", data_base64: "BBBB" },
+    ]);
   });
 
   it("buildPointCommentDraftKey distinguishes unrelated selections in the same origin, terminal, or diff line", () => {

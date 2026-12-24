@@ -4231,4 +4231,138 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       resetDocumentBuffersForTests();
     }
   });
+
+  it("defers ambiguity reconciliation for buffered session_snapshot_replaced events and requires freshness for unsolicited snapshots", async () => {
+    let pushEvent!: (e: BridgeEvent) => void;
+    connectMock.mockImplementationOnce((onEvent) => {
+      pushEvent = onEvent as (e: BridgeEvent) => void;
+      return rpcCallMock;
+    });
+
+    const sessionId = "local:sess-buffered-snapshot-ambig";
+    let resolveSubscribe!: (v: unknown) => void;
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          backend_incarnation_id: "inc-buffered-snap",
+          client_epoch: 1,
+          sessions: [
+            {
+              session_key: sessionId,
+              host_id: "local",
+              session_id: "sess-buffered-snapshot-ambig",
+              project_path: "/tmp/proj",
+              project_name: "proj",
+              title: "Buffered snapshot ambig",
+              starred: false,
+              lifecycle: "live",
+              activity: {
+                state: "running",
+                phase: "thinking",
+                pending_interrogative_count: 0,
+                unread: false,
+              },
+              updated_at: "2026-01-01T00:00:00Z",
+              created_at: "2026-01-01T00:00:00Z",
+            },
+          ],
+          hosts: [],
+          archived_recent: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+          config_watcher_status: { active: true, config_path: null, error: null },
+        };
+      }
+      if (req.type === "subscribe_session") {
+        return await new Promise((resolve) => {
+          resolveSubscribe = resolve;
+        });
+      }
+      return {};
+    });
+
+    const client = await live();
+    try {
+      const q1Payload = { parts: ["Queued Q1"], images: [] };
+      saveQueuedItemPayload(sessionId, "q1", q1Payload);
+      pruneQueuedItemPayloads(sessionId, ["q1"]);
+
+      // Start subscribe_session so an in-flight snapshot buffer is active.
+      const unsub = client.subscribe(sessionId);
+      await Promise.resolve();
+
+      // Mark q1 ambiguously protected at rev 5 while subscribe_session is in flight.
+      const tok = protectRecallQueueItems(sessionId, ["q1"]);
+      markRecallProtectionAmbiguous(sessionId, tok, { queueRevision: 5 });
+
+      // Incoming session_snapshot_replaced during in-flight refresh (even with a
+      // higher revision) must defer ambiguity reconciliation until post-replay.
+      pushEvent({
+        type: "session_snapshot_replaced",
+        session_key: sessionId,
+        reason: "resync",
+        snapshot: {
+          ...makeSnapshot(sessionId),
+          queued_inputs: [{ id: "q1", preview: "Queued Q1", queue_revision: 6 }],
+        },
+      });
+      expect(getRecallProtectedQueueIds(sessionId).has("q1")).toBe(true);
+
+      // A subsequent queue removal arrives into the buffer; pruning must NOT delete q1.
+      pushEvent({
+        type: "session_queue_updated",
+        session_key: sessionId,
+        queued_inputs: [],
+      });
+      pruneQueuedItemPayloads(sessionId, []);
+      expect(getQueuedItemPayload(sessionId, "q1")).toEqual(q1Payload);
+
+      // Resolving the in-flight refresh replays the buffer -> final queue is empty,
+      // so q1 remains protected and cached.
+      resolveSubscribe({
+        ...makeSnapshot(sessionId),
+        queued_inputs: [{ id: "q1", preview: "Queued Q1", queue_revision: 5 }],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(getRecallProtectedQueueIds(sessionId).has("q1")).toBe(true);
+      pruneQueuedItemPayloads(sessionId, []);
+      expect(getQueuedItemPayload(sessionId, "q1")).toEqual(q1Payload);
+
+      // With NO refresh in flight, an unsolicited session_snapshot_replaced at the
+      // same revision (5 === 5) must NOT release ambiguous protection.
+      pushEvent({
+        type: "session_snapshot_replaced",
+        session_key: sessionId,
+        reason: "resync",
+        snapshot: {
+          ...makeSnapshot(sessionId),
+          queued_inputs: [{ id: "q1", preview: "Queued Q1", queue_revision: 5 }],
+        },
+      });
+      expect(getRecallProtectedQueueIds(sessionId).has("q1")).toBe(true);
+
+      // An unsolicited session_snapshot_replaced with strictly advancing revision
+      // (6 > 5) DOES have freshness evidence and releases protection.
+      pushEvent({
+        type: "session_snapshot_replaced",
+        session_key: sessionId,
+        reason: "resync",
+        snapshot: {
+          ...makeSnapshot(sessionId),
+          queued_inputs: [{ id: "q1", preview: "Queued Q1", queue_revision: 6 }],
+        },
+      });
+      expect(getRecallProtectedQueueIds(sessionId).has("q1")).toBe(false);
+
+      unsub();
+    } finally {
+      client.dispose();
+    }
+  });
 });
