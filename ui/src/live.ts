@@ -78,6 +78,7 @@ export type DesktopNotificationEvent = {
   requireInteraction?: boolean;
 };
 import {
+  hasMcpServerError,
   type ArchiveOutcome,
   type ArchiveSettledEvent,
   type Client,
@@ -280,6 +281,7 @@ function row(x: SessionSummary, v?: SessionViewSnapshot): Session {
       ? v.fyi_updates?.at(-1)?.trim() || undefined
       : x.latest_fyi?.trim() || undefined,
     reloadStatus: v?.header.reload_status ?? null,
+    mcpError: hasMcpServerError(v?.catalog.mcp_servers),
     attachments: attachments(v),
   };
 }
@@ -2496,7 +2498,9 @@ export async function live(): Promise<Live> {
               ? attachments(views[id])
               : key === "reloadStatus"
                 ? (views[id]?.header.reload_status ?? null)
-                : row(
+                : key === "mcpError"
+                  ? hasMcpServerError(views[id]?.catalog.mcp_servers)
+                  : row(
                     current(),
                     key === "latestFyi" && active() === id
                       ? views[id]

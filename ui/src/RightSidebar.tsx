@@ -17,6 +17,7 @@ import {
   FolderOpen,
   FolderTree,
   GitCompare,
+  Info,
   ListChecks,
   Maximize2,
   Minimize2,
@@ -48,6 +49,7 @@ const VALID_TAB_KINDS = new Set<WorkbenchTabKind>([
   "todos",
   "file",
   "terminal",
+  "session_info",
 ]);
 
 export function paneKindToTabKind(kind: PaneKind): WorkbenchTabKind {
@@ -69,6 +71,8 @@ export function paneKindToTabKind(kind: PaneKind): WorkbenchTabKind {
       return "file";
     case "terminal":
       return "terminal";
+    case "session_info":
+      return "session_info";
     default:
       return "artifact";
   }
@@ -94,6 +98,8 @@ export function iconForTabKind(kind: WorkbenchTabKind, tabId?: string) {
       return FileCode2;
     case "terminal":
       return SquareTerminal;
+    case "session_info":
+      return Info;
     case "plan":
     case "artifact":
     default:
@@ -384,9 +390,19 @@ export function RightSidebar(p: {
         title: "Terminal",
       },
   );
+  const sessionInfoPane = createMemo<Pane>(
+    () =>
+      p.availablePanes.find(
+        (x) => x.id === "session_info" || x.kind === "session_info",
+      ) ?? {
+        id: "session_info",
+        kind: "session_info",
+        title: "Session Info",
+      },
+  );
 
   type QuickActionItem = {
-    id: "review" | "files" | "terminal";
+    id: "review" | "files" | "terminal" | "session_info";
     paneId: string;
     label: string;
     keywords: string;
@@ -418,6 +434,15 @@ export function RightSidebar(p: {
       keywords: "terminal shell console pty",
       icon: SquareTerminal,
       run: () => p.onOpenPane(terminalPane(), { pin: true }),
+    },
+    {
+      id: "session_info",
+      paneId: sessionInfoPane().id,
+      label: "Session info",
+      keywords:
+        "session info mcp servers plugins skills lsp effective tools diagnostics settings",
+      icon: Info,
+      run: () => p.onOpenPane(sessionInfoPane(), { pin: true }),
     },
   ]);
 

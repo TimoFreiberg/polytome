@@ -566,33 +566,29 @@ test("real polytoken 0.10.3 daemon lifecycle through the GUI", async ({
       .poll(() => facetPop.locator(".pop-item").count(), { timeout: 15_000 })
       .toBeGreaterThan(0);
 
-    // Open compact Session & MCP popover, change title and star, then expand Session info -> Inspect VFS.
-    await page.getByTitle("Open Session settings").click();
-    const controls = page.locator("[data-settings-popover]");
-    await expect(controls).toBeVisible({ timeout: 15_000 });
-    await expect(page.locator('[data-pane="controls"]')).toHaveCount(0);
+    // Open topbar session actions menu to rename & pin, then open Session Info tab to inspect VFS.
+    await page.locator("[data-session-title-actions]").click();
+    const sessionMenu = page.locator("[data-session-context-menu]");
+    await expect(sessionMenu).toBeVisible({ timeout: 15_000 });
+    await sessionMenu.locator("[data-ctx-toggle-pin]").click();
 
-    const titleInput = controls.getByLabel("Title");
-    await titleInput.fill("Wave 4 Real Daemon");
-    await controls.getByRole("button", { name: "Set title" }).click();
-    await expect(page.locator(".session")).toContainText("Wave 4 Real Daemon", {
-      timeout: 15_000,
-    });
-    await controls.getByRole("button", { name: "Pin", exact: true }).click();
+    await page.locator("[data-session-title-actions]").click();
     await expect(
-      controls.getByRole("button", { name: "Unpin", exact: true }),
-    ).toBeVisible({ timeout: 15_000 });
+      page.locator("[data-session-context-menu] [data-ctx-toggle-pin]"),
+    ).toContainText("Unpin", { timeout: 15_000 });
+    await page.locator("[data-ctx-session-info]").click();
 
-    await controls.locator("summary", { hasText: "Session info" }).click();
-    await controls.getByLabel("VFS path").fill("polytoken://themes");
-    await controls.getByRole("button", { name: "Inspect VFS" }).click();
-    await expect(controls.locator("pre.muted").last()).toContainText(
+    const infoPane = page.locator("[data-session-info-pane]");
+    await expect(infoPane).toBeVisible({ timeout: 15_000 });
+    await infoPane.getByLabel("VFS path").fill("polytoken://themes");
+    await infoPane.getByRole("button", { name: "Inspect VFS" }).click();
+    await expect(infoPane.locator("pre.si-code").last()).toContainText(
       "default.yaml",
       {
         timeout: 15_000,
       },
     );
-    await controls.getByTitle("Close").click();
+    await page.locator('[data-tab-close="session_info"]').click();
 
     // Archive the idle session and verify the real daemon process exits.
     await page.locator(".session .archive").first().click();

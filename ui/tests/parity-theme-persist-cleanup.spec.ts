@@ -106,15 +106,16 @@ test.describe("Theme persistence & Advanced switch parity regressions", () => {
     await page.goto("/?pt_token=test");
     await expect(page.getByText("Ready.")).toBeVisible();
 
-    await page.getByTitle("Open Session settings").click();
-    const pop = page.locator("[data-settings-popover]");
-    await expect(pop).toBeVisible();
-    await pop.getByRole("button", { name: "Advanced" }).click();
+    await page.locator("[data-session-title-actions]").click();
+    await page.locator("[data-ctx-session-info]").click();
+    const infoPane = page.locator("[data-session-info-pane]");
+    await expect(infoPane).toBeVisible();
+    await infoPane.locator("[data-session-advanced] > summary").click();
 
-    // No raw checkbox inputs in Advanced popover.
-    await expect(pop.locator('input[type="checkbox"]')).toHaveCount(0);
+    // No raw checkbox inputs in Advanced section.
+    await expect(infoPane.locator('input[type="checkbox"]')).toHaveCount(0);
 
-    const sw = pop.getByRole("switch", { name: "Notification autodrain" });
+    const sw = infoPane.getByRole("switch", { name: "Notification autodrain" });
     await expect(sw).toBeVisible();
     await expect(sw).toHaveClass(/\bpt-switch\b/);
     await expect(sw).toHaveAttribute("aria-checked", "false");

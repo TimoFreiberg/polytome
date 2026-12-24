@@ -9,25 +9,15 @@ import {
   Show,
 } from "solid-js";
 import { Portal } from "solid-js/web";
-import {
-  Check,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  SlidersHorizontal,
-  X,
-  Zap,
-} from "lucide-solid";
+import { Check, ChevronDown, X, Zap } from "lucide-solid";
 import type {
   BridgeRequest,
   ContextUsageGauge,
   SessionViewSnapshot,
   WarmCacheStatus,
 } from "./bridge-contract";
-import type { ExportSessionResponse } from "./responses";
 import { binding, isImeEvent, pretty } from "./keys";
 import { hasOpenModal, MODAL_OPENED_EVENT } from "./Modal";
-import { SwitchRow } from "./SwitchRow";
 import { shortcutTitle } from "./Tooltip";
 
 export type SessionPopupKind =
@@ -36,9 +26,7 @@ export type SessionPopupKind =
   | "model"
   | "permissions"
   | "goal"
-  | "context"
-  | "settings"
-  | "advanced";
+  | "context";
 
 const PERMISSION_MODES = [
   { id: "standard", label: "Standard", desc: "Prompt for each permission" },
@@ -58,36 +46,6 @@ const PERMISSION_MODES = [
 function permissionLabel(mode: string): string {
   if (!mode || mode === "unknown") return "Unknown";
   return PERMISSION_MODES.find((m) => m.id === mode)?.label ?? mode;
-}
-
-function mcpStatusTone(s: {
-  enabled: boolean;
-  state: string;
-  oauth_required?: boolean;
-}): "ok" | "warn" | "err" | "off" {
-  if (!s.enabled) return "off";
-  const st = (s.state || "").toLowerCase();
-  if (st === "connected" || st === "ready" || st === "running") return "ok";
-  if (
-    st === "error" ||
-    st === "failed" ||
-    st === "disconnected" ||
-    st === "crashed"
-  ) {
-    return "err";
-  }
-  if (
-    s.oauth_required ||
-    st === "connecting" ||
-    st === "reconnecting" ||
-    st === "starting" ||
-    st === "auth_required" ||
-    st === "oauth_required" ||
-    st === "degraded"
-  ) {
-    return "warn";
-  }
-  return "off";
 }
 
 function fmtTokens(n: number): string {
@@ -234,7 +192,6 @@ export function SessionFooter(p: {
   const [busy, setBusy] = createSignal<string | null>(null);
   const [busySeq, setBusySeq] = createSignal<number | null>(null);
   const [err, setErr] = createSignal<string | null>(null);
-  const [out, setOut] = createSignal<string | null>(null);
   const [modelQuery, setModelQuery] = createSignal("");
   const [activeModelIdx, setActiveModelIdx] = createSignal(0);
   const [kbdIdx, setKbdIdx] = createSignal(0);
@@ -242,14 +199,6 @@ export function SessionFooter(p: {
   const [instr, setInstr] = createSignal("");
   const [armedCompact, setArmedCompact] = createSignal(false);
   const [armedClear, setArmedClear] = createSignal(false);
-  const [title, setTitle] = createSignal(h().title);
-  const [starredOverride, setStarredOverride] = createSignal<boolean | null>(
-    null,
-  );
-  const [optKey, setOptKey] = createSignal("");
-  const [optJson, setOptJson] = createSignal("null");
-  const [vfsPath, setVfsPath] = createSignal("polytoken://themes");
-  const [cbs, setCbs] = createSignal<Record<string, string>>({});
 
   let compactTimer: number | undefined,
     clearTimer: number | undefined,
@@ -262,12 +211,7 @@ export function SessionFooter(p: {
   }>({ left: 8, bottom: 56, maxHeight: 440 });
 
   function isWidePopup(kind: SessionPopupKind): boolean {
-    return (
-      kind === "model" ||
-      kind === "goal" ||
-      kind === "settings" ||
-      kind === "advanced"
-    );
+    return kind === "model" || kind === "goal";
   }
 
   function getActivePopEl(): HTMLElement | null {
@@ -286,8 +230,7 @@ export function SessionFooter(p: {
       : 0;
     const width =
       measuredW > 0 ? measuredW : Math.min(390, Math.max(220, vw - pad * 2));
-    const alignRight = kind === "settings" || kind === "advanced";
-    const rawLeft = alignRight ? anchor.right - width : anchor.left;
+    const rawLeft = anchor.left;
     const left = Math.round(
       Math.max(pad, Math.min(rawLeft, vw - width - pad)),
     );
@@ -419,18 +362,6 @@ export function SessionFooter(p: {
       compactInputEl?.focus();
       return;
     }
-    if (next === "settings" || next === "advanced") {
-      const items = getPopupControls(popEl);
-      let idx = 0;
-      if (next === "settings") {
-        const mcpIdx = items.findIndex((el) =>
-          el.hasAttribute("data-mcp-primary"),
-        );
-        if (mcpIdx >= 0) idx = mcpIdx;
-      }
-      setKbdIdx(idx);
-      applyKbdHighlight(popEl, items, idx);
-    }
   }
 
   function openPopup(next: SessionPopupKind, returnFocusToComposer = false) {
@@ -438,7 +369,6 @@ export function SessionFooter(p: {
     setPopupSeq(popupInstanceSeq);
     disarmContext();
     setErr(null);
-    setOut(null);
     if (!next) {
       setPopup("");
       if (returnFocusToComposer) focusComposer();
@@ -450,8 +380,6 @@ export function SessionFooter(p: {
       setModelQuery("");
       const idx = c().models.findIndex((m) => isModelActive(m));
       setActiveModelIdx(Math.max(0, idx));
-    } else if (next === "settings") {
-      setTitle(h().title);
     }
     setPopup(next);
     const seq = popupInstanceSeq;
@@ -473,26 +401,12 @@ export function SessionFooter(p: {
   }
 
   function togglePopup(kind: SessionPopupKind, viaKeyboard = false) {
-    if (
-      popup() === kind ||
-      (kind === "settings" && popup() === "advanced")
-    ) {
+    if (popup() === kind) {
       openPopup("", viaKeyboard);
     } else {
       openPopup(kind);
     }
   }
-
-  createEffect(() => {
-    key();
-    setTitle(h().title);
-  });
-
-  createEffect(() => {
-    key();
-    void h().starred;
-    setStarredOverride(null);
-  });
 
   onMount(() => {
     const onOutside = (e: PointerEvent) => {
@@ -699,57 +613,6 @@ export function SessionFooter(p: {
           return;
         }
       }
-
-      if (kind === "settings" || kind === "advanced") {
-        const inTextEntry =
-          (document.activeElement instanceof HTMLInputElement &&
-            document.activeElement.type !== "checkbox") ||
-          document.activeElement instanceof HTMLTextAreaElement;
-        const kbdTarget =
-          popEl.querySelector<HTMLElement>("[data-kbd-focus]") ??
-          (document.activeElement instanceof HTMLElement &&
-          popEl.contains(document.activeElement)
-            ? document.activeElement
-            : null);
-        if (e.key === "Tab") {
-          e.preventDefault();
-          e.stopPropagation();
-          cyclePopupFocus(popEl, e.shiftKey ? -1 : 1);
-          return;
-        }
-        if (
-          (e.key === "ArrowDown" || e.key === "ArrowUp") &&
-          !(document.activeElement instanceof HTMLTextAreaElement)
-        ) {
-          e.preventDefault();
-          e.stopPropagation();
-          cyclePopupFocus(popEl, e.key === "ArrowDown" ? 1 : -1);
-          return;
-        }
-        if (
-          (e.key === "ArrowRight" || e.key === "ArrowLeft") &&
-          !inTextEntry
-        ) {
-          e.preventDefault();
-          e.stopPropagation();
-          cyclePopupFocus(
-            popEl,
-            e.key === "ArrowRight" ? 1 : -1,
-            "button:not([disabled])",
-          );
-          return;
-        }
-        if (
-          !inTextEntry &&
-          (e.key === "Enter" || e.key === " ") &&
-          kbdTarget instanceof HTMLButtonElement
-        ) {
-          e.preventDefault();
-          e.stopPropagation();
-          kbdTarget.click();
-          return;
-        }
-      }
     };
     const onOpenEvent = (ev: Event) => {
       const detail = (
@@ -789,21 +652,11 @@ export function SessionFooter(p: {
     setBusy(id);
     setBusySeq(seqAtStart);
     setErr(null);
-    setOut(null);
     try {
-      const res = await p.call(req);
+      await p.call(req);
       if (popupInstanceSeq !== seqAtStart) return;
       if (closeOnSuccess) {
         openPopup("", true);
-      } else if (req.type === "export_session") {
-        const exported = res as ExportSessionResponse;
-        setOut(
-          exported.format === "tar"
-            ? `Exported session archive to ${exported.saved_path}`
-            : `Exported HTML transcript to ${exported.saved_path}`,
-        );
-      } else {
-        setOut(`${id}: ${res === undefined ? "ok" : JSON.stringify(res)}`);
       }
     } catch (e) {
       if (popupInstanceSeq !== seqAtStart) return;
@@ -897,24 +750,6 @@ export function SessionFooter(p: {
     action: typeof action === "string" ? { kind: action } : action,
   });
 
-  const mcpReq = (
-    server_name: string,
-    action:
-      | "enable"
-      | "disable"
-      | "reconnect"
-      | "disconnect"
-      | "oauth_start"
-      | "oauth_callback",
-    callback_url?: string,
-  ): BridgeRequest => ({
-    type: "mcp_control",
-    session_key: key(),
-    server_name,
-    action,
-    ...(callback_url ? { callback_url } : {}),
-  });
-
   const submitGoal = () => {
     const text = goalDraft().trim();
     if (!text || off()) return;
@@ -954,24 +789,6 @@ export function SessionFooter(p: {
       setArmedClear(true);
       clearTimer = window.setTimeout(() => setArmedClear(false), 3000);
     }
-  };
-
-  const saveOption = () => {
-    const k = optKey().trim();
-    if (!k) return;
-    let value: unknown;
-    try {
-      value = JSON.parse(optJson());
-    } catch (e) {
-      setErr(`Invalid JSON: ${e instanceof Error ? e.message : String(e)}`);
-      return;
-    }
-    void run(`option:${k}`, {
-      type: "set_model_option",
-      session_key: key(),
-      key: k,
-      value,
-    });
   };
 
   return (
@@ -1479,416 +1296,6 @@ export function SessionFooter(p: {
         </div>
       </Show>
 
-      <Show when={popup() === "settings" || popup() === "advanced"}>
-        <Portal mount={widePopMount()}>
-          <div
-            ref={(el) => {
-              widePopEl = el;
-            }}
-            class="foot-pop right wide fixed scroll"
-            role="dialog"
-            aria-label="Session settings"
-            data-settings-popover
-            style={{
-              left: `${widePopPos().left}px`,
-              bottom: `${widePopPos().bottom}px`,
-              "max-height": `${widePopPos().maxHeight}px`,
-            }}
-          >
-            <Show
-              when={popup() === "advanced"}
-              fallback={
-                <>
-                  <div class="pop-head row">
-                    <span class="fill">Session &amp; MCP</span>
-                    <button
-                      type="button"
-                      onClick={() => openPopup("advanced")}
-                    >
-                      Advanced
-                      <ChevronRight />
-                    </button>
-                    <button
-                      type="button"
-                      title="Close"
-                      aria-label="Close"
-                      onClick={() => openPopup("", true)}
-                    >
-                      <X />
-                    </button>
-                  </div>
-                <div class="row">
-                  <label class="fill">
-                    <span class="sr-only">Title</span>
-                    <input
-                      type="text"
-                      aria-label="Title"
-                      placeholder="Session title"
-                      value={title()}
-                      onInput={(e) => setTitle(e.currentTarget.value)}
-                      onKeyDown={(e) => {
-                        if (isImeEvent(e)) return;
-                        if (
-                          e.key === "Enter" &&
-                          !off() &&
-                          title() !== h().title
-                        ) {
-                          e.preventDefault();
-                          void run("title", {
-                            type: "set_title",
-                            session_key: key(),
-                            title: title().trim() || null,
-                          });
-                        }
-                      }}
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    disabled={off() || title() === h().title}
-                    onClick={() =>
-                      void run("title", {
-                        type: "set_title",
-                        session_key: key(),
-                        title: title().trim() || null,
-                      })
-                    }
-                  >
-                    Set title
-                  </button>
-                  <button
-                    type="button"
-                    disabled={off()}
-                    onClick={async () => {
-                      if (off()) return;
-                      const seqAtStart = popupInstanceSeq;
-                      setBusy("star");
-                      setBusySeq(seqAtStart);
-                      setErr(null);
-                      try {
-                        const result = (await p.call({
-                          type: "toggle_star",
-                          session_key: key(),
-                        })) as { starred?: boolean } | undefined;
-                        if (popupInstanceSeq === seqAtStart) {
-                          const nextStarred = !!result?.starred;
-                          setStarredOverride(
-                            h().starred === nextStarred ? null : nextStarred,
-                          );
-                        }
-                      } catch (e) {
-                        if (popupInstanceSeq === seqAtStart) {
-                          setErr(e instanceof Error ? e.message : String(e));
-                        }
-                      } finally {
-                        if (busySeq() === seqAtStart) {
-                          setBusy(null);
-                          setBusySeq(null);
-                        }
-                      }
-                    }}
-                  >
-                    {(starredOverride() ?? h().starred) ? "Unpin" : "Pin"}
-                  </button>
-                </div>
-                <div class="pop-section">MCP servers</div>
-                <For
-                  each={c().mcp_servers}
-                  fallback={
-                    <div class="muted">No MCP servers configured.</div>
-                  }
-                >
-                  {(s) => (
-                    <div class="mcp-item">
-                      <div class="row">
-                        <span
-                          class="mcp-status-dot"
-                          data-mcp-status={mcpStatusTone(s)}
-                          aria-hidden="true"
-                        />
-                        <span class="fill truncate">
-                          {s.name}{" "}
-                          <small class="muted">
-                            · {s.enabled ? s.state : "disabled"}
-                            {s.tool_count !== undefined
-                              ? ` · ${s.tool_count} ${s.tool_count === 1 ? "tool" : "tools"}`
-                              : ""}
-                          </small>
-                        </span>
-                        <button
-                          type="button"
-                          data-mcp-primary={s.name}
-                          disabled={off()}
-                          onClick={() =>
-                            void run(
-                              `mcp:${s.name}:${s.enabled ? "disable" : "enable"}`,
-                              mcpReq(s.name, s.enabled ? "disable" : "enable"),
-                            )
-                          }
-                        >
-                          {s.enabled ? "Disable" : "Enable"}
-                        </button>
-                        <Show when={s.enabled}>
-                          <button
-                            type="button"
-                            disabled={off()}
-                            onClick={() =>
-                              void run(
-                                `mcp:${s.name}:reconnect`,
-                                mcpReq(s.name, "reconnect"),
-                              )
-                            }
-                          >
-                            Reconnect
-                          </button>
-                        </Show>
-                      </div>
-                      <Show when={s.oauth_required}>
-                        <div class="row">
-                          <button
-                            type="button"
-                            disabled={off()}
-                            onClick={() =>
-                              void run(
-                                `mcp:${s.name}:oauth`,
-                                mcpReq(s.name, "oauth_start"),
-                              )
-                            }
-                          >
-                            Start OAuth
-                          </button>
-                          <input
-                            class="fill"
-                            type="text"
-                            aria-label="OAuth callback URL"
-                            placeholder="callback URL"
-                            value={cbs()[s.name] ?? ""}
-                            onInput={(e) =>
-                              setCbs({
-                                ...cbs(),
-                                [s.name]: e.currentTarget.value,
-                              })
-                            }
-                          />
-                          <button
-                            type="button"
-                            disabled={
-                              off() || (cbs()[s.name] ?? "").trim() === ""
-                            }
-                            onClick={() =>
-                              void run(
-                                `mcp:${s.name}:callback`,
-                                mcpReq(
-                                  s.name,
-                                  "oauth_callback",
-                                  (cbs()[s.name] ?? "").trim(),
-                                ),
-                              )
-                            }
-                          >
-                            Complete OAuth
-                          </button>
-                        </div>
-                      </Show>
-                    </div>
-                  )}
-                </For>
-                <details data-session-info-disclosure>
-                  <summary>Session info</summary>
-                  <div class="row">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void run("tools", {
-                          type: "get_effective_tools",
-                          session_key: key(),
-                        })
-                      }
-                    >
-                      Effective tools
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void run("lsp", {
-                          type: "lsp_status",
-                          session_key: key(),
-                        })
-                      }
-                    >
-                      Language servers
-                    </button>
-                  </div>
-                  <div class="pop-section">VFS</div>
-                  <div class="row">
-                    <input
-                      class="fill"
-                      aria-label="VFS path"
-                      value={vfsPath()}
-                      onInput={(e) => setVfsPath(e.currentTarget.value)}
-                    />
-                    <button
-                      type="button"
-                      disabled={off()}
-                      onClick={() =>
-                        void run("vfs", {
-                          type: "read_vfs",
-                          session_key: key(),
-                          path: vfsPath().trim(),
-                        })
-                      }
-                    >
-                      Inspect VFS
-                    </button>
-                  </div>
-                  <div class="pop-section">Model options</div>
-                  <pre class="muted">
-                    {JSON.stringify(h().model_options, null, 2)}
-                  </pre>
-                  <div class="pop-section">Plugins</div>
-                  <pre class="muted">
-                    {JSON.stringify(c().plugins, null, 2)}
-                  </pre>
-                </details>
-              </>
-            }
-          >
-            <div class="pop-head row">
-              <button type="button" onClick={() => openPopup("settings")}>
-                <ChevronLeft />
-                Back
-              </button>
-              <span class="fill">Advanced</span>
-              <button
-                type="button"
-                title="Close"
-                aria-label="Close"
-                onClick={() => openPopup("", true)}
-              >
-                <X />
-              </button>
-            </div>
-            <SwitchRow
-              checked={
-                h().notification_autodrain_known !== false &&
-                h().notification_autodrain
-              }
-              disabled={off()}
-              label={
-                h().notification_autodrain_known === false
-                  ? "Notification autodrain (unknown)"
-                  : "Notification autodrain"
-              }
-              attrs={{ "data-autodrain-switch": "" }}
-              onChange={(enabled) =>
-                void run("autodrain", {
-                  type: "set_autodrain",
-                  session_key: key(),
-                  enabled,
-                })
-              }
-            />
-            <div class="row">
-              <button
-                type="button"
-                data-reload-daemon
-                disabled={off()}
-                onClick={() => {
-                  openPopup("", true);
-                  void p
-                    .call({
-                      type: "reload_daemon",
-                      session_key: key(),
-                    })
-                    .catch(() => {
-                      // pt-core surfaces reload failures through header.reload_status.
-                    });
-                }}
-              >
-                Reload daemon
-              </button>
-              <button
-                type="button"
-                disabled={off()}
-                onClick={() =>
-                  void run("reset-shell", {
-                    type: "reset_shell",
-                    session_key: key(),
-                  })
-                }
-              >
-                Reset shell
-              </button>
-            </div>
-            <p class="muted pop-note" data-reload-scope-note>
-              Config reload updates daemon config and plugins. It does not
-              rotate live credentials or shell-only changes without restarting.
-            </p>
-            <details>
-              <summary>Model options</summary>
-              <div class="row">
-                <input
-                  class="fill"
-                  type="text"
-                  aria-label="Option key"
-                  placeholder="Option key"
-                  value={optKey()}
-                  onInput={(e) => setOptKey(e.currentTarget.value)}
-                />
-                <button
-                  type="button"
-                  class="primary"
-                  disabled={off() || optKey().trim() === ""}
-                  onClick={saveOption}
-                >
-                  Set option
-                </button>
-              </div>
-              <textarea
-                rows={2}
-                aria-label="Option JSON value"
-                value={optJson()}
-                onInput={(e) => setOptJson(e.currentTarget.value)}
-              />
-            </details>
-            <div class="pop-section">Export</div>
-            <div class="row">
-              <button
-                type="button"
-                data-export-session="html"
-                disabled={off()}
-                onClick={() =>
-                  void run("export-html", {
-                    type: "export_session",
-                    session_key: key(),
-                    format: "html",
-                  })
-                }
-              >
-                Export HTML
-              </button>
-              <button
-                type="button"
-                data-export-session="tar"
-                disabled={off()}
-                onClick={() =>
-                  void run("export-tar", {
-                    type: "export_session",
-                    session_key: key(),
-                    format: "tar",
-                  })
-                }
-              >
-                Export tar
-              </button>
-            </div>
-          </Show>
-          <Show when={err()}>{(m) => <div class="error">{m()}</div>}</Show>
-          <Show when={out()}>{(m) => <pre class="muted">{m()}</pre>}</Show>
-          </div>
-        </Portal>
-      </Show>
-
       <div class="compose-bar-left row">
         {p.leading}
         <button
@@ -1947,26 +1354,6 @@ export function SessionFooter(p: {
       </div>
 
       <div class="compose-bar-right row">
-        <button
-          type="button"
-          class="foot-pill compose-settings-pill"
-          classList={{
-            chosen: popup() === "settings" || popup() === "advanced",
-          }}
-          data-popup-trigger="settings"
-          title={shortcutTitle(
-            "Open Session settings",
-            pretty(binding("mcpMenu")),
-          )}
-          aria-label="Session settings"
-          onClick={() => togglePopup("settings")}
-        >
-          <SlidersHorizontal />
-          <Show when={c().mcp_servers.length > 0}>
-            <span class="compose-bar-label">MCP</span>
-          </Show>
-        </button>
-
         <Show when={cacheInfo()}>
           {(ci) => (
             <span

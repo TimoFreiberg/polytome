@@ -16,8 +16,8 @@ The selected session determines the composer recipient. Focus determines what th
 
 Use a **3-column Codex-style workbench**:
 - **Left:** project-grouped session sidebar (with pinning and activity filters).
-- **Center:** main conversation transcript and composer (plus a compact expandable `N/M steps` todo bar above the composer, and a compact chat-header **Overview** popover listing Changes, Subagents/Jobs, Artifacts, and Uploads).
-- **Right (optional):** tabbed sidebar hosting typed tabs (`File`, `Diff`, `Artifact`, `Terminal`, `Job`/`Subagent`, late `Session Info`).
+- **Center:** main conversation transcript and composer (plus a compact expandable `N/M steps` todo bar above the composer, and a compact chat-header **Overview** popover listing Changes, Subagents/Jobs, Artifacts, and Uploads). Keep the composer footer minimal (Attach `+`, Facet, Model & Effort, Permission mode, compact Context/Cache indicators, and Send/Stop); surface MCP server errors via a subtle amber dot on the topbar `⋯` session menu button only when a server has failed/errored.
+- **Right (optional):** tabbed sidebar hosting typed tabs (`File`, `Diff`, `Artifact`, `Terminal`, `Job`/`Subagent`, and `Session Info` — housing MCP servers, Skills, Plugins, LSP status, Effective Tools, read-only session diagnostics, and Advanced runtime controls; reachable from the topbar `⋯` session menu, the Right Sidebar `+` launcher, and `⌘K`).
 - Single-click opens/reuses one italicized **preview tab**; double-click, editing, or starting a comment pins it. Support reopen recently closed tabs (`⇧⌘T`), resize, maximize/restore, and cycling between `hidden`, `split`, and `full` layouts. A compact floating composer summoned over a maximized right-sidebar tab edits the same session draft. Preserve per-session tab state across switches and reloads. Avoid a general docking framework or separate application windows.
 
 ## Starting, switching & unified `⌘K`

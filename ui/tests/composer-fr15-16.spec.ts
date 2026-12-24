@@ -195,22 +195,22 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     });
     expect(externalFootCount).toBe(0);
 
-    // All required controls live inside .compose.
+    // All required controls live inside .compose (no bulky Session & MCP pill).
     const attachBtn = compose.locator("[data-composer-attach]");
     const facetBtn = compose.locator('[data-popup-trigger="facet"]');
     const modelBtn = compose.locator('[data-popup-trigger="model"]');
     const permBtn = compose.locator('[data-popup-trigger="permissions"]');
-    const mcpBtn = compose.locator('[data-popup-trigger="settings"]');
     const cachePill = compose.locator("[data-cache-status]");
     const contextBtn = compose.locator('[data-popup-trigger="context"]');
     const sendBtn = compose.locator("button.compose-send");
+
+    await expect(compose.locator('[data-popup-trigger="settings"]')).toHaveCount(0);
 
     for (const loc of [
       attachBtn,
       facetBtn,
       modelBtn,
       permBtn,
-      mcpBtn,
       cachePill,
       contextBtn,
       sendBtn,
@@ -218,20 +218,18 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
       await expect(loc).toBeVisible();
     }
 
-    // Permission mode button is immediately next to Model (in the left group, to the left of MCP/Context/Send).
+    // Permission mode button is immediately next to Model (in the left group, to the left of Context/Send).
     const boxes = {
       attach: (await attachBtn.boundingBox())!,
       model: (await modelBtn.boundingBox())!,
       perm: (await permBtn.boundingBox())!,
-      mcp: (await mcpBtn.boundingBox())!,
       context: (await contextBtn.boundingBox())!,
       send: (await sendBtn.boundingBox())!,
     };
     expect(boxes.attach.x).toBeLessThan(boxes.model.x);
     expect(boxes.model.x + boxes.model.width).toBeLessThanOrEqual(boxes.perm.x + 2);
     expect(boxes.perm.x - (boxes.model.x + boxes.model.width)).toBeLessThan(24);
-    expect(boxes.perm.x + boxes.perm.width).toBeLessThan(boxes.mcp.x);
-    expect(boxes.mcp.x).toBeLessThan(boxes.context.x);
+    expect(boxes.perm.x + boxes.perm.width).toBeLessThan(boxes.context.x);
     expect(boxes.context.x).toBeLessThan(boxes.send.x);
 
     // Removed buttons: no Goal button, no Point-and-Comment button, no Feedback-to-Builder button.
@@ -548,13 +546,14 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     await expect(cachePill).not.toHaveClass(/foot-pill/);
     await expect(cachePill).toHaveClass(/cache-pill/);
 
-    // MCP server rows render status dots inside Session settings popover.
-    await page.locator('[data-popup-trigger="settings"]').click();
-    const settingsPop = page.locator("[data-settings-popover]");
-    await expect(settingsPop).toBeVisible();
-    const mcpDot = settingsPop.locator(".mcp-item .mcp-status-dot").first();
+    // MCP server rows render status dots inside the Session Info right-sidebar tab.
+    await page.locator("[data-session-title-actions]").click();
+    await page.locator("[data-ctx-session-info]").click();
+    const infoPane = page.locator("[data-session-info-pane]");
+    await expect(infoPane).toBeVisible();
+    const mcpDot = infoPane.locator(".mcp-item .mcp-status-dot").first();
     await expect(mcpDot).toBeVisible();
-    await page.keyboard.press("Escape");
+    await page.locator('[data-tab-close="session_info"]').click();
 
     // Open model popup: anthropic/claude-4 is first row, openai/gpt-5.4 is second row.
     await page.locator('[data-popup-trigger="model"]').click();

@@ -186,88 +186,38 @@ test("opening Cmd+K modal dismisses open permission picker and typing Space neve
   await expect(paletteDialog).toHaveCount(0);
 });
 
-test("Advanced popup drops duplicate Permission monitor input and moves raw diagnostics into Session info disclosure", async ({
+test("Session Info tab displays plugins, model options, VFS inspector, and keeps Advanced daemon controls collapsed by default", async ({
   page,
 }) => {
   const { rpcCalls } = await setupHarness(page);
 
-  await page.locator('[data-popup-trigger="settings"]').click();
-  const settingsPop = page.locator("[data-settings-popover]");
-  await expect(settingsPop).toBeVisible();
+  await expect(page.locator('[data-popup-trigger="settings"]')).toHaveCount(0);
 
-  // Session info disclosure lives in Session & MCP and is collapsed by default.
-  const infoDisclosure = settingsPop.locator("[data-session-info-disclosure]");
-  await expect(infoDisclosure).toBeVisible();
-  await expect(infoDisclosure).not.toHaveAttribute("open", "");
+  await page.locator("[data-session-title-actions]").click();
+  await page.locator("[data-ctx-session-info]").click();
+  const infoPane = page.locator("[data-session-info-pane]");
+  await expect(infoPane).toBeVisible();
 
-  // Navigate to Advanced: no duplicate Permission monitor input, no VFS dump, no raw plugins/model_options JSON dumps.
-  await settingsPop.getByRole("button", { name: "Advanced" }).click();
-  await expect(settingsPop.getByText("Notification autodrain")).toBeVisible();
-  await expect(settingsPop.getByLabel("Permission monitor")).toHaveCount(0);
+  // Plugins and model options are visible in Session Info; Advanced is collapsed by default.
+  await expect(infoPane).toContainText("sample-plugin");
+  await expect(infoPane).toContainText('"temperature": 0.2');
+  const advanced = infoPane.locator("[data-session-advanced]");
+  await expect(advanced).toBeVisible();
+  await expect(advanced).not.toHaveAttribute("open", "");
+
+  // Expand Advanced: Notification autodrain is present, no duplicate Permission monitor input.
+  await advanced.locator("> summary").click();
+  await expect(advanced.getByText("Notification autodrain")).toBeVisible();
+  await expect(advanced.getByLabel("Permission monitor")).toHaveCount(0);
   await expect(
-    settingsPop.getByRole("button", { name: "Save monitor" }),
+    advanced.getByRole("button", { name: "Save monitor" }),
   ).toHaveCount(0);
-  await expect(settingsPop.getByLabel("VFS path")).toHaveCount(0);
-  await expect(
-    settingsPop.getByRole("button", { name: "Inspect VFS" }),
-  ).toHaveCount(0);
-  await expect(settingsPop).not.toContainText("sample-plugin");
-  await expect(settingsPop).not.toContainText('"temperature": 0.2');
 
-  // Back to Session & MCP -> expand Session info disclosure to inspect read-only diagnostics & VFS.
-  await settingsPop.getByRole("button", { name: "Back" }).click();
-  await infoDisclosure.locator("summary").click();
-  await expect(infoDisclosure).toContainText("sample-plugin");
-  await expect(infoDisclosure).toContainText('"temperature": 0.2');
-  await infoDisclosure.getByRole("button", { name: "Inspect VFS" }).click();
+  // VFS inspector triggers read_vfs RPC.
+  await infoPane.getByRole("button", { name: "Inspect VFS" }).click();
   await expect
     .poll(() => rpcCalls.filter((c) => c.type === "read_vfs").length)
     .toBe(1);
-});
-
-test("session-settings title Enter ignores IME composition (isComposing and keyCode 229) and submits on normal Enter", async ({
-  page,
-}) => {
-  const { rpcCalls } = await setupHarness(page);
-
-  await page.locator('[data-popup-trigger="settings"]').click();
-  const settingsPop = page.locator("[data-settings-popover]");
-  const titleInput = settingsPop.getByLabel("Title");
-  await expect(titleInput).toBeVisible();
-  await titleInput.fill("IME Draft Title");
-
-  // Dispatch IME Enter with isComposing: true -> must NOT call set_title.
-  await titleInput.evaluate((el) => {
-    const ev = new KeyboardEvent("keydown", {
-      key: "Enter",
-      bubbles: true,
-      cancelable: true,
-      isComposing: true,
-    });
-    el.dispatchEvent(ev);
-  });
-
-  // Dispatch IME Enter with keyCode: 229 -> must NOT call set_title.
-  await titleInput.evaluate((el) => {
-    const ev = new KeyboardEvent("keydown", {
-      key: "Enter",
-      bubbles: true,
-      cancelable: true,
-    });
-    Object.defineProperty(ev, "keyCode", { value: 229 });
-    el.dispatchEvent(ev);
-  });
-
-  expect(rpcCalls.filter((c) => c.type === "set_title")).toHaveLength(0);
-
-  // Normal Enter submits set_title.
-  await titleInput.press("Enter");
-  await expect
-    .poll(() => rpcCalls.filter((c) => c.type === "set_title").length)
-    .toBe(1);
-  expect(rpcCalls.find((c) => c.type === "set_title")?.title).toBe(
-    "IME Draft Title",
-  );
 });
 
 test("unbound shortcuts omit trailing () in Controls tooltips and .session-unsnooze is allowlisted in TooltipHost", async ({
@@ -291,10 +241,7 @@ test("unbound shortcuts omit trailing () in Controls tooltips and .session-unsno
     "title",
     "Switch model & effort",
   );
-  await expect(page.locator('[data-popup-trigger="settings"]')).toHaveAttribute(
-    "title",
-    "Open Session settings",
-  );
+  await expect(page.locator('[data-popup-trigger="settings"]')).toHaveCount(0);
 
   // Snooze the second session via context menu, then hover .session-unsnooze to verify custom TooltipHost allowlist.
   await page

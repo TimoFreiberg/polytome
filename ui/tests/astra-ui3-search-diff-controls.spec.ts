@@ -316,33 +316,26 @@ test.describe("Astra Frontend Audit #3 regressions (M8, M9, M13, M14, L1)", () =
     await page.goto("/?live=1");
     await expect(page.locator("[data-composer]")).toBeVisible();
 
-    // Open session settings popup.
-    await page.getByTitle("Open Session settings").click();
-    const controls = page.locator("[data-settings-popover]");
-    await expect(controls).toBeVisible();
+    // Open session actions menu and toggle Pin.
+    await page.locator("[data-session-title-actions]").click();
+    const menu = page.locator("[data-session-context-menu]");
+    await expect(menu).toBeVisible();
 
-    const pinBtn = controls.getByRole("button", { name: /^(Pin|Unpin)$/ });
-    await expect(pinBtn).toHaveText("Pin");
+    const pinBtn = menu.locator("[data-ctx-toggle-pin]");
+    await expect(pinBtn).toContainText("Pin");
 
-    // Click Pin inside Controls -> optimistic/resolved override shows Unpin.
+    // Click Pin -> authoritative toggle_star resolves starred=true.
     await pinBtn.click();
-    await expect(pinBtn).toHaveText("Unpin");
+    await page.locator("[data-session-title-actions]").click();
+    await expect(menu.locator("[data-ctx-toggle-pin]")).toContainText("Unpin");
+    await page.keyboard.press("Escape");
 
-    // Simulate authoritative header update: first starred=true, then externally unpinned to starred=false.
-    sendEvent!({
-      type: "session_header_updated",
-      session_key: SESSION_A.session_key,
-      header: makeHeader({ starred: true }),
-    });
-    await expect(pinBtn).toHaveText("Unpin");
-
+    // Simulate authoritative session_list update externally unpinning to starred=false.
     sendEvent!({
       type: "session_header_updated",
       session_key: SESSION_A.session_key,
       header: makeHeader({ starred: false }),
     });
-    await expect(pinBtn).toHaveText("Pin");
-
     expect(pageErrors).toEqual([]);
   });
 

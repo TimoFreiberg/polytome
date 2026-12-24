@@ -106,7 +106,15 @@ export const BUILTIN_COMMANDS = [
   { id: "attachImage", title: "Attach image", category: "Controls", keywords: "upload image picture file", defaultKeys: [`${primaryMod}+KeyU`], when: requiresSession },
   { id: "facetMenu", title: "Switch facet", category: "Controls", defaultKeys: [`${primaryMod}+Shift+KeyF`], when: requiresSession },
   { id: "modelMenu", title: "Switch model & effort", category: "Controls", defaultKeys: [`${primaryMod}+Shift+KeyM`], when: requiresSession },
-  { id: "mcpMenu", title: "Session settings", category: "Controls", defaultKeys: [`${primaryMod}+Shift+KeyS`], when: requiresSession },
+  {
+    id: "mcpMenu",
+    title: "Session info",
+    category: "Workspace",
+    keywords:
+      "session info mcp servers plugins skills lsp effective tools diagnostics settings advanced",
+    defaultKeys: [`${primaryMod}+Shift+KeyS`],
+    when: requiresSession,
+  },
   { id: "openAppearance", title: "Appearance & theme", category: "General", keywords: "preferences settings colors dark light", defaultKeys: [`${primaryMod}+Comma`] },
   { id: "shortcuts", title: "Keyboard shortcuts", category: "General", defaultKeys: [`${primaryMod}+Slash`] },
   { id: "zoomIn", title: "Increase font size", category: "General", defaultKeys: [`${primaryMod}+Equal`, `${primaryMod}+Shift+Equal`, `${primaryMod}+NumpadAdd`] },

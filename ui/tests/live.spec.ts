@@ -1244,14 +1244,16 @@ test("long shell summary clamps to one line with full hover tooltip, chip previe
   await expect(ctxPop).toContainText("45,000 / 200,000 tokens");
   await expect(ctxPop.getByText("System & tools")).toHaveCount(0);
 
-  // Compact Session & MCP popover keeps advanced daemon controls tucked behind Advanced.
-  await p.getByTitle("Open Session settings").click();
-  const settingsPop = p.locator("[data-settings-popover]");
-  await expect(settingsPop).toContainText("github");
-  await expect(settingsPop.getByText("Notification autodrain")).toHaveCount(0);
-  await settingsPop.getByRole("button", { name: "Advanced" }).click();
-  await expect(settingsPop.getByText("Notification autodrain")).toBeVisible();
-  await expect(settingsPop.getByLabel("Permission monitor")).toHaveCount(0);
+  // Session Info tab hosts MCP servers and keeps advanced daemon controls tucked behind Advanced.
+  await p.locator("[data-session-title-actions]").click();
+  await p.locator("[data-ctx-session-info]").click();
+  const infoPane = p.locator("[data-session-info-pane]");
+  await expect(infoPane).toContainText("github");
+  const advanced = infoPane.locator("[data-session-advanced]");
+  await expect(advanced).not.toHaveAttribute("open", "");
+  await advanced.locator("> summary").click();
+  await expect(advanced.getByText("Notification autodrain")).toBeVisible();
+  await expect(advanced.getByLabel("Permission monitor")).toHaveCount(0);
 });
 
 test("diff +/- colors, single pinned FYI banner, external browser links, Option+Arrow in composer, popup hotkeys + keyboard nav, and popup RPC instance isolation", async ({
@@ -1553,16 +1555,17 @@ test("diff +/- colors, single pinned FYI banner, external browser links, Option+
   );
   await expect(composer).toBeFocused();
 
-  // MCP popup via Meta+Shift+S -> highlights [data-mcp-primary="github"] (works in WebKit where buttons don't take activeElement!) -> Enter disables -> Escape closes and returns focus to [data-composer].
+  // Session Info tab via Meta+Shift+S -> displays github MCP server -> toggle Disable/Enable -> close tab.
   await p.keyboard.press("Meta+Shift+KeyS");
-  const mcpPop = p.locator("[data-settings-popover]");
-  await expect(mcpPop).toBeVisible();
-  const ghToggle = mcpPop.locator('[data-mcp-primary="github"]');
-  await expect(ghToggle).toHaveAttribute("data-kbd-focus", "true");
-  await p.keyboard.press("Enter");
+  const infoPane = p.locator("[data-session-info-pane]");
+  await expect(infoPane).toBeVisible();
+  const ghToggle = infoPane.locator('[data-mcp-primary="github"]');
+  await expect(ghToggle).toHaveText("Disable");
+  await ghToggle.click();
   await expect(ghToggle).toHaveText("Enable");
-  await p.keyboard.press("Escape");
-  await expect(mcpPop).toHaveCount(0);
+  await p.locator('[data-tab-close="session_info"]').click();
+  await expect(infoPane).toHaveCount(0);
+  await composer.focus();
   await expect(composer).toBeFocused();
 
   // Also verify mouse-click opening Facet popup supports ArrowDown + Enter keyboard navigation!

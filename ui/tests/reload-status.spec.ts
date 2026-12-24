@@ -256,9 +256,10 @@ test("Settings reload and /daemon-reload both drive the single session-header st
 }) => {
   const h = await setupReloadHarness(page);
 
-  // 1. Trigger from Settings -> Advanced -> Reload daemon
-  await page.locator('[data-popup-trigger="settings"]').click();
-  await page.getByRole("button", { name: "Advanced" }).click();
+  // 1. Trigger from Session Info -> Advanced -> Reload daemon
+  await page.locator("[data-session-title-actions]").click();
+  await page.locator("[data-ctx-session-info]").click();
+  await page.locator("[data-session-advanced] > summary").click();
 
   // Verify Settings explains the config-only limit and never claims credentials refreshed
   const scopeNote = page.locator("[data-reload-scope-note]");

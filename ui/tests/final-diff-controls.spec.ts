@@ -341,25 +341,25 @@ test.describe("Final Copilot Council fixes: DiffViewer, RightSidebar, FileTree, 
     await expect(filesPane.locator("[data-watch-paused-notice]")).toHaveCount(0);
   });
 
-  test("Controls Session & MCP popover uses Pin/Unpin instead of Star/Unstar", async ({
+  test("Session actions menu uses Pin/Unpin instead of Star/Unstar", async ({
     page,
   }) => {
     await setupMockBridge(page, { starred: false });
     await page.goto("/?pt_token=test");
     await expect(page.locator(".session", { hasText: SESSION.title })).toBeVisible();
 
-    await page.getByTitle("Open Session settings").click();
-    const controls = page.locator("[data-settings-popover]");
-    await expect(controls).toBeVisible();
+    await page.locator("[data-session-title-actions]").click();
+    const menu = page.locator("[data-session-context-menu]");
+    await expect(menu).toBeVisible();
 
-    const pinBtn = controls.getByRole("button", { name: "Pin", exact: true });
-    await expect(pinBtn).toBeVisible();
-    await expect(controls.getByRole("button", { name: "Star", exact: true })).toHaveCount(0);
-    await expect(controls.getByRole("button", { name: "Unstar", exact: true })).toHaveCount(0);
+    const pinBtn = menu.locator("[data-ctx-toggle-pin]");
+    await expect(pinBtn).toContainText("Pin");
+    await expect(menu.getByRole("menuitem", { name: "Star" })).toHaveCount(0);
+    await expect(menu.getByRole("menuitem", { name: "Unstar" })).toHaveCount(0);
 
     await pinBtn.click();
-    const unpinBtn = controls.getByRole("button", { name: "Unpin", exact: true });
-    await expect(unpinBtn).toBeVisible();
-    await expect(controls.getByRole("button", { name: "Unstar", exact: true })).toHaveCount(0);
+    await page.locator("[data-session-title-actions]").click();
+    await expect(menu.locator("[data-ctx-toggle-pin]")).toContainText("Unpin");
+    await expect(menu.getByRole("menuitem", { name: "Unstar" })).toHaveCount(0);
   });
 });

@@ -58,6 +58,7 @@ import {
   Keyboard,
   Server,
   History,
+  Info,
   Mail,
   MailOpen,
   UnfoldVertical,
@@ -3744,6 +3745,9 @@ export function Shell(p: {
       openReview: () => {
         api?.action("openReview");
       },
+      mcpMenu: () => {
+        api?.action("mcpMenu");
+      },
       toggleTerminal: () => {
         api?.action("toggleTerminal");
       },
@@ -6006,6 +6010,30 @@ export function Shell(p: {
                   : undefined,
                 attrs: { "data-ctx-toggle-unread": "" },
                 onSelect: () => void setSessionUnreadState(target.id, !target.unread),
+              });
+            }
+            if (single) {
+              const target = single;
+              list.push({
+                label: target.mcpError
+                  ? "Session info · MCP error"
+                  : "Session info",
+                icon: () => <Info />,
+                shortcut: binding("mcpMenu")
+                  ? pretty(binding("mcpMenu"))
+                  : undefined,
+                attrs: {
+                  "data-ctx-session-info": "",
+                  ...(target.mcpError ? { "data-ctx-mcp-error": "true" } : {}),
+                },
+                onSelect: () => {
+                  if (current()?.id !== target.id) {
+                    go(target.id);
+                    requestAnimationFrame(() => api?.action("mcpMenu"));
+                  } else {
+                    api?.action("mcpMenu");
+                  }
+                },
               });
             }
             if (single && !single.isDraft) {

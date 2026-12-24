@@ -631,7 +631,8 @@ export type WorkbenchTabKind =
   | "plan"
   | "todos"
   | "file"
-  | "terminal";
+  | "terminal"
+  | "session_info";
 
 export interface WorkbenchTabState {
   id: string;

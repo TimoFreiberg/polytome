@@ -3889,17 +3889,10 @@ export function Composer(p: {
         );
         break;
       case "/mcp":
-        window.dispatchEvent(
-          new CustomEvent("pt-session-popup", {
-            detail: { session_key, kind: "settings" },
-          }),
-        );
-        break;
       case "/model-option":
-        window.dispatchEvent(
-          new CustomEvent("pt-session-popup", {
-            detail: { session_key, kind: "advanced" },
-          }),
+        p.api().open(
+          { id: "session_info", kind: "session_info", title: "Session Info" },
+          { pin: true },
         );
         break;
       case "/jobs": {

@@ -100,6 +100,12 @@ const FILES_PANE: Pane = {
   title: "Files",
 };
 
+const SESSION_INFO_PANE: Pane = {
+  id: "session_info",
+  kind: "session_info",
+  title: "Session Info",
+};
+
 const ACTIVE_JOB_STATUSES = new Set([
   "running",
   "queued",
@@ -481,7 +487,11 @@ export function Workbench(p: {
       focusChatComposer();
       return;
     }
-    const pin = !!opts?.pin || pane.id === "files" || pane.kind === "terminal";
+    const pin =
+      !!opts?.pin ||
+      pane.id === "files" ||
+      pane.kind === "terminal" ||
+      pane.kind === "session_info";
     if (pane.id === TERMINAL_PANE.id || pane.kind === "terminal") {
       markTerminalExplicitOpen(sessionId);
     }
@@ -822,7 +832,8 @@ export function Workbench(p: {
     if (
       entry.kind === "file" ||
       entry.kind === "terminal" ||
-      entry.kind === "diff"
+      entry.kind === "diff" ||
+      entry.kind === "session_info"
     ) {
       return true;
     }
@@ -1222,6 +1233,7 @@ export function Workbench(p: {
         else if (a === "toggleTerminal") toggleTerminal();
         else if (a === "openFiles") openPane(FILES_PANE, { pin: true });
         else if (a === "openReview") openDiff({ pin: true });
+        else if (a === "mcpMenu") openPane(SESSION_INFO_PANE, { pin: true });
         else if (a === "overview") toggleOverview();
         else if (a === "zoom") toggleZoom();
         else if (a === "nextPane") cycleTab(1);
@@ -1378,10 +1390,20 @@ export function Workbench(p: {
                 ref={titleActionsEl}
                 type="button"
                 class="wb-title-actions"
+                classList={{ "has-mcp-error": !!p.session.mcpError }}
                 data-session-title-actions
-                aria-label="Session actions"
+                data-mcp-error={p.session.mcpError ? "true" : undefined}
+                aria-label={
+                  p.session.mcpError
+                    ? "Session actions (MCP server error)"
+                    : "Session actions"
+                }
                 aria-haspopup="menu"
-                title="Session actions"
+                title={
+                  p.session.mcpError
+                    ? "Session actions — MCP server error"
+                    : "Session actions"
+                }
                 onClick={(e) => {
                   e.stopPropagation();
                   p.onOpenSessionMenu?.({
@@ -1391,6 +1413,13 @@ export function Workbench(p: {
                 }}
               >
                 <Ellipsis />
+                <Show when={p.session.mcpError}>
+                  <span
+                    class="wb-mcp-error-dot"
+                    data-mcp-error-dot
+                    aria-hidden="true"
+                  />
+                </Show>
               </button>
             </Show>
           </div>

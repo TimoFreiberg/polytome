@@ -25,6 +25,7 @@ import type {
 import { Transcript, Markdown, Json, RetainedDiffPreviewView } from "./Transcript";
 import { TerminalPane } from "./TerminalPane";
 import { DiffViewer } from "./DiffViewer";
+import { SessionInfo } from "./SessionInfo";
 import {
   ArrowDown,
   Check,
@@ -3454,6 +3455,14 @@ export function Document(p: DocumentProps) {
           client={p.client}
           view={p.view}
           pane={p.pane}
+        />
+      );
+    case "session_info":
+      return (
+        <SessionInfo
+          client={p.client}
+          view={p.view}
+          active={p.active}
         />
       );
     default:

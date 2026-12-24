@@ -1,0 +1,52 @@
+import { describe, expect, it } from "vitest";
+import { hasMcpServerError, mcpStatusTone } from "./model";
+
+describe("MCP status tone & error dot detection", () => {
+  it("treats disabled servers as off (never errored)", () => {
+    expect(mcpStatusTone({ enabled: false, state: "error" })).toBe("off");
+    expect(mcpStatusTone({ enabled: false, state: "failed" })).toBe("off");
+    expect(
+      hasMcpServerError([
+        { enabled: false, state: "error" },
+        { enabled: false, state: "crashed" },
+      ]),
+    ).toBe(false);
+  });
+
+  it("treats healthy and connecting servers as non-errored", () => {
+    expect(mcpStatusTone({ enabled: true, state: "connected" })).toBe("ok");
+    expect(mcpStatusTone({ enabled: true, state: "ready" })).toBe("ok");
+    expect(mcpStatusTone({ enabled: true, state: "running" })).toBe("ok");
+    expect(mcpStatusTone({ enabled: true, state: "connecting" })).toBe("warn");
+    expect(
+      mcpStatusTone({ enabled: true, state: "pending", oauth_required: true }),
+    ).toBe("warn");
+    expect(
+      hasMcpServerError([
+        { enabled: true, state: "connected" },
+        { enabled: true, state: "connecting" },
+      ]),
+    ).toBe(false);
+    expect(hasMcpServerError([])).toBe(false);
+    expect(hasMcpServerError(undefined)).toBe(false);
+  });
+
+  it("flags failed/errored/disconnected/crashed enabled servers", () => {
+    for (const state of [
+      "error",
+      "failed",
+      "disconnected",
+      "crashed",
+      "error: timeout",
+      "failed_to_start",
+    ]) {
+      expect(mcpStatusTone({ enabled: true, state })).toBe("err");
+      expect(
+        hasMcpServerError([
+          { enabled: true, state: "connected" },
+          { enabled: true, state },
+        ]),
+      ).toBe(true);
+    }
+  });
+});

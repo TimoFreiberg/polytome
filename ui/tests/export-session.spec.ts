@@ -219,19 +219,20 @@ test("Composer /export-session offers html and tar choices and submits export_se
   expect(h.exportCalls().length).toBe(2);
 });
 
-test("Controls export buttons dispatch HTML and tar export_session RPCs", async ({
+test("Session Info export buttons dispatch HTML and tar export_session RPCs", async ({
   page,
 }) => {
   const h = await setupExportHarness(page);
 
-  await page.locator('[data-popup-trigger="settings"]').click();
-  const pop = page.locator("[data-settings-popover]");
-  await expect(pop).toBeVisible();
+  await page.locator("[data-session-title-actions]").click();
+  await page.locator("[data-ctx-session-info]").click();
+  const infoPane = page.locator("[data-session-info-pane]");
+  await expect(infoPane).toBeVisible();
 
-  await pop.getByRole("button", { name: "Advanced" }).click();
+  await infoPane.locator("[data-session-advanced] > summary").click();
 
-  const htmlBtn = pop.locator('[data-export-session="html"]');
-  const tarBtn = pop.locator('[data-export-session="tar"]');
+  const htmlBtn = infoPane.locator('[data-export-session="html"]');
+  const tarBtn = infoPane.locator('[data-export-session="tar"]');
   await expect(htmlBtn).toBeVisible();
   await expect(tarBtn).toBeVisible();
 
@@ -242,7 +243,7 @@ test("Controls export buttons dispatch HTML and tar export_session RPCs", async 
     session_key: "local:sess-1",
     format: "html",
   });
-  await expect(pop).toContainText(
+  await expect(infoPane).toContainText(
     "Exported HTML transcript to /tmp/exports/sess-1.html",
   );
 
@@ -253,7 +254,7 @@ test("Controls export buttons dispatch HTML and tar export_session RPCs", async 
     session_key: "local:sess-1",
     format: "tar",
   });
-  await expect(pop).toContainText(
+  await expect(infoPane).toContainText(
     "Exported session archive to /tmp/exports/sess-1.tar.gz",
   );
 });

@@ -109,7 +109,7 @@ export function SessionPane(p: {
   }) as Rpc;
   if (p.pane.id === "chat") {
     onCleanup(c.subscribe(session_key));
-    const openPopup = (kind: "facet" | "model" | "settings") => {
+    const openPopup = (kind: "facet" | "model") => {
       window.dispatchEvent(
         new CustomEvent("pt-session-popup", {
           detail: { session_key, kind, toggle: true },
@@ -123,9 +123,6 @@ export function SessionPane(p: {
         },
         modelMenu: () => {
           openPopup("model");
-        },
-        mcpMenu: () => {
-          openPopup("settings");
         },
         annotate: () => {
           window.dispatchEvent(new CustomEvent("pt-point"));

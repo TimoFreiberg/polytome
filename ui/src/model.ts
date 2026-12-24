@@ -27,6 +27,7 @@ export type PaneKind =
   | "todos"
   | "file"
   | "terminal"
+  | "session_info"
   | "details";
 export type Pane = {
   id: string;
@@ -71,6 +72,7 @@ export type Session = {
   lastActiveAtMs?: number;
   latestFyi?: string;
   reloadStatus?: SessionReloadStatus | null;
+  mcpError?: boolean;
   attachments: Pane[];
   prompt?: string;
   answer?: string;
@@ -347,6 +349,51 @@ export function formatRelativeTime(
     return "";
   }
 }
+export function mcpStatusTone(s: {
+  enabled: boolean;
+  state: string;
+  oauth_required?: boolean;
+}): "ok" | "warn" | "err" | "off" {
+  if (!s.enabled) return "off";
+  const st = (s.state || "").toLowerCase();
+  if (st === "connected" || st === "ready" || st === "running") return "ok";
+  if (
+    st === "error" ||
+    st === "failed" ||
+    st === "disconnected" ||
+    st === "crashed" ||
+    st.startsWith("error") ||
+    st.startsWith("failed")
+  ) {
+    return "err";
+  }
+  if (
+    s.oauth_required ||
+    st === "connecting" ||
+    st === "reconnecting" ||
+    st === "starting" ||
+    st === "auth_required" ||
+    st === "oauth_required" ||
+    st === "degraded"
+  ) {
+    return "warn";
+  }
+  return "off";
+}
+
+export function hasMcpServerError(
+  servers?:
+    | ReadonlyArray<{
+        enabled: boolean;
+        state: string;
+        oauth_required?: boolean;
+      }>
+    | null,
+): boolean {
+  if (!servers || servers.length === 0) return false;
+  return servers.some((s) => mcpStatusTone(s) === "err");
+}
+
 export function formatExactTime(ms: number | null | undefined): string {
   if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "";
   try {
