@@ -1246,7 +1246,13 @@ struct BackgroundTracker {
     /// Daemon epoch associated with the tracker's history-derived state.
     last_daemon_epoch: Option<String>,
     history_offset: u64,
+    /// Monotonic high-water count of processed items in the current epoch, preserved across
+    /// partial scans and continuation invalidations so rewinds cannot slip past `last_raw_index`.
+    processed_high_water_items: u64,
     last_raw_index: Option<u64>,
+    /// Original `total_items` boundary captured on the first uninitialized baseline fetch,
+    /// preserved across continuation invalidations until baseline acquisition finishes.
+    initial_baseline_total_items: Option<u64>,
     history_tail_incomplete: bool,
     /// Server-signed continuation token for resuming an incomplete history scan across polls.
     history_next_page: Option<String>,
@@ -1261,6 +1267,26 @@ struct BackgroundTracker {
 }
 
 impl BackgroundTracker {
+    fn history_high_water_items(&self) -> u64 {
+        let raw_water = self
+            .last_raw_index
+            .map_or(0, |idx| idx.saturating_add(1));
+        self.history_offset
+            .max(self.processed_high_water_items)
+            .max(raw_water)
+            .max(self.history_scan_offset)
+            .max(self.history_scan_total_items.unwrap_or(0))
+            .max(self.initial_baseline_total_items.unwrap_or(0))
+    }
+
+    fn record_processed_high_water(&mut self, offset: u64, last_raw_index: Option<u64>) {
+        let raw_water = last_raw_index.map_or(0, |idx| idx.saturating_add(1));
+        self.processed_high_water_items = self
+            .processed_high_water_items
+            .max(offset)
+            .max(raw_water);
+    }
+
     fn clear_history_continuation(&mut self) {
         self.history_next_page = None;
         self.history_scan_offset = 0;
@@ -1273,7 +1299,9 @@ impl BackgroundTracker {
         self.last_cursor.clear();
         self.last_daemon_epoch = None;
         self.history_offset = 0;
+        self.processed_high_water_items = 0;
         self.last_raw_index = None;
+        self.initial_baseline_total_items = None;
         self.history_tail_incomplete = false;
         self.clear_history_continuation();
         self.last_summary_fp = None;
@@ -2575,11 +2603,7 @@ fn reconcile_tracker_for_sync_boundary(
             .last_daemon_epoch
             .as_deref()
             .is_some_and(|epoch| epoch != sync.daemon_epoch);
-    let history_rewound = tracker
-        .history_scan_total_items
-        .is_some_and(|total| sync.history.total_items < total)
-        || sync.history.total_items < tracker.history_scan_offset
-        || sync.history.total_items < tracker.history_offset;
+    let history_rewound = sync.history.total_items < tracker.history_high_water_items();
     if epoch_changed || history_rewound {
         tracker.reset_history_progress();
         true
@@ -2618,12 +2642,9 @@ fn apply_polled_activity_snapshot(
         history_tail,
         Some(Ok(tail))
             if (initial_offset == 0 || tail.restarted_from_fresh)
-                && tail.total_items.is_some_and(|total| {
-                    total < tracker.history_offset
-                        || tracker
-                            .history_scan_total_items
-                            .is_some_and(|scan_total| total < scan_total)
-                })
+                && tail
+                    .total_items
+                    .is_some_and(|total| total < tracker.history_high_water_items())
     );
     if history_rewound_in_tail {
         tracker.reset_history_progress();
@@ -2632,10 +2653,23 @@ fn apply_polled_activity_snapshot(
     if !tracker.initialized {
         match history_tail {
             Some(Ok(tail)) => {
-                let mut max_raw: Option<u64> = tracker.last_raw_index;
+                let effective_offset = if tail.restarted_from_fresh {
+                    0
+                } else {
+                    initial_offset
+                };
+                let next_offset = effective_offset.saturating_add(tail.item_count() as u64);
+                let covered_total = tail.total_items.unwrap_or(next_offset);
+                let baseline_limit = *tracker
+                    .initial_baseline_total_items
+                    .get_or_insert(covered_total);
+                let prev_last_raw = tracker.last_raw_index;
+                let mut max_raw: Option<u64> = prev_last_raw;
                 let mut finalized_turn_ids = Vec::new();
                 let mut finalized_seen = HashSet::new();
                 let mut outcome_turn_ids = HashSet::new();
+                let mut post_baseline_items = Vec::new();
+
                 for item in tail.items() {
                     max_raw = Some(max_raw.map_or(item.raw_index, |cur| cur.max(item.raw_index)));
                     if let Some(ms) = item
@@ -2645,6 +2679,10 @@ fn apply_polled_activity_snapshot(
                         .and_then(|ms| u64::try_from(ms).ok())
                     {
                         *last_active_at_ms = max_optional_u64(*last_active_at_ms, Some(ms));
+                    }
+                    if item.raw_index >= baseline_limit {
+                        post_baseline_items.push(item);
+                        continue;
                     }
                     let turn_id = match &item.body {
                         PublicHistoryBodyV1::TurnOutcomeV1(outcome) => {
@@ -2661,60 +2699,74 @@ fn apply_polled_activity_snapshot(
                         }
                     }
                 }
-                let effective_offset = if tail.restarted_from_fresh {
-                    0
-                } else {
-                    initial_offset
-                };
-                let next_offset = effective_offset.saturating_add(tail.item_count() as u64);
+
                 tracker.history_offset = next_offset;
                 tracker.last_raw_index = max_raw;
+                tracker.record_processed_high_water(next_offset, max_raw);
                 tracker.last_daemon_epoch = Some(sync.daemon_epoch.clone());
 
-                let live_turn_already_finalized = live_turn_id.as_deref().is_some_and(|id| {
-                    outcome_turn_ids.contains(id) || tracker.activity.is_turn_finalized(id)
-                });
-                let effective_live_turn_id = if live_turn_already_finalized {
-                    None
-                } else {
-                    live_turn_id
-                };
-                let anonymous_turn_in_flight = live_turn_in_flight
-                    && effective_live_turn_id.is_none()
-                    && !live_turn_already_finalized;
-                finalized_turn_ids.retain(|id| {
-                    effective_live_turn_id.as_deref() != Some(id.as_str())
-                        && (!anonymous_turn_in_flight
-                            || outcome_turn_ids.contains(id.as_str())
-                            || tracker.activity.is_turn_finalized(id.as_str()))
-                });
-
-                let covered_total = tail.total_items.unwrap_or(next_offset);
                 let checkpoint_behind_current = covered_total < sync.history.total_items;
+                let has_post_baseline_history = !post_baseline_items.is_empty()
+                    || covered_total > baseline_limit
+                    || sync.history.total_items > baseline_limit;
+                let baseline_complete = next_offset >= baseline_limit
+                    || (tail.is_complete() && !continuation_invalidated);
 
-                if !tail.is_complete() || continuation_invalidated || checkpoint_behind_current {
-                    // Only mark turns with confirmed outcomes as finalized while unseen history
-                    // remains, so in-flight turns whose outcomes live in the unseen tail are not
-                    // swallowed before incremental reconciliation sees them.
-                    finalized_turn_ids.retain(|id| {
-                        outcome_turn_ids.contains(id.as_str())
-                            || tracker.activity.is_turn_finalized(id.as_str())
+                if !has_post_baseline_history
+                    && tail.is_complete()
+                    && !continuation_invalidated
+                    && !checkpoint_behind_current
+                {
+                    let live_turn_already_finalized = live_turn_id.as_deref().is_some_and(|id| {
+                        outcome_turn_ids.contains(id) || tracker.activity.is_turn_finalized(id)
                     });
+                    let effective_live_turn_id = if live_turn_already_finalized {
+                        None
+                    } else {
+                        live_turn_id
+                    };
+                    let anonymous_turn_in_flight = live_turn_in_flight
+                        && effective_live_turn_id.is_none()
+                        && !live_turn_already_finalized;
+                    finalized_turn_ids.retain(|id| {
+                        effective_live_turn_id.as_deref() != Some(id.as_str())
+                            && (!anonymous_turn_in_flight
+                                || outcome_turn_ids.contains(id.as_str())
+                                || tracker.activity.is_turn_finalized(id.as_str()))
+                    });
+
                     tracker.activity.apply(ActivityTransition::SeedBaseline {
                         finalized_turn_ids,
-                        active_turn_id: None,
-                        anonymous_turn_in_flight: false,
+                        active_turn_id: effective_live_turn_id,
+                        anonymous_turn_in_flight,
                         systemic_error,
                     });
+                    tracker.initialized = true;
+                    tracker.initial_baseline_total_items = None;
+                    tracker.history_tail_incomplete = false;
+                    tracker.clear_history_continuation();
+                    tracker.last_cursor = sync.cursor.clone();
+                    return;
+                }
+
+                // Only mark turns with confirmed outcomes as finalized while unseen or
+                // post-baseline history exists, so in-flight turns whose outcomes live beyond
+                // the original baseline boundary are not swallowed before incremental
+                // reconciliation sees them.
+                finalized_turn_ids.retain(|id| {
+                    outcome_turn_ids.contains(id.as_str())
+                        || tracker.activity.is_turn_finalized(id.as_str())
+                });
+                tracker.activity.apply(ActivityTransition::SeedBaseline {
+                    finalized_turn_ids,
+                    active_turn_id: None,
+                    anonymous_turn_in_flight: false,
+                    systemic_error,
+                });
+
+                if !baseline_complete {
                     tracker.history_tail_incomplete = true;
-                    if tail.is_complete() && !continuation_invalidated {
-                        // The initial checkpoint itself completed, just behind newer history:
-                        // lock in the original baseline boundary so subsequent catch-up items go
-                        // through incremental TurnOutcome reconciliation instead of being
-                        // silently absorbed into SeedBaseline.
-                        tracker.initialized = true;
-                        tracker.clear_history_continuation();
-                    } else if !tail.is_complete() && !continuation_invalidated {
+                    if !tail.is_complete() && !continuation_invalidated {
                         tracker.history_next_page = tail.next_page.clone();
                         tracker.history_scan_offset = next_offset;
                         tracker.history_scan_epoch = Some(sync.daemon_epoch.clone());
@@ -2725,16 +2777,75 @@ fn apply_polled_activity_snapshot(
                     return;
                 }
 
-                tracker.activity.apply(ActivityTransition::SeedBaseline {
-                    finalized_turn_ids,
-                    active_turn_id: effective_live_turn_id,
-                    anonymous_turn_in_flight,
-                    systemic_error,
-                });
+                // Original baseline `[0, baseline_limit)` is complete: lock in initialization
+                // and reconcile items at or beyond `baseline_limit` incrementally.
                 tracker.initialized = true;
+                tracker.initial_baseline_total_items = None;
+
+                let mut finalized_in_tail = HashSet::new();
+                for item in post_baseline_items {
+                    if prev_last_raw.is_some_and(|prev| item.raw_index <= prev) {
+                        continue;
+                    }
+                    match &item.body {
+                        PublicHistoryBodyV1::UserMessage(_)
+                        | PublicHistoryBodyV1::AssistantMessage(_) => {
+                            if let Some(prompt_id) = item.prompt_id.as_deref() {
+                                tracker.activity.apply(ActivityTransition::TurnStarted {
+                                    turn_id: prompt_id.to_string(),
+                                });
+                            }
+                        }
+                        PublicHistoryBodyV1::TurnOutcomeV1(outcome) => {
+                            finalized_in_tail.insert(outcome.prompt_id.clone());
+                            tracker.activity.apply(ActivityTransition::TurnOutcome {
+                                turn_id: outcome.prompt_id.clone(),
+                                outcome: classify_turn_outcome(&outcome.outcome, None),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+
+                if !tail.is_complete() || continuation_invalidated || checkpoint_behind_current {
+                    tracker.history_tail_incomplete = true;
+                    if !tail.is_complete() && !continuation_invalidated {
+                        tracker.history_next_page = tail.next_page.clone();
+                        tracker.history_scan_offset = next_offset;
+                        tracker.history_scan_epoch = Some(sync.daemon_epoch.clone());
+                        tracker.history_scan_total_items = tail.total_items;
+                    } else {
+                        tracker.clear_history_continuation();
+                    }
+                    return;
+                }
+
                 tracker.history_tail_incomplete = false;
                 tracker.clear_history_continuation();
-                tracker.last_cursor = sync.cursor.clone();
+
+                if live_turn_in_flight {
+                    if let Some(turn_id) = live_turn_id {
+                        if !finalized_in_tail.contains(&turn_id)
+                            && !tracker.activity.is_turn_finalized(&turn_id)
+                        {
+                            tracker
+                                .activity
+                                .apply(ActivityTransition::TurnStarted { turn_id });
+                        }
+                    } else if finalized_in_tail.is_empty() {
+                        tracker
+                            .activity
+                            .apply(ActivityTransition::AnonymousTurnStarted);
+                    }
+                } else if tracker.activity.turn_in_flight() {
+                    tracker
+                        .activity
+                        .apply(ActivityTransition::TurnDisappearedWithoutOutcome);
+                }
+
+                if !tracker.activity.is_outcome_pending() {
+                    tracker.last_cursor = sync.cursor.clone();
+                }
             }
             Some(Err(err_msg)) => {
                 if continuation_invalidated {
@@ -2837,6 +2948,7 @@ fn apply_polled_activity_snapshot(
                 // and `last_cursor` advancement until a fresh scan catches up.
                 tracker.history_offset = next_offset;
                 tracker.last_raw_index = next_raw;
+                tracker.record_processed_high_water(next_offset, next_raw);
                 tracker.history_tail_incomplete = true;
                 if !tail.is_complete() && !continuation_invalidated {
                     tracker.history_next_page = tail.next_page.clone();
@@ -2874,6 +2986,7 @@ fn apply_polled_activity_snapshot(
             if !tracker.activity.is_outcome_pending() {
                 tracker.history_offset = next_offset;
                 tracker.last_raw_index = next_raw;
+                tracker.record_processed_high_water(next_offset, next_raw);
                 tracker.last_cursor = sync.cursor.clone();
             }
         }
@@ -4055,7 +4168,9 @@ fn stop_entry_returning_seed(entry: SubscriptionEntry) -> BackgroundTracker {
         last_cursor: cursor,
         last_daemon_epoch: (!daemon_epoch.is_empty()).then_some(daemon_epoch),
         history_offset: known as u64,
+        processed_high_water_items: known as u64,
         last_raw_index: known.checked_sub(1).map(|n| n as u64),
+        initial_baseline_total_items: None,
         history_tail_incomplete: false,
         history_next_page: None,
         history_scan_offset: 0,
@@ -18884,6 +18999,386 @@ mod tests {
         assert!(
             tracker.activity.unread_completion(),
             "new replacement turn after rewind must produce an unread completion"
+        );
+    }
+
+    #[test]
+    fn polled_history_checkpoint_expiry_during_baseline_preserves_original_boundary() {
+        let make_sync = |cursor: &str, total_items: u64| {
+            let mut sync = make_polled_sync(cursor, None, 0);
+            sync.daemon_epoch = "ep-1".to_string();
+            sync.history.total_items = total_items;
+            sync
+        };
+        let state = make_polled_state(false, Value::Null);
+        let mut last_active = None;
+
+        // Build 100 baseline items: 49 completed turns (0..98) plus an in-flight turn at 98..100
+        // whose outcome arrives post-baseline at index 100.
+        let build_baseline_items = || -> Vec<Value> {
+            let mut items: Vec<Value> = (0..49u64)
+                .flat_map(|i| {
+                    let tid = format!("base-t{i}");
+                    [
+                        user_history_item(i * 2, &tid),
+                        outcome_history_item(i * 2 + 1, &tid, "succeeded"),
+                    ]
+                })
+                .collect();
+            items.push(user_history_item(98, "base-inflight"));
+            items.push(user_history_item(99, "base-inflight-2"));
+            items
+        };
+
+        // Case A: Initial acquisition starts at 100 items (partial page 0..40), history grows to
+        // 104, and continuation expires so the fresh retry returns all 104 items matching /sync.
+        // Items 0..100 must be seeded as baseline while items 100..104 are reconciled
+        // incrementally so new completions/failures are not swallowed.
+        let mut tracker = BackgroundTracker::default();
+        let mut page1 = make_history_tail(build_baseline_items()[..40].to_vec(), 100);
+        page1.next_page = Some("cp-base-1".to_string());
+        apply_polled_activity_snapshot(
+            &mut tracker,
+            &make_sync("c1", 100),
+            &state,
+            0,
+            false,
+            Some(Ok(&page1)),
+            &mut last_active,
+        );
+        assert!(!tracker.initialized);
+        assert_eq!(tracker.initial_baseline_total_items, Some(100));
+        assert_eq!(tracker.history_next_page.as_deref(), Some("cp-base-1"));
+        assert!(!tracker.activity.unread_completion());
+
+        let mut grown_items = build_baseline_items();
+        grown_items.push(outcome_history_item(100, "base-inflight", "succeeded"));
+        grown_items.push(outcome_history_item(101, "base-inflight-2", "succeeded"));
+        grown_items.push(user_history_item(102, "new-ok"));
+        grown_items.push(outcome_history_item(103, "new-ok", "succeeded"));
+        let mut fresh_104 = make_history_tail(grown_items, 104);
+        fresh_104.restarted_from_fresh = true;
+
+        apply_polled_activity_snapshot(
+            &mut tracker,
+            &make_sync("c2", 104),
+            &state,
+            0,
+            false,
+            Some(Ok(&fresh_104)),
+            &mut last_active,
+        );
+        assert!(tracker.initialized);
+        assert_eq!(tracker.initial_baseline_total_items, None);
+        assert!(!tracker.history_tail_incomplete);
+        assert_eq!(tracker.last_cursor, "c2");
+        assert_eq!(tracker.history_offset, 104);
+        assert_eq!(tracker.last_raw_index, Some(103));
+        assert!(tracker.activity.is_turn_finalized("base-t0"));
+        assert!(tracker.activity.is_turn_finalized("base-inflight"));
+        assert!(tracker.activity.is_turn_finalized("new-ok"));
+        assert!(
+            tracker.activity.unread_completion(),
+            "post-baseline completions after checkpoint expiry must not be swallowed into SeedBaseline"
+        );
+
+        // Case B: Continuation expires AND fresh retry times out (clearing continuation), then
+        // a later fresh fetch returns all 104 items including a post-baseline failure.
+        let mut fail_tracker = BackgroundTracker::default();
+        apply_polled_activity_snapshot(
+            &mut fail_tracker,
+            &make_sync("c1", 100),
+            &state,
+            0,
+            false,
+            Some(Ok(&page1)),
+            &mut last_active,
+        );
+        assert_eq!(fail_tracker.initial_baseline_total_items, Some(100));
+
+        // Simulate poll_single_unsubscribed_session clearing continuation on 410 + timeout.
+        fail_tracker.clear_history_continuation();
+        apply_polled_activity_snapshot(
+            &mut fail_tracker,
+            &make_sync("c2", 104),
+            &state,
+            0,
+            true,
+            Some(Err("timed out fetching history tail")),
+            &mut last_active,
+        );
+        assert!(!fail_tracker.initialized);
+        assert!(fail_tracker.history_next_page.is_none());
+        assert_eq!(
+            fail_tracker.initial_baseline_total_items,
+            Some(100),
+            "continuation invalidation must not erase initial_baseline_total_items"
+        );
+
+        let mut failed_items = build_baseline_items();
+        failed_items.push(outcome_history_item(100, "base-inflight", "succeeded"));
+        failed_items.push(outcome_history_item(101, "base-inflight-2", "succeeded"));
+        failed_items.push(user_history_item(102, "new-fail"));
+        failed_items.push(outcome_history_item(103, "new-fail", "failed"));
+        let fresh_failed_104 = make_history_tail(failed_items, 104);
+        apply_polled_activity_snapshot(
+            &mut fail_tracker,
+            &make_sync("c3", 104),
+            &state,
+            0,
+            false,
+            Some(Ok(&fresh_failed_104)),
+            &mut last_active,
+        );
+        assert!(fail_tracker.initialized);
+        assert_eq!(fail_tracker.initial_baseline_total_items, None);
+        assert!(fail_tracker.activity.is_turn_finalized("new-fail"));
+        assert!(
+            fail_tracker.activity.unread_error(),
+            "post-baseline failure after continuation expiry+timeout must surface unread_error"
+        );
+        assert!(
+            fail_tracker.activity.summary(0, 0, None).discreet_error.is_some(),
+            "post-baseline failure must surface discreet_error"
+        );
+
+        // Case C: Multi-page fresh retry crosses the baseline boundary mid-scan (page 1 covers
+        // 0..102 with next_page, page 2 covers 102..104).
+        let mut paged_tracker = BackgroundTracker::default();
+        apply_polled_activity_snapshot(
+            &mut paged_tracker,
+            &make_sync("c1", 100),
+            &state,
+            0,
+            false,
+            Some(Ok(&page1)),
+            &mut last_active,
+        );
+        let mut paged_items = build_baseline_items();
+        paged_items.push(user_history_item(100, "new-p1"));
+        paged_items.push(outcome_history_item(101, "new-p1", "succeeded"));
+        paged_items.push(user_history_item(102, "new-p2"));
+        paged_items.push(outcome_history_item(103, "new-p2", "failed"));
+        let mut fresh_p1 = make_history_tail(paged_items[..102].to_vec(), 104);
+        fresh_p1.next_page = Some("cp-fresh-2".to_string());
+        fresh_p1.restarted_from_fresh = true;
+        apply_polled_activity_snapshot(
+            &mut paged_tracker,
+            &make_sync("c2", 104),
+            &state,
+            0,
+            false,
+            Some(Ok(&fresh_p1)),
+            &mut last_active,
+        );
+        assert!(
+            paged_tracker.initialized,
+            "crossing initial_baseline_total_items must lock in initialization"
+        );
+        assert_eq!(paged_tracker.initial_baseline_total_items, None);
+        assert!(paged_tracker.history_tail_incomplete);
+        assert!(paged_tracker.activity.unread_completion());
+        assert_eq!(paged_tracker.history_scan_offset, 102);
+
+        let fresh_p2 = make_history_tail(paged_items[102..104].to_vec(), 104);
+        apply_polled_activity_snapshot(
+            &mut paged_tracker,
+            &make_sync("c3", 104),
+            &state,
+            102,
+            false,
+            Some(Ok(&fresh_p2)),
+            &mut last_active,
+        );
+        assert!(!paged_tracker.history_tail_incomplete);
+        assert_eq!(paged_tracker.last_cursor, "c3");
+        assert!(paged_tracker.activity.unread_error());
+
+        // Case D: Genuine rewind during uninitialized baseline resets initial_baseline_total_items.
+        let mut rewind_tracker = BackgroundTracker::default();
+        apply_polled_activity_snapshot(
+            &mut rewind_tracker,
+            &make_sync("c1", 100),
+            &state,
+            0,
+            false,
+            Some(Ok(&page1)),
+            &mut last_active,
+        );
+        rewind_tracker.clear_history_continuation();
+        assert_eq!(rewind_tracker.initial_baseline_total_items, Some(100));
+        assert!(
+            reconcile_tracker_for_sync_boundary(&mut rewind_tracker, &make_sync("c2", 60)),
+            "rewind below initial_baseline_total_items must reset tracker even after continuation invalidation"
+        );
+        assert_eq!(rewind_tracker.initial_baseline_total_items, None);
+        assert_eq!(rewind_tracker.history_offset, 0);
+        assert_eq!(rewind_tracker.last_raw_index, None);
+    }
+
+    #[test]
+    fn polled_history_partial_scan_invalidation_preserves_rewind_watermark() {
+        let make_sync = |cursor: &str, total_items: u64| {
+            let mut sync = make_polled_sync(cursor, None, 0);
+            sync.daemon_epoch = "ep-1".to_string();
+            sync.history.total_items = total_items;
+            sync
+        };
+        let state = make_polled_state(false, Value::Null);
+        let mut last_active = None;
+
+        // 1. Initialize tracker with 100 processed items (last_raw_index = 99).
+        let mut tracker = BackgroundTracker::default();
+        let initial_items: Vec<_> = (0..50u64)
+            .flat_map(|i| {
+                let tid = format!("old-t{i}");
+                [
+                    user_history_item(i * 2, &tid),
+                    outcome_history_item(i * 2 + 1, &tid, "succeeded"),
+                ]
+            })
+            .collect();
+        let init_tail = make_history_tail(initial_items.clone(), 100);
+        apply_polled_activity_snapshot(
+            &mut tracker,
+            &make_sync("c1", 100),
+            &state,
+            0,
+            false,
+            Some(Ok(&init_tail)),
+            &mut last_active,
+        );
+        assert!(tracker.initialized);
+        assert_eq!(tracker.history_offset, 100);
+        assert_eq!(tracker.processed_high_water_items, 100);
+        assert_eq!(tracker.last_raw_index, Some(99));
+
+        // 2. Fetch a fresh partial prefix of 20 items on a 102-item history, lowering
+        // history_offset to 20 while keeping last_raw_index = 99.
+        let mut partial_prefix = make_history_tail(initial_items[..20].to_vec(), 102);
+        partial_prefix.next_page = Some("cp-partial-20".to_string());
+        apply_polled_activity_snapshot(
+            &mut tracker,
+            &make_sync("c2", 102),
+            &state,
+            0,
+            false,
+            Some(Ok(&partial_prefix)),
+            &mut last_active,
+        );
+        assert_eq!(tracker.history_offset, 20);
+        assert_eq!(tracker.last_raw_index, Some(99));
+        assert_eq!(tracker.processed_high_water_items, 100);
+        assert_eq!(tracker.history_scan_total_items, Some(102));
+
+        // 3. Continuation expires and fresh retry times out: clearing continuation discards
+        // history_scan_total_items and history_scan_offset while history_offset remains 20.
+        tracker.clear_history_continuation();
+        apply_polled_activity_snapshot(
+            &mut tracker,
+            &make_sync("c2", 102),
+            &state,
+            0,
+            true,
+            Some(Err("timed out fetching history tail")),
+            &mut last_active,
+        );
+        assert_eq!(tracker.history_offset, 20);
+        assert_eq!(tracker.history_scan_offset, 0);
+        assert_eq!(tracker.history_scan_total_items, None);
+        assert_eq!(tracker.last_raw_index, Some(99));
+        assert_eq!(tracker.processed_high_water_items, 100);
+
+        let replacement_items_60: Vec<_> = (0..30u64)
+            .flat_map(|i| {
+                let tid = format!("rep-t{i}");
+                [
+                    user_history_item(i * 2, &tid),
+                    outcome_history_item(i * 2 + 1, &tid, "succeeded"),
+                ]
+            })
+            .collect();
+        let mut replacement_items_62 = replacement_items_60.clone();
+        replacement_items_62.push(user_history_item(60, "rep-new"));
+        replacement_items_62.push(outcome_history_item(61, "rep-new", "succeeded"));
+
+        // Sub-case A: Subsequent rewind to 60 is caught by reconcile_tracker_for_sync_boundary.
+        let mut sync_rewind_tracker = tracker.clone();
+        let rewound_sync = make_sync("c3", 60);
+        assert!(
+            reconcile_tracker_for_sync_boundary(&mut sync_rewind_tracker, &rewound_sync),
+            "rewind to 60 must be detected against preserved high-water mark 100 even when history_offset is 20"
+        );
+        assert!(!sync_rewind_tracker.initialized);
+        assert_eq!(sync_rewind_tracker.last_raw_index, None);
+        assert_eq!(sync_rewind_tracker.processed_high_water_items, 0);
+
+        let rep_tail_60 = make_history_tail(replacement_items_60.clone(), 60);
+        apply_polled_activity_snapshot(
+            &mut sync_rewind_tracker,
+            &rewound_sync,
+            &state,
+            0,
+            false,
+            Some(Ok(&rep_tail_60)),
+            &mut last_active,
+        );
+        assert!(sync_rewind_tracker.initialized);
+        assert_eq!(sync_rewind_tracker.last_raw_index, Some(59));
+        assert!(sync_rewind_tracker.activity.is_turn_finalized("rep-t0"));
+        assert!(!sync_rewind_tracker.activity.is_turn_finalized("old-t0"));
+
+        let rep_tail_62 = make_history_tail(replacement_items_62.clone(), 62);
+        apply_polled_activity_snapshot(
+            &mut sync_rewind_tracker,
+            &make_sync("c4", 62),
+            &state,
+            0,
+            false,
+            Some(Ok(&rep_tail_62)),
+            &mut last_active,
+        );
+        assert!(sync_rewind_tracker.activity.is_turn_finalized("rep-new"));
+        assert!(
+            sync_rewind_tracker.activity.unread_completion(),
+            "replacement outcome at index 61 (< old 99) must not be skipped"
+        );
+
+        // Sub-case B: Rewind to 60 happens between /sync (still 102) and fresh /history (60),
+        // caught by apply_polled_activity_snapshot's fresh-tail shrinkage check.
+        let mut tail_rewind_tracker = tracker;
+        let pre_rewind_sync = make_sync("c3", 102);
+        assert!(!reconcile_tracker_for_sync_boundary(
+            &mut tail_rewind_tracker,
+            &pre_rewind_sync
+        ));
+        apply_polled_activity_snapshot(
+            &mut tail_rewind_tracker,
+            &pre_rewind_sync,
+            &state,
+            0,
+            false,
+            Some(Ok(&rep_tail_60)),
+            &mut last_active,
+        );
+        assert!(!tail_rewind_tracker.activity.is_turn_finalized("old-t0"));
+        assert!(tail_rewind_tracker.activity.is_turn_finalized("rep-t0"));
+        assert_eq!(tail_rewind_tracker.last_raw_index, Some(59));
+        assert_eq!(tail_rewind_tracker.processed_high_water_items, 60);
+
+        apply_polled_activity_snapshot(
+            &mut tail_rewind_tracker,
+            &make_sync("c4", 62),
+            &state,
+            0,
+            false,
+            Some(Ok(&rep_tail_62)),
+            &mut last_active,
+        );
+        assert!(tail_rewind_tracker.activity.is_turn_finalized("rep-new"));
+        assert!(
+            tail_rewind_tracker.activity.unread_completion(),
+            "replacement outcome at index 61 (< old 99) after fresh-tail rewind must produce unread completion"
         );
     }
 
