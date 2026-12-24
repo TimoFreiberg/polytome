@@ -351,9 +351,6 @@ export function archiveRiskItems(x: Session): {
   if (concrete.length > 0) {
     return { items: concrete, unverified };
   }
-  if (unverified) {
-    return { items: [], unverified: true };
-  }
   const inferred: string[] = [];
   if (x.turnInFlight === true || isSessionWorking(x)) {
     inferred.push("active turn");
@@ -362,7 +359,10 @@ export function archiveRiskItems(x: Session): {
     inferred.push("pending interview");
   }
   if (inferred.length > 0) {
-    return { items: inferred, unverified: false };
+    return { items: inferred, unverified };
+  }
+  if (unverified) {
+    return { items: [], unverified: true };
   }
   return { items: [], unverified: !!x.requiresArchiveConfirm };
 }

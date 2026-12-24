@@ -120,4 +120,42 @@ describe("archive risk copy", () => {
       "Daemon state unverified — confirm?",
     );
   });
+
+  it("surfaces both cached concrete risk and uncertainty when live verification fails", () => {
+    const cachedJobUnverified = makeSession({
+      requiresArchiveConfirm: true,
+      risk: ["1 running job", "inaccessible daemon (active work unverified)"],
+    });
+    expect(archiveRiskItems(cachedJobUnverified)).toEqual({
+      items: ["1 running job"],
+      unverified: true,
+    });
+    expect(archiveRiskPopoverText(cachedJobUnverified)).toBe(
+      "Stops 1 running job (state unverified) — confirm?",
+    );
+    expect(archiveRiskToastText(cachedJobUnverified, "")).toBe(
+      "Stop and archive “Test session”? This stops 1 running job (daemon state could not be verified).",
+    );
+    expect(
+      archiveRiskToastText(cachedJobUnverified, "unsaved edits in a.ts"),
+    ).toBe(
+      "Stop and archive “Test session”? This stops 1 running job (daemon state could not be verified) and discards unsaved edits in a.ts.",
+    );
+
+    const inferredWaitingUnverified = makeSession({
+      waiting: true,
+      requiresArchiveConfirm: true,
+      risk: ["inaccessible daemon (active work unverified)"],
+    });
+    expect(archiveRiskItems(inferredWaitingUnverified)).toEqual({
+      items: ["pending interview"],
+      unverified: true,
+    });
+    expect(archiveRiskPopoverText(inferredWaitingUnverified)).toBe(
+      "Stops pending interview (state unverified) — confirm?",
+    );
+    expect(archiveRiskToastText(inferredWaitingUnverified, "")).toBe(
+      "Stop and archive “Test session”? This stops pending interview (daemon state could not be verified).",
+    );
+  });
 });

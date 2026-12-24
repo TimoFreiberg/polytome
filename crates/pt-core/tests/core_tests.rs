@@ -1179,6 +1179,93 @@ async fn archive_requires_confirm_for_job_service_and_interview_only_and_archive
 }
 
 #[tokio::test]
+async fn archive_failed_probe_with_cached_work_preserves_risk_and_marks_unverified() {
+    let temp = TempDir::new("archive-failed-probe-cached-work");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    let project_dir = temp.path().join("project");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    let sessions_v1 = data_dir.join("sessions-v1");
+    std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+
+    let job_daemon = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simcachedjob")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Cached job daemon"),
+    )
+    .await
+    .expect("start job daemon");
+    job_daemon
+        .controller()
+        .add_job("job-1", "shell", "running", "building");
+    job_daemon
+        .write_session_files(&sessions_v1)
+        .expect("write job session files");
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("create core");
+
+    // Wait for background polling to cache the running job.
+    wait_until_async(Duration::from_secs(5), || async {
+        let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+        boot["sessions"]
+            .as_array()
+            .and_then(|sessions| {
+                sessions
+                    .iter()
+                    .find(|s| s["session_key"] == "local:0simcachedjob")
+            })
+            .is_some_and(|s| {
+                s["activity"]["active_job_count"] == 1
+                    && s["archive_risk"]["requires_double_confirm"] == true
+            })
+    })
+    .await;
+
+    // Stall /state past the 400 ms live archive-risk probe timeout so verification fails.
+    job_daemon.controller().set_state_delay_ms(800);
+
+    let rejected = core
+        .rpc(json!({
+            "type": "archive_session",
+            "session_key": "local:0simcachedjob",
+            "confirmed_active_work": false
+        }))
+        .await;
+    let data = expect_ok(&rejected).clone();
+    assert_eq!(data["accepted"], false, "{data}");
+    assert_eq!(data["reason"], "active_work_unconfirmed", "{data}");
+    assert_eq!(data["archive_risk"]["requires_double_confirm"], true);
+    let items: Vec<&str> = data["archive_risk"]["at_risk_items"]
+        .as_array()
+        .expect("at_risk_items")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        items.iter().any(|item| item.contains("1 running job")),
+        "expected cached job risk to be preserved, got {items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| item.to_ascii_lowercase().contains("unverified")),
+        "expected unverified marker alongside cached work, got {items:?}"
+    );
+    let session_items: Vec<&str> = data["session"]["archive_risk"]["at_risk_items"]
+        .as_array()
+        .expect("session at_risk_items")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(session_items, items);
+
+    drop(core);
+}
+
+#[tokio::test]
 async fn archive_integrity_missing_credentials_unreachable_port_failed_terminate_and_dropped_ssh() {
     let temp = TempDir::new("archive-integrity");
     let state_dir = temp.path().join("state");

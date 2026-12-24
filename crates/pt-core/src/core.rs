@@ -3585,6 +3585,9 @@ async fn poll_single_unsubscribed_session(
                 runtime.summary.activity.active_service_count,
                 runtime.summary.activity.waiting_interrogative.clone(),
             );
+            let mut summary_for_risk = runtime.summary.clone();
+            summary_for_risk.activity = activity.clone();
+            let archive_risk = unverified_daemon_risk(&summary_for_risk);
             return Some(BackgroundPollOutcome {
                 session_key,
                 identity,
@@ -3594,10 +3597,7 @@ async fn poll_single_unsubscribed_session(
                 latest_fyi: None,
                 last_active_at_ms: runtime.summary.last_active_at_ms,
                 activity,
-                archive_risk: ArchiveRiskSummary {
-                    requires_double_confirm: true,
-                    at_risk_items: vec!["inaccessible daemon (active work unverified)".to_string()],
-                },
+                archive_risk,
                 tracker,
             });
         }
@@ -8917,6 +8917,15 @@ async fn probe_runtime_presence(
 /// Any active turn, pending interrogative, running job, active service, or previously
 /// recorded unconfirmed/inaccessible risk requires confirmation; an idle running daemon
 /// with no work at risk archives immediately without double-confirm.
+const UNVERIFIED_DAEMON_RISK: &str = "inaccessible daemon (active work unverified)";
+
+fn is_unverified_risk_item(item: &str) -> bool {
+    let lower = item.to_ascii_lowercase();
+    lower.contains("unverified")
+        || lower.contains("inaccessible")
+        || lower.contains("shutdown unconfirmed")
+}
+
 fn running_daemon_risk(summary: &SessionSummary) -> ArchiveRiskSummary {
     let activity = &summary.activity;
     let mut items = Vec::new();
@@ -8949,6 +8958,12 @@ fn running_daemon_risk(summary: &SessionSummary) -> ArchiveRiskSummary {
                 .filter(|item| item.as_str() != "running daemon")
                 .cloned(),
         );
+    } else {
+        for item in &summary.archive_risk.at_risk_items {
+            if is_unverified_risk_item(item) && !items.contains(item) {
+                items.push(item.clone());
+            }
+        }
     }
     let requires_double_confirm = !items.is_empty();
     ArchiveRiskSummary {
@@ -8957,12 +8972,28 @@ fn running_daemon_risk(summary: &SessionSummary) -> ArchiveRiskSummary {
     }
 }
 
+fn unverified_daemon_risk(summary: &SessionSummary) -> ArchiveRiskSummary {
+    let mut fallback = running_daemon_risk(summary);
+    fallback.requires_double_confirm = true;
+    if !fallback
+        .at_risk_items
+        .iter()
+        .any(|item| is_unverified_risk_item(item))
+    {
+        fallback
+            .at_risk_items
+            .push(UNVERIFIED_DAEMON_RISK.to_string());
+    }
+    fallback
+}
+
 /// Confirmation risk for a daemon that is still running.
 ///
 /// A short live query surfaces any work at risk (active turn, pending interrogative,
 /// running job, or active service). An idle reachable daemon with zero work at risk
 /// archives immediately without double-confirm; if the daemon cannot be reached to verify
-/// its state, require confirmation so active work is never lost silently.
+/// its state, require confirmation and surface both cached risk items and an uncertainty
+/// marker so active work is never lost silently.
 async fn archive_risk_now(inner: &Arc<Inner>, runtime: &SessionRuntime) -> ArchiveRiskSummary {
     let can_connect =
         runtime.record.as_ref().and_then(|record| record.port).is_some() && runtime.token.is_some();
@@ -8975,16 +9006,7 @@ async fn archive_risk_now(inner: &Arc<Inner>, runtime: &SessionRuntime) -> Archi
             return risk;
         }
     }
-    let mut fallback = running_daemon_risk(&runtime.summary);
-    if !fallback.requires_double_confirm {
-        fallback.requires_double_confirm = true;
-        if fallback.at_risk_items.is_empty() {
-            fallback
-                .at_risk_items
-                .push("inaccessible daemon (active work unverified)".to_string());
-        }
-    }
-    fallback
+    unverified_daemon_risk(&runtime.summary)
 }
 
 /// Atomically commit `ArchiveDecision::ArchivedStopped` under the `fleet -> membership`
@@ -21184,5 +21206,72 @@ mod tests {
         assert!(!p2.cumulative);
         assert!(!p2.unchanged);
         assert!(p2.items.is_empty());
+    }
+
+    #[test]
+    fn running_and_unverified_daemon_risk_preserve_cached_items_and_uncertainty() {
+        let mut summary = SessionSummary {
+            session_key: "local:s1".to_string(),
+            host_id: "local".to_string(),
+            remote_host_label: None,
+            session_id: "s1".to_string(),
+            project_path: "/tmp/project".to_string(),
+            project_name: "project".to_string(),
+            title: "Cached job".to_string(),
+            starred: false,
+            started_at: None,
+            last_active_at_ms: None,
+            latest_fyi: None,
+            lifecycle: SessionLifecycleState::Live,
+            activity: SessionActivitySummary {
+                turn_in_flight: false,
+                active_job_count: 1,
+                active_service_count: 0,
+                waiting_interrogative: None,
+                unread_completion: false,
+                unread_error: false,
+                discreet_error: None,
+                error_domains: pt_bridge::SessionErrorDomains::default(),
+            },
+            warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
+            archive_risk: ArchiveRiskSummary {
+                requires_double_confirm: true,
+                at_risk_items: vec![
+                    "1 running job".to_string(),
+                    "shutdown unconfirmed (timeout)".to_string(),
+                ],
+            },
+        };
+
+        let running = running_daemon_risk(&summary);
+        assert!(running.requires_double_confirm);
+        assert_eq!(
+            running.at_risk_items,
+            vec![
+                "1 running job".to_string(),
+                "shutdown unconfirmed (timeout)".to_string(),
+            ]
+        );
+
+        // Existing uncertainty marker is preserved without adding a duplicate marker.
+        let already_unverified = unverified_daemon_risk(&summary);
+        assert!(already_unverified.requires_double_confirm);
+        assert_eq!(already_unverified.at_risk_items, running.at_risk_items);
+
+        // Without an existing uncertainty marker, cached concrete items are preserved
+        // alongside the unverified daemon marker.
+        summary.archive_risk = ArchiveRiskSummary {
+            requires_double_confirm: true,
+            at_risk_items: vec!["1 running job".to_string()],
+        };
+        let fallback = unverified_daemon_risk(&summary);
+        assert!(fallback.requires_double_confirm);
+        assert_eq!(
+            fallback.at_risk_items,
+            vec![
+                "1 running job".to_string(),
+                UNVERIFIED_DAEMON_RISK.to_string(),
+            ]
+        );
     }
 }

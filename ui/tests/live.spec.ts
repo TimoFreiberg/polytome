@@ -1009,6 +1009,162 @@ test("REQ-029 archive: idle running daemon archives immediately with Undo, activ
   await expect(p.locator(".session", { hasText: "Other Work" })).toHaveCount(1);
 });
 
+test("REQ-029 archive: obsolete arm still enforces 400ms guard and sends confirmed_active_work false; cached risk + unverified shows both in popover and toast", async ({
+  page: p,
+}) => {
+  const archiveCalls: Array<{
+    session_key: string;
+    confirmed_active_work: boolean;
+  }> = [];
+  let emit = (_event: unknown) => {};
+  let sessionsList: Array<Record<string, unknown>> = [
+    {
+      ...session,
+      session_key: "local:jobonly",
+      session_id: "jobonly",
+      title: "Job Only",
+      lifecycle: "live",
+      activity: { active_job_count: 1 },
+      archive_risk: {
+        requires_double_confirm: true,
+        at_risk_items: ["1 running job"],
+      },
+    },
+    {
+      ...session,
+      session_key: "local:stalejob",
+      session_id: "stalejob",
+      title: "Stale Job",
+      lifecycle: "live",
+      activity: { active_job_count: 1 },
+      archive_risk: {
+        requires_double_confirm: true,
+        at_risk_items: [
+          "1 running job",
+          "inaccessible daemon (active work unverified)",
+        ],
+      },
+    },
+  ];
+  let archivedList: Array<Record<string, unknown>> = [];
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: sessionsList,
+          archived_recent: archivedList,
+          slash_commands: [],
+          hosts: [],
+        };
+      }
+      if (req.type === "subscribe_session") {
+        data = { ...view, session_key: req.session_key };
+      }
+      if (req.type === "archive_session") {
+        archiveCalls.push({
+          session_key: req.session_key,
+          confirmed_active_work: !!req.confirmed_active_work,
+        });
+        const target = sessionsList.find(
+          (s) => s.session_key === req.session_key,
+        );
+        sessionsList = sessionsList.filter(
+          (s) => s.session_key !== req.session_key,
+        );
+        const archivedEntry = {
+          undo_token: "u-" + req.session_key,
+          session_key: req.session_key,
+          host_id: "local",
+          session_id: target?.session_id ?? req.session_key,
+          project_path: "/work/atlas",
+          project_name: "atlas",
+          title: target?.title ?? "",
+          archived_at_ms: Date.now(),
+          stop_outcome: "stopped",
+        };
+        archivedList = [archivedEntry, ...archivedList];
+        data = {
+          accepted: true,
+          archived: archivedEntry,
+          sessions: sessionsList,
+          archived_recent: archivedList,
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await p.evaluate(async () => {
+    const modPath = "/src/keys.ts";
+    const keys = (await import(modPath)) as typeof import("../src/keys");
+    keys.rebind("archive", "Alt+KeyA");
+  });
+
+  // 1. Arm the job-only session via keyboard shortcut.
+  await p.locator('[data-session-id="local:jobonly"]').click();
+  await p.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await p.keyboard.press("Alt+KeyA");
+  const confirmPopover = p.locator("[data-archive-confirm-popover]");
+  await expect(confirmPopover).toHaveText("Stops 1 running job — confirm?");
+  expect(archiveCalls).toHaveLength(0);
+
+  // Clear the risk via a live summary update while the arm is still active.
+  sessionsList = sessionsList.map((s) =>
+    s.session_key === "local:jobonly"
+      ? {
+          ...s,
+          activity: { active_job_count: 0 },
+          archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+        }
+      : s,
+  );
+  emit({
+    type: "sessions_updated",
+    sessions: sessionsList,
+    archived_recent: archivedList,
+  });
+
+  // Rapid second press within 400 ms must NOT dispatch any archive RPC.
+  await p.keyboard.press("Alt+KeyA");
+  expect(archiveCalls).toHaveLength(0);
+  await expect(p.locator('[data-session-id="local:jobonly"]')).toHaveCount(1);
+
+  // After 400 ms, pressing again archives with confirmed_active_work: false
+  // so the backend still runs its live check instead of trusting the obsolete arm.
+  await p.waitForTimeout(430);
+  await p.keyboard.press("Alt+KeyA");
+  await expect(p.locator('[data-session-id="local:jobonly"]')).toHaveCount(0);
+  expect(archiveCalls).toEqual([
+    { session_key: "local:jobonly", confirmed_active_work: false },
+  ]);
+
+  // 2. Cached concrete risk + unverified marker shows BOTH risk and uncertainty
+  //    in the inline popover AND in the fallback toast (when sidebar is collapsed).
+  const staleRow = p.locator('[data-session-id="local:stalejob"]');
+  await staleRow.click();
+  await staleRow.hover();
+  await staleRow.locator(".archive").click();
+  await expect(confirmPopover).toHaveText(
+    "Stops 1 running job (state unverified) — confirm?",
+  );
+  await p.keyboard.press("Escape");
+  await expect(confirmPopover).toHaveCount(0);
+
+  // Collapse the sidebar so shortcut archive uses the toast confirmation path.
+  await p.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await p.keyboard.press("Meta+KeyB");
+  await p.keyboard.press("Alt+KeyA");
+  await expect(p.locator(".toast")).toContainText(
+    "Stop and archive “Stale Job”? This stops 1 running job (daemon state could not be verified).",
+  );
+  expect(archiveCalls).toHaveLength(1);
+});
+
 test("long shell summary clamps to one line with full hover tooltip, chip preview stays scrollable, and contextual footer popups work", async ({
   page: p,
 }) => {

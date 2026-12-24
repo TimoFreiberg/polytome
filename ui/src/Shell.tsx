@@ -2274,39 +2274,39 @@ export function Shell(p: {
     }
     const dirtyFiles = getDirtyFilesForSession(x.id);
     const activeRisk = needsArchiveConfirm(x);
-    if (activeRisk || dirtyFiles.length > 0) {
-      if (confirm()?.id !== x.id) {
-        const resolvedAnchor =
-          anchorEl && anchorEl.isConnected
-            ? anchorEl
-            : findVisibleArchiveButton(x.id);
-        if (activeRisk && dirtyFiles.length === 0 && resolvedAnchor) {
-          dismissHoverPreview();
-          clear();
-          arm(x);
-          setConfirmAnchor(resolvedAnchor);
-          armedAt = performance.now();
-          timer = window.setTimeout(clear, 4000);
-          return;
-        }
-        const dirtyClause =
-          dirtyFiles.length === 1
-            ? `unsaved edits in ${dirtyFiles[0]}`
-            : dirtyFiles.length > 1
-              ? `${dirtyFiles.length} unsaved files`
-              : "";
-        const message = activeRisk
-          ? archiveRiskToastText(x, dirtyClause)
-          : "Archive “" + x.title + "”? This discards " + dirtyClause + ".";
-        note(message, dirtyFiles.length > 0 ? 5000 : 4000);
+    const isArmed = confirm()?.id === x.id;
+    if (isArmed && performance.now() - armedAt < 400) return;
+    const needsConfirm = activeRisk || dirtyFiles.length > 0;
+    if (needsConfirm && !isArmed) {
+      const resolvedAnchor =
+        anchorEl && anchorEl.isConnected
+          ? anchorEl
+          : findVisibleArchiveButton(x.id);
+      if (activeRisk && dirtyFiles.length === 0 && resolvedAnchor) {
+        dismissHoverPreview();
+        clear();
         arm(x);
-        setConfirmAnchor(null);
+        setConfirmAnchor(resolvedAnchor);
         armedAt = performance.now();
+        timer = window.setTimeout(clear, 4000);
         return;
       }
-      if (performance.now() - armedAt < 400) return;
+      const dirtyClause =
+        dirtyFiles.length === 1
+          ? `unsaved edits in ${dirtyFiles[0]}`
+          : dirtyFiles.length > 1
+            ? `${dirtyFiles.length} unsaved files`
+            : "";
+      const message = activeRisk
+        ? archiveRiskToastText(x, dirtyClause)
+        : "Archive “" + x.title + "”? This discards " + dirtyClause + ".";
+      note(message, dirtyFiles.length > 0 ? 5000 : 4000);
+      arm(x);
+      setConfirmAnchor(null);
+      armedAt = performance.now();
+      return;
     }
-    const confirmed = confirm()?.id === x.id;
+    const confirmed = isArmed && needsConfirm;
     clear();
     stop(x.id);
     asyncArchiveFailures.delete(x.id);
