@@ -1906,21 +1906,26 @@ impl SubscriptionTable {
         self.invalidate_and_remove(session_key)
     }
 
-    fn release_unready(&mut self, session_key: &str, gen: u64) -> Option<SubscriptionEntry> {
+    fn release_unready(
+        &mut self,
+        session_key: &str,
+        gen: u64,
+    ) -> (Option<u64>, Option<SubscriptionEntry>) {
         match self.slots.get(session_key) {
             Some(SubscriptionSlot::Starting { gen: current }) if *current == gen => {
-                self.bump_gen(session_key);
+                let next_gen = self.bump_gen(session_key);
                 self.slots.remove(session_key);
-                None
+                (Some(next_gen), None)
             }
             Some(SubscriptionSlot::Active { gen: current, .. }) if *current == gen => {
-                self.bump_gen(session_key);
-                match self.slots.remove(session_key) {
+                let next_gen = self.bump_gen(session_key);
+                let entry = match self.slots.remove(session_key) {
                     Some(SubscriptionSlot::Active { entry, .. }) => Some(entry),
                     _ => None,
-                }
+                };
+                (Some(next_gen), entry)
             }
-            _ => None,
+            _ => (None, None),
         }
     }
 
@@ -2047,23 +2052,29 @@ impl SubscriptionStartGuard {
     fn disarm(&mut self) {
         self.armed = false;
     }
+
+    fn release_now(&mut self) -> Option<u64> {
+        if !self.armed {
+            return None;
+        }
+        self.armed = false;
+        let (released_gen, removed) = self
+            .inner
+            .subscriptions
+            .lock()
+            .ok()
+            .map(|mut subscriptions| subscriptions.release_unready(&self.session_key, self.gen))
+            .unwrap_or((None, None));
+        if let Some(entry) = removed {
+            entry.task.abort();
+        }
+        released_gen
+    }
 }
 
 impl Drop for SubscriptionStartGuard {
     fn drop(&mut self) {
-        if self.armed {
-            let removed = self
-                .inner
-                .subscriptions
-                .lock()
-                .ok()
-                .and_then(|mut subscriptions| {
-                    subscriptions.release_unready(&self.session_key, self.gen)
-                });
-            if let Some(entry) = removed {
-                entry.task.abort();
-            }
-        }
+        let _ = self.release_now();
     }
 }
 
@@ -3902,6 +3913,7 @@ async fn run_auto_resubscribe(
     key: String,
     mut runtime: SessionRuntime,
     expected_identity: SessionIdentity,
+    expected_owner: Option<ClientOwnershipRecord>,
     mut start_guard: SubscriptionStartGuard,
     replace_reason: SnapshotReplaceReason,
     mut result_tx: Option<
@@ -3915,12 +3927,12 @@ async fn run_auto_resubscribe(
         let active_inner = current_inner
             .take()
             .expect("active inner present for resubscribe attempt");
-        match start_live_subscription_claimed(
+        let expected_gen = match start_live_subscription_claimed(
             &active_inner,
             &key,
             &runtime,
             Some(replace_reason),
-            start_guard,
+            &mut start_guard,
         )
         .await
         {
@@ -3931,12 +3943,19 @@ async fn run_auto_resubscribe(
                 break;
             }
             Err(err) => {
+                let post_failure_gen = start_guard.release_now();
                 if !is_transient_resubscribe_error(&err) {
                     if let Some(tx) = result_tx.take() {
                         let _ = tx.send(Err(err));
                     }
                     break;
                 }
+                let Some(expected_gen) = post_failure_gen else {
+                    if let Some(tx) = result_tx.take() {
+                        let _ = tx.send(Ok(None));
+                    }
+                    break;
+                };
                 attempt = attempt.saturating_add(1);
                 if attempt > RESUBSCRIBE_MAX_ATTEMPTS {
                     if let Some(tx) = result_tx.take() {
@@ -3944,8 +3963,9 @@ async fn run_auto_resubscribe(
                     }
                     break;
                 }
+                expected_gen
             }
-        }
+        };
         drop(active_inner);
 
         tokio::time::sleep(resubscribe_retry_backoff(attempt)).await;
@@ -3966,14 +3986,15 @@ async fn run_auto_resubscribe(
                 .filter(|rt| rt.summary.lifecycle == SessionLifecycleState::Live)
             {
                 if let Ok(mut subs) = inner.subscriptions.lock() {
-                    if subs.has_subscription_intent(&key) && !subs.slots.contains_key(&key) {
-                        let (gen, prev_entry) = subs.claim_start(&key);
-                        let guard =
-                            SubscriptionStartGuard::new(Arc::clone(&inner), key.clone(), gen);
-                        Some((rt.clone(), guard, prev_entry))
-                    } else {
-                        None
-                    }
+                    subs.try_claim_start_if_unchanged(&key, expected_gen, expected_owner)
+                        .map(|(gen, prev_entry)| {
+                            let guard = SubscriptionStartGuard::new(
+                                Arc::clone(&inner),
+                                key.clone(),
+                                gen,
+                            );
+                            (rt.clone(), guard, prev_entry)
+                        })
                 } else {
                     None
                 }
@@ -4002,6 +4023,7 @@ enum ReconcileAction {
         key: String,
         runtime: SessionRuntime,
         expected_identity: SessionIdentity,
+        expected_owner: Option<ClientOwnershipRecord>,
         guard: SubscriptionStartGuard,
         prev_entry: Option<SubscriptionEntry>,
     },
@@ -4035,12 +4057,14 @@ fn claim_reconcile_actions(
             .cloned();
         if subs.has_subscription_intent(&key) {
             if let Some(runtime) = live_runtime {
+                let expected_owner = subs.client_owners.get(&key).copied();
                 let (gen, prev_entry) = subs.claim_start(&key);
                 let guard = SubscriptionStartGuard::new(Arc::clone(inner), key.clone(), gen);
                 actions.push(ReconcileAction::Resubscribe {
                     key,
                     runtime,
                     expected_identity,
+                    expected_owner,
                     guard,
                     prev_entry,
                 });
@@ -4068,6 +4092,7 @@ fn dispatch_reconcile_actions(inner: &Arc<Inner>, actions: Vec<ReconcileAction>)
                 key,
                 runtime,
                 expected_identity,
+                expected_owner,
                 guard,
                 prev_entry,
             } => {
@@ -4080,6 +4105,7 @@ fn dispatch_reconcile_actions(inner: &Arc<Inner>, actions: Vec<ReconcileAction>)
                     key,
                     runtime,
                     expected_identity,
+                    expected_owner,
                     guard,
                     SnapshotReplaceReason::Resync,
                     None,
@@ -5270,7 +5296,7 @@ async fn start_live_subscription_claimed(
     session_key: &str,
     runtime: &SessionRuntime,
     replace_reason: Option<SnapshotReplaceReason>,
-    mut start_guard: SubscriptionStartGuard,
+    start_guard: &mut SubscriptionStartGuard,
 ) -> Result<SessionViewSnapshot, RpcError> {
     let gen = start_guard.gen;
 
@@ -6236,7 +6262,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                         return encode(sub.snapshot());
                     }
                     AcquireOutcome::Start { gen, prev_entry } => {
-                        let start_guard = SubscriptionStartGuard::new(
+                        let mut start_guard = SubscriptionStartGuard::new(
                             Arc::clone(inner),
                             session_key.clone(),
                             gen,
@@ -6244,15 +6270,16 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                         if let Some(prev) = prev_entry {
                             prev.task.abort();
                         }
-                        match start_live_subscription_claimed(
+                        let start_result = start_live_subscription_claimed(
                             inner,
                             &session_key,
                             &runtime,
                             None,
-                            start_guard,
+                            &mut start_guard,
                         )
-                        .await
-                        {
+                        .await;
+                        drop(start_guard);
+                        match start_result {
                             Ok(snapshot) => encode(snapshot),
                             Err(error)
                                 if error.code == "transport_error"
@@ -6870,7 +6897,48 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             domains,
             reask_question_call_id,
         } => {
-            let runtime = current_runtime(inner, &session_key).await?;
+            let (runtime, expected_identity, expected_owner, expected_gen) = {
+                let mut captured = {
+                    let fleet = inner.fleet.lock().await;
+                    if let (Some(rt), Some(id)) = (
+                        fleet.sessions.get(&session_key).cloned(),
+                        fleet.session_identity(&session_key),
+                    ) {
+                        let subs = inner.subscriptions.lock().map_err(|_| {
+                            rpc_error("internal_error", "subscriptions lock poisoned")
+                        })?;
+                        Some((
+                            rt,
+                            id,
+                            subs.client_owners.get(&session_key).copied(),
+                            subs.generations.get(&session_key).copied(),
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                if captured.is_none() {
+                    let _ = refresh_fleet(inner, false).await;
+                    let fleet = inner.fleet.lock().await;
+                    if let (Some(rt), Some(id)) = (
+                        fleet.sessions.get(&session_key).cloned(),
+                        fleet.session_identity(&session_key),
+                    ) {
+                        let subs = inner.subscriptions.lock().map_err(|_| {
+                            rpc_error("internal_error", "subscriptions lock poisoned")
+                        })?;
+                        captured = Some((
+                            rt,
+                            id,
+                            subs.client_owners.get(&session_key).copied(),
+                            subs.generations.get(&session_key).copied(),
+                        ));
+                    }
+                }
+                captured.ok_or_else(|| {
+                    rpc_error("unknown_session", format!("unknown session: {session_key}"))
+                })?
+            };
             let connection = connect_runtime(inner, &runtime).await?;
             connection
                 .client
@@ -6884,23 +6952,6 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .map_err(client_error_to_rpc)?;
             drop(connection);
             invalidate_local_search_index(inner, &session_key).await;
-            let resubscribe_guard = {
-                let mut subs = inner
-                    .subscriptions
-                    .lock()
-                    .map_err(|_| rpc_error("internal_error", "subscriptions lock poisoned"))?;
-                let has_intent = subs.has_subscription_intent(&session_key);
-                let owner_before = subs.client_owners.get(&session_key).copied();
-                if let Some(entry) = subs.invalidate_and_remove(&session_key) {
-                    entry.task.abort();
-                }
-                let invalidation_gen = subs.generations.get(&session_key).copied();
-                if has_intent {
-                    invalidation_gen.map(|gen| (gen, owner_before))
-                } else {
-                    None
-                }
-            };
             #[cfg(test)]
             {
                 let hook = inner
@@ -6912,45 +6963,62 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     hook(&session_key).await;
                 }
             }
-            let refreshed = current_runtime(inner, &session_key).await?;
-            let claimed = if let Some((expected_gen, expected_owner)) = resubscribe_guard {
+            let (refreshed, claimed, prev_entry) = {
                 let fleet = inner.fleet.lock().await;
-                let live_target = fleet
-                    .sessions
-                    .get(&session_key)
-                    .filter(|rt| rt.summary.lifecycle == SessionLifecycleState::Live)
-                    .cloned()
-                    .and_then(|rt| fleet.session_identity(&session_key).map(|id| (rt, id)));
-                if let Some((live_rt, live_id)) = live_target {
-                    let mut subs = inner
-                        .subscriptions
-                        .lock()
-                        .map_err(|_| rpc_error("internal_error", "subscriptions lock poisoned"))?;
-                    subs.try_claim_start_if_unchanged(&session_key, expected_gen, expected_owner)
-                        .map(|(gen, prev_entry)| {
+                let current_rt = fleet.sessions.get(&session_key).cloned();
+                let identity_matches =
+                    fleet.session_identity(&session_key).as_ref() == Some(&expected_identity);
+                let mut subs = inner
+                    .subscriptions
+                    .lock()
+                    .map_err(|_| rpc_error("internal_error", "subscriptions lock poisoned"))?;
+                let owner_matches = subs.client_owners.get(&session_key).copied() == expected_owner;
+                let gen_matches = subs.generations.get(&session_key).copied() == expected_gen;
+                if identity_matches && owner_matches && gen_matches {
+                    if let Some(live_rt) = current_rt
+                        .as_ref()
+                        .filter(|rt| rt.summary.lifecycle == SessionLifecycleState::Live)
+                        .cloned()
+                    {
+                        if subs.has_subscription_intent(&session_key) {
+                            let (gen, prev) = subs.claim_start(&session_key);
                             let guard = SubscriptionStartGuard::new(
                                 Arc::clone(inner),
                                 session_key.clone(),
                                 gen,
                             );
-                            if let Some(prev) = prev_entry {
-                                prev.task.abort();
-                            }
-                            (live_rt, live_id, guard)
-                        })
+                            (
+                                current_rt,
+                                Some((live_rt, expected_identity, expected_owner, guard)),
+                                prev,
+                            )
+                        } else {
+                            let prev = subs.invalidate_and_remove(&session_key);
+                            (current_rt, None, prev)
+                        }
+                    } else {
+                        let prev = subs.invalidate_and_remove(&session_key);
+                        (current_rt, None, prev)
+                    }
                 } else {
-                    None
+                    (current_rt, None, None)
                 }
-            } else {
-                None
             };
-            if let Some((live_rt, live_id, start_guard)) = claimed {
+            if let Some(prev) = prev_entry {
+                prev.task.abort();
+            }
+            let refreshed = match refreshed {
+                Some(rt) => rt,
+                None => current_runtime(inner, &session_key).await?,
+            };
+            if let Some((live_rt, live_id, owner, start_guard)) = claimed {
                 let (done_tx, done_rx) = tokio::sync::oneshot::channel();
                 tokio::spawn(run_auto_resubscribe(
                     Arc::clone(inner),
                     session_key.clone(),
                     live_rt,
                     live_id,
+                    owner,
                     start_guard,
                     SnapshotReplaceReason::Rewind,
                     Some(done_tx),
@@ -16431,5 +16499,379 @@ mod tests {
         assert_eq!(s.error_domains.history, None);
         assert_eq!(s.error_domains.turn.as_deref(), Some("Turn failed"));
         assert_eq!(s.discreet_error.as_deref(), Some("Turn failed"));
+    }
+
+    #[tokio::test]
+    async fn older_resync_retry_cannot_steal_slot_from_newer_rewind_retry_during_backoff() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-resync-vs-rewind-backoff-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let session_id = "0simresyncrewind";
+        let session_key = format!("local:{session_id}");
+
+        let handle1 = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id(session_id)
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Daemon 1"),
+        )
+        .await
+        .expect("start handle1");
+        handle1
+            .write_session_files(&sessions_v1)
+            .expect("write handle1 files");
+
+        let core = Arc::new(
+            Core::with_options(CoreOptions {
+                app_mode: AppMode::Desktop,
+                state_dir_override: Some(state_dir),
+                polytoken_data_dir_override: Some(data_dir),
+                polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+                ..CoreOptions::default()
+            })
+            .await
+            .expect("create core"),
+        );
+
+        let sub1 = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(sub1["ok"], json!(true), "sub1 failed: {sub1}");
+
+        let mut events_rx = core.subscribe();
+
+        // Attempt 0 is Resync's initial attempt after handle2 registration -> fails transiently
+        // so Resync enters 100ms backoff. Attempts 1 and 2 are Rewind's first two attempts ->
+        // fail transiently (100ms + 200ms backoff) so Resync's backoff wakes up while Rewind
+        // has a vacant slot. Attempt 3 succeeds for Rewind.
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (resync_failed_tx, resync_failed_rx) = tokio::sync::oneshot::channel::<()>();
+        let resync_failed_tx = Arc::new(StdMutex::new(Some(resync_failed_tx)));
+        let attempts_hook = Arc::clone(&attempts);
+        let key_hook = session_key.clone();
+        *core
+            .inner
+            .test_subscribe_before_connect
+            .lock()
+            .expect("hook lock") = Some(Arc::new(move |key: &str, _gen: u64| {
+            if key != key_hook {
+                return Ok(());
+            }
+            let n = attempts_hook.fetch_add(1, AtomicOrdering::SeqCst);
+            if n == 0 {
+                if let Some(tx) = resync_failed_tx.lock().expect("tx lock").take() {
+                    let _ = tx.send(());
+                }
+                return Err(RpcError {
+                    code: "transient_resync_error".to_string(),
+                    message: "simulated transient resync failure".to_string(),
+                    http_status: None,
+                    retryable: Some(true),
+                    raw: None,
+                });
+            }
+            if n <= 2 {
+                return Err(RpcError {
+                    code: "transient_rewind_error".to_string(),
+                    message: "simulated transient rewind failure".to_string(),
+                    http_status: None,
+                    retryable: Some(true),
+                    raw: None,
+                });
+            }
+            Ok(())
+        }));
+
+        // Start replacement daemon 2 and register it so Resync auto-resubscribe starts.
+        let handle2 = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id(session_id)
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Daemon 2"),
+        )
+        .await
+        .expect("start handle2");
+        handle2
+            .write_session_files(&sessions_v1)
+            .expect("write handle2 files");
+        let discovered2 = core
+            .inner
+            .local
+            .discover_active_and_tracked(&HashSet::from([session_id.to_string()]))
+            .await
+            .expect("discover handle2")
+            .into_iter()
+            .find(|s| s.session_id() == session_id)
+            .expect("handle2 found");
+
+        register_session(&core.inner, runtime_from_local(discovered2))
+            .await
+            .expect("register handle2");
+
+        // Wait until Resync attempt 1 has failed and entered backoff.
+        tokio::time::timeout(Duration::from_secs(3), resync_failed_rx)
+            .await
+            .expect("timed out waiting for resync failure")
+            .expect("resync_failed_tx dropped");
+
+        // Immediately invoke rewind while Resync is in backoff. Rewind claims the slot,
+        // enters backoff on its first two transient failures, and must not lose the slot
+        // when the older Resync retry wakes up during Rewind's backoff.
+        let rewind_res = core
+            .rpc(json!({
+                "type": "rewind_session",
+                "session_key": session_key,
+                "domains": ["conversation"],
+            }))
+            .await;
+        assert_eq!(rewind_res["ok"], json!(true), "rewind failed: {rewind_res}");
+        assert!(
+            rewind_res["data"]["daemon_epoch"].is_string()
+                && rewind_res["data"]["cursor"].is_string(),
+            "rewind must complete with a live snapshot rather than losing the slot to older Resync: {rewind_res}"
+        );
+        assert_eq!(
+            attempts.load(AtomicOrdering::SeqCst),
+            4,
+            "expected 1 Resync attempt + 3 Rewind attempts (older Resync retry must exit cleanly)"
+        );
+
+        let mut saw_rewind_replace = false;
+        let mut saw_resync_replace = false;
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < drain_deadline {
+            match tokio::time::timeout(Duration::from_millis(100), events_rx.recv()).await {
+                Ok(Ok(ev))
+                    if ev["type"] == json!("session_snapshot_replaced")
+                        && ev["session_key"] == json!(session_key) =>
+                {
+                    if ev["reason"] == json!("rewind") {
+                        saw_rewind_replace = true;
+                        break;
+                    }
+                    if ev["reason"] == json!("resync") {
+                        saw_resync_replace = true;
+                    }
+                }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(
+            saw_rewind_replace && !saw_resync_replace,
+            "expected Rewind replacement event without Resync stealing the slot (saw_rewind={saw_rewind_replace}, saw_resync={saw_resync_replace})"
+        );
+
+        drop(core);
+        handle1.shutdown().await;
+        handle2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn rewind_does_not_tear_down_replacement_daemon_subscription_arriving_during_rpc() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-rewind-replacement-daemon-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let session_id = "0simrewindreplace";
+        let session_key = format!("local:{session_id}");
+
+        let handle1 = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id(session_id)
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Daemon 1"),
+        )
+        .await
+        .expect("start handle1");
+        handle1
+            .write_session_files(&sessions_v1)
+            .expect("write handle1 files");
+
+        let core = Arc::new(
+            Core::with_options(CoreOptions {
+                app_mode: AppMode::Desktop,
+                state_dir_override: Some(state_dir),
+                polytoken_data_dir_override: Some(data_dir),
+                polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+                ..CoreOptions::default()
+            })
+            .await
+            .expect("create core"),
+        );
+
+        let sub1 = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(sub1["ok"], json!(true), "sub1 failed: {sub1}");
+        let gen1 = core
+            .inner
+            .subscriptions
+            .lock()
+            .expect("subs lock")
+            .active_generation(&session_key)
+            .expect("gen1");
+        let identity1 = core
+            .inner
+            .fleet
+            .lock()
+            .await
+            .session_identity(&session_key)
+            .expect("identity1");
+
+        // Pause rewind after its daemon RPC and search-index invalidation, right before
+        // post-RPC subscription validation/invalidation.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(AsyncMutex::new(Some(release_rx)));
+        *core
+            .inner
+            .test_rewind_after_invalidate
+            .lock()
+            .expect("hook lock") = Some(Arc::new(move |_key: &str| {
+            let entered_tx = Arc::clone(&entered_tx);
+            let release_rx = Arc::clone(&release_rx);
+            Box::pin(async move {
+                if let Some(tx) = entered_tx.lock().expect("entered lock").take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().await.take() {
+                    let _ = rx.await;
+                }
+            })
+        }));
+
+        let core_for_rewind = Arc::clone(&core);
+        let key_for_rewind = session_key.clone();
+        let rewind_task = tokio::spawn(async move {
+            core_for_rewind
+                .rpc(json!({
+                    "type": "rewind_session",
+                    "session_key": key_for_rewind,
+                    "domains": ["conversation"],
+                }))
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), entered_rx)
+            .await
+            .expect("rewind did not reach post-RPC hook")
+            .expect("entered_tx dropped");
+
+        // While rewind is in flight, a replacement daemon arrives and auto-resubscribes.
+        let handle2 = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id(session_id)
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Daemon 2"),
+        )
+        .await
+        .expect("start handle2");
+        handle2
+            .write_session_files(&sessions_v1)
+            .expect("write handle2 files");
+        let discovered2 = core
+            .inner
+            .local
+            .discover_active_and_tracked(&HashSet::from([session_id.to_string()]))
+            .await
+            .expect("discover handle2")
+            .into_iter()
+            .find(|s| s.session_id() == session_id)
+            .expect("handle2 found");
+
+        register_session(&core.inner, runtime_from_local(discovered2))
+            .await
+            .expect("register handle2");
+
+        let identity2 = core
+            .inner
+            .fleet
+            .lock()
+            .await
+            .session_identity(&session_key)
+            .expect("identity2");
+        assert_ne!(identity2, identity1, "replacement daemon must change SessionIdentity");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let gen2 = loop {
+            let active = core
+                .inner
+                .subscriptions
+                .lock()
+                .expect("subs lock")
+                .active_generation(&session_key);
+            if let Some(g) = active.filter(|g| *g > gen1) {
+                break g;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "replacement daemon subscription did not become active"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        // Release stale rewind and verify it does NOT tear down handle2's active subscription.
+        let _ = release_tx.send(());
+        let rewind_res = tokio::time::timeout(Duration::from_secs(5), rewind_task)
+            .await
+            .expect("rewind task timed out")
+            .expect("rewind task join");
+        assert_eq!(rewind_res["ok"], json!(true), "rewind failed: {rewind_res}");
+
+        {
+            let subs = core.inner.subscriptions.lock().expect("subs lock");
+            assert_eq!(
+                subs.active_generation(&session_key),
+                Some(gen2),
+                "stale rewind must not tear down or supersede replacement daemon subscription"
+            );
+            assert!(
+                subs.has_subscription_intent(&session_key),
+                "stale rewind must preserve subscription intent"
+            );
+            assert_eq!(
+                subs.client_owner_record(&session_key),
+                Some(ClientOwnershipRecord {
+                    owner: ClientSubscriptionOwner {
+                        client_epoch: 1,
+                        generation: 1,
+                    },
+                    state: ClientOwnershipState::Acquired,
+                })
+            );
+        }
+
+        drop(core);
+        handle1.shutdown().await;
+        handle2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
