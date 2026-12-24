@@ -29,6 +29,7 @@ export interface ConfigWatcherStatus {
 export interface BootstrapSnapshot {
   app_mode: "desktop" | "headless_dev";
   polytoken_binary_version: string;
+  client_epoch?: number;
   hosts: HostSummary[];
   sessions: SessionSummary[];
   archived_recent: ArchivedSessionEntry[];
@@ -1177,6 +1178,7 @@ export type BridgeRequest =
   | {
       type: "sync_menu_accelerators";
       accelerators: Record<string, string>;
+      epoch?: number;
       generation?: number;
     };
 

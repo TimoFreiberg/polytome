@@ -83,7 +83,14 @@ type StoredDraftSession = {
 type RuntimeDraftSession = StoredDraftSession & {
   launching?: boolean;
 };
+let menuAccelSyncEpoch = 0;
 let menuAccelSyncGen = 0;
+function adoptClientEpoch(epoch: number | undefined) {
+  if (typeof epoch === "number" && epoch > menuAccelSyncEpoch) {
+    menuAccelSyncEpoch = epoch;
+    menuAccelSyncGen = 0;
+  }
+}
 const DRAFT_SESSIONS_KEY = "draft-sessions";
 const DRAFT_SESSIONS_STORE_KEY = "__draft_sessions__";
 
@@ -1050,6 +1057,7 @@ export async function live(): Promise<Live> {
           if (disposed) {
             break;
           }
+          adoptClientEpoch(res.client_epoch);
           if (targetEpoch < bootstrapNeededEpoch) {
             continue;
           }
@@ -1594,6 +1602,7 @@ export async function live(): Promise<Live> {
   if (disposed) {
     throw new Error("Live client disposed during bootstrap");
   }
+  adoptClientEpoch(boot.client_epoch);
   setExternalOpener(async (url) => {
     await call({ type: "open_external_url", url });
   });
@@ -2415,8 +2424,14 @@ export async function live(): Promise<Live> {
       await call({ type: "hide_window" });
     },
     syncMenuAccelerators: async (accelerators) => {
+      const epoch = menuAccelSyncEpoch;
       const generation = ++menuAccelSyncGen;
-      await call({ type: "sync_menu_accelerators", accelerators, generation });
+      await call({
+        type: "sync_menu_accelerators",
+        accelerators,
+        ...(epoch > 0 ? { epoch } : {}),
+        generation,
+      });
     },
     view: (id) => {
       if (id.startsWith("new:")) {

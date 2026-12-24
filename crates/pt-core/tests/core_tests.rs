@@ -3629,3 +3629,124 @@ async fn search_project_files_honors_include_ignored_excludes_vcs_blocks_symlink
     drop(core);
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn sync_menu_accelerators_accepts_webview_reload_epoch_and_rejects_stale_updates() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    let tmp = TempDir::new("sync-menu-accel-epoch");
+    let received: Arc<Mutex<Vec<(u64, u64, BTreeMap<String, String>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let rec_cb = Arc::clone(&received);
+    let core = Core::with_options(CoreOptions {
+        state_dir_override: Some(tmp.path().join("state")),
+        polytoken_data_dir_override: Some(tmp.path().join("data")),
+        on_sync_menu_accelerators: Some(Arc::new(move |epoch, generation, acc| {
+            rec_cb.lock().expect("lock").push((epoch, generation, acc));
+        })),
+        ..Default::default()
+    })
+    .await
+    .expect("core init");
+
+    let boot1 = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    let epoch1 = boot1["client_epoch"]
+        .as_u64()
+        .expect("bootstrap 1 client_epoch");
+    assert!(epoch1 >= 1);
+
+    // Initial webview sends generations 1 and 2.
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "sync_menu_accelerators",
+                "epoch": epoch1,
+                "generation": 1,
+                "accelerators": { "find": "Meta+KeyF" }
+            }))
+            .await,
+    );
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "sync_menu_accelerators",
+                "epoch": epoch1,
+                "generation": 2,
+                "accelerators": { "find": "Meta+Shift+KeyF" }
+            }))
+            .await,
+    );
+    // Out-of-order older generation in epoch1 is rejected.
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "sync_menu_accelerators",
+                "epoch": epoch1,
+                "generation": 1,
+                "accelerators": { "find": "Meta+KeyX" }
+            }))
+            .await,
+    );
+
+    // Webview reloads: gets a higher client_epoch and restarts generation at 1.
+    let boot2 = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    let epoch2 = boot2["client_epoch"]
+        .as_u64()
+        .expect("bootstrap 2 client_epoch");
+    assert!(epoch2 > epoch1);
+
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "sync_menu_accelerators",
+                "epoch": epoch2,
+                "generation": 1,
+                "accelerators": {}
+            }))
+            .await,
+    );
+
+    // Late update from the old epoch (even with a huge generation) is rejected.
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "sync_menu_accelerators",
+                "epoch": epoch1,
+                "generation": 99,
+                "accelerators": { "find": "Meta+KeyZ" }
+            }))
+            .await,
+    );
+
+    // Newer generation in epoch2 succeeds; older generation in epoch2 is rejected.
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "sync_menu_accelerators",
+                "epoch": epoch2,
+                "generation": 2,
+                "accelerators": { "find": "Meta+KeyF" }
+            }))
+            .await,
+    );
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "sync_menu_accelerators",
+                "epoch": epoch2,
+                "generation": 1,
+                "accelerators": {}
+            }))
+            .await,
+    );
+
+    let log = received.lock().expect("lock");
+    assert_eq!(log.len(), 4);
+    assert_eq!((log[0].0, log[0].1), (epoch1, 1));
+    assert_eq!((log[1].0, log[1].1), (epoch1, 2));
+    assert_eq!((log[2].0, log[2].1), (epoch2, 1));
+    assert!(log[2].2.is_empty());
+    assert_eq!((log[3].0, log[3].1), (epoch2, 2));
+    assert_eq!(log[3].2.get("find").map(String::as_str), Some("Meta+KeyF"));
+}

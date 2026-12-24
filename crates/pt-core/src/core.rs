@@ -130,7 +130,7 @@ struct QuitState {
 
 pub type ConfirmQuitHandler = Arc<dyn Fn() + Send + Sync>;
 pub type SyncMenuAcceleratorsHandler =
-    Arc<dyn Fn(u64, std::collections::BTreeMap<String, String>) + Send + Sync>;
+    Arc<dyn Fn(u64, u64, std::collections::BTreeMap<String, String>) + Send + Sync>;
 
 /// Options controlling how [`Core`] locates state, data and the Polytoken binary.
 #[derive(Clone)]
@@ -639,7 +639,8 @@ impl Core {
             on_badge_count_change: options.on_badge_count_change,
             on_confirm_quit: options.on_confirm_quit,
             on_sync_menu_accelerators: options.on_sync_menu_accelerators,
-            menu_accel_sync_gen: AtomicU64::new(0),
+            next_client_epoch: AtomicU64::new(0),
+            menu_accel_sync_watermark: StdMutex::new((0, 0)),
             current_badge_count: AtomicUsize::new(0),
             quit_state: StdMutex::new(QuitState::default()),
             last_badge_count: StdMutex::new(None),
@@ -1079,7 +1080,8 @@ pub(crate) struct Inner {
     on_badge_count_change: Option<BadgeCountHandler>,
     on_confirm_quit: Option<ConfirmQuitHandler>,
     on_sync_menu_accelerators: Option<SyncMenuAcceleratorsHandler>,
-    menu_accel_sync_gen: AtomicU64,
+    next_client_epoch: AtomicU64,
+    menu_accel_sync_watermark: StdMutex<(u64, u64)>,
     current_badge_count: AtomicUsize,
     quit_state: StdMutex<QuitState>,
     last_badge_count: StdMutex<Option<usize>>,
@@ -6037,28 +6039,41 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
         }
         BridgeRequest::SyncMenuAccelerators {
             accelerators,
+            epoch,
             generation,
         } => {
-            let effective_gen = match generation {
-                Some(client_gen) => {
-                    let prev = inner
-                        .menu_accel_sync_gen
-                        .fetch_max(client_gen, AtomicOrdering::AcqRel);
-                    if client_gen < prev {
-                        return encode(AckResponse::default());
+            let (effective_epoch, effective_gen) = {
+                let mut watermark = inner
+                    .menu_accel_sync_watermark
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                let incoming = match (epoch, generation) {
+                    (Some(client_epoch), Some(client_gen)) => (client_epoch, client_gen),
+                    (Some(client_epoch), None) => {
+                        if client_epoch < watermark.0 {
+                            return encode(AckResponse::default());
+                        }
+                        let next_gen = if client_epoch == watermark.0 {
+                            watermark.1 + 1
+                        } else {
+                            1
+                        };
+                        (client_epoch, next_gen)
                     }
-                    client_gen
+                    (None, Some(client_gen)) => (watermark.0, client_gen),
+                    (None, None) => (watermark.0, watermark.1 + 1),
+                };
+                if incoming < *watermark {
+                    return encode(AckResponse::default());
                 }
-                None => {
-                    inner
-                        .menu_accel_sync_gen
-                        .fetch_add(1, AtomicOrdering::AcqRel)
-                        + 1
-                }
+                *watermark = incoming;
+                incoming
             };
             if let Some(handler) = inner.on_sync_menu_accelerators.clone() {
-                let _ = tokio::task::spawn_blocking(move || handler(effective_gen, accelerators))
-                    .await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    handler(effective_epoch, effective_gen, accelerators)
+                })
+                .await;
             }
             encode(AckResponse::default())
         }
@@ -6110,9 +6125,14 @@ async fn build_bootstrap(inner: &Arc<Inner>) -> Result<BootstrapSnapshot, RpcErr
     .await
     .map_err(|err| rpc_error("theme_load_failed", format!("theme loader failed: {err}")))?;
     let polytoken_binary_version = polytoken_binary_version(&inner.polytoken_bin).await;
+    let client_epoch = inner
+        .next_client_epoch
+        .fetch_add(1, AtomicOrdering::AcqRel)
+        + 1;
     Ok(BootstrapSnapshot {
         app_mode: inner.app_mode,
         polytoken_binary_version,
+        client_epoch,
         hosts,
         sessions,
         archived_recent,

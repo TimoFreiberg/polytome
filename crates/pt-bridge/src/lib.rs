@@ -150,6 +150,8 @@ impl ConfigWatcherStatus {
 pub struct BootstrapSnapshot {
     pub app_mode: AppMode,
     pub polytoken_binary_version: String,
+    #[serde(default)]
+    pub client_epoch: u64,
     pub hosts: Vec<HostSummary>,
     pub sessions: Vec<SessionSummary>,
     pub archived_recent: Vec<ArchivedSessionEntry>,
@@ -1945,6 +1947,8 @@ pub enum BridgeRequest {
     SyncMenuAccelerators {
         #[serde(default)]
         accelerators: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         generation: Option<u64>,
     },

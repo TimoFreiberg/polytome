@@ -9,7 +9,7 @@ use pt_core::{
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::{OnceLock, Weak};
 use std::sync::{Arc, Mutex};
@@ -486,32 +486,27 @@ fn find_menu_item<R: tauri::Runtime>(menu: &Menu<R>, id: &str) -> Option<MenuIte
 }
 
 struct MenuAcceleratorSyncGate {
-    last_applied_gen: AtomicU64,
+    last_applied: Mutex<(u64, u64)>,
 }
 
 impl MenuAcceleratorSyncGate {
     fn new() -> Self {
         Self {
-            last_applied_gen: AtomicU64::new(0),
+            last_applied: Mutex::new((0, 0)),
         }
     }
 
-    fn try_claim(&self, generation: u64) -> bool {
-        let mut current = self.last_applied_gen.load(Ordering::Acquire);
-        loop {
-            if generation < current {
-                return false;
-            }
-            match self.last_applied_gen.compare_exchange_weak(
-                current,
-                generation,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(observed) => current = observed,
-            }
+    fn try_claim(&self, epoch: u64, generation: u64) -> bool {
+        let mut current = self
+            .last_applied
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let incoming = (epoch, generation);
+        if incoming < *current {
+            return false;
         }
+        *current = incoming;
+        true
     }
 }
 
@@ -522,13 +517,14 @@ fn should_sync_native_menu_accelerators_for_os(target_os: &str) -> bool {
 fn apply_menu_accelerator_snapshot(
     gate: &MenuAcceleratorSyncGate,
     target_os: &str,
+    epoch: u64,
     generation: u64,
     apply: impl FnOnce(),
 ) -> bool {
     if !should_sync_native_menu_accelerators_for_os(target_os) {
         return false;
     }
-    if !gate.try_claim(generation) {
+    if !gate.try_claim(epoch, generation) {
         return false;
     }
     apply();
@@ -1190,13 +1186,14 @@ fn main() {
                 let menu_handle = app.handle().clone();
                 let accel_gate = Arc::new(MenuAcceleratorSyncGate::new());
                 options.on_sync_menu_accelerators =
-                    Some(Arc::new(move |generation, accelerators| {
+                    Some(Arc::new(move |epoch, generation, accelerators| {
                         let handle = menu_handle.clone();
                         let gate = Arc::clone(&accel_gate);
                         let _ = menu_handle.run_on_main_thread(move || {
                             apply_menu_accelerator_snapshot(
                                 &gate,
                                 std::env::consts::OS,
+                                epoch,
                                 generation,
                                 || {
                                     if let Some(menu) = handle.menu() {
@@ -1815,14 +1812,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).expect("create tempdir");
 
-        let received: Arc<Mutex<Vec<(u64, BTreeMap<String, String>)>>> =
+        let received: Arc<Mutex<Vec<(u64, u64, BTreeMap<String, String>)>>> =
             Arc::new(Mutex::new(Vec::new()));
         let rec_cb = Arc::clone(&received);
         let options = pt_core::CoreOptions {
             state_dir_override: Some(tmp.join("state")),
             polytoken_data_dir_override: Some(tmp.join("data")),
-            on_sync_menu_accelerators: Some(Arc::new(move |generation, acc| {
-                rec_cb.lock().expect("lock").push((generation, acc));
+            on_sync_menu_accelerators: Some(Arc::new(move |epoch, generation, acc| {
+                rec_cb.lock().expect("lock").push((epoch, generation, acc));
             })),
             ..Default::default()
         };
@@ -1863,54 +1860,89 @@ mod tests {
 
         let log = received.lock().expect("lock");
         assert_eq!(log.len(), 2);
-        assert_eq!(log[0].0, 1);
-        assert_eq!(log[0].1.get("find").map(String::as_str), Some("Meta+KeyF"));
-        assert_eq!(log[0].1.get("newTab").map(String::as_str), Some("Meta+KeyT"));
+        assert_eq!((log[0].0, log[0].1), (0, 1));
+        assert_eq!(log[0].2.get("find").map(String::as_str), Some("Meta+KeyF"));
+        assert_eq!(log[0].2.get("newTab").map(String::as_str), Some("Meta+KeyT"));
         assert_eq!(
-            log[0].1.get("toggleDrawer").map(String::as_str),
+            log[0].2.get("toggleDrawer").map(String::as_str),
             Some("Meta+Shift+KeyB")
         );
-        assert_eq!(log[1].0, 2);
-        assert!(log[1].1.is_empty(), "recording mode must clear all accelerators");
+        assert_eq!((log[1].0, log[1].1), (0, 2));
+        assert!(log[1].2.is_empty(), "recording mode must clear all accelerators");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn menu_accelerator_sync_gate_rejects_out_of_order_generations() {
+    fn menu_accelerator_sync_gate_rejects_out_of_order_generations_and_accepts_reload_epoch() {
         let gate = super::MenuAcceleratorSyncGate::new();
-        let mut applied: Vec<u64> = Vec::new();
+        let mut applied: Vec<(u64, u64)> = Vec::new();
 
         // Newer snapshot (e.g. clearing while recording) finishes on main thread first.
         assert!(super::apply_menu_accelerator_snapshot(
             &gate,
             "macos",
+            1,
             2,
-            || applied.push(2),
+            || applied.push((1, 2)),
         ));
-        // Older snapshot arrives late and must be rejected so it cannot restore shortcuts.
+        // Older snapshot in the same epoch arrives late and must be rejected.
         assert!(!super::apply_menu_accelerator_snapshot(
             &gate,
             "macos",
             1,
-            || applied.push(1),
+            1,
+            || applied.push((1, 1)),
         ));
-        // Subsequent newer snapshot is accepted.
+        // Subsequent newer snapshot in the same epoch is accepted.
         assert!(super::apply_menu_accelerator_snapshot(
             &gate,
             "macos",
+            1,
             3,
-            || applied.push(3),
+            || applied.push((1, 3)),
         ));
-        // Stale snapshot again rejected.
+        // Stale snapshot in the same epoch is again rejected.
+        assert!(!super::apply_menu_accelerator_snapshot(
+            &gate,
+            "macos",
+            1,
+            2,
+            || applied.push((1, 2)),
+        ));
+        // Webview reload issues a higher epoch with generation reset to 1; must be accepted.
+        assert!(super::apply_menu_accelerator_snapshot(
+            &gate,
+            "macos",
+            2,
+            1,
+            || applied.push((2, 1)),
+        ));
+        // Late snapshot from previous epoch with a larger generation must be rejected.
+        assert!(!super::apply_menu_accelerator_snapshot(
+            &gate,
+            "macos",
+            1,
+            99,
+            || applied.push((1, 99)),
+        ));
+        // Newer generation in the new epoch is accepted, then older generation rejected.
+        assert!(super::apply_menu_accelerator_snapshot(
+            &gate,
+            "macos",
+            2,
+            2,
+            || applied.push((2, 2)),
+        ));
         assert!(!super::apply_menu_accelerator_snapshot(
             &gate,
             "macos",
             2,
-            || applied.push(2),
+            1,
+            || applied.push((2, 1)),
         ));
 
-        assert_eq!(applied, vec![2, 3]);
+        assert_eq!(applied, vec![(1, 2), (1, 3), (2, 1), (2, 2)]);
     }
 
     #[test]
@@ -1926,11 +1958,13 @@ mod tests {
             &gate,
             "linux",
             1,
+            1,
             || applied += 1,
         ));
         assert!(!super::apply_menu_accelerator_snapshot(
             &gate,
             "windows",
+            2,
             2,
             || applied += 1,
         ));
@@ -1940,6 +1974,7 @@ mod tests {
         assert!(super::apply_menu_accelerator_snapshot(
             &gate,
             "macos",
+            1,
             1,
             || applied += 1,
         ));

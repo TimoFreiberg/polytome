@@ -95,6 +95,8 @@ type DiffFindMatch = {
   lineIdx: number;
   start: number;
   end: number;
+  /** When set, restricts this match to the left ("old") or right ("new") split cell. */
+  side?: "old" | "new";
 };
 type DiffViewMode = "auto" | "unified" | "split";
 type EffectiveDiffMode = "unified" | "split";
@@ -2114,6 +2116,38 @@ export function DiffViewer(p: DocumentProps) {
     const list = files();
     const map = displayFileMap();
     const gaps = expandedGaps();
+    const isSplit = effectiveMode() === "split";
+
+    const pushMatches = (
+      fileIndex: number,
+      filePath: string,
+      hunkIndex: number,
+      blockId: string,
+      lineIdx: number,
+      rawText: string,
+      side?: "old" | "new",
+    ) => {
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(rawText)) !== null) {
+        const hitLen = m[0].length;
+        if (hitLen === 0) {
+          re.lastIndex += 1;
+          continue;
+        }
+        out.push({
+          index: out.length,
+          fileIndex,
+          filePath,
+          hunkIndex,
+          blockId,
+          lineIdx,
+          start: m.index,
+          end: m.index + hitLen,
+          side,
+        });
+      }
+    };
 
     const scanBlock = (
       fileIndex: number,
@@ -2123,25 +2157,12 @@ export function DiffViewer(p: DocumentProps) {
       blockLines: DisplayDiffLine[],
     ) => {
       for (let li = 0; li < blockLines.length; li += 1) {
-        const rawText = blockLines[li]!.text;
-        re.lastIndex = 0;
-        let m: RegExpExecArray | null;
-        while ((m = re.exec(rawText)) !== null) {
-          const hitLen = m[0].length;
-          if (hitLen === 0) {
-            re.lastIndex += 1;
-            continue;
-          }
-          out.push({
-            index: out.length,
-            fileIndex,
-            filePath,
-            hunkIndex,
-            blockId,
-            lineIdx: li,
-            start: m.index,
-            end: m.index + hitLen,
-          });
+        const line = blockLines[li]!;
+        if (isSplit && line.oldText !== undefined && line.oldText !== line.text) {
+          pushMatches(fileIndex, filePath, hunkIndex, blockId, li, line.oldText, "old");
+          pushMatches(fileIndex, filePath, hunkIndex, blockId, li, line.text, "new");
+        } else {
+          pushMatches(fileIndex, filePath, hunkIndex, blockId, li, line.text);
         }
       }
     };
@@ -2232,8 +2253,12 @@ export function DiffViewer(p: DocumentProps) {
         }
         if (blockLines) {
           const rows = buildSplitRows(blockLines);
-          const foundRow = rows.findIndex(
-            (r) => r.leftIdx === match.lineIdx || r.rightIdx === match.lineIdx,
+          const foundRow = rows.findIndex((r) =>
+            match.side === "old"
+              ? r.leftIdx === match.lineIdx
+              : match.side === "new"
+                ? r.rightIdx === match.lineIdx
+                : r.leftIdx === match.lineIdx || r.rightIdx === match.lineIdx,
           );
           if (foundRow >= 0) targetRowIdx = foundRow;
         }
@@ -3159,11 +3184,11 @@ export function DiffViewer(p: DocumentProps) {
         : "new"
       : rawSlice.length === 1
         ? side
-        : rawSlice.every((l) => l.kind === "del")
+        : rawSlice.every((l) => l.kind === "del" || l.wsCollapsed === "old")
           ? "old"
-          : rawSlice.some((l) => l.kind === "add")
+          : rawSlice.some((l) => l.kind === "add" || l.wsCollapsed === "new")
             ? "new"
-            : rawSlice.some((l) => l.kind === "del")
+            : rawSlice.some((l) => l.kind === "del" || l.wsCollapsed === "old")
               ? "old"
               : "ctx";
 
@@ -3535,14 +3560,10 @@ export function DiffViewer(p: DocumentProps) {
       isLineInActiveRange(filePath, blockId, lineIdx, lineNum, side, col);
     const lineMatches = () => {
       if (line == null || lineIdx < 0) return undefined;
-      if (
-        col === "left" &&
-        line.oldText !== undefined &&
-        line.oldText !== line.text
-      ) {
-        return undefined;
-      }
-      return findMatchesByBlockLine().get(`${blockId}\0${lineIdx}`);
+      const all = findMatchesByBlockLine().get(`${blockId}\0${lineIdx}`);
+      if (!all || all.length === 0) return undefined;
+      const filtered = all.filter((m) => m.side === undefined || m.side === side);
+      return filtered.length > 0 ? filtered : undefined;
     };
     return (
       <div
@@ -3962,7 +3983,10 @@ export function DiffViewer(p: DocumentProps) {
                         filePath,
                         blockId,
                         revLabel,
-                        row.right == null || row.rightIdx !== row.leftIdx,
+                        row.right == null ||
+                          row.rightIdx !== row.leftIdx ||
+                          (row.left?.oldText !== undefined &&
+                            row.left.oldText !== row.left.text),
                       )}
                       {renderSplitCell(
                         "right",
