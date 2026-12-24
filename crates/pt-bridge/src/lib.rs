@@ -1562,9 +1562,17 @@ pub enum BridgeRequest {
     },
     SubscribeSession {
         session_key: SessionKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_epoch: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
     },
     UnsubscribeSession {
         session_key: SessionKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_epoch: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
     },
     LoadOlderHistory {
         session_key: SessionKey,

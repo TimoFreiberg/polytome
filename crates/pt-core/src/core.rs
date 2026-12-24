@@ -1585,6 +1585,58 @@ struct SubscriptionEntry {
     task: JoinHandle<()>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ClientSubscriptionOwner {
+    client_epoch: u64,
+    generation: u64,
+}
+
+impl ClientSubscriptionOwner {
+    fn from_optional(client_epoch: Option<u64>, generation: Option<u64>) -> Option<Self> {
+        match (client_epoch, generation) {
+            (Some(client_epoch), Some(generation)) => Some(Self {
+                client_epoch,
+                generation,
+            }),
+            (Some(client_epoch), None) => Some(Self {
+                client_epoch,
+                generation: 0,
+            }),
+            (None, Some(generation)) => Some(Self {
+                client_epoch: 0,
+                generation,
+            }),
+            (None, None) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientOwnershipState {
+    Acquired,
+    Released,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClientOwnershipRecord {
+    owner: ClientSubscriptionOwner,
+    state: ClientOwnershipState,
+}
+
+enum AcquireOutcome {
+    Stale,
+    Reuse(SessionSubscriber),
+    Start {
+        gen: u64,
+        prev_entry: Option<SubscriptionEntry>,
+    },
+}
+
+enum ReleaseOutcome {
+    Stale,
+    Released(Option<SubscriptionEntry>),
+}
+
 enum SubscriptionSlot {
     Starting {
         gen: u64,
@@ -1601,6 +1653,7 @@ struct SubscriptionTable {
     next_gen: u64,
     generations: HashMap<String, u64>,
     slots: HashMap<String, SubscriptionSlot>,
+    client_owners: HashMap<String, ClientOwnershipRecord>,
 }
 
 impl SubscriptionTable {
@@ -1609,6 +1662,98 @@ impl SubscriptionTable {
         let gen = self.next_gen;
         self.generations.insert(session_key.to_string(), gen);
         gen
+    }
+
+    fn is_acquire_stale(
+        &self,
+        session_key: &str,
+        owner: Option<ClientSubscriptionOwner>,
+    ) -> bool {
+        let Some(incoming) = owner else {
+            return false;
+        };
+        self.client_owners.get(session_key).is_some_and(|rec| {
+            incoming < rec.owner
+                || (incoming == rec.owner && rec.state == ClientOwnershipState::Released)
+        })
+    }
+
+    fn is_client_released(&self, session_key: &str) -> bool {
+        self.client_owners
+            .get(session_key)
+            .is_some_and(|rec| rec.state == ClientOwnershipState::Released)
+    }
+
+    fn accept_stopped_acquire(
+        &mut self,
+        session_key: &str,
+        owner: Option<ClientSubscriptionOwner>,
+    ) -> bool {
+        if self.is_acquire_stale(session_key, owner) {
+            return false;
+        }
+        if let Some(incoming) = owner {
+            self.client_owners.insert(
+                session_key.to_string(),
+                ClientOwnershipRecord {
+                    owner: incoming,
+                    state: ClientOwnershipState::Acquired,
+                },
+            );
+        } else if let Some(rec) = self.client_owners.get_mut(session_key) {
+            rec.state = ClientOwnershipState::Acquired;
+        }
+        true
+    }
+
+    fn acquire_for_owner(
+        &mut self,
+        session_key: &str,
+        owner: Option<ClientSubscriptionOwner>,
+    ) -> AcquireOutcome {
+        if self.is_acquire_stale(session_key, owner) {
+            return AcquireOutcome::Stale;
+        }
+        if let Some(incoming) = owner {
+            self.client_owners.insert(
+                session_key.to_string(),
+                ClientOwnershipRecord {
+                    owner: incoming,
+                    state: ClientOwnershipState::Acquired,
+                },
+            );
+        } else if let Some(rec) = self.client_owners.get_mut(session_key) {
+            rec.state = ClientOwnershipState::Acquired;
+        }
+        if let Some(sub) = self.active_subscriber(session_key) {
+            return AcquireOutcome::Reuse(sub);
+        }
+        let (gen, prev_entry) = self.claim_start(session_key);
+        AcquireOutcome::Start { gen, prev_entry }
+    }
+
+    fn release_for_owner(
+        &mut self,
+        session_key: &str,
+        owner: Option<ClientSubscriptionOwner>,
+    ) -> ReleaseOutcome {
+        if let Some(incoming) = owner {
+            if self.client_owners.get(session_key).is_some_and(|rec| {
+                incoming < rec.owner
+                    || (incoming == rec.owner && rec.state == ClientOwnershipState::Released)
+            }) {
+                return ReleaseOutcome::Stale;
+            }
+            self.client_owners.insert(
+                session_key.to_string(),
+                ClientOwnershipRecord {
+                    owner: incoming,
+                    state: ClientOwnershipState::Released,
+                },
+            );
+            return ReleaseOutcome::Released(self.invalidate_and_remove(session_key));
+        }
+        ReleaseOutcome::Released(self.unconditional_shutdown(session_key))
     }
 
     fn claim_start(&mut self, session_key: &str) -> (u64, Option<SubscriptionEntry>) {
@@ -1629,6 +1774,13 @@ impl SubscriptionTable {
             Some(SubscriptionSlot::Active { entry, .. }) => Some(entry),
             _ => None,
         }
+    }
+
+    fn unconditional_shutdown(&mut self, session_key: &str) -> Option<SubscriptionEntry> {
+        if let Some(rec) = self.client_owners.get_mut(session_key) {
+            rec.state = ClientOwnershipState::Released;
+        }
+        self.invalidate_and_remove(session_key)
     }
 
     fn release_unready(&mut self, session_key: &str, gen: u64) -> Option<SubscriptionEntry> {
@@ -1721,11 +1873,17 @@ impl SubscriptionTable {
     fn abort_all(&mut self) {
         self.next_gen = self.next_gen.wrapping_add(1).max(1);
         self.generations.clear();
+        self.client_owners.clear();
         for (_, slot) in self.slots.drain() {
             if let SubscriptionSlot::Active { entry, .. } = slot {
                 entry.task.abort();
             }
         }
+    }
+
+    #[cfg(test)]
+    fn client_owner_record(&self, session_key: &str) -> Option<ClientOwnershipRecord> {
+        self.client_owners.get(session_key).copied()
     }
 
     #[cfg(test)]
@@ -3461,19 +3619,12 @@ async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), Rpc
     refresh_ssh_fleet(inner, emit_changes).await
 }
 
-fn stop_subscription_returning_seed(
-    inner: &Inner,
-    session_key: &str,
-) -> Option<BackgroundTracker> {
-    let entry = match inner.subscriptions.lock() {
-        Ok(mut subscriptions) => subscriptions.invalidate_and_remove(session_key),
-        Err(_) => None,
-    }?;
+fn stop_entry_returning_seed(entry: SubscriptionEntry) -> BackgroundTracker {
     let cursor = entry.subscriber.cursor();
     let known = entry.subscriber.known_history_count();
     let summary = entry.subscriber.summary();
     entry.task.abort();
-    Some(BackgroundTracker {
+    BackgroundTracker {
         initialized: true,
         last_cursor: cursor,
         last_raw_index: known.checked_sub(1).map(|n| n as u64),
@@ -3483,7 +3634,18 @@ fn stop_subscription_returning_seed(
         acknowledged_error: None,
         last_turn_error: summary.activity.discreet_error,
         last_summary_fp: None,
-    })
+    }
+}
+
+fn stop_subscription_returning_seed(
+    inner: &Inner,
+    session_key: &str,
+) -> Option<BackgroundTracker> {
+    let entry = match inner.subscriptions.lock() {
+        Ok(mut subscriptions) => subscriptions.unconditional_shutdown(session_key),
+        Err(_) => None,
+    }?;
+    Some(stop_entry_returning_seed(entry))
 }
 
 fn stop_subscription(inner: &Inner, session_key: &str) {
@@ -3509,7 +3671,7 @@ async fn reconcile_invalidated_subscriptions(
         };
         if let Ok(mut subs) = inner.subscriptions.lock() {
             let was_subscribed = subs.slots.contains_key(&key);
-            if was_subscribed {
+            if was_subscribed && !subs.is_client_released(&key) {
                 if let Some(runtime) = live_runtime {
                     let (gen, prev_entry) = subs.claim_start(&key);
                     if let Some(prev) = prev_entry {
@@ -4700,26 +4862,6 @@ async fn sync_session_evidence(
     Ok(captured_rev)
 }
 
-async fn start_live_subscription(
-    inner: &Arc<Inner>,
-    session_key: &str,
-    runtime: &SessionRuntime,
-    replace_reason: Option<SnapshotReplaceReason>,
-) -> Result<SessionViewSnapshot, RpcError> {
-    let gen = {
-        let mut subscriptions = inner
-            .subscriptions
-            .lock()
-            .map_err(|_| rpc_error("internal_error", "subscriptions lock poisoned"))?;
-        let (gen, prev_entry) = subscriptions.claim_start(session_key);
-        if let Some(prev) = prev_entry {
-            prev.task.abort();
-        }
-        gen
-    };
-    start_live_subscription_claimed(inner, session_key, runtime, replace_reason, gen).await
-}
-
 async fn start_live_subscription_claimed(
     inner: &Arc<Inner>,
     session_key: &str,
@@ -5643,47 +5785,108 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             .await?;
             encode(response)
         }
-        BridgeRequest::SubscribeSession { session_key } => {
+        BridgeRequest::SubscribeSession {
+            session_key,
+            client_epoch,
+            generation,
+        } => {
+            let owner = ClientSubscriptionOwner::from_optional(client_epoch, generation);
+            let pre_stale = inner
+                .subscriptions
+                .lock()
+                .map(|subs| subs.is_acquire_stale(&session_key, owner))
+                .unwrap_or(false);
+            if pre_stale {
+                return Err(rpc_error(
+                    "subscription_cancelled",
+                    format!("stale subscribe_session ignored for {session_key}"),
+                ));
+            }
             let runtime = current_runtime(inner, &session_key).await?;
             if runtime.summary.lifecycle == SessionLifecycleState::Live {
-                let existing_snapshot = inner.subscriptions.lock().ok().and_then(|subscriptions| {
-                    subscriptions
-                        .active_subscriber(&session_key)
-                        .map(|sub| sub.snapshot())
-                });
-                if let Some(snapshot) = existing_snapshot {
-                    return encode(snapshot);
-                }
-                match start_live_subscription(inner, &session_key, &runtime, None).await {
-                    Ok(snapshot) => encode(snapshot),
-                    Err(error)
-                        if error.code == "transport_error" || error.code == "session_not_live" =>
-                    {
-                        let _ = refresh_fleet(inner, false).await;
-                        match current_runtime(inner, &session_key).await {
-                            Ok(refreshed)
-                                if refreshed.summary.lifecycle
-                                    == SessionLifecycleState::Stopped =>
+                let acquire = {
+                    let mut subscriptions = inner
+                        .subscriptions
+                        .lock()
+                        .map_err(|_| rpc_error("internal_error", "subscriptions lock poisoned"))?;
+                    subscriptions.acquire_for_owner(&session_key, owner)
+                };
+                match acquire {
+                    AcquireOutcome::Stale => {
+                        return Err(rpc_error(
+                            "subscription_cancelled",
+                            format!("stale subscribe_session ignored for {session_key}"),
+                        ));
+                    }
+                    AcquireOutcome::Reuse(sub) => {
+                        return encode(sub.snapshot());
+                    }
+                    AcquireOutcome::Start { gen, prev_entry } => {
+                        if let Some(prev) = prev_entry {
+                            prev.task.abort();
+                        }
+                        match start_live_subscription_claimed(
+                            inner,
+                            &session_key,
+                            &runtime,
+                            None,
+                            gen,
+                        )
+                        .await
+                        {
+                            Ok(snapshot) => encode(snapshot),
+                            Err(error)
+                                if error.code == "transport_error"
+                                    || error.code == "session_not_live" =>
                             {
-                                let snapshot = hydrate_stopped_snapshot(&refreshed);
-                                encode(snapshot)
+                                let _ = refresh_fleet(inner, false).await;
+                                match current_runtime(inner, &session_key).await {
+                                    Ok(refreshed)
+                                        if refreshed.summary.lifecycle
+                                            == SessionLifecycleState::Stopped =>
+                                    {
+                                        let snapshot = hydrate_stopped_snapshot(&refreshed);
+                                        encode(snapshot)
+                                    }
+                                    Err(_) => {
+                                        let snapshot = hydrate_stopped_snapshot(&runtime);
+                                        encode(snapshot)
+                                    }
+                                    Ok(_) => Err(error),
+                                }
                             }
-                            Err(_) => {
-                                let snapshot = hydrate_stopped_snapshot(&runtime);
-                                encode(snapshot)
-                            }
-                            Ok(_) => Err(error),
+                            Err(error) => Err(error),
                         }
                     }
-                    Err(error) => Err(error),
                 }
             } else {
+                let accepted = inner
+                    .subscriptions
+                    .lock()
+                    .map(|mut subs| subs.accept_stopped_acquire(&session_key, owner))
+                    .unwrap_or(false);
+                if !accepted {
+                    return Err(rpc_error(
+                        "subscription_cancelled",
+                        format!("stale subscribe_session ignored for {session_key}"),
+                    ));
+                }
                 let snapshot = hydrate_stopped_snapshot(&runtime);
                 encode(snapshot)
             }
         }
-        BridgeRequest::UnsubscribeSession { session_key } => {
-            if let Some(mut seed) = stop_subscription_returning_seed(inner, &session_key) {
+        BridgeRequest::UnsubscribeSession {
+            session_key,
+            client_epoch,
+            generation,
+        } => {
+            let owner = ClientSubscriptionOwner::from_optional(client_epoch, generation);
+            let release = match inner.subscriptions.lock() {
+                Ok(mut subscriptions) => subscriptions.release_for_owner(&session_key, owner),
+                Err(_) => ReleaseOutcome::Stale,
+            };
+            if let ReleaseOutcome::Released(Some(entry)) = release {
+                let mut seed = stop_entry_returning_seed(entry);
                 let mut fleet = inner.fleet.lock().await;
                 if let Some(rt) = fleet.sessions.get(&session_key) {
                     seed.unread_completion = rt.summary.activity.unread_completion;
@@ -6254,17 +6457,49 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .map_err(client_error_to_rpc)?;
             drop(connection);
             invalidate_local_search_index(inner, &session_key).await;
-            stop_subscription(inner, &session_key);
+            let should_resubscribe = {
+                let mut subs = inner
+                    .subscriptions
+                    .lock()
+                    .map_err(|_| rpc_error("internal_error", "subscriptions lock poisoned"))?;
+                let was_subscribed = subs.slots.contains_key(&session_key);
+                let released = subs.is_client_released(&session_key);
+                if let Some(entry) = subs.invalidate_and_remove(&session_key) {
+                    entry.task.abort();
+                }
+                was_subscribed && !released
+            };
             let refreshed = current_runtime(inner, &session_key).await?;
-            if refreshed.summary.lifecycle == SessionLifecycleState::Live {
-                let snapshot = start_live_subscription(
-                    inner,
-                    &session_key,
-                    &refreshed,
-                    Some(SnapshotReplaceReason::Rewind),
-                )
-                .await?;
-                encode(snapshot)
+            if should_resubscribe && refreshed.summary.lifecycle == SessionLifecycleState::Live {
+                let claimed = {
+                    let mut subs = inner
+                        .subscriptions
+                        .lock()
+                        .map_err(|_| rpc_error("internal_error", "subscriptions lock poisoned"))?;
+                    if subs.is_client_released(&session_key) {
+                        None
+                    } else {
+                        let (gen, prev_entry) = subs.claim_start(&session_key);
+                        if let Some(prev) = prev_entry {
+                            prev.task.abort();
+                        }
+                        Some(gen)
+                    }
+                };
+                if let Some(gen) = claimed {
+                    let snapshot = start_live_subscription_claimed(
+                        inner,
+                        &session_key,
+                        &refreshed,
+                        Some(SnapshotReplaceReason::Rewind),
+                        gen,
+                    )
+                    .await?;
+                    encode(snapshot)
+                } else {
+                    let snapshot = hydrate_stopped_snapshot(&refreshed);
+                    encode(snapshot)
+                }
             } else {
                 let snapshot = hydrate_stopped_snapshot(&refreshed);
                 encode(snapshot)
@@ -13136,6 +13371,479 @@ mod tests {
         );
 
         drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn subscription_ownership_records_owner_on_reuse_and_ignores_stale_unsubscribe() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-sub-owner-reuse-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let handle = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id("0simownreuse")
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Owner reuse"),
+        )
+        .await
+        .expect("start simulator");
+        handle
+            .write_session_files(&sessions_v1)
+            .expect("write session files");
+
+        let core = Core::with_options(CoreOptions {
+            app_mode: AppMode::Desktop,
+            state_dir_override: Some(state_dir),
+            polytoken_data_dir_override: Some(data_dir),
+            polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+            ..CoreOptions::default()
+        })
+        .await
+        .expect("create core");
+
+        let boot = core.rpc(json!({ "type": "get_bootstrap" })).await;
+        assert_eq!(boot["ok"], json!(true));
+        let epoch = boot["data"]["client_epoch"].as_u64().expect("client_epoch");
+        let session_key = "local:0simownreuse";
+
+        // Subscribe with (epoch, 1) -> starts active subscription.
+        let sub1 = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+                "client_epoch": epoch,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(sub1["ok"], json!(true), "sub1 failed: {sub1}");
+        let gen1 = core
+            .inner
+            .subscriptions
+            .lock()
+            .expect("subs lock")
+            .active_generation(session_key)
+            .expect("active subscription expected");
+
+        // Re-subscribe with (epoch, 2) -> reuses the existing active subscriber AND updates owner.
+        let sub2 = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+                "client_epoch": epoch,
+                "generation": 2,
+            }))
+            .await;
+        assert_eq!(sub2["ok"], json!(true), "sub2 failed: {sub2}");
+        {
+            let subs = core.inner.subscriptions.lock().expect("subs lock");
+            assert_eq!(
+                subs.active_generation(session_key),
+                Some(gen1),
+                "second subscribe should reuse existing active subscriber"
+            );
+            assert_eq!(
+                subs.client_owner_record(session_key),
+                Some(ClientOwnershipRecord {
+                    owner: ClientSubscriptionOwner {
+                        client_epoch: epoch,
+                        generation: 2,
+                    },
+                    state: ClientOwnershipState::Acquired,
+                })
+            );
+        }
+
+        // Stale unsubscribe with (epoch, 1) must be ignored without stopping the active subscription.
+        let stale_unsub = core
+            .rpc(json!({
+                "type": "unsubscribe_session",
+                "session_key": session_key,
+                "client_epoch": epoch,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(stale_unsub["ok"], json!(true));
+        {
+            let subs = core.inner.subscriptions.lock().expect("subs lock");
+            assert_eq!(
+                subs.active_generation(session_key),
+                Some(gen1),
+                "stale unsubscribe must not stop newer subscription"
+            );
+            assert_eq!(
+                subs.client_owner_record(session_key),
+                Some(ClientOwnershipRecord {
+                    owner: ClientSubscriptionOwner {
+                        client_epoch: epoch,
+                        generation: 2,
+                    },
+                    state: ClientOwnershipState::Acquired,
+                })
+            );
+        }
+
+        // Matching unsubscribe with (epoch, 2) releases ownership and stops the subscription.
+        let unsub2 = core
+            .rpc(json!({
+                "type": "unsubscribe_session",
+                "session_key": session_key,
+                "client_epoch": epoch,
+                "generation": 2,
+            }))
+            .await;
+        assert_eq!(unsub2["ok"], json!(true));
+        {
+            let subs = core.inner.subscriptions.lock().expect("subs lock");
+            assert_eq!(subs.active_generation(session_key), None);
+            assert_eq!(
+                subs.client_owner_record(session_key),
+                Some(ClientOwnershipRecord {
+                    owner: ClientSubscriptionOwner {
+                        client_epoch: epoch,
+                        generation: 2,
+                    },
+                    state: ClientOwnershipState::Released,
+                })
+            );
+        }
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn subscription_ownership_ignores_stale_subscribe_after_newer_unsubscribe() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-sub-owner-stale-sub-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let handle = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id("0simstalesub")
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Stale subscribe"),
+        )
+        .await
+        .expect("start simulator");
+        handle
+            .write_session_files(&sessions_v1)
+            .expect("write session files");
+
+        let core = Core::with_options(CoreOptions {
+            app_mode: AppMode::Desktop,
+            state_dir_override: Some(state_dir),
+            polytoken_data_dir_override: Some(data_dir),
+            polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+            ..CoreOptions::default()
+        })
+        .await
+        .expect("create core");
+
+        let session_key = "local:0simstalesub";
+
+        // Acquire (1, 2) and release (1, 2).
+        let sub = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 2,
+            }))
+            .await;
+        assert_eq!(sub["ok"], json!(true));
+        let unsub = core
+            .rpc(json!({
+                "type": "unsubscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 2,
+            }))
+            .await;
+        assert_eq!(unsub["ok"], json!(true));
+
+        // Stale subscribe with strictly older (1, 1) must be rejected cleanly.
+        let older_sub = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(older_sub["ok"], json!(false));
+        assert_eq!(older_sub["error"]["code"], json!("subscription_cancelled"));
+        assert_eq!(
+            core.inner
+                .subscriptions
+                .lock()
+                .expect("subs lock")
+                .active_generation(session_key),
+            None
+        );
+
+        // Stale subscribe with equal (1, 2) on already-released owner must also be rejected.
+        let equal_sub = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 2,
+            }))
+            .await;
+        assert_eq!(equal_sub["ok"], json!(false));
+        assert_eq!(equal_sub["error"]["code"], json!("subscription_cancelled"));
+        assert_eq!(
+            core.inner
+                .subscriptions
+                .lock()
+                .expect("subs lock")
+                .active_generation(session_key),
+            None
+        );
+
+        // Newer epoch release (2, 1) blocks older epoch (1, 99) subscribe.
+        let unsub_epoch2 = core
+            .rpc(json!({
+                "type": "unsubscribe_session",
+                "session_key": session_key,
+                "client_epoch": 2,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(unsub_epoch2["ok"], json!(true));
+        let old_epoch_sub = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 99,
+            }))
+            .await;
+        assert_eq!(old_epoch_sub["ok"], json!(false));
+        assert_eq!(old_epoch_sub["error"]["code"], json!("subscription_cancelled"));
+        assert_eq!(
+            core.inner
+                .subscriptions
+                .lock()
+                .expect("subs lock")
+                .active_generation(session_key),
+            None
+        );
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn subscription_ownership_rewind_and_discovery_do_not_revive_released_session() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-sub-owner-no-revive-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let handle1 = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id("0simnorevive")
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("No revive 1"),
+        )
+        .await
+        .expect("start simulator 1");
+        handle1
+            .write_session_files(&sessions_v1)
+            .expect("write session files 1");
+
+        let core = Core::with_options(CoreOptions {
+            app_mode: AppMode::Desktop,
+            state_dir_override: Some(state_dir),
+            polytoken_data_dir_override: Some(data_dir),
+            polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+            ..CoreOptions::default()
+        })
+        .await
+        .expect("create core");
+
+        let session_key = "local:0simnorevive";
+
+        // Subscribe and then release ownership.
+        let sub = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(sub["ok"], json!(true));
+        let unsub = core
+            .rpc(json!({
+                "type": "unsubscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(unsub["ok"], json!(true));
+        assert_eq!(
+            core.inner
+                .subscriptions
+                .lock()
+                .expect("subs lock")
+                .active_generation(session_key),
+            None
+        );
+
+        // Delayed rewind on a released session must NOT revive a live subscription.
+        let rewind_res = core
+            .rpc(json!({
+                "type": "rewind_session",
+                "session_key": session_key,
+                "domains": ["conversation"],
+            }))
+            .await;
+        assert_eq!(rewind_res["ok"], json!(true), "rewind failed: {rewind_res}");
+        {
+            let subs = core.inner.subscriptions.lock().expect("subs lock");
+            assert_eq!(
+                subs.active_generation(session_key),
+                None,
+                "rewind must not revive a released subscription"
+            );
+            assert!(!subs.has_starting_slot(session_key));
+        }
+
+        // Discovery signature change (new daemon on new port for same session_id) must NOT revive.
+        let handle2 = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id("0simnorevive")
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("No revive 2"),
+        )
+        .await
+        .expect("start simulator 2");
+        handle2
+            .write_session_files(&sessions_v1)
+            .expect("write session files 2");
+
+        refresh_local_fleet(&core.inner, true)
+            .await
+            .expect("refresh local fleet");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        {
+            let subs = core.inner.subscriptions.lock().expect("subs lock");
+            assert_eq!(
+                subs.active_generation(session_key),
+                None,
+                "discovery signature change must not revive a released subscription"
+            );
+            assert!(!subs.has_starting_slot(session_key));
+        }
+
+        drop(core);
+        handle1.shutdown().await;
+        handle2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn subscription_ownership_archive_shuts_down_unconditionally() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-sub-owner-archive-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let handle = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id("0simownarch")
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Archive unconditional"),
+        )
+        .await
+        .expect("start simulator");
+        handle
+            .write_session_files(&sessions_v1)
+            .expect("write session files");
+
+        let core = Core::with_options(CoreOptions {
+            app_mode: AppMode::Desktop,
+            state_dir_override: Some(state_dir),
+            polytoken_data_dir_override: Some(data_dir),
+            polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+            ..CoreOptions::default()
+        })
+        .await
+        .expect("create core");
+
+        let session_key = "local:0simownarch";
+
+        // Subscribe with a high (client_epoch, generation) owner.
+        let sub = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+                "client_epoch": 99,
+                "generation": 42,
+            }))
+            .await;
+        assert_eq!(sub["ok"], json!(true));
+        assert!(core
+            .inner
+            .subscriptions
+            .lock()
+            .expect("subs lock")
+            .active_generation(session_key)
+            .is_some());
+
+        // Archive must shut down the active subscription unconditionally regardless of client owner.
+        let archive = core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": session_key,
+                "confirmed_active_work": true,
+            }))
+            .await;
+        assert_eq!(archive["ok"], json!(true), "archive failed: {archive}");
+        {
+            let subs = core.inner.subscriptions.lock().expect("subs lock");
+            assert_eq!(
+                subs.active_generation(session_key),
+                None,
+                "archive must stop active subscription unconditionally"
+            );
+            assert!(subs.is_client_released(session_key));
+        }
+
+        drop(core);
+        handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -6,10 +6,11 @@ const { disposeSessionTerminalMock, rpcCallMock, connectMock, reconcileSpy } =
   vi.hoisted(() => {
     const rpcCalls: Array<Record<string, unknown>> = [];
     const rpc = Object.assign(
-      vi.fn(async (req: Record<string, unknown>) => {
+      vi.fn(async (req: Record<string, unknown>): Promise<unknown> => {
         rpcCalls.push(req);
         if (req.type === "get_bootstrap") {
           return {
+            client_epoch: 7,
             sessions: [],
             archived_recent: [],
             slash_commands: [],
@@ -23,6 +24,9 @@ const { disposeSessionTerminalMock, rpcCallMock, connectMock, reconcileSpy } =
               workbench_tabs: {},
             },
           };
+        }
+        if (req.type === "subscribe_session") {
+          return makeSnapshot(String(req.session_key ?? "local:s1"));
         }
         return { ok: true };
       }),
@@ -441,6 +445,88 @@ describe("live() local draft archive/restore (H1) and retarget (M6)", () => {
     const client = await live();
     try {
       expect(client.storeRecoveryWarnings?.()).toEqual(warnings);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("tags subscribe_session and unsubscribe_session with matching monotonic (client_epoch, generation) pairs", async () => {
+    const client = await live();
+    try {
+      rpcCallMock.mockClear();
+
+      // First subscribe/unsubscribe pair -> (7, 1)
+      const unsub1 = client.subscribe("local:s1");
+      unsub1();
+
+      // Second subscribe/unsubscribe pair -> (7, 2)
+      const unsub2 = client.subscribe("local:s1");
+      unsub2();
+
+      // Overlapping subscribes: older cleanup must still send its own (7, 3), not (7, 4).
+      const unsub3 = client.subscribe("local:s1");
+      const unsub4 = client.subscribe("local:s1");
+      unsub3();
+      unsub4();
+
+      const subAndUnsubCalls = rpcCallMock.mock.calls
+        .map(([req]) => req as Record<string, unknown>)
+        .filter(
+          (req) =>
+            req.type === "subscribe_session" ||
+            req.type === "unsubscribe_session",
+        );
+
+      expect(subAndUnsubCalls).toEqual([
+        {
+          type: "subscribe_session",
+          session_key: "local:s1",
+          client_epoch: 7,
+          generation: 1,
+        },
+        {
+          type: "unsubscribe_session",
+          session_key: "local:s1",
+          client_epoch: 7,
+          generation: 1,
+        },
+        {
+          type: "subscribe_session",
+          session_key: "local:s1",
+          client_epoch: 7,
+          generation: 2,
+        },
+        {
+          type: "unsubscribe_session",
+          session_key: "local:s1",
+          client_epoch: 7,
+          generation: 2,
+        },
+        {
+          type: "subscribe_session",
+          session_key: "local:s1",
+          client_epoch: 7,
+          generation: 3,
+        },
+        {
+          type: "subscribe_session",
+          session_key: "local:s1",
+          client_epoch: 7,
+          generation: 4,
+        },
+        {
+          type: "unsubscribe_session",
+          session_key: "local:s1",
+          client_epoch: 7,
+          generation: 3,
+        },
+        {
+          type: "unsubscribe_session",
+          session_key: "local:s1",
+          client_epoch: 7,
+          generation: 4,
+        },
+      ]);
     } finally {
       client.dispose();
     }

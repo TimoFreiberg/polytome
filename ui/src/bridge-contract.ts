@@ -834,8 +834,18 @@ export type BridgeRequest =
       include_ignored?: boolean;
       limit?: number;
     }
-  | { type: "subscribe_session"; session_key: SessionKey }
-  | { type: "unsubscribe_session"; session_key: SessionKey }
+  | {
+      type: "subscribe_session";
+      session_key: SessionKey;
+      client_epoch?: number;
+      generation?: number;
+    }
+  | {
+      type: "unsubscribe_session";
+      session_key: SessionKey;
+      client_epoch?: number;
+      generation?: number;
+    }
   | {
       type: "load_older_history";
       session_key: SessionKey;

@@ -556,6 +556,40 @@ export async function live(): Promise<Live> {
   } | null>(null);
   let recoveryEpoch = 0;
   let generation = 0;
+  let subClientEpoch = 0;
+  let subOwnerGen = 0;
+  type SubscriptionOwner = { client_epoch: number; generation: number };
+  type ActiveSubscriptionHandle = {
+    id: string;
+    rev: number;
+    owner: SubscriptionOwner;
+  };
+  let currentSub: ActiveSubscriptionHandle | null = null;
+  function adoptInstanceClientEpoch(epoch: number | undefined) {
+    adoptClientEpoch(epoch);
+    if (typeof epoch === "number" && epoch > subClientEpoch) {
+      subClientEpoch = epoch;
+      subOwnerGen = 0;
+    }
+  }
+  function nextSubscriptionOwner(): SubscriptionOwner {
+    subOwnerGen += 1;
+    return { client_epoch: subClientEpoch, generation: subOwnerGen };
+  }
+  function ownerForReplay(
+    targetId: string,
+    targetGen: number,
+    explicitOwner?: SubscriptionOwner,
+  ): SubscriptionOwner {
+    if (explicitOwner) return explicitOwner;
+    if (currentSub && currentSub.id === targetId && currentSub.rev === targetGen) {
+      if (currentSub.owner.client_epoch < subClientEpoch) {
+        currentSub.owner = nextSubscriptionOwner();
+      }
+      return currentSub.owner;
+    }
+    return nextSubscriptionOwner();
+  }
   function invalidateReadiness(): number {
     recoveryEpoch += 1;
     setReadySubscription(null);
@@ -1109,8 +1143,10 @@ export async function live(): Promise<Live> {
     targetId: string,
     shouldApply: () => boolean,
     targetGen: number,
+    explicitOwner?: SubscriptionOwner,
   ): Promise<void> {
     if (disposed || !rpcRef || !targetId || targetId.startsWith("new:")) return;
+    const owner = ownerForReplay(targetId, targetGen, explicitOwner);
     const startEpoch = recoveryEpoch;
     const buffer: BridgeEvent[] = [];
     let setForId = inFlightSnapshotBuffers.get(targetId);
@@ -1123,6 +1159,8 @@ export async function live(): Promise<Live> {
       const snap = await rpcRef({
         type: "subscribe_session",
         session_key: targetId,
+        client_epoch: owner.client_epoch,
+        generation: owner.generation,
       });
       if (
         disposed ||
@@ -1204,7 +1242,7 @@ export async function live(): Promise<Live> {
           if (disposed) {
             break;
           }
-          adoptClientEpoch(res.client_epoch);
+          adoptInstanceClientEpoch(res.client_epoch);
           if (targetEpoch < bootstrapNeededEpoch) {
             continue;
           }
@@ -1752,7 +1790,7 @@ export async function live(): Promise<Live> {
   if (disposed) {
     throw new Error("Live client disposed during bootstrap");
   }
-  adoptClientEpoch(boot.client_epoch);
+  adoptInstanceClientEpoch(boot.client_epoch);
   setExternalOpener(async (url) => {
     await call({ type: "open_external_url", url });
   });
@@ -2682,6 +2720,7 @@ export async function live(): Promise<Live> {
     subscribe(id) {
       if (id.startsWith("new:")) {
         ++generation;
+        currentSub = null;
         setReadySubscription(null);
         select(id);
         return () => {
@@ -2692,6 +2731,12 @@ export async function live(): Promise<Live> {
       }
       const rev = ++generation;
       const subEpoch = recoveryEpoch;
+      const subHandle: ActiveSubscriptionHandle = {
+        id,
+        rev,
+        owner: nextSubscriptionOwner(),
+      };
+      currentSub = subHandle;
       setReadySubscription(null);
       select(id);
       viewStore.touch(id);
@@ -2700,6 +2745,7 @@ export async function live(): Promise<Live> {
         id,
         () => rev === generation && active() === id,
         rev,
+        subHandle.owner,
       ).catch((e) => {
         if (rev === generation && subEpoch === recoveryEpoch) {
           setRecoveryFailure(String(e));
@@ -2707,15 +2753,21 @@ export async function live(): Promise<Live> {
       });
       return () => {
         const cleanupGen = ++generation;
+        if (currentSub === subHandle) {
+          currentSub = null;
+        }
         setReadySubscription(null);
         select("");
-        void call({ type: "unsubscribe_session", session_key: id }).catch(
-          (e) => {
-            if (cleanupGen === generation && active() === "") {
-              setRecoveryFailure(String(e));
-            }
-          },
-        );
+        void call({
+          type: "unsubscribe_session",
+          session_key: id,
+          client_epoch: subHandle.owner.client_epoch,
+          generation: subHandle.owner.generation,
+        }).catch((e) => {
+          if (cleanupGen === generation && active() === "") {
+            setRecoveryFailure(String(e));
+          }
+        });
       };
     },
     sessions: () => memoSessions(),
