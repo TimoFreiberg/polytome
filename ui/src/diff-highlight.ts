@@ -1,5 +1,12 @@
-import { StreamLanguage, type Language } from "@codemirror/language";
+import type { Language } from "@codemirror/language";
 import { highlightTree, tagHighlighter, tags } from "@lezer/highlight";
+import {
+  getCachedSyntaxLanguage,
+  languageKeyForPath,
+  loadSyntaxLanguage,
+} from "./syntaxLanguages";
+
+export { languageKeyForPath };
 
 export interface HighlightSpan {
   text: string;
@@ -107,143 +114,16 @@ const diffHighlighter = tagHighlighter([
   },
 ]);
 
-const loadedLanguages = new Map<string, Language | null>();
-const pendingLanguages = new Map<string, Promise<Language | null>>();
-
-function extensionOf(relPath: string): string {
-  const base = relPath.split("/").pop() ?? relPath;
-  const dot = base.lastIndexOf(".");
-  return dot <= 0 ? "" : base.slice(dot + 1).toLowerCase();
-}
-
-export function languageKeyForPath(relPath: string): string | null {
-  switch (extensionOf(relPath)) {
-    case "rs":
-      return "rust";
-    case "ts":
-    case "mts":
-    case "cts":
-      return "typescript";
-    case "tsx":
-      return "tsx";
-    case "jsx":
-      return "jsx";
-    case "js":
-    case "mjs":
-    case "cjs":
-      return "javascript";
-    case "json":
-    case "jsonc":
-      return "json";
-    case "yml":
-    case "yaml":
-      return "yaml";
-    case "toml":
-      return "toml";
-    case "css":
-      return "css";
-    case "html":
-    case "htm":
-      return "html";
-    case "py":
-      return "python";
-    case "sh":
-    case "bash":
-    case "zsh":
-      return "shell";
-    case "md":
-    case "markdown":
-      return "markdown";
-    default:
-      return null;
-  }
-}
-
 export function getCachedDiffLanguage(relPath: string): Language | null {
   const key = languageKeyForPath(relPath);
   if (!key) return null;
-  return loadedLanguages.get(key) ?? null;
+  return getCachedSyntaxLanguage(key)?.language ?? null;
 }
 
 export function loadDiffLanguage(relPath: string): Promise<Language | null> {
   const key = languageKeyForPath(relPath);
   if (!key) return Promise.resolve(null);
-  if (loadedLanguages.has(key)) {
-    return Promise.resolve(loadedLanguages.get(key) ?? null);
-  }
-  const existing = pendingLanguages.get(key);
-  if (existing) return existing;
-
-  const promise = (async (): Promise<Language | null> => {
-    try {
-      let lang: Language | null = null;
-      switch (key) {
-        case "rust":
-          lang = (await import("@codemirror/lang-rust")).rust().language;
-          break;
-        case "typescript":
-          lang = (await import("@codemirror/lang-javascript")).javascript({
-            typescript: true,
-          }).language;
-          break;
-        case "tsx":
-          lang = (await import("@codemirror/lang-javascript")).javascript({
-            typescript: true,
-            jsx: true,
-          }).language;
-          break;
-        case "jsx":
-          lang = (await import("@codemirror/lang-javascript")).javascript({
-            jsx: true,
-          }).language;
-          break;
-        case "javascript":
-          lang = (await import("@codemirror/lang-javascript")).javascript()
-            .language;
-          break;
-        case "json":
-          lang = (await import("@codemirror/lang-json")).json().language;
-          break;
-        case "yaml":
-          lang = (await import("@codemirror/lang-yaml")).yaml().language;
-          break;
-        case "toml":
-          lang = StreamLanguage.define(
-            (await import("@codemirror/legacy-modes/mode/toml")).toml,
-          );
-          break;
-        case "css":
-          lang = (await import("@codemirror/lang-css")).css().language;
-          break;
-        case "html":
-          lang = (await import("@codemirror/lang-html")).html().language;
-          break;
-        case "python":
-          lang = (await import("@codemirror/lang-python")).python().language;
-          break;
-        case "shell":
-          lang = StreamLanguage.define(
-            (await import("@codemirror/legacy-modes/mode/shell")).shell,
-          );
-          break;
-        case "markdown": {
-          const m = await import("@codemirror/lang-markdown");
-          lang = m.markdown({ base: m.markdownLanguage }).language;
-          break;
-        }
-      }
-      loadedLanguages.set(key, lang);
-      return lang;
-    } catch {
-      loadedLanguages.set(key, null);
-      return null;
-    } finally {
-      pendingLanguages.delete(key);
-    }
-  })();
-
-  pendingLanguages.set(key, promise);
-  return promise;
+  return loadSyntaxLanguage(key).then((loaded) => loaded?.language ?? null);
 }
 
 export function highlightLines(

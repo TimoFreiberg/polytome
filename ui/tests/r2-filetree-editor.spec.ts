@@ -392,7 +392,7 @@ test.describe("Round-2 audit: FileTree, FileViewer/CodeEditor, MarkdownView & Li
     await expect(notice).toHaveText("Couldn't copy to clipboard");
   });
 
-  test("FileViewer & CodeEditor: breadcrumbs, transient Meta+G Go-to-Line, word-wrap toggle, and Deleted on disk banner", async ({
+  test("FileViewer & CodeEditor: breadcrumbs, transient Ctrl+G Go-to-Line, word-wrap toggle, and Deleted on disk banner", async ({
     page,
   }) => {
     page.on("pageerror", (err) => {
@@ -415,10 +415,10 @@ test.describe("Round-2 audit: FileTree, FileViewer/CodeEditor, MarkdownView & Li
     await expect(viewer.locator('[data-file-crumb-dir="src/deep/nested"]')).toHaveText("nested");
     await expect(viewer.locator("[data-file-crumb-name]")).toHaveText("app.ts");
 
-    // No always-visible Go-to-Line form; Meta+G opens transient popover
+    // No always-visible Go-to-Line form; Ctrl+G opens transient popover
     await expect(viewer.locator("[data-file-goto-popover]")).toHaveCount(0);
     await viewer.locator(".cm-content").click();
-    await page.keyboard.press("Meta+g");
+    await page.keyboard.press("Control+g");
     const popover = viewer.locator("[data-file-goto-popover]");
     await expect(popover).toBeVisible();
     await viewer.locator("[data-file-goto-input]").fill("4");

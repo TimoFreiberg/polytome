@@ -198,10 +198,10 @@ test.describe("Slice I3: External Open-In & Resilient WS Auto-Reconnect", () => 
         rel_path: "main.rs",
       });
 
-    // Click file row to open FileViewer, open Go-to-Line popover via Meta+g, jump to line 3, copy path, and Open in editor
+    // Click file row to open FileViewer, open Go-to-Line popover via Control+g, jump to line 3, copy path, and Open in editor
     await row.click();
     await expect(p.locator('[data-file-viewer][data-file-path="main.rs"]')).toBeVisible();
-    await p.keyboard.press("Meta+g");
+    await p.keyboard.press("Control+g");
     await expect(p.locator("[data-file-goto-input]")).toBeVisible();
     await p.locator("[data-file-goto-input]").fill("3");
     await p.locator("[data-file-goto-input]").press("Enter");

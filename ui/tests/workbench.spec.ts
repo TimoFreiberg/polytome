@@ -1048,13 +1048,10 @@ test("H3 regression: dirty preview guard, reopenClosedTab index fidelity & previ
     });
     const tabA = page.locator('[data-tab-id="fs:src/h3-a.ts"]');
     await expect(tabA).toHaveAttribute("data-preview", "true");
-    await page.evaluate(() => {
-      window.dispatchEvent(
-        new CustomEvent("pt-set-file-dirty", {
-          detail: { rel_path: "src/h3-a.ts", dirty: true },
-        }),
-      );
-    });
+    const viewerA = page.locator('[data-file-viewer][data-file-path="src/h3-a.ts"]');
+    await expect(viewerA.locator(".cm-content")).toBeVisible();
+    await viewerA.locator(".cm-line").first().click();
+    await page.keyboard.type("// dirty ");
     await expect(tabA).toHaveAttribute("data-dirty", "true");
 
     await page.evaluate(() => {
@@ -1069,13 +1066,12 @@ test("H3 regression: dirty preview guard, reopenClosedTab index fidelity & previ
     await expect(tabB).toHaveAttribute("data-preview", "true");
     await expect(page.locator('.rs-tab[data-preview="true"]')).toHaveCount(1);
 
-    // Clear dirty flag on h3-a.ts and pin a, b, c in known order [a, b, c].
+    // Save h3-a.ts to clear its dirty flag, then pin a, b, c in known order [a, b, c].
+    await tabA.click();
+    await expect(viewerA).toBeVisible();
+    await viewerA.locator("[data-file-save]").click();
+    await expect(tabA).not.toHaveAttribute("data-dirty", "true");
     await page.evaluate(() => {
-      window.dispatchEvent(
-        new CustomEvent("pt-set-file-dirty", {
-          detail: { rel_path: "src/h3-a.ts", dirty: false },
-        }),
-      );
       window.dispatchEvent(
         new CustomEvent("pt-open-file", { detail: { rel_path: "src/h3-a.ts", pin: true } }),
       );

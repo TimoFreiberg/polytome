@@ -25,7 +25,6 @@ import {
 } from "@codemirror/view";
 import {
   HighlightStyle,
-  StreamLanguage,
   bracketMatching,
   foldGutter,
   foldKeymap,
@@ -36,6 +35,11 @@ import {
 import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { defaultKeymap, history, historyKeymap, invertedEffects } from "@codemirror/commands";
 import { tags } from "@lezer/highlight";
+import {
+  getCachedSyntaxLanguage,
+  languageKeyForPath,
+  loadSyntaxLanguage,
+} from "./syntaxLanguages";
 
 export type CodeEditorHandle = {
   view: EditorView;
@@ -60,7 +64,6 @@ export type CodeEditorProps = {
     rawSrc: string,
   ) => Promise<{ dataUrl: string; resolvedPath: string } | null>;
   onChange?: (nextText: string) => void;
-  onSave?: () => void;
   onReady?: (handle: CodeEditorHandle) => void;
   onCleanupView?: () => void;
 };
@@ -251,108 +254,6 @@ const polytokenHighlightStyle = HighlightStyle.define([
   { tag: [tags.meta, tags.processingInstruction], color: "var(--mut)" },
   { tag: tags.invalid, color: "var(--error)" },
 ]);
-
-const languageCache = new Map<string, Extension>();
-
-function extensionOf(relPath: string): string {
-  const base = relPath.split("/").pop() ?? relPath;
-  const dot = base.lastIndexOf(".");
-  return dot <= 0 ? "" : base.slice(dot + 1).toLowerCase();
-}
-
-function languageKeyForPath(relPath: string): string | null {
-  switch (extensionOf(relPath)) {
-    case "rs":
-      return "rust";
-    case "ts":
-    case "mts":
-    case "cts":
-      return "typescript";
-    case "tsx":
-      return "tsx";
-    case "jsx":
-      return "jsx";
-    case "js":
-    case "mjs":
-    case "cjs":
-      return "javascript";
-    case "json":
-    case "jsonc":
-      return "json";
-    case "yml":
-    case "yaml":
-      return "yaml";
-    case "toml":
-      return "toml";
-    case "css":
-      return "css";
-    case "html":
-    case "htm":
-      return "html";
-    case "py":
-      return "python";
-    case "sh":
-    case "bash":
-    case "zsh":
-      return "shell";
-    case "md":
-    case "markdown":
-      return "markdown";
-    default:
-      return null;
-  }
-}
-
-async function loadLanguageForKey(key: string): Promise<Extension | null> {
-  const cached = languageCache.get(key);
-  if (cached) return cached;
-  let extension: Extension | null = null;
-  switch (key) {
-    case "rust":
-      extension = (await import("@codemirror/lang-rust")).rust();
-      break;
-    case "typescript":
-      extension = (await import("@codemirror/lang-javascript")).javascript({ typescript: true });
-      break;
-    case "tsx":
-      extension = (await import("@codemirror/lang-javascript")).javascript({ typescript: true, jsx: true });
-      break;
-    case "jsx":
-      extension = (await import("@codemirror/lang-javascript")).javascript({ jsx: true });
-      break;
-    case "javascript":
-      extension = (await import("@codemirror/lang-javascript")).javascript();
-      break;
-    case "json":
-      extension = (await import("@codemirror/lang-json")).json();
-      break;
-    case "yaml":
-      extension = (await import("@codemirror/lang-yaml")).yaml();
-      break;
-    case "toml":
-      extension = StreamLanguage.define((await import("@codemirror/legacy-modes/mode/toml")).toml);
-      break;
-    case "css":
-      extension = (await import("@codemirror/lang-css")).css();
-      break;
-    case "html":
-      extension = (await import("@codemirror/lang-html")).html();
-      break;
-    case "python":
-      extension = (await import("@codemirror/lang-python")).python();
-      break;
-    case "shell":
-      extension = StreamLanguage.define((await import("@codemirror/legacy-modes/mode/shell")).shell);
-      break;
-    case "markdown": {
-      const m = await import("@codemirror/lang-markdown");
-      extension = m.markdown({ base: m.markdownLanguage });
-      break;
-    }
-  }
-  if (extension) languageCache.set(key, extension);
-  return extension;
-}
 
 const markdownExtCache: {
   source?: typeof import("./editor/markdown").markdownSourceStyling;
@@ -637,7 +538,7 @@ export function CodeEditor(props: CodeEditorProps) {
       view?.dispatch({ effects: languageCompartment.reconfigure([]) });
       return;
     }
-    const cached = languageCache.get(key);
+    const cached = getCachedSyntaxLanguage(key)?.extension;
     if (cached) {
       appliedLangKey = key;
       setLoadedLang(key);
@@ -648,9 +549,10 @@ export function CodeEditor(props: CodeEditorProps) {
       }
       return;
     }
-    void loadLanguageForKey(key)
-      .then((extension) => {
+    void loadSyntaxLanguage(key)
+      .then((loaded) => {
         if (disposed || seq !== langLoadSeq || !view) return;
+        const extension = loaded?.extension ?? null;
         appliedLangKey = extension ? key : null;
         setLoadedLang(extension ? key : "plain");
         view.dispatch({
@@ -671,7 +573,7 @@ export function CodeEditor(props: CodeEditorProps) {
 
   onMount(() => {
     const initialKey = languageKeyForPath(props.relPath);
-    const initialCached = initialKey ? languageCache.get(initialKey) : undefined;
+    const initialCached = initialKey ? getCachedSyntaxLanguage(initialKey)?.extension : undefined;
     if (initialKey && initialCached) {
       appliedLangKey = initialKey;
       setLoadedLang(initialKey);
@@ -722,16 +624,6 @@ export function CodeEditor(props: CodeEditorProps) {
         wordWrapCompartment.of(props.wordWrap ? EditorView.lineWrapping : []),
         search({ top: true }),
         keymap.of([
-          {
-            key: "Mod-s",
-            run: () => {
-              if (!props.readOnly && props.onSave) {
-                props.onSave();
-                return true;
-              }
-              return false;
-            },
-          },
           ...searchKeymap,
           ...historyKeymap,
           ...foldKeymap,
@@ -800,17 +692,6 @@ export function CodeEditor(props: CodeEditorProps) {
         e.preventDefault();
         e.stopPropagation();
         openSearchPanel(view);
-      } else if (
-        (e.metaKey || e.ctrlKey) &&
-        !e.shiftKey &&
-        !e.altKey &&
-        e.code === "KeyS" &&
-        !props.readOnly &&
-        props.onSave
-      ) {
-        e.preventDefault();
-        e.stopPropagation();
-        props.onSave();
       }
     };
     hostEl.addEventListener("keydown", onHostKeyDown);

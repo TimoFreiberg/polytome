@@ -2466,11 +2466,13 @@ article img {
 .find-count.find-unmatched {
   color: var(--error);
 }
-::highlight(pt-find) {
+::highlight(pt-find),
+::highlight(pt-md-find) {
   background-color: color-mix(in srgb, var(--gold) 26%, transparent);
   color: inherit;
 }
-::highlight(pt-find-current) {
+::highlight(pt-find-current),
+::highlight(pt-md-find-current) {
   background-color: color-mix(in srgb, var(--gold) 58%, transparent);
   color: inherit;
 }
@@ -5646,7 +5648,7 @@ input.jj-rev-input,
 .file-crumb-dir { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 1px 3px; border: 0; border-radius: 3px; background: transparent; color: var(--mut); font: inherit; cursor: pointer; }
 .file-crumb-dir:hover, .file-crumb-dir:focus-visible { color: var(--fg); background: var(--hover); outline: none; }
 .file-crumb-sep { flex: none; color: var(--dim); user-select: none; }
-.file-crumb-name { flex: 0 0 auto; white-space: nowrap; color: var(--fg); font-weight: 500; }
+.file-crumb-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); font-weight: 500; }
 .file-actions { flex: 0 0 auto; flex-shrink: 0; display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
 .file-icon-btn { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; padding: 0; border: 1px solid transparent; border-radius: var(--radius); background: transparent; color: var(--mut); cursor: pointer; }
 .file-icon-btn svg.lucide { width: 13.5px; height: 13.5px; }
@@ -5791,6 +5793,7 @@ input.jj-rev-input,
 .file-conflict-compare-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 10px; font-size: calc(11.5px * var(--pt-font-scale, 1)); color: var(--mut); background: var(--rail); border-bottom: 1px solid var(--line); }
 .file-conflict-diff { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 6px 0; font-size: calc(12px * var(--pt-font-scale, 1)); line-height: 1.45; }
 .file-save-btn { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; font-size: calc(11px * var(--pt-font-scale, 1)); border: 1px solid var(--line); border-radius: var(--radius); white-space: nowrap; }
+.file-save-btn.file-save-icon-only { width: 24px; height: 24px; padding: 0; justify-content: center; }
 .file-save-btn svg.lucide { width: 12px; height: 12px; }
 .file-save-btn:disabled { opacity: 0.45; cursor: default; }
 
@@ -5798,6 +5801,11 @@ input.jj-rev-input,
 .md-mode-switch { flex: none; display: inline-flex; align-items: center; padding: 1px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); gap: 1px; }
 .md-mode-btn { padding: 2px 6px; font-size: calc(11px * var(--pt-font-scale, 1)); border-radius: calc(var(--radius) - 2px); color: var(--mut); white-space: nowrap; }
 .md-mode-btn.chosen { color: var(--fg); background: var(--active); font-weight: 500; }
+
+.file-toolbar-compact { padding: 4px 6px; gap: 4px; }
+.file-toolbar-compact .file-actions { gap: 2px; }
+.file-toolbar-compact .file-meta { display: none; }
+.file-toolbar-compact .md-mode-btn { padding: 2px 4px; font-size: calc(10.5px * var(--pt-font-scale, 1)); }
 
 @container (max-width: 480px) {
   .file-toolbar { padding: 4px 6px; gap: 4px 6px; }
@@ -5816,7 +5824,7 @@ input.jj-rev-input,
     padding: 2px 4px;
     font-size: calc(10.5px * var(--pt-font-scale, 1));
   }
-  .file-bar.file-toolbar .file-save-btn {
+  .file-bar.file-toolbar .file-save-btn:not(.file-save-icon-only) {
     padding: 2px 5px;
   }
 }
@@ -5898,7 +5906,10 @@ input.jj-rev-input,
     font-size: calc(10.5px * var(--pt-font-scale, 1));
   }
 }
-.md-view { flex: 1; min-height: 0; min-width: 0; background: var(--bg); }
+.md-view-wrap { position: relative; flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+.md-view-wrap .find-bar { right: 10px; width: min(360px, calc(100% - 20px)); }
+.md-view-wrap .find-bar input { min-width: 52px; }
+.md-view { flex: 1; min-height: 0; min-width: 0; background: var(--bg); outline: none; }
 .md-view-inner { max-width: 760px; margin: 0 auto; padding: 22px 24px 40px; font-size: calc(15px * var(--pt-font-scale, 1)); line-height: 1.65; overflow-wrap: anywhere; }
 .md-frontmatter { margin: 0 0 18px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--rail); }
 .md-frontmatter > summary { padding: 6px 10px; font-size: calc(12px * var(--pt-font-scale, 1)); font-weight: 600; color: var(--mut); user-select: none; }

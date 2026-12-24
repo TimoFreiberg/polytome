@@ -30,6 +30,8 @@ import {
   Check,
   Code2,
   Copy,
+  CornerDownRight,
+  Ellipsis,
   ExternalLink,
   Eye,
   Link2,
@@ -40,6 +42,7 @@ import {
   WrapText,
   X,
 } from "lucide-solid";
+import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import {
   normalizeTodoStatus,
   TodoProgressRing,
@@ -2048,7 +2051,11 @@ function FileViewer(
   const [bannerDismissed, setBannerDismissed] = createSignal(false);
   const [showRetainedDiff, setShowRetainedDiff] = createSignal(false);
   const [copiedPath, setCopiedPath] = createSignal(false);
+  const [toolbarWidth, setToolbarWidth] = createSignal(0);
+  const [overflowMenu, setOverflowMenu] = createSignal<{ x: number; y: number } | null>(null);
   let viewerEl: HTMLDivElement | undefined;
+  let toolbarEl: HTMLDivElement | undefined;
+  let overflowBtnEl: HTMLButtonElement | undefined;
   let altsWrapEl: HTMLDivElement | undefined;
   let gotoPopoverEl: HTMLFormElement | undefined;
   let gotoInputEl: HTMLInputElement | undefined;
@@ -2073,6 +2080,21 @@ function FileViewer(
   const alternatives = () => resolution()?.alternatives ?? [];
   const isMarkdown = () => isMarkdownRelPath(p.relPath);
   const isReadMode = () => isMarkdown() && mdMode() === "read";
+  const compactToolbar = () => {
+    const w = toolbarWidth();
+    if (w <= 0) return false;
+    if (isMarkdown() || p.onPreviewArtifact) return w < 440;
+    return w < 360;
+  };
+  const iconOnlySave = () => {
+    const w = toolbarWidth();
+    if (w <= 0) return false;
+    return isMarkdown() ? w < 310 : w < 260;
+  };
+  const hideDirCrumbs = () => {
+    const w = toolbarWidth();
+    return w > 0 && w < 310;
+  };
   const pathBreadcrumbs = createMemo(() => {
     const parts = p.relPath.split("/").filter(Boolean);
     if (parts.length === 0) {
@@ -2095,6 +2117,7 @@ function FileViewer(
     if (!isActive()) {
       setAltsOpen(false);
       setGotoOpen(false);
+      setOverflowMenu(null);
     }
   });
 
@@ -2554,29 +2577,22 @@ function FileViewer(
   }
 
   onMount(() => {
-    const onDirtyEvent = (ev: Event) => {
-      const d = (ev as CustomEvent<{ key?: string; session_key?: string; rel_path?: string; dirty?: boolean }>).detail;
-      if (!d) return;
-      if (d.key) setFileDirty(d.key, !!d.dirty);
-      else if (d.rel_path === p.relPath && (!d.session_key || d.session_key === p.view.session_key)) {
-        setFileDirty(dirtyKey(), !!d.dirty);
+    let ro: ResizeObserver | undefined;
+    if (toolbarEl) {
+      setToolbarWidth(toolbarEl.clientWidth);
+      if (typeof ResizeObserver !== "undefined") {
+        ro = new ResizeObserver((entries) => {
+          const entry = entries[0];
+          const next = entry ? Math.round(entry.contentRect.width) : (toolbarEl?.clientWidth ?? 0);
+          setToolbarWidth(next);
+          if (next >= 440) setOverflowMenu(null);
+        });
+        ro.observe(toolbarEl);
       }
-    };
-    const onSaveActiveFile = (ev: Event) => {
-      if (!untrack(isActive)) return;
-      const d = (ev as CustomEvent<{ session_key?: string }>).detail;
-      if (d?.session_key && d.session_key !== p.view.session_key) return;
-      void handleSave();
-    };
+    }
+
     const onWindowKeyDown = (ev: KeyboardEvent) => {
-      if (
-        ev.defaultPrevented ||
-        ev.isComposing ||
-        !untrack(isActive) ||
-        !(ev.metaKey || ev.ctrlKey) ||
-        ev.shiftKey ||
-        ev.altKey
-      ) {
+      if (ev.defaultPrevented || ev.isComposing || !untrack(isActive)) {
         return;
       }
       const target = ev.target as Node | null;
@@ -2587,25 +2603,32 @@ function FileViewer(
         !!(viewerEl && viewerEl.contains(target));
       if (!inScope) return;
 
-      if (ev.code === "KeyS") {
+      if (
+        (ev.metaKey || ev.ctrlKey) &&
+        !ev.shiftKey &&
+        !ev.altKey &&
+        ev.code === "KeyS"
+      ) {
         ev.preventDefault();
         ev.stopPropagation();
         void handleSave();
-      } else if (ev.code === "KeyG" && !untrack(isReadMode) && !untrack(isMissingFile)) {
-        if (target instanceof HTMLElement && target.closest(".cm-panel.cm-search")) {
-          return;
-        }
+      } else if (
+        ev.ctrlKey &&
+        !ev.metaKey &&
+        !ev.altKey &&
+        !ev.shiftKey &&
+        ev.key.toLowerCase() === "g" &&
+        !untrack(isReadMode) &&
+        !untrack(isMissingFile)
+      ) {
         ev.preventDefault();
         ev.stopPropagation();
         setGotoOpen(true);
       }
     };
-    window.addEventListener("pt-set-file-dirty", onDirtyEvent);
-    window.addEventListener("pt-save-active-file", onSaveActiveFile);
     window.addEventListener("keydown", onWindowKeyDown, true);
     onCleanup(() => {
-      window.removeEventListener("pt-set-file-dirty", onDirtyEvent);
-      window.removeEventListener("pt-save-active-file", onSaveActiveFile);
+      ro?.disconnect();
       window.removeEventListener("keydown", onWindowKeyDown, true);
     });
   });
@@ -2783,6 +2806,94 @@ function FileViewer(
     editorHandle()?.view.focus();
   }
 
+  function refreshFile() {
+    if (isDirty()) void handleExternalChange();
+    else {
+      void Promise.resolve(refetch()).then((res) => {
+        if (res !== undefined) setReloadRev((n) => n + 1);
+      });
+    }
+  }
+
+  function triggerReadFind() {
+    window.dispatchEvent(
+      new CustomEvent("pt-pane-find", {
+        detail: { paneId: p.pane.id, sessionKey: p.view.session_key },
+      }),
+    );
+  }
+
+  const overflowItems = createMemo((): ContextMenuItem[] => {
+    const items: ContextMenuItem[] = [];
+    if (p.onPreviewArtifact) {
+      items.push({
+        label: "Preview artifact",
+        icon: () => <Eye />,
+        attrs: { "data-artifact-preview": "" },
+        onSelect: () => p.onPreviewArtifact?.(),
+      });
+    }
+    if (!isReadMode()) {
+      items.push(
+        {
+          label: wordWrap() ? "Disable word wrap" : "Enable word wrap",
+          icon: () => <WrapText />,
+          attrs: { "data-file-word-wrap": "" },
+          onSelect: () => setWordWrap((v) => !v),
+        },
+        {
+          label: "Go to line",
+          icon: () => <CornerDownRight />,
+          shortcut: "⌃G",
+          attrs: { "data-file-goto-trigger": "" },
+          onSelect: () => setGotoOpen(true),
+        },
+      );
+    } else {
+      items.push({
+        label: "Find in document",
+        icon: () => <Search />,
+        shortcut: "⌘F",
+        attrs: { "data-md-find-trigger": "" },
+        onSelect: triggerReadFind,
+      });
+    }
+    items.push(
+      { kind: "separator" },
+      {
+        label: copiedPath() ? "Copied path" : "Copy path",
+        icon: () => (copiedPath() ? <Check /> : <Copy />),
+        attrs: { "data-copy-file-path": "" },
+        onSelect: () => void copyFilePath(),
+      },
+      {
+        label: "Open in editor",
+        icon: () => <ExternalLink />,
+        disabled: isRemote() || !projectRoot(),
+        title: isRemote() ? "Not available over SSH yet" : "Open in editor",
+        attrs: { "data-open-in-editor": "" },
+        onSelect: () => void openInExternalEditor(),
+      },
+      {
+        label: "Refresh file",
+        icon: () => <RefreshCw />,
+        attrs: { "data-file-refresh": "" },
+        onSelect: refreshFile,
+      },
+    );
+    return items;
+  });
+
+  function toggleOverflowMenu() {
+    if (overflowMenu()) {
+      setOverflowMenu(null);
+      return;
+    }
+    const rect = overflowBtnEl?.getBoundingClientRect();
+    if (!rect) return;
+    setOverflowMenu({ x: rect.right, y: rect.bottom + 4 });
+  }
+
   return (
     <div
       class="file-viewer"
@@ -2791,7 +2902,11 @@ function FileViewer(
       data-file-path={p.relPath}
       data-dirty={isDirty() ? "true" : undefined}
     >
-      <div class="file-bar file-toolbar">
+      <div
+        class="file-bar file-toolbar"
+        classList={{ "file-toolbar-compact": compactToolbar() }}
+        ref={toolbarEl}
+      >
         <div class="file-head">
           <nav
             class="file-breadcrumbs mono"
@@ -2799,22 +2914,24 @@ function FileViewer(
             data-file-breadcrumbs
             title={p.relPath}
           >
-            <For each={pathBreadcrumbs().dirs}>
-              {(dir) => (
-                <>
-                  <button
-                    type="button"
-                    class="file-crumb-dir"
-                    data-file-crumb-dir={dir.path}
-                    title={`Reveal ${dir.path} in file tree`}
-                    onClick={() => openBreadcrumbDir(dir.path)}
-                  >
-                    {dir.label}
-                  </button>
-                  <span class="file-crumb-sep" aria-hidden="true">/</span>
-                </>
-              )}
-            </For>
+            <Show when={!hideDirCrumbs()}>
+              <For each={pathBreadcrumbs().dirs}>
+                {(dir) => (
+                  <>
+                    <button
+                      type="button"
+                      class="file-crumb-dir"
+                      data-file-crumb-dir={dir.path}
+                      title={`Reveal ${dir.path} in file tree`}
+                      onClick={() => openBreadcrumbDir(dir.path)}
+                    >
+                      {dir.label}
+                    </button>
+                    <span class="file-crumb-sep" aria-hidden="true">/</span>
+                  </>
+                )}
+              </For>
+            </Show>
             <span class="file-crumb-name" data-file-crumb-name>
               {pathBreadcrumbs().file}
             </span>
@@ -2922,7 +3039,7 @@ function FileViewer(
                 </button>
               </div>
             </Show>
-            <Show when={p.onPreviewArtifact}>
+            <Show when={p.onPreviewArtifact && !compactToolbar()}>
               <button
                 type="button"
                 class="artifact-toggle-btn"
@@ -2938,72 +3055,115 @@ function FileViewer(
               <button
                 type="button"
                 class="file-save-btn"
-                classList={{ primary: isDirty() }}
+                classList={{
+                  primary: isDirty(),
+                  "file-save-icon-only": iconOnlySave(),
+                }}
                 data-file-save
                 disabled={!isDirty() || saving()}
                 title="Save file (⌘S)"
+                aria-label={saving() ? "Saving…" : "Save file"}
                 onClick={() => void handleSave()}
               >
                 <Save />
-                <span>{saving() ? "Saving…" : "Save"}</span>
+                <Show when={!iconOnlySave()}>
+                  <span>{saving() ? "Saving…" : "Save"}</span>
+                </Show>
               </button>
             </Show>
-            <Show when={!isReadMode()}>
+            <Show
+              when={!compactToolbar()}
+              fallback={
+                <button
+                  type="button"
+                  ref={overflowBtnEl}
+                  class="file-icon-btn"
+                  classList={{ active: !!overflowMenu() }}
+                  data-file-toolbar-overflow
+                  aria-haspopup="menu"
+                  aria-expanded={!!overflowMenu()}
+                  aria-label="More file actions"
+                  title="More file actions"
+                  onClick={toggleOverflowMenu}
+                >
+                  <Ellipsis />
+                </button>
+              }
+            >
+              <Show when={!isReadMode()}>
+                <button
+                  type="button"
+                  class="file-icon-btn"
+                  classList={{ active: wordWrap() }}
+                  data-file-word-wrap
+                  aria-pressed={wordWrap()}
+                  title={wordWrap() ? "Disable word wrap" : "Enable word wrap"}
+                  aria-label="Toggle word wrap"
+                  onClick={() => setWordWrap((v) => !v)}
+                >
+                  <WrapText />
+                </button>
+                <button
+                  type="button"
+                  class="file-icon-btn"
+                  data-file-goto-trigger
+                  title="Go to line (⌃G)"
+                  aria-label="Go to line"
+                  onClick={() => setGotoOpen(true)}
+                >
+                  <CornerDownRight />
+                </button>
+              </Show>
               <button
                 type="button"
                 class="file-icon-btn"
-                classList={{ active: wordWrap() }}
-                data-file-word-wrap
-                aria-pressed={wordWrap()}
-                title={wordWrap() ? "Disable word wrap" : "Enable word wrap"}
-                aria-label="Toggle word wrap"
-                onClick={() => setWordWrap((v) => !v)}
+                data-copy-file-path
+                title={copiedPath() ? "Copied path" : "Copy path"}
+                aria-label="Copy path"
+                onClick={() => void copyFilePath()}
               >
-                <WrapText />
+                <Show when={copiedPath()} fallback={<Copy />}>
+                  <Check />
+                </Show>
+              </button>
+              <button
+                type="button"
+                class="file-icon-btn"
+                data-open-in-editor
+                disabled={isRemote() || !projectRoot()}
+                title={isRemote() ? "Not available over SSH yet" : "Open in editor"}
+                aria-label="Open in editor"
+                onClick={() => void openInExternalEditor()}
+              >
+                <ExternalLink />
+              </button>
+              <button
+                type="button"
+                class="file-icon-btn ft-refresh"
+                data-file-refresh
+                title="Refresh file"
+                aria-label="Refresh file"
+                onClick={refreshFile}
+              >
+                <RefreshCw />
               </button>
             </Show>
-            <button
-              type="button"
-              class="file-icon-btn"
-              data-copy-file-path
-              title={copiedPath() ? "Copied path" : "Copy path"}
-              aria-label="Copy path"
-              onClick={() => void copyFilePath()}
-            >
-              <Show when={copiedPath()} fallback={<Copy />}>
-                <Check />
-              </Show>
-            </button>
-            <button
-              type="button"
-              class="file-icon-btn"
-              data-open-in-editor
-              disabled={isRemote() || !projectRoot()}
-              title={isRemote() ? "Not available over SSH yet" : "Open in editor"}
-              aria-label="Open in editor"
-              onClick={() => void openInExternalEditor()}
-            >
-              <ExternalLink />
-            </button>
-            <button
-              type="button"
-              class="file-icon-btn ft-refresh"
-              title="Refresh file"
-              aria-label="Refresh file"
-              onClick={() => {
-                if (isDirty()) void handleExternalChange();
-                else {
-                  void Promise.resolve(refetch()).then((res) => {
-                    if (res !== undefined) setReloadRev((n) => n + 1);
-                  });
-                }
-              }}
-            >
-              <RefreshCw />
-            </button>
           </div>
         </Show>
       </div>
+      <Show when={overflowMenu()}>
+        {(pos) => (
+          <ContextMenu
+            x={pos().x}
+            y={pos().y}
+            items={overflowItems()}
+            invoker={overflowBtnEl}
+            ariaLabel="File actions"
+            attrs={{ "data-file-toolbar-overflow-menu": "" }}
+            onClose={() => setOverflowMenu(null)}
+          />
+        )}
+      </Show>
       <Show when={gotoOpen() && !isReadMode() && !isMissingFile()}>
         <form
           ref={gotoPopoverEl}
@@ -3252,6 +3412,8 @@ function FileViewer(
                 relPath={p.relPath}
                 client={p.client}
                 view={p.view}
+                active={isActive()}
+                paneId={p.pane.id}
                 onOpenFile={openLinkedFile}
                 onScrollerReady={setMdScroller}
               />
@@ -3270,9 +3432,6 @@ function FileViewer(
               onOpenExternalUrl={(url) => openExternalUrl(url)}
               loadImage={loadMarkdownImage}
               onChange={handleEditorChange}
-              onSave={() => {
-                if (untrack(isActive)) void handleSave();
-              }}
               onReady={(handle) => setEditorHandle(handle)}
               onCleanupView={() => setEditorHandle(undefined)}
             />

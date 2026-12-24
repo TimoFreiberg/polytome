@@ -93,10 +93,9 @@ test("C3: file watcher auto-reloads clean files preserving scroll, shows dirty b
     const scrollAfter = await page.evaluate(() => document.querySelector<HTMLElement>("[data-file-scroller]")?.scrollTop ?? 0);
     expect(Math.abs(scrollAfter - scrollBefore)).toBeLessThan(20);
 
-    // 3. Mark dirty -> external write shows banner without clobbering; test Keep mine & Reload.
-    await page.evaluate(() => {
-      window.dispatchEvent(new CustomEvent("pt-set-file-dirty", { detail: { rel_path: "src/watched.ts", dirty: true } }));
-    });
+    // 3. Make a real edit to mark dirty -> external write shows banner without clobbering; test Keep mine & Reload.
+    await viewer.locator(".cm-line").first().click();
+    await page.keyboard.type("// local edit ");
     await expect(viewer).toHaveAttribute("data-dirty", "true");
 
     await writeFile(watchedFilePath, makeLines("DIRTY_EXTERNAL_V1"));
@@ -534,19 +533,19 @@ test("H1 regression: saveFileBuffer early-exit cleanup does not wedge subsequent
   const viewer = page.locator('[data-file-path="src/wedge.ts"]');
   await expect(viewer.locator(".cm-content")).toBeVisible();
 
-  // Mark dirty without creating a fileBuffers entry so saveFileBuffer hits the synchronous early-exit branch.
-  await page.evaluate(() => {
-    window.dispatchEvent(new CustomEvent("pt-set-file-dirty", { detail: { rel_path: "src/wedge.ts", dirty: true } }));
-  });
+  // Edit via CodeMirror, close via dirty-close Save & close, then reopen and verify Cmd+S is not wedged.
+  await viewer.locator(".cm-line").first().click();
+  await page.keyboard.press("Meta+ArrowLeft");
+  await page.keyboard.type("A-");
   await expect(viewer).toHaveAttribute("data-dirty", "true");
 
   await page.locator('[data-tab-close="fs:src/wedge.ts"]').click();
   await expect(page.locator("[data-dirty-close-confirm]")).toBeVisible();
   await page.locator("[data-dirty-close-save]").click();
   await expect(viewer).toHaveCount(0);
-  expect(bridge.writes).toHaveLength(0);
+  await expect.poll(() => bridge.writes.length).toBe(1);
 
-  // Reopen the same file, edit, and press Cmd+S -> must NOT be wedged; fs_write must fire.
+  // Reopen the same file, edit, and press Cmd+S -> must NOT be wedged; second fs_write must fire.
   await bridge.openFile("src/wedge.ts");
   await expect(viewer.locator(".cm-content")).toBeVisible();
   await viewer.locator(".cm-line").first().click();
@@ -555,12 +554,9 @@ test("H1 regression: saveFileBuffer early-exit cleanup does not wedge subsequent
   await expect(viewer).toHaveAttribute("data-dirty", "true");
   await page.keyboard.press("Meta+s");
 
-  await expect.poll(() => bridge.writes.length).toBe(1);
-  expect(bridge.writes[0]).toEqual({
-    rel_path: "src/wedge.ts",
-    content: "X-hello\n",
-    expected_sha256: "sha0",
-  });
+  await expect.poll(() => bridge.writes.length).toBe(2);
+  expect(bridge.writes[1]?.rel_path).toBe("src/wedge.ts");
+  expect(bridge.writes[1]?.content).toBe("X-A-hello\n");
   await expect(viewer).not.toHaveAttribute("data-dirty", "true");
   expect(pageErrors).toEqual([]);
 });

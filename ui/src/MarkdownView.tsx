@@ -1,6 +1,7 @@
-import { Show, createEffect, createMemo, onCleanup } from "solid-js";
+import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
+import { ChevronDown, ChevronUp, X } from "lucide-solid";
 import type { SessionViewSnapshot } from "./bridge-contract";
 import type { Live } from "./live";
 import { fsTarget } from "./FileTree";
@@ -13,6 +14,8 @@ export type MarkdownViewProps = {
   relPath: string;
   client: Live;
   view: SessionViewSnapshot;
+  active?: boolean;
+  paneId?: string;
   onOpenFile?: (relPath: string, opts?: { line?: number; pin?: boolean }) => void;
   onScrollerReady?: (el: HTMLElement | undefined) => void;
 };
@@ -142,12 +145,282 @@ function enhanceCallouts(fragment: DocumentFragment) {
   }
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 export function MarkdownView(p: MarkdownViewProps) {
+  let wrapEl: HTMLDivElement | undefined;
   let scrollerEl: HTMLDivElement | undefined;
   let bodyEl: HTMLDivElement | undefined;
+  let findInputEl: HTMLInputElement | undefined;
   let renderSeq = 0;
 
+  const [findOpen, setFindOpen] = createSignal(false);
+  const [findQuery, setFindQuery] = createSignal("");
+  const [findCaseSensitive, setFindCaseSensitive] = createSignal(false);
+  const [findIdx, setFindIdx] = createSignal(0);
+  const [findTotal, setFindTotal] = createSignal(0);
+  const [renderVersion, setRenderVersion] = createSignal(0);
+
+  let findRanges: Range[] = [];
+  let lastFindQuery = "";
+  let lastFindCaseSensitive = false;
+
   const parsed = createMemo(() => splitYamlFrontmatter(p.content));
+
+  function clearFindHighlights() {
+    try {
+      const hl = (CSS as unknown as { highlights?: Map<string, unknown> }).highlights;
+      hl?.delete("pt-md-find");
+      hl?.delete("pt-md-find-current");
+    } catch {
+      // Optional CSS Custom Highlight API.
+    }
+  }
+
+  function paintFindHighlights(idx: number) {
+    const r = findRanges[idx];
+    if (!r) return;
+    try {
+      const hlCtor = (
+        window as unknown as { Highlight?: new (...r: Range[]) => unknown }
+      ).Highlight;
+      const hlMap = (CSS as unknown as { highlights?: Map<string, unknown> })
+        .highlights;
+      if (hlCtor && hlMap) {
+        hlMap.set("pt-md-find", new hlCtor(...findRanges));
+        hlMap.set("pt-md-find-current", new hlCtor(r));
+      }
+    } catch {
+      // Optional CSS Custom Highlight API.
+    }
+  }
+
+  function scrollFindRangeIntoView(idx: number) {
+    const r = findRanges[idx];
+    if (!r || !scrollerEl) return;
+    paintFindHighlights(idx);
+    const rect = r.getBoundingClientRect();
+    const box = scrollerEl.getBoundingClientRect();
+    if (rect.height === 0 && rect.width === 0) return;
+    if (rect.top < box.top + 40 || rect.bottom > box.bottom - 32) {
+      scrollerEl.scrollTop += rect.top - box.top - scrollerEl.clientHeight * 0.4;
+    }
+  }
+
+  function recomputeFindMatches(scrollToMatch: boolean) {
+    clearFindHighlights();
+    findRanges = [];
+    const rawQ = findOpen() ? findQuery().trim() : "";
+    const caseSensitive = findCaseSensitive();
+    if (!rawQ || !scrollerEl) {
+      lastFindQuery = "";
+      lastFindCaseSensitive = caseSensitive;
+      setFindTotal(0);
+      setFindIdx(0);
+      return;
+    }
+    const queryChanged =
+      rawQ !== lastFindQuery || caseSensitive !== lastFindCaseSensitive;
+    lastFindQuery = rawQ;
+    lastFindCaseSensitive = caseSensitive;
+    const re = new RegExp(escapeRegExp(rawQ), caseSensitive ? "g" : "gi");
+    const root = scrollerEl.querySelector<HTMLElement>(".md-view-inner") ?? bodyEl ?? scrollerEl;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const parent = node.parentElement;
+        if (!parent) return NodeFilter.FILTER_REJECT;
+        if (parent.closest("[data-ui-control], [data-find-bar], script, style")) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        const details = parent.closest("details");
+        if (details && !details.open && !parent.closest("summary")) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    const BLOCK_SELECTOR =
+      "p, li, pre, td, th, h1, h2, h3, h4, h5, h6, blockquote, summary, .md-callout-title";
+    const blocks: Array<{ block: Element; nodes: Text[] }> = [];
+    while (walker.nextNode()) {
+      const textNode = walker.currentNode as Text;
+      if (!textNode.data.length) continue;
+      const block = textNode.parentElement?.closest(BLOCK_SELECTOR) ?? root;
+      const prev = blocks[blocks.length - 1];
+      if (prev && prev.block === block) {
+        prev.nodes.push(textNode);
+      } else {
+        blocks.push({ block, nodes: [textNode] });
+      }
+    }
+    for (const group of blocks) {
+      const segs: Array<{ node: Text; start: number; end: number }> = [];
+      let acc = "";
+      for (const n of group.nodes) {
+        const start = acc.length;
+        acc += n.data;
+        segs.push({ node: n, start, end: acc.length });
+      }
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(acc)) !== null) {
+        if (!m[0].length) {
+          re.lastIndex += 1;
+          continue;
+        }
+        const mStart = m.index;
+        const mEnd = mStart + m[0].length;
+        const sSeg = segs.find((s) => mStart >= s.start && mStart < s.end);
+        const eSeg = segs.find((s) => mEnd > s.start && mEnd <= s.end);
+        if (sSeg && eSeg) {
+          const range = document.createRange();
+          range.setStart(sSeg.node, mStart - sSeg.start);
+          range.setEnd(eSeg.node, mEnd - eSeg.start);
+          findRanges.push(range);
+        }
+      }
+    }
+    setFindTotal(findRanges.length);
+    if (!findRanges.length) {
+      setFindIdx(0);
+      return;
+    }
+    const nextIdx = queryChanged
+      ? 0
+      : Math.min(findIdx(), findRanges.length - 1);
+    setFindIdx(nextIdx);
+    if (queryChanged || scrollToMatch) {
+      scrollFindRangeIntoView(nextIdx);
+    } else {
+      paintFindHighlights(nextIdx);
+    }
+  }
+
+  function stepFind(delta: 1 | -1) {
+    if (!findRanges.length) return;
+    const next = (findIdx() + delta + findRanges.length) % findRanges.length;
+    setFindIdx(next);
+    scrollFindRangeIntoView(next);
+  }
+
+  function openFindBar() {
+    if (!findOpen()) {
+      setFindOpen(true);
+    }
+    queueMicrotask(() => {
+      findInputEl?.focus();
+      findInputEl?.select();
+    });
+  }
+
+  function closeFindBar() {
+    setFindOpen(false);
+    clearFindHighlights();
+    findRanges = [];
+    setFindTotal(0);
+    setFindIdx(0);
+    scrollerEl?.focus({ preventScroll: true });
+  }
+
+  createEffect(() => {
+    if (p.active === false) {
+      clearFindHighlights();
+      return;
+    }
+    if (!findOpen()) {
+      lastFindQuery = "";
+      clearFindHighlights();
+      return;
+    }
+    void findQuery();
+    void findCaseSensitive();
+    void renderVersion();
+    queueMicrotask(() => recomputeFindMatches(false));
+  });
+
+  onMount(() => {
+    const scopeRoot = () => wrapEl?.closest("[data-file-viewer]") ?? wrapEl;
+
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.defaultPrevented || p.active === false) return;
+      const root = scopeRoot();
+      if (!root) return;
+      const target = e.target as Node | null;
+      const activeEl = document.activeElement;
+      const inScope =
+        (target instanceof Node && root.contains(target)) ||
+        (activeEl instanceof Node && root.contains(activeEl));
+      const isNeutralFocus =
+        !activeEl ||
+        activeEl === document.body ||
+        activeEl === document.documentElement;
+
+      if (
+        inScope &&
+        (e.metaKey || e.ctrlKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.code === "KeyF"
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        openFindBar();
+        return;
+      }
+
+      if (
+        findOpen() &&
+        (inScope || isNeutralFocus) &&
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        e.code === "KeyG"
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        stepFind(e.shiftKey ? -1 : 1);
+        return;
+      }
+
+      if (findOpen() && (inScope || isNeutralFocus) && e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeFindBar();
+      }
+    };
+
+    const onPaneFind = (ev: Event) => {
+      if (p.active === false) return;
+      const detail = (
+        ev as CustomEvent<{
+          paneId?: string;
+          sessionKey?: string;
+          target?: Node | null;
+        }>
+      ).detail;
+      const root = scopeRoot();
+      if (!root) return;
+      const matchesPane =
+        (detail?.paneId &&
+          detail.paneId === p.paneId &&
+          (!detail.sessionKey || detail.sessionKey === p.view.session_key)) ||
+        (detail?.target instanceof Node && root.contains(detail.target)) ||
+        (!detail &&
+          document.activeElement instanceof Node &&
+          root.contains(document.activeElement));
+      if (!matchesPane) return;
+      ev.preventDefault();
+      openFindBar();
+    };
+
+    window.addEventListener("keydown", onWindowKeyDown, true);
+    window.addEventListener("pt-pane-find", onPaneFind);
+    onCleanup(() => {
+      window.removeEventListener("keydown", onWindowKeyDown, true);
+      window.removeEventListener("pt-pane-find", onPaneFind);
+    });
+  });
 
   createEffect(() => {
     const body = parsed().body;
@@ -255,6 +528,7 @@ export function MarkdownView(p: MarkdownViewProps) {
         return true;
       },
     });
+    setRenderVersion((n) => n + 1);
 
     for (const item of pendingImages) {
       void (async () => {
@@ -277,6 +551,7 @@ export function MarkdownView(p: MarkdownViewProps) {
 
   onCleanup(() => {
     renderSeq += 1;
+    clearFindHighlights();
     p.onScrollerReady?.(undefined);
   });
 
@@ -304,38 +579,127 @@ export function MarkdownView(p: MarkdownViewProps) {
   }
 
   return (
-    <div
-      class="scroll md-view"
-      data-markdown-view
-      data-md-path={p.relPath}
-      ref={(el) => { scrollerEl = el; p.onScrollerReady?.(el); }}
-      onClick={(e) => {
-        const a = (e.target as HTMLElement).closest("a");
-        if (!a || !scrollerEl?.contains(a)) return;
-        e.preventDefault();
-        e.stopPropagation();
-        const href = (a.getAttribute("href") ?? "").trim();
-        if (!href) return;
-        if (/^https?:\/\//i.test(href)) return openExternalUrl(href);
-        if (href.startsWith("#")) {
-          const slug = href.slice(1).toLowerCase();
-          for (const h of Array.from(bodyEl?.querySelectorAll<HTMLElement>("h1,h2,h3,h4,h5,h6") ?? [])) {
-            const id = (h.textContent ?? "").trim().toLowerCase().replace(/[^\w\s-]/g, "").replace(/\s+/g, "-");
-            if (id === slug) { h.scrollIntoView({ block: "start" }); break; }
+    <div class="md-view-wrap" ref={wrapEl}>
+      <Show when={findOpen()}>
+        <div
+          class="find-bar row"
+          role="search"
+          aria-label="Find in document"
+          data-md-find-bar
+          data-find-bar
+          data-ui-control
+        >
+          <input
+            ref={findInputEl}
+            type="text"
+            data-find-input
+            classList={{
+              "find-unmatched": Boolean(findQuery().trim()) && findTotal() === 0,
+            }}
+            aria-label="Find in document"
+            placeholder="Find in document…"
+            value={findQuery()}
+            onInput={(e) => setFindQuery(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                stepFind(e.shiftKey ? -1 : 1);
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                closeFindBar();
+              }
+            }}
+          />
+          <small
+            class="muted find-count"
+            classList={{
+              "find-unmatched": Boolean(findQuery().trim()) && findTotal() === 0,
+            }}
+            data-find-count
+            data-find-unmatched={
+              findQuery().trim() && findTotal() === 0 ? "true" : undefined
+            }
+          >
+            {findQuery().trim()
+              ? `${findTotal() ? findIdx() + 1 : 0} / ${findTotal()}`
+              : ""}
+          </small>
+          <button
+            type="button"
+            class="find-case-btn"
+            classList={{ chosen: findCaseSensitive() }}
+            data-find-case
+            title="Match case"
+            aria-label="Match case"
+            aria-pressed={findCaseSensitive()}
+            onClick={() => setFindCaseSensitive((v) => !v)}
+          >
+            Aa
+          </button>
+          <button
+            type="button"
+            data-find-prev
+            title="Previous match (⇧⌘G)"
+            aria-label="Previous match"
+            onClick={() => stepFind(-1)}
+          >
+            <ChevronUp />
+          </button>
+          <button
+            type="button"
+            data-find-next
+            title="Next match (⌘G)"
+            aria-label="Next match"
+            onClick={() => stepFind(1)}
+          >
+            <ChevronDown />
+          </button>
+          <button
+            type="button"
+            data-find-close
+            title="Close (Esc)"
+            aria-label="Close find"
+            onClick={closeFindBar}
+          >
+            <X />
+          </button>
+        </div>
+      </Show>
+      <div
+        class="scroll md-view"
+        tabindex="-1"
+        data-markdown-view
+        data-md-path={p.relPath}
+        ref={(el) => { scrollerEl = el; p.onScrollerReady?.(el); }}
+        onClick={(e) => {
+          const a = (e.target as HTMLElement).closest("a");
+          if (!a || !scrollerEl?.contains(a)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const href = (a.getAttribute("href") ?? "").trim();
+          if (!href) return;
+          if (/^https?:\/\//i.test(href)) return openExternalUrl(href);
+          if (href.startsWith("#")) {
+            const slug = href.slice(1).toLowerCase();
+            for (const h of Array.from(bodyEl?.querySelectorAll<HTMLElement>("h1,h2,h3,h4,h5,h6") ?? [])) {
+              const id = (h.textContent ?? "").trim().toLowerCase().replace(/[^\w\s-]/g, "").replace(/\s+/g, "-");
+              if (id === slug) { h.scrollIntoView({ block: "start" }); break; }
+            }
+            return;
           }
-          return;
-        }
-        void handleRelativeLinkClick(href);
-      }}
-    >
-      <div class="md-view-inner">
-        <Show when={parsed().frontmatter !== null}>
-          <details class="md-frontmatter" data-md-frontmatter>
-            <summary>Frontmatter</summary>
-            <pre class="mono md-frontmatter-code">{parsed().frontmatter}</pre>
-          </details>
-        </Show>
-        <div class="markdown md-body" data-md-body ref={bodyEl} />
+          void handleRelativeLinkClick(href);
+        }}
+      >
+        <div class="md-view-inner">
+          <Show when={parsed().frontmatter !== null}>
+            <details class="md-frontmatter" data-md-frontmatter>
+              <summary>Frontmatter</summary>
+              <pre class="mono md-frontmatter-code">{parsed().frontmatter}</pre>
+            </details>
+          </Show>
+          <div class="markdown md-body" data-md-body ref={bodyEl} />
+        </div>
       </div>
     </div>
   );
