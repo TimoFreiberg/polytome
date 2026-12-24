@@ -3222,6 +3222,16 @@ function clearFindHighlights() {
 
 const FOLLOW_SNAP_PX = 24;
 const JUMP_PILL_PX = 120;
+const LOCKED_RESTORE_SETTLE_MS = 150;
+const SCROLL_KEYS = new Set([
+  "ArrowUp",
+  "ArrowDown",
+  "PageUp",
+  "PageDown",
+  "Home",
+  "End",
+  " ",
+]);
 
 function hasUnmeasuredImage(el: HTMLElement): boolean {
   if (el instanceof HTMLImageElement) {
@@ -3306,10 +3316,16 @@ export function Transcript(p: {
     wrapEl!: HTMLDivElement,
     content!: HTMLDivElement,
     findInputEl: HTMLInputElement | undefined,
+    mounted = false,
+    activeSessionKey: string | undefined = undefined,
     follow = true,
     lastScrollTop = 0,
     lastClientHeight = 0,
     lockedRestoreTop: number | null = null,
+    lockedRestoreSettleTimer: number | undefined = undefined,
+    programmaticScrollTop: number | null = null,
+    programmaticScrollRaf = 0,
+    postLayoutScrollRaf = 0,
     readingAnchor: { node: HTMLElement; offsetTop: number } | null = null,
     adjustingAnchor = false,
     hydratedInitialItems = p.items.length > 0;
@@ -3569,8 +3585,7 @@ export function Transcript(p: {
     const delta = r.top - box.top - readingAnchor.offsetTop;
     if (Math.abs(delta) > 1) {
       adjustingAnchor = true;
-      el.scrollTop += delta;
-      lastScrollTop = el.scrollTop;
+      writeScrollTop(el.scrollTop + delta);
       persistScroll();
       requestAnimationFrame(() => {
         adjustingAnchor = false;
@@ -3578,23 +3593,134 @@ export function Transcript(p: {
     }
   }
 
-  function persistScroll() {
-    if (!p.sessionKey || !el) return;
-    savedScrollState.set(p.sessionKey, { top: el.scrollTop, follow });
+  function clearLockedRestoreSettleTimer() {
+    if (lockedRestoreSettleTimer !== undefined) {
+      window.clearTimeout(lockedRestoreSettleTimer);
+      lockedRestoreSettleTimer = undefined;
+    }
+  }
+
+  function clearLockedRestore() {
+    lockedRestoreTop = null;
+    clearLockedRestoreSettleTimer();
+  }
+
+  function clearProgrammaticScrollGuard() {
+    programmaticScrollTop = null;
+    if (programmaticScrollRaf) {
+      cancelAnimationFrame(programmaticScrollRaf);
+      programmaticScrollRaf = 0;
+    }
+  }
+
+  function cancelScrollMaintenance() {
+    clearLockedRestoreSettleTimer();
+    clearProgrammaticScrollGuard();
+    if (postLayoutScrollRaf) {
+      cancelAnimationFrame(postLayoutScrollRaf);
+      postLayoutScrollRaf = 0;
+    }
+  }
+
+  function markProgrammaticScroll() {
+    if (!el) return;
+    const applied = el.scrollTop;
+    lastScrollTop = applied;
+    programmaticScrollTop = applied;
+    if (programmaticScrollRaf) cancelAnimationFrame(programmaticScrollRaf);
+    programmaticScrollRaf = requestAnimationFrame(() => {
+      programmaticScrollRaf = 0;
+      programmaticScrollTop = null;
+    });
+  }
+
+  function writeScrollTop(target: number) {
+    if (!el) return;
+    el.scrollTop = target;
+    markProgrammaticScroll();
+  }
+
+  function persistScroll(sessionKey = activeSessionKey ?? p.sessionKey) {
+    if (!sessionKey || !el) return;
+    if (el.clientHeight === 0 || el.scrollHeight === 0) return;
+    if (lockedRestoreTop !== null) return;
+    savedScrollState.set(sessionKey, { top: el.scrollTop, follow });
   }
 
   function pinToBottom() {
     if (!el) return;
-    el.scrollTop = el.scrollHeight;
-    lastScrollTop = el.scrollTop;
+    writeScrollTop(el.scrollHeight);
     setShowJumpPill(false);
     if (!follow) captureReadingAnchor();
     persistScroll();
   }
 
+  function applyLockedRestore() {
+    if (!el || lockedRestoreTop === null) return;
+    const target = lockedRestoreTop;
+    writeScrollTop(target);
+    updateJumpPill();
+    captureReadingAnchor();
+    scheduleMinimapUpdate();
+
+    clearLockedRestoreSettleTimer();
+    const maxScroll = el.scrollHeight - el.clientHeight;
+    if (
+      el.clientHeight > 0 &&
+      el.scrollHeight > 0 &&
+      maxScroll >= target - 1 &&
+      Math.abs(el.scrollTop - target) <= 2
+    ) {
+      lockedRestoreSettleTimer = window.setTimeout(() => {
+        lockedRestoreSettleTimer = undefined;
+        if (!el || lockedRestoreTop !== target) return;
+        const curMax = el.scrollHeight - el.clientHeight;
+        if (curMax >= target - 1 && Math.abs(el.scrollTop - target) <= 2) {
+          lockedRestoreTop = null;
+          captureReadingAnchor();
+          persistScroll();
+        }
+      }, LOCKED_RESTORE_SETTLE_MS);
+    }
+  }
+
+  function schedulePostLayoutScroll() {
+    if (postLayoutScrollRaf) return;
+    postLayoutScrollRaf = requestAnimationFrame(() => {
+      postLayoutScrollRaf = 0;
+      if (!el) return;
+      if (lockedRestoreTop !== null) {
+        applyLockedRestore();
+      } else if (follow) {
+        pinToBottom();
+      }
+    });
+  }
+
+  function restoreScrollForSession(sessionKey: string | undefined) {
+    if (!el) return;
+    cancelScrollMaintenance();
+    readingAnchor = null;
+    const prev = sessionKey ? savedScrollState.get(sessionKey) : undefined;
+    if (prev && !prev.follow) {
+      follow = false;
+      lockedRestoreTop = prev.top;
+      applyLockedRestore();
+      schedulePostLayoutScroll();
+    } else {
+      follow = true;
+      clearLockedRestore();
+      pinToBottom();
+      schedulePostLayoutScroll();
+    }
+    lastClientHeight = el.clientHeight;
+    updateActiveMinimapTurn();
+    if (!follow && lockedRestoreTop === null) captureReadingAnchor();
+  }
+
   function resumeFollow() {
     if (!el) return;
-    lockedRestoreTop = null;
+    clearLockedRestore();
     follow = true;
     pinToBottom();
     updateActiveMinimapTurn();
@@ -3608,7 +3734,7 @@ export function Transcript(p: {
 
   function jumpToTurn(turnId: string) {
     if (!el || !content) return;
-    lockedRestoreTop = null;
+    clearLockedRestore();
     const target = content.querySelector<HTMLElement>(
       `article[data-turn="${CSS.escape(turnId)}"]`,
     );
@@ -3617,7 +3743,7 @@ export function Transcript(p: {
       const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
       follow = dist <= FOLLOW_SNAP_PX;
       setShowJumpPill(!follow && dist > JUMP_PILL_PX);
-      lastScrollTop = el.scrollTop;
+      markProgrammaticScroll();
       if (!follow) captureReadingAnchor();
       persistScroll();
     }
@@ -3838,6 +3964,7 @@ export function Transcript(p: {
     CSS.highlights?.delete("pt-search");
     setSearchPromptId(section === "prompt" ? targetTurnId : null);
     setSearchJumpRevealTurnId(section === "activity" ? targetTurnId : null);
+    clearLockedRestore();
     follow = false;
     updateJumpPill();
     setActiveTurnId(targetTurnId);
@@ -4035,11 +4162,10 @@ export function Transcript(p: {
     const box = el.getBoundingClientRect();
     if (rect.height === 0 && rect.width === 0) return;
     follow = false;
-    lockedRestoreTop = null;
+    clearLockedRestore();
     if (center || rect.top < box.top + 36 || rect.bottom > box.bottom - 36) {
       const offset = center ? (el.clientHeight - rect.height) / 2 : el.clientHeight * 0.4;
-      el.scrollTop += rect.top - box.top - offset;
-      lastScrollTop = el.scrollTop;
+      writeScrollTop(el.scrollTop + rect.top - box.top - offset);
       updateJumpPill();
       captureReadingAnchor();
       persistScroll();
@@ -4209,9 +4335,9 @@ export function Transcript(p: {
     setFindOpen(false);
     queueMicrotask(() => {
       if (saved && el) {
+        clearLockedRestore();
         follow = saved.follow;
-        el.scrollTop = saved.follow ? el.scrollHeight : saved.scrollTop;
-        lastScrollTop = el.scrollTop;
+        writeScrollTop(saved.follow ? el.scrollHeight : saved.scrollTop);
         updateJumpPill();
         if (!follow) captureReadingAnchor();
         persistScroll();
@@ -4234,37 +4360,58 @@ export function Transcript(p: {
       cancelAnimationFrame(minimapRaf);
       minimapRaf = 0;
     }
+    cancelScrollMaintenance();
     clearFindHighlights();
     persistScroll();
   });
 
-  onMount(() => {
-    const prev = p.sessionKey ? savedScrollState.get(p.sessionKey) : undefined;
-    if (prev && !prev.follow) {
-      follow = false;
-      lockedRestoreTop = prev.top;
-      el.scrollTop = prev.top;
-      lastScrollTop = el.scrollTop;
-      updateJumpPill();
-    } else {
-      follow = true;
-      lockedRestoreTop = null;
-      el.scrollTop = el.scrollHeight;
-      lastScrollTop = el.scrollTop;
-      setShowJumpPill(false);
+  createEffect(() => {
+    const nextKey = p.sessionKey;
+    if (!mounted) return;
+    if (nextKey === activeSessionKey) return;
+    if (
+      activeSessionKey &&
+      !savedScrollState.has(activeSessionKey) &&
+      lockedRestoreTop === null &&
+      el &&
+      el.clientHeight > 0 &&
+      el.scrollHeight > 0
+    ) {
+      savedScrollState.set(activeSessionKey, { top: lastScrollTop, follow });
     }
-    lastClientHeight = el.clientHeight;
-    updateActiveMinimapTurn();
-    if (!follow) captureReadingAnchor();
+    activeSessionKey = nextKey;
+    restoreScrollForSession(nextKey);
+  });
+
+  createEffect(() => {
+    const items = p.items;
+    void items.length;
+    const last = items[items.length - 1];
+    if (last?.kind === "turn") {
+      void last.turn_id;
+      void last.final_answer_markdown;
+      void last.completion.state;
+      void last.activity_groups.length;
+    }
+    if (!mounted || !el) return;
+    if (lockedRestoreTop !== null) {
+      applyLockedRestore();
+      schedulePostLayoutScroll();
+    } else if (follow) {
+      pinToBottom();
+      schedulePostLayoutScroll();
+    }
+  });
+
+  onMount(() => {
+    mounted = true;
+    activeSessionKey = p.sessionKey;
+    restoreScrollForSession(p.sessionKey);
 
     const observer = new ResizeObserver(() => {
       lastClientHeight = el.clientHeight;
       if (lockedRestoreTop !== null) {
-        el.scrollTop = lockedRestoreTop;
-        lastScrollTop = el.scrollTop;
-        updateJumpPill();
-        captureReadingAnchor();
-        scheduleMinimapUpdate();
+        applyLockedRestore();
         return;
       }
       if (follow) {
@@ -4278,11 +4425,19 @@ export function Transcript(p: {
     observer.observe(content);
     observer.observe(el);
     const onImgLoad = () => {
+      if (lockedRestoreTop !== null) {
+        applyLockedRestore();
+        return;
+      }
       if (!follow) restoreReadingAnchor();
       else pinToBottom();
     };
     el.addEventListener("load", onImgLoad, true);
     const onDetailsToggle = () => {
+      if (lockedRestoreTop !== null) {
+        applyLockedRestore();
+        return;
+      }
       if (follow) {
         pinToBottom();
         scheduleMinimapUpdate();
@@ -4300,7 +4455,7 @@ export function Transcript(p: {
     const onPrepareHistoryPrepend = (ev: Event) => {
       const detail = (ev as CustomEvent<{ session_key?: string }>).detail;
       if (detail?.session_key && detail.session_key !== p.sessionKey) return;
-      lockedRestoreTop = null;
+      clearLockedRestore();
       follow = false;
       captureReadingAnchor();
       persistScroll();
@@ -4321,7 +4476,7 @@ export function Transcript(p: {
         `[data-turn="${CSS.escape(detail.turn_id)}"]`,
       );
       if (!turnEl) return;
-      lockedRestoreTop = null;
+      clearLockedRestore();
       follow = false;
       const foldedOperator = turnEl.querySelector<HTMLElement>(
         ".operator.prompt-folded",
@@ -4358,7 +4513,7 @@ export function Transcript(p: {
         const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
         follow = dist <= FOLLOW_SNAP_PX;
         setShowJumpPill(!follow && dist > JUMP_PILL_PX);
-        lastScrollTop = el.scrollTop;
+        markProgrammaticScroll();
         if (!follow) captureReadingAnchor();
         persistScroll();
       };
@@ -4614,12 +4769,35 @@ export function Transcript(p: {
           ) {
             return;
           }
-          lockedRestoreTop = null;
+          clearLockedRestore();
         }}
         onPointerDown={() => {
-          lockedRestoreTop = null;
+          clearLockedRestore();
+        }}
+        onTouchStart={() => {
+          clearLockedRestore();
+        }}
+        onKeyDown={(e) => {
+          if (e.metaKey || e.ctrlKey || e.altKey) return;
+          if (!SCROLL_KEYS.has(e.key)) return;
+          if (
+            e.target instanceof Element &&
+            e.target.closest(
+              'input, textarea, select, [contenteditable]:not([contenteditable="false"])',
+            )
+          ) {
+            return;
+          }
+          clearLockedRestore();
         }}
         onScroll={() => {
+          if (
+            programmaticScrollTop !== null &&
+            Math.abs(el.scrollTop - programmaticScrollTop) <= 2
+          ) {
+            return;
+          }
+          clearProgrammaticScrollGuard();
           const prevScrollTop = lastScrollTop;
           if (Math.abs(el.scrollTop - prevScrollTop) < 0.5) return;
           if (follow && el.clientHeight < lastClientHeight - 1) return;
@@ -4627,9 +4805,9 @@ export function Transcript(p: {
             clearTip();
           lastScrollTop = el.scrollTop;
           if (lockedRestoreTop !== null) {
-            if (Math.abs(el.scrollTop - lockedRestoreTop) > 4) {
-              lockedRestoreTop = null;
-            }
+            updateJumpPill();
+            scheduleMinimapUpdate();
+            return;
           }
           const distFromBottom =
             el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -4642,8 +4820,6 @@ export function Transcript(p: {
               }
             } else if (scrolledDown && distFromBottom <= FOLLOW_SNAP_PX) {
               follow = true;
-            } else if (distFromBottom > FOLLOW_SNAP_PX) {
-              follow = false;
             }
           }
           setShowJumpPill(!follow && distFromBottom > JUMP_PILL_PX);
@@ -4763,6 +4939,7 @@ export function Transcript(p: {
                             }
                           }
                           if (el && wasAtBottom) {
+                            clearLockedRestore();
                             follow = true;
                             pinToBottom();
                             scheduleMinimapUpdate();
