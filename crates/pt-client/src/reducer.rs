@@ -100,6 +100,7 @@ pub struct BaselineInput {
     pub history_truncation: Option<BaselineHistoryTruncation>,
     pub projected_tool_meta: HashMap<(u64, String), ProjectedToolResultMeta>,
     pub jobs: Vec<JobSummary>,
+    pub jobs_diagnostics: Vec<UnknownWireDiagnostic>,
     pub permission_monitor: Option<String>,
     pub notification_autodrain: Option<bool>,
     pub monitor_seq_before: u64,
@@ -2424,6 +2425,49 @@ impl SessionReducer {
         events
     }
 
+    pub fn record_jobs_refresh_error(
+        &mut self,
+        error: &crate::error::ClientError,
+    ) -> Vec<BridgeEvent> {
+        let message = error.to_string();
+        self.last_error = Some(format!("jobs refresh failed: {message}"));
+        let mut events = Vec::new();
+        if matches!(error, crate::error::ClientError::Decode(_)) {
+            let diagnostic = UnknownWireDiagnostic::decode_error(
+                WireStreamKind::HttpResponse,
+                Some("jobs".to_string()),
+                None,
+                serde_json::json!({ "error": message }).to_string(),
+            );
+            events.extend(self.record_unknown_diagnostics(&[diagnostic]));
+        }
+        events.extend(self.header_updated_event());
+        events
+    }
+
+    pub fn record_resync_decode_error(
+        &mut self,
+        error: &crate::error::ClientError,
+    ) -> Vec<BridgeEvent> {
+        let message = error.to_string();
+        self.pending_resync = None;
+        self.last_error = Some(format!("resync decode failed: {message}"));
+        let wire_type = if message.contains("GET /jobs") {
+            "jobs"
+        } else {
+            "resync"
+        };
+        let diagnostic = UnknownWireDiagnostic::decode_error(
+            WireStreamKind::HttpResponse,
+            Some(wire_type.to_string()),
+            None,
+            serde_json::json!({ "error": message }).to_string(),
+        );
+        let mut events = self.record_unknown_diagnostics(&[diagnostic]);
+        events.extend(self.header_updated_event());
+        events
+    }
+
     pub fn surviving_turns(&self) -> Vec<(u64, Option<String>)> {
         let mut out = Vec::new();
         let mut idx = 0u64;
@@ -3285,6 +3329,7 @@ impl SessionReducer {
             history_truncation,
             projected_tool_meta,
             jobs,
+            jobs_diagnostics,
             permission_monitor,
             notification_autodrain,
             monitor_seq_before,
@@ -3381,29 +3426,7 @@ impl SessionReducer {
         }
 
         if let Some(trunc) = &history_truncation {
-            let label = match trunc.total_items {
-                Some(total) => format!(
-                    "History truncated after {} of {} items (page limit {} reached)",
-                    trunc.loaded_items, total, trunc.max_pages
-                ),
-                None => format!(
-                    "History truncated after {} items (page limit {} reached)",
-                    trunc.loaded_items, trunc.max_pages
-                ),
-            };
-            let marker = LifecycleMarkerItem {
-                id: "history-truncated".to_string(),
-                marker_type: LifecycleMarkerType::SystemNotice,
-                rewind_target_id: None,
-                label,
-                detail: Some(serde_json::json!({
-                    "kind": "history_truncated",
-                    "loaded_items": trunc.loaded_items,
-                    "total_items": trunc.total_items,
-                    "max_pages": trunc.max_pages,
-                    "continuation_token": trunc.continuation_token,
-                })),
-            };
+            let marker = build_history_truncated_marker(trunc);
             let _ = self.add_marker(marker.id.clone(), marker, false);
         }
 
@@ -3461,6 +3484,7 @@ impl SessionReducer {
         all_diagnostics.extend(state_diags);
         all_diagnostics.extend(catalog_diags);
         all_diagnostics.extend(history_diagnostics);
+        all_diagnostics.extend(jobs_diagnostics);
         let mut events = self.record_unknown_diagnostics(&all_diagnostics);
         let snapshot = self.snapshot();
         events.push(BridgeEvent::SessionSnapshotReplaced {
@@ -4023,6 +4047,35 @@ impl SessionReducer {
             events.extend(self.apply_history_item(item, true, true));
         }
         events.extend(self.record_unknown_diagnostics(diagnostics));
+        if let Some(trunc) = self.history_truncation.as_mut() {
+            match page.next_page.as_ref() {
+                None => {
+                    self.history_truncation = None;
+                    let removed = self.markers.remove("history-truncated").is_some();
+                    self.slots.retain(|slot| {
+                        !matches!(slot, TranscriptSlot::Marker(id) if id == "history-truncated")
+                    });
+                    if removed {
+                        let snapshot = self.snapshot();
+                        events.push(BridgeEvent::SessionSnapshotReplaced {
+                            session_key: self.metadata.session_key.clone(),
+                            snapshot: Box::new(snapshot),
+                            reason: SnapshotReplaceReason::Resync,
+                        });
+                    }
+                }
+                Some(next) => {
+                    trunc.loaded_items = self.history_item_count;
+                    trunc.total_items = Some(page.total_items);
+                    trunc.continuation_token = next.clone();
+                    let updated_marker = build_history_truncated_marker(trunc);
+                    if self.markers.contains_key("history-truncated") {
+                        self.markers
+                            .insert("history-truncated".to_string(), updated_marker);
+                    }
+                }
+            }
+        }
         events
     }
 
@@ -5238,9 +5291,25 @@ impl SessionReducer {
         events
     }
 
-    pub fn apply_jobs(&mut self, jobs: Vec<JobSummary>) -> Vec<BridgeEvent> {
+    pub fn apply_jobs(
+        &mut self,
+        jobs: Vec<JobSummary>,
+        diagnostics: &[UnknownWireDiagnostic],
+    ) -> Vec<BridgeEvent> {
         self.jobs = jobs;
-        self.attached_updated_event()
+        let cleared_jobs_error = self
+            .last_error
+            .as_deref()
+            .is_some_and(|msg| msg.starts_with("jobs refresh failed:"));
+        if cleared_jobs_error {
+            self.last_error = None;
+        }
+        let mut events = self.record_unknown_diagnostics(diagnostics);
+        if cleared_jobs_error {
+            events.extend(self.header_updated_event());
+        }
+        events.extend(self.attached_updated_event());
+        events
     }
 
     pub fn apply_catalog(
@@ -5252,6 +5321,32 @@ impl SessionReducer {
         let mut events = self.record_unknown_diagnostics(diagnostics);
         events.extend(self.catalog_updated_event());
         events
+    }
+}
+
+fn build_history_truncated_marker(trunc: &BaselineHistoryTruncation) -> LifecycleMarkerItem {
+    let label = match trunc.total_items {
+        Some(total) => format!(
+            "History truncated after {} of {} items (page limit {} reached)",
+            trunc.loaded_items, total, trunc.max_pages
+        ),
+        None => format!(
+            "History truncated after {} items (page limit {} reached)",
+            trunc.loaded_items, trunc.max_pages
+        ),
+    };
+    LifecycleMarkerItem {
+        id: "history-truncated".to_string(),
+        marker_type: LifecycleMarkerType::SystemNotice,
+        rewind_target_id: None,
+        label,
+        detail: Some(serde_json::json!({
+            "kind": "history_truncated",
+            "loaded_items": trunc.loaded_items,
+            "total_items": trunc.total_items,
+            "max_pages": trunc.max_pages,
+            "continuation_token": trunc.continuation_token,
+        })),
     }
 }
 
@@ -6350,6 +6445,7 @@ mod tests {
             history_truncation: None,
             projected_tool_meta: HashMap::new(),
             jobs: Vec::new(),
+            jobs_diagnostics: Vec::new(),
             permission_monitor: None,
             notification_autodrain: None,
             monitor_seq_before: 0,

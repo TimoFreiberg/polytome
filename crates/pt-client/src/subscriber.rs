@@ -138,6 +138,14 @@ impl SessionSubscriber {
         self.lock_reducer().record_history_delta_error(error)
     }
 
+    pub fn record_jobs_refresh_error(&self, error: &ClientError) -> Vec<BridgeEvent> {
+        self.lock_reducer().record_jobs_refresh_error(error)
+    }
+
+    pub fn record_resync_decode_error(&self, error: &ClientError) -> Vec<BridgeEvent> {
+        self.lock_reducer().record_resync_decode_error(error)
+    }
+
     pub fn warm_cache_at(&self, at_ms: i64) -> pt_bridge::WarmCacheStatus {
         self.lock_reducer().warm_cache_at(at_ms)
     }
@@ -317,7 +325,7 @@ impl SessionSubscriber {
         let (state_res, daemon_state_res, jobs_res, permission_monitor, notification_autodrain) = tokio::join!(
             self.client.get_state(),
             self.client.get_daemon_state(),
-            self.client.get_jobs(),
+            self.client.get_jobs_fetched(),
             async { self.client.get_permission_monitor().await.ok() },
             async {
                 self.client
@@ -329,7 +337,10 @@ impl SessionSubscriber {
         );
         let state = state_res?;
         let daemon_state = daemon_state_res?;
-        let jobs = jobs_res?;
+        let Fetched {
+            value: jobs,
+            diagnostics: jobs_diagnostics,
+        } = jobs_res?;
 
         let max_pages = self.max_baseline_history_pages.max(1);
         let page_size = self.baseline_history_page_size.max(1);
@@ -378,6 +389,7 @@ impl SessionSubscriber {
             history_truncation,
             projected_tool_meta,
             jobs,
+            jobs_diagnostics,
             permission_monitor,
             notification_autodrain,
             monitor_seq_before,
@@ -511,8 +523,12 @@ impl SessionSubscriber {
     }
 
     pub async fn refresh_jobs(&self) -> Result<Vec<BridgeEvent>, ClientError> {
-        let jobs = self.client.get_jobs().await?;
-        Ok(self.lock_reducer().apply_jobs(jobs))
+        let fetched = self.client.get_jobs_fetched().await?;
+        let Fetched {
+            value,
+            diagnostics,
+        } = fetched;
+        Ok(self.lock_reducer().apply_jobs(value, &diagnostics))
     }
 
     pub async fn refresh_catalog(&self) -> Result<Vec<BridgeEvent>, ClientError> {
@@ -836,6 +852,55 @@ async fn daemon_reader_loop(
     }
 }
 
+const MAX_JOBS_RETRY_ATTEMPTS: u32 = 5;
+
+struct JobsRetryState {
+    deadline: tokio::time::Instant,
+    attempt: u32,
+}
+
+fn is_transient_jobs_error(error: &ClientError) -> bool {
+    matches!(error, ClientError::Transport(_))
+        || matches!(error, ClientError::Http { status, .. } if *status >= 500)
+}
+
+async fn handle_jobs_refresh(
+    subscriber: &Arc<SessionSubscriber>,
+    events_tx: &mpsc::UnboundedSender<BridgeEvent>,
+    delay: Duration,
+    attempt: u32,
+    jobs_retry: &mut Option<JobsRetryState>,
+    resync_reason: &mut Option<SnapshotReplaceReason>,
+) -> bool {
+    match subscriber.refresh_jobs().await {
+        Ok(events) => {
+            *jobs_retry = None;
+            forward(events_tx, events)
+        }
+        Err(error) => {
+            let diag_events = subscriber.record_jobs_refresh_error(&error);
+            if !forward(events_tx, diag_events) {
+                return false;
+            }
+            if matches!(error, ClientError::ResyncRequired { .. }) {
+                *jobs_retry = None;
+                *resync_reason = Some(SnapshotReplaceReason::Resync);
+            } else if is_transient_jobs_error(&error) && attempt < MAX_JOBS_RETRY_ATTEMPTS {
+                let base = delay.max(Duration::from_millis(25));
+                let factor = 1u32.checked_shl(attempt.min(5)).unwrap_or(32);
+                let backoff = base.saturating_mul(factor).min(Duration::from_secs(2));
+                *jobs_retry = Some(JobsRetryState {
+                    deadline: tokio::time::Instant::now() + backoff,
+                    attempt: attempt + 1,
+                });
+            } else {
+                *jobs_retry = None;
+            }
+            true
+        }
+    }
+}
+
 async fn do_resync(
     subscriber: &Arc<SessionSubscriber>,
     events_tx: &mpsc::UnboundedSender<BridgeEvent>,
@@ -856,8 +921,18 @@ async fn do_resync(
                 }
                 break;
             }
+            Err(error @ ClientError::Decode(_)) => {
+                let diag_events = subscriber.record_resync_decode_error(&error);
+                if !forward(events_tx, diag_events) {
+                    return false;
+                }
+                break;
+            }
             Err(_) => {
-                tokio::time::sleep(current_delay).await;
+                tokio::select! {
+                    _ = events_tx.closed() => return false,
+                    _ = tokio::time::sleep(current_delay) => {}
+                }
                 current_delay = (current_delay * 2).min(max_delay);
             }
         }
@@ -887,6 +962,7 @@ async fn run_subscription(
         delay,
         Some(daemon_stream),
     ));
+    let mut jobs_retry: Option<JobsRetryState> = None;
 
     loop {
         let mut resync_reason: Option<SnapshotReplaceReason> = None;
@@ -899,6 +975,27 @@ async fn run_subscription(
                 }
                 Some(SubscriptionControl::Resync(reason)) => {
                     resync_reason = Some(reason);
+                }
+            },
+            _ = async {
+                match jobs_retry.as_ref() {
+                    Some(state) => tokio::time::sleep_until(state.deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if let Some(state) = jobs_retry.take() {
+                    if !handle_jobs_refresh(
+                        &subscriber,
+                        &events_tx,
+                        delay,
+                        state.attempt,
+                        &mut jobs_retry,
+                        &mut resync_reason,
+                    )
+                    .await
+                    {
+                        break;
+                    }
                 }
             },
             message = inbound_rx.recv() => match message {
@@ -954,10 +1051,17 @@ async fn run_subscription(
                         }
                     }
                     if subscriber.take_jobs_refresh_request() {
-                        if let Ok(events) = subscriber.refresh_jobs().await {
-                            if !forward(&events_tx, events) {
-                                break;
-                            }
+                        if !handle_jobs_refresh(
+                            &subscriber,
+                            &events_tx,
+                            delay,
+                            0,
+                            &mut jobs_retry,
+                            &mut resync_reason,
+                        )
+                        .await
+                        {
+                            break;
                         }
                     }
                     if subscriber.take_catalog_refresh_request() {
@@ -989,10 +1093,17 @@ async fn run_subscription(
                         }
                     }
                     if subscriber.take_jobs_refresh_request() {
-                        if let Ok(events) = subscriber.refresh_jobs().await {
-                            if !forward(&events_tx, events) {
-                                break;
-                            }
+                        if !handle_jobs_refresh(
+                            &subscriber,
+                            &events_tx,
+                            delay,
+                            0,
+                            &mut jobs_retry,
+                            &mut resync_reason,
+                        )
+                        .await
+                        {
+                            break;
                         }
                     }
                     if subscriber.take_catalog_refresh_request() {
@@ -1040,6 +1151,7 @@ async fn run_subscription(
             }
         }
         if let Some(reason) = resync_reason {
+            jobs_retry = None;
             sync_task.abort();
             daemon_task.abort();
             if !do_resync(&subscriber, &events_tx, &mut inbound_rx, reason, delay).await {

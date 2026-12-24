@@ -213,25 +213,50 @@ fn job_status_string(value: &Value) -> String {
     job_status_string_strict(value).unwrap_or_else(|| "unknown".to_string())
 }
 
-fn decode_jobs_envelope(value: Value) -> Result<Vec<Value>, ClientError> {
+fn decode_jobs_envelope_with_collector(
+    value: Value,
+    collector: &mut pt_wire::WireIssueCollector,
+) -> Result<(Vec<Value>, &'static str), ClientError> {
     match value {
-        Value::Array(items) => Ok(items),
-        Value::Object(mut map) => match map.remove("jobs") {
-            Some(Value::Array(items)) => Ok(items),
-            Some(_) => Err(ClientError::Decode(
-                "GET /jobs: field 'jobs' must be a JSON array".to_string(),
-            )),
-            None => Err(ClientError::Decode(
-                "GET /jobs: response object is missing required array field 'jobs'".to_string(),
-            )),
-        },
+        Value::Array(items) => Ok((items, "")),
+        Value::Object(mut map) => {
+            let items = match map.remove("jobs") {
+                Some(Value::Array(items)) => items,
+                Some(_) => {
+                    return Err(ClientError::Decode(
+                        "GET /jobs: field 'jobs' must be a JSON array".to_string(),
+                    ))
+                }
+                None => {
+                    return Err(ClientError::Decode(
+                        "GET /jobs: response object is missing required array field 'jobs'"
+                            .to_string(),
+                    ))
+                }
+            };
+            if !map.is_empty() {
+                let extra: std::collections::BTreeMap<String, Value> = map.into_iter().collect();
+                collector.record_unknown_fields("", &extra);
+            }
+            Ok((items, "jobs"))
+        }
         _ => Err(ClientError::Decode(
             "GET /jobs: expected a JSON array or an object with array field 'jobs'".to_string(),
         )),
     }
 }
 
-fn decode_job_summary_strict(index: usize, value: &Value) -> Result<JobSummary, ClientError> {
+fn decode_jobs_envelope(value: Value) -> Result<Vec<Value>, ClientError> {
+    let mut collector = pt_wire::WireIssueCollector::default();
+    decode_jobs_envelope_with_collector(value, &mut collector).map(|(items, _)| items)
+}
+
+fn decode_job_summary_strict_with_collector(
+    index: usize,
+    list_prefix: &str,
+    value: &Value,
+    collector: &mut pt_wire::WireIssueCollector,
+) -> Result<JobSummary, ClientError> {
     let Some(object) = value.as_object() else {
         return Err(ClientError::Decode(format!(
             "GET /jobs[{index}]: expected a JSON object"
@@ -256,6 +281,55 @@ fn decode_job_summary_strict(index: usize, value: &Value) -> Result<JobSummary, 
                 "GET /jobs[{index}] (handle '{handle}'): missing or invalid required field 'status'"
             ))
         })?;
+    let item_prefix = pt_wire::join_index_path(list_prefix, index);
+    let mut extra = std::collections::BTreeMap::new();
+    for (key, val) in object {
+        if !matches!(
+            key.as_str(),
+            "handle"
+                | "status"
+                | "tool_name"
+                | "kind"
+                | "command_line"
+                | "model"
+                | "label"
+                | "parent_handle"
+                | "parent"
+                | "started_at"
+                | "created_at"
+                | "updated_at"
+                | "duration_ms"
+        ) {
+            extra.insert(key.clone(), val.clone());
+        }
+    }
+    if !extra.is_empty() {
+        collector.record_unknown_fields(&item_prefix, &extra);
+    }
+    if let Some(status_obj) = object.get("status").and_then(Value::as_object) {
+        let mut status_extra = std::collections::BTreeMap::new();
+        for (key, val) in status_obj {
+            if !matches!(key.as_str(), "status" | "state" | "exit_code" | "error") {
+                status_extra.insert(key.clone(), val.clone());
+            }
+        }
+        if !status_extra.is_empty() {
+            let status_prefix = pt_wire::join_field_path(&item_prefix, "status");
+            collector.record_unknown_fields(&status_prefix, &status_extra);
+        }
+    }
+    if let Some(parent_obj) = object.get("parent").and_then(Value::as_object) {
+        let mut parent_extra = std::collections::BTreeMap::new();
+        for (key, val) in parent_obj {
+            if key.as_str() != "handle" {
+                parent_extra.insert(key.clone(), val.clone());
+            }
+        }
+        if !parent_extra.is_empty() {
+            let parent_prefix = pt_wire::join_field_path(&item_prefix, "parent");
+            collector.record_unknown_fields(&parent_prefix, &parent_extra);
+        }
+    }
     let tool_name = object
         .get("tool_name")
         .and_then(Value::as_str)
@@ -319,6 +393,41 @@ fn decode_job_summary_strict(index: usize, value: &Value) -> Result<JobSummary, 
     })
 }
 
+fn decode_job_summary_strict(index: usize, value: &Value) -> Result<JobSummary, ClientError> {
+    let mut collector = pt_wire::WireIssueCollector::default();
+    decode_job_summary_strict_with_collector(index, "", value, &mut collector)
+}
+
+fn decode_jobs_fetched(bytes: &[u8]) -> Result<Fetched<Vec<JobSummary>>, ClientError> {
+    let raw_json = String::from_utf8_lossy(bytes);
+    let value = decode_json_value(bytes)?;
+    let mut collector = pt_wire::WireIssueCollector::default();
+    collector.primary_wire_type = Some("jobs".to_string());
+    let (raw_items, list_prefix) = decode_jobs_envelope_with_collector(value, &mut collector)?;
+    let jobs = raw_items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            decode_job_summary_strict_with_collector(index, list_prefix, item, &mut collector)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut diagnostics = Vec::new();
+    if !collector.unhandled_field_paths.is_empty() {
+        diagnostics.push(pt_wire::UnknownWireDiagnostic::unhandled_fields(
+            pt_wire::WireStreamKind::HttpResponse,
+            collector.primary_wire_type,
+            None,
+            collector.unhandled_field_paths,
+            raw_json.into_owned(),
+        ));
+    }
+    Ok(Fetched {
+        value: jobs,
+        diagnostics,
+    })
+}
+
+#[cfg(test)]
 fn decode_jobs_list(raw: &[Value]) -> Result<Vec<JobSummary>, ClientError> {
     raw.iter()
         .enumerate()
@@ -688,9 +797,13 @@ impl DaemonClient {
         decode_jobs_envelope(value)
     }
 
+    pub async fn get_jobs_fetched(&self) -> Result<Fetched<Vec<JobSummary>>, ClientError> {
+        let bytes = self.bytes(Method::GET, "/jobs", &Vec::new(), None).await?;
+        decode_jobs_fetched(&bytes)
+    }
+
     pub async fn get_jobs(&self) -> Result<Vec<JobSummary>, ClientError> {
-        let raw = self.get_jobs_raw().await?;
-        decode_jobs_list(&raw)
+        self.get_jobs_fetched().await.map(|fetched| fetched.value)
     }
 
     pub async fn get_job_detail(&self, handle: &str) -> Result<JobDetailResponse, ClientError> {
@@ -2132,5 +2245,44 @@ mod tests {
                 "expected decode error containing {expected_prefix}, got: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn decode_jobs_fetched_collects_unknown_envelope_and_item_fields() {
+        let payload = serde_json::to_vec(&json!({
+            "jobs": [
+                {
+                    "handle": "job-1",
+                    "status": {
+                        "status": "running",
+                        "exit_code": 0,
+                        "extra_status": true
+                    },
+                    "kind": "shell",
+                    "parent": {
+                        "handle": "parent-1",
+                        "extra_parent": "abc"
+                    },
+                    "priority": "high"
+                }
+            ],
+            "envelope_extra": { "nested": 42 }
+        }))
+        .unwrap();
+
+        let fetched = decode_jobs_fetched(&payload).expect("valid jobs with unknown fields");
+        assert_eq!(fetched.value.len(), 1);
+        assert_eq!(fetched.value[0].handle, "job-1");
+        assert_eq!(fetched.value[0].parent_handle.as_deref(), Some("parent-1"));
+        assert_eq!(fetched.diagnostics.len(), 1);
+        let diag = &fetched.diagnostics[0];
+        assert_eq!(diag.stream, pt_wire::WireStreamKind::HttpResponse);
+        assert_eq!(diag.reason, pt_wire::UnknownWireReason::UnhandledFields);
+        assert_eq!(diag.wire_type.as_deref(), Some("jobs"));
+        assert!(diag.unhandled_field_paths.contains(&"envelope_extra".to_string()));
+        assert!(diag.unhandled_field_paths.contains(&"envelope_extra.nested".to_string()));
+        assert!(diag.unhandled_field_paths.contains(&"jobs[0].priority".to_string()));
+        assert!(diag.unhandled_field_paths.contains(&"jobs[0].status.extra_status".to_string()));
+        assert!(diag.unhandled_field_paths.contains(&"jobs[0].parent.extra_parent".to_string()));
     }
 }

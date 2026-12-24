@@ -1133,6 +1133,7 @@ async fn req006_permission_monitor_and_autodrain_hydrate_on_attach_and_reconnect
                 history_truncation: None,
                 projected_tool_meta: Default::default(),
                 jobs: Vec::new(),
+            jobs_diagnostics: Vec::new(),
                 permission_monitor: Some("standard".to_string()),
                 notification_autodrain: Some(true),
                 monitor_seq_before: m_seq0,
@@ -1169,6 +1170,7 @@ async fn req006_permission_monitor_and_autodrain_hydrate_on_attach_and_reconnect
                 history_truncation: None,
                 projected_tool_meta: Default::default(),
                 jobs: Vec::new(),
+            jobs_diagnostics: Vec::new(),
                 permission_monitor: None,
                 notification_autodrain: None,
                 monitor_seq_before: m_seq1,
@@ -1629,6 +1631,7 @@ async fn history_replay_timestamps_use_emitted_at_or_uuidv7_and_never_transmissi
             history_truncation: None,
             projected_tool_meta: Default::default(),
             jobs: Vec::new(),
+            jobs_diagnostics: Vec::new(),
             permission_monitor: Some("standard".to_string()),
             notification_autodrain: Some(false),
             monitor_seq_before: m_seq,
@@ -1679,6 +1682,7 @@ async fn queue_item_removed_with_remaining_items_emits_updated_queued_inputs_and
             history_truncation: None,
             projected_tool_meta: Default::default(),
             jobs: Vec::new(),
+            jobs_diagnostics: Vec::new(),
             permission_monitor: None,
             notification_autodrain: None,
             monitor_seq_before: m_seq,
@@ -1856,6 +1860,7 @@ async fn esc_drain_and_dequeue_daemon_events_clear_delivered_items_and_prevent_s
             history_truncation: None,
             projected_tool_meta: Default::default(),
             jobs: Vec::new(),
+            jobs_diagnostics: Vec::new(),
             permission_monitor: None,
             notification_autodrain: None,
             monitor_seq_before: m_seq,
@@ -2003,6 +2008,7 @@ async fn queue_changed_size_zero_emits_session_queue_updated_without_turns() {
             history_truncation: None,
             projected_tool_meta: Default::default(),
             jobs: Vec::new(),
+            jobs_diagnostics: Vec::new(),
             permission_monitor: None,
             notification_autodrain: None,
             monitor_seq_before: m_seq,
@@ -2064,6 +2070,7 @@ async fn queue_changed_nonzero_size_mismatch_requests_baseline_resync() {
             history_truncation: None,
             projected_tool_meta: Default::default(),
             jobs: Vec::new(),
+            jobs_diagnostics: Vec::new(),
             permission_monitor: None,
             notification_autodrain: None,
             monitor_seq_before: m_seq,
@@ -2181,6 +2188,7 @@ async fn stale_pending_turn_input_queued_does_not_insert_after_newer_empty_queue
             history_truncation: None,
             projected_tool_meta: Default::default(),
             jobs: Vec::new(),
+            jobs_diagnostics: Vec::new(),
             permission_monitor: None,
             notification_autodrain: None,
             monitor_seq_before: m_seq,
@@ -2261,6 +2269,7 @@ async fn newer_revision_enqueue_is_not_suppressed_by_earlier_removal_of_same_id(
             history_truncation: None,
             projected_tool_meta: Default::default(),
             jobs: Vec::new(),
+            jobs_diagnostics: Vec::new(),
             permission_monitor: None,
             notification_autodrain: None,
             monitor_seq_before: m_seq,
@@ -3083,5 +3092,303 @@ async fn incremental_projected_history_cursor_avoids_refetching_from_offset_zero
     );
 
     proxy_task.abort();
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_jobs_refresh_decode_failure_surfaces_diagnostic_retains_jobs_and_recovers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let handle = SimDaemon::start(SimConfig::default().with_session_id("sess-jobs-live-diag"))
+        .await
+        .expect("starts sim");
+    handle
+        .controller()
+        .add_job("job-initial", "shell", "running", "initial output");
+
+    let sim_addr = handle.base_url().trim_start_matches("http://").to_string();
+    let sim_base = handle.base_url().to_string();
+    let sim_token = handle.token().to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let proxy_addr = listener.local_addr().expect("proxy addr");
+
+    // 0 = forward to sim, 1 = return malformed /jobs JSON
+    let jobs_mode = Arc::new(AtomicUsize::new(0));
+    let malformed_hits = Arc::new(AtomicUsize::new(0));
+    let jobs_mode_srv = jobs_mode.clone();
+    let malformed_hits_srv = malformed_hits.clone();
+
+    let proxy_task = tokio::spawn(async move {
+        let http = reqwest::Client::new();
+        loop {
+            let Ok((mut client_stream, _)) = listener.accept().await else {
+                break;
+            };
+            let sim_addr = sim_addr.clone();
+            let sim_base = sim_base.clone();
+            let sim_token = sim_token.clone();
+            let jobs_mode = jobs_mode_srv.clone();
+            let malformed_hits = malformed_hits_srv.clone();
+            let http = http.clone();
+            tokio::spawn(async move {
+                let mut header_buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while header_buf.len() < 16384 {
+                    match client_stream.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            header_buf.push(byte[0]);
+                            if header_buf.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_head = String::from_utf8_lossy(&header_buf);
+                let first_line = req_head.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /jobs ") {
+                    let body = if jobs_mode.load(Ordering::SeqCst) == 1 {
+                        malformed_hits.fetch_add(1, Ordering::SeqCst);
+                        r#"[{"handle":"job-broken","status":123}]"#.to_string()
+                    } else {
+                        match http
+                            .get(format!("{sim_base}/jobs"))
+                            .bearer_auth(&sim_token)
+                            .send()
+                            .await
+                        {
+                            Ok(resp) => resp.text().await.unwrap_or_else(|_| "[]".to_string()),
+                            Err(_) => return,
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = client_stream.write_all(resp.as_bytes()).await;
+                    let _ = client_stream.shutdown().await;
+                    return;
+                }
+
+                // Force non-SSE requests to close so reqwest does not reuse a tunneled
+                // connection for subsequent GET /jobs requests.
+                let is_sse = first_line.starts_with("GET /events");
+                let outbound_head = if is_sse {
+                    header_buf
+                } else {
+                    let mut patched = req_head.trim_end_matches("\r\n\r\n").to_string();
+                    patched.push_str("\r\nConnection: close\r\n\r\n");
+                    patched.into_bytes()
+                };
+                let Ok(mut upstream) = TcpStream::connect(&sim_addr).await else {
+                    return;
+                };
+                if upstream.write_all(&outbound_head).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+            });
+        }
+    });
+
+    let client = Arc::new(DaemonClient::new(
+        format!("http://{proxy_addr}"),
+        ZeroizingToken::new(handle.token()),
+    ));
+    let mut sub = start_subscription(
+        client,
+        metadata_for(&handle),
+        SessionSubscriberConfig {
+            reconnect_delay_ms: 20,
+            ..SessionSubscriberConfig::default()
+        },
+    )
+    .await
+    .expect("start subscription");
+    let _ = sub.drain_events();
+
+    let initial_jobs = sub.snapshot().attached.jobs;
+    assert_eq!(initial_jobs.len(), 1);
+    assert_eq!(initial_jobs[0].handle, "job-initial");
+
+    // Flip /jobs to malformed and emit a jobs-change notification.
+    jobs_mode.store(1, Ordering::SeqCst);
+    handle
+        .controller()
+        .add_job("job-second", "shell", "completed", "done");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_decode_diag = false;
+    let mut saw_header_update = false;
+    while Instant::now() < deadline && !(saw_decode_diag && saw_header_update) {
+        if let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(200), sub.next_event()).await
+        {
+            match event {
+                BridgeEvent::SessionUnknownWire { diagnostic, .. }
+                    if diagnostic.reason == pt_wire::UnknownWireReason::DecodeError
+                        && diagnostic.wire_type.as_deref() == Some("jobs") =>
+                {
+                    saw_decode_diag = true;
+                }
+                BridgeEvent::SessionHeaderUpdated { .. } => {
+                    if sub
+                        .summary()
+                        .activity
+                        .discreet_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("jobs refresh failed"))
+                    {
+                        saw_header_update = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_decode_diag,
+        "malformed /jobs live refresh must emit UnknownWireDiagnostic(DecodeError)"
+    );
+    assert!(
+        saw_header_update,
+        "malformed /jobs live refresh must surface discreet_error in summary activity"
+    );
+
+    // Last valid jobs snapshot must be retained.
+    let retained_jobs = sub.snapshot().attached.jobs;
+    assert_eq!(retained_jobs.len(), 1);
+    assert_eq!(retained_jobs[0].handle, "job-initial");
+
+    // Persistent decode error must NOT trigger tight retry loops.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        malformed_hits.load(Ordering::SeqCst),
+        1,
+        "persistent /jobs decode error must not loop retries"
+    );
+
+    // Triggering a resync while /jobs is still malformed must surface a diagnostic cleanly
+    // instead of looping forever in do_resync.
+    sub.request_resync(SnapshotReplaceReason::Resync);
+    let resync_deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_resync_decode_err = false;
+    while Instant::now() < resync_deadline && !saw_resync_decode_err {
+        if let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(200), sub.next_event()).await
+        {
+            if matches!(event, BridgeEvent::SessionHeaderUpdated { .. })
+                && sub
+                    .summary()
+                    .activity
+                    .discreet_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("resync decode failed"))
+            {
+                saw_resync_decode_err = true;
+            }
+        }
+    }
+    assert!(
+        saw_resync_decode_err,
+        "do_resync must surface persistent /jobs decode error instead of looping forever"
+    );
+    assert_eq!(
+        sub.snapshot().attached.jobs[0].handle, "job-initial",
+        "retained jobs must survive failed resync"
+    );
+
+    // Restore valid /jobs and emit a new jobs-change notification -> recovery!
+    jobs_mode.store(0, Ordering::SeqCst);
+    handle
+        .controller()
+        .add_job("job-third", "shell", "running", "recovered");
+
+    let recover_deadline = Instant::now() + Duration::from_secs(5);
+    let mut recovered = false;
+    while Instant::now() < recover_deadline {
+        if let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(200), sub.next_event()).await
+        {
+            if let BridgeEvent::SessionAttachedUpdated { attached, .. } = event {
+                if attached.jobs.iter().any(|j| j.handle == "job-third") {
+                    recovered = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        recovered,
+        "subscription must recover and update jobs once /jobs returns valid data"
+    );
+    assert_eq!(sub.snapshot().attached.jobs.len(), 3);
+
+    sub.shutdown().await;
+    proxy_task.abort();
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn incremental_history_catchup_clears_baseline_truncation_metadata_and_notice() {
+    let mut cfg = SimConfig::new();
+    for idx in 1..=5 {
+        cfg = cfg.with_seeded_turn(
+            format!("prompt {idx}"),
+            ScriptedTurn::new().with_prose(format!("answer {idx}")),
+        );
+    }
+    let handle = pt_sim::SimDaemon::start(cfg).await.expect("sim");
+
+    // Baseline loads 2 pages of 2 items (4 of 10 items), recording truncation + notice.
+    let subscriber = SessionSubscriber::new(client_for(&handle), metadata_for(&handle))
+        .with_baseline_history_limits(2, 2);
+    let _ = subscriber
+        .load_baseline(SnapshotReplaceReason::Initial)
+        .await
+        .expect("baseline load");
+
+    assert!(subscriber.history_truncation().is_some());
+    assert!(subscriber.snapshot().transcript.iter().any(|item| matches!(
+        item,
+        TranscriptItem::LifecycleMarker(m) if m.id == "history-truncated"
+    )));
+
+    // Incremental history delta fetches remaining items (4..10) and reaches next_page == None.
+    let events = subscriber
+        .fetch_history_delta()
+        .await
+        .expect("incremental catchup should succeed");
+
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            BridgeEvent::SessionSnapshotReplaced { .. }
+        )),
+        "clearing the stale history-truncated marker must emit SessionSnapshotReplaced"
+    );
+    assert_eq!(
+        subscriber.history_truncation(),
+        None,
+        "catching up to end of history must clear history_truncation"
+    );
+    let snap = subscriber.snapshot();
+    assert!(
+        !snap.transcript.iter().any(|item| matches!(
+            item,
+            TranscriptItem::LifecycleMarker(m) if m.id == "history-truncated"
+        )),
+        "catching up to end of history must remove the stale history-truncated notice"
+    );
+    let turn_count = snap
+        .transcript
+        .iter()
+        .filter(|item| matches!(item, TranscriptItem::Turn(_)))
+        .count();
+    assert_eq!(turn_count, 5, "all 5 turns must be present after catchup");
+
     handle.shutdown().await;
 }

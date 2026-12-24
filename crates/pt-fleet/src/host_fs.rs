@@ -987,7 +987,9 @@ where
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             let _ = std::fs::remove_file(tmp_path);
-            let current_hash = std::fs::read(target).ok().map(|b| sha256_hex(&b));
+            let current_hash = read_bounded(target, DEFAULT_MAX_TEXT_BYTES)
+                .ok()
+                .map(|b| sha256_hex(&b));
             Err(HostFsError::FileConflict { current_hash })
         }
         Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
@@ -1002,7 +1004,9 @@ where
             let mut file = match opts.open(target) {
                 Ok(f) => f,
                 Err(open_err) if open_err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let current_hash = std::fs::read(target).ok().map(|b| sha256_hex(&b));
+                    let current_hash = read_bounded(target, DEFAULT_MAX_TEXT_BYTES)
+                        .ok()
+                        .map(|b| sha256_hex(&b));
                     return Err(HostFsError::FileConflict { current_hash });
                 }
                 Err(open_err) => return Err(HostFsError::Io(open_err)),
@@ -1021,9 +1025,114 @@ where
     }
 }
 
-fn local_write_text_cas(root: &Path, rel_path: &str, content: &str, expected_sha256: Option<&str>) -> Result<FsWriteResponse, HostFsError> {
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+fn file_identity(meta: &std::fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+#[cfg(not(unix))]
+fn file_identity(meta: &std::fs::Metadata) -> FileIdentity {
+    FileIdentity {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    }
+}
+
+struct ExistingCasTarget {
+    hash: String,
+    identity: FileIdentity,
+    permissions: std::fs::Permissions,
+}
+
+fn read_existing_cas_target(
+    path: &Path,
+    rel_label: &str,
+    max_bytes: usize,
+) -> Result<Option<ExistingCasTarget>, HostFsError> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(HostFsError::Io(e)),
+    };
+    if !meta.is_file() {
+        return Err(HostFsError::NotAFile(rel_label.to_string()));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(HostFsError::FileTooLarge {
+            size: meta.len(),
+            max_bytes: max_bytes as u64,
+        });
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(HostFsError::Io(e)),
+    };
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(HostFsError::NotAFile(rel_label.to_string()));
+    }
+    if fmeta.len() > max_bytes as u64 {
+        return Err(HostFsError::FileTooLarge {
+            size: fmeta.len(),
+            max_bytes: max_bytes as u64,
+        });
+    }
+    let mut buf = Vec::with_capacity((fmeta.len() as usize).min(max_bytes));
+    file.take(max_bytes as u64 + 1).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(HostFsError::FileTooLarge {
+            size: buf.len() as u64,
+            max_bytes: max_bytes as u64,
+        });
+    }
+    Ok(Some(ExistingCasTarget {
+        hash: sha256_hex(&buf),
+        identity: file_identity(&fmeta),
+        permissions: fmeta.permissions(),
+    }))
+}
+
+fn local_write_text_cas(
+    root: &Path,
+    rel_path: &str,
+    content: &str,
+    expected_sha256: Option<&str>,
+) -> Result<FsWriteResponse, HostFsError> {
+    local_write_text_cas_with_hook(root, rel_path, content, expected_sha256, |_| {})
+}
+
+fn local_write_text_cas_with_hook<F>(
+    root: &Path,
+    rel_path: &str,
+    content: &str,
+    expected_sha256: Option<&str>,
+    before_rename: F,
+) -> Result<FsWriteResponse, HostFsError>
+where
+    F: FnOnce(&Path),
+{
     let canon_root = canonicalize_root(root)?;
     let clean_rel = parse_rel_path(rel_path, false)?;
+    let rel_str = rel_to_slash(&clean_rel);
     // Key the per-target lock by the canonicalized parent directory of the resolved write target
     // so case-insensitive aliases (e.g. `Note.txt` vs `note.txt` on APFS) serialize mutually.
     let initial_target = resolve_write_target(&canon_root, &clean_rel)?;
@@ -1042,24 +1151,24 @@ fn local_write_text_cas(root: &Path, rel_path: &str, content: &str, expected_sha
         _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     };
 
-    let existing_perms = match std::fs::read(&target) {
-        Ok(existing) => {
-            let current_hash = sha256_hex(&existing);
-            if expected_sha256 != Some(current_hash.as_str()) {
-                return Err(HostFsError::FileConflict { current_hash: Some(current_hash) });
+    let existing_target = match read_existing_cas_target(&target, &rel_str, DEFAULT_MAX_TEXT_BYTES)? {
+        Some(existing) => {
+            if expected_sha256 != Some(existing.hash.as_str()) {
+                return Err(HostFsError::FileConflict {
+                    current_hash: Some(existing.hash),
+                });
             }
-            Some(std::fs::metadata(&target)?.permissions())
+            Some(existing)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        None => {
             if expected_sha256.is_some() {
                 return Err(HostFsError::FileConflict { current_hash: None });
             }
             None
         }
-        Err(e) => return Err(HostFsError::Io(e)),
     };
 
-    let parent = target.parent().ok_or_else(|| HostFsError::InvalidPath(rel_to_slash(&clean_rel)))?;
+    let parent = target.parent().ok_or_else(|| HostFsError::InvalidPath(rel_str.clone()))?;
     let tmp_path = parent.join(format!(".pt-tmp-{}", Uuid::new_v4()));
     let write_res = (|| -> std::io::Result<()> {
         let mut opts = OpenOptions::new();
@@ -1073,8 +1182,8 @@ fn local_write_text_cas(root: &Path, rel_path: &str, content: &str, expected_sha
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        if let Some(perms) = existing_perms.as_ref() {
-            std::fs::set_permissions(&tmp_path, perms.clone())?;
+        if let Some(existing) = existing_target.as_ref() {
+            std::fs::set_permissions(&tmp_path, existing.permissions.clone())?;
         }
         Ok(())
     })();
@@ -1083,7 +1192,44 @@ fn local_write_text_cas(root: &Path, rel_path: &str, content: &str, expected_sha
         return Err(HostFsError::Io(err));
     }
 
-    if existing_perms.is_some() {
+    before_rename(&target);
+
+    if let Some(initial) = existing_target {
+        let revalidated_target = match resolve_write_target(&canon_root, &clean_rel) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        };
+        if revalidated_target != target {
+            let _ = std::fs::remove_file(&tmp_path);
+            let current_hash = read_existing_cas_target(&revalidated_target, &rel_str, DEFAULT_MAX_TEXT_BYTES)
+                .ok()
+                .flatten()
+                .map(|c| c.hash);
+            return Err(HostFsError::FileConflict { current_hash });
+        }
+        match read_existing_cas_target(&target, &rel_str, DEFAULT_MAX_TEXT_BYTES) {
+            Ok(Some(current)) => {
+                if current.identity != initial.identity
+                    || expected_sha256 != Some(current.hash.as_str())
+                {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(HostFsError::FileConflict {
+                        current_hash: Some(current.hash),
+                    });
+                }
+            }
+            Ok(None) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(HostFsError::FileConflict { current_hash: None });
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
         if let Err(err) = std::fs::rename(&tmp_path, &target) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(HostFsError::Io(err));
@@ -1095,7 +1241,7 @@ fn local_write_text_cas(root: &Path, rel_path: &str, content: &str, expected_sha
     }
 
     Ok(FsWriteResponse {
-        rel_path: rel_to_slash(&clean_rel),
+        rel_path: rel_str,
         sha256: sha256_hex(content.as_bytes()),
         size: content.len() as u64,
     })
@@ -1779,6 +1925,134 @@ mod tests {
                     Err(HostFsError::UnsupportedImageFormat(_))
                 ),
                 "expected {name} to be rejected for exceeding MAX_IMAGE_DIMENSION or invalid SVG length"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_text_cas_detects_intervening_external_edit_before_rename() {
+        let root = temp_dir("cas-external-edit");
+        let file = root.join("note.txt");
+        std::fs::write(&file, "initial").unwrap();
+        let initial_sha = sha256_hex(b"initial");
+
+        let err = local_write_text_cas_with_hook(
+            &root,
+            "note.txt",
+            "our stale write",
+            Some(&initial_sha),
+            |target| {
+                std::fs::write(target, "external edit").unwrap();
+            },
+        )
+        .expect_err("intervening external edit must cause FileConflict");
+
+        match err {
+            HostFsError::FileConflict { current_hash } => {
+                assert_eq!(current_hash.as_deref(), Some(sha256_hex(b"external edit").as_str()));
+            }
+            other => panic!("expected FileConflict, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "external edit",
+            "external edit must survive intact"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".pt-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp file must be cleaned up on conflict");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_text_cas_detects_intervening_deletion_and_replacement_before_rename() {
+        let root = temp_dir("cas-external-delete-replace");
+        let file = root.join("note.txt");
+        std::fs::write(&file, "initial").unwrap();
+        let initial_sha = sha256_hex(b"initial");
+
+        // Intervening deletion
+        let del_err = local_write_text_cas_with_hook(
+            &root,
+            "note.txt",
+            "resurrected",
+            Some(&initial_sha),
+            |target| {
+                std::fs::remove_file(target).unwrap();
+            },
+        )
+        .expect_err("intervening deletion must cause FileConflict");
+        assert!(matches!(del_err, HostFsError::FileConflict { current_hash: None }));
+        assert!(!file.exists(), "deleted target must not be resurrected");
+
+        // Intervening replacement (new inode with same content on Unix)
+        #[cfg(unix)]
+        {
+            std::fs::write(&file, "initial").unwrap();
+            let rep_err = local_write_text_cas_with_hook(
+                &root,
+                "note.txt",
+                "overwrite",
+                Some(&initial_sha),
+                |target| {
+                    let replacement = target.parent().unwrap().join("replacement.tmp");
+                    std::fs::write(&replacement, "initial").unwrap();
+                    std::fs::rename(&replacement, target).unwrap();
+                },
+            )
+            .expect_err("intervening inode replacement must cause FileConflict");
+            assert!(matches!(rep_err, HostFsError::FileConflict { current_hash: Some(_) }));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "initial");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_text_cas_rejects_nonregular_target_and_oversized_file() {
+        let root = temp_dir("cas-nonregular-oversized");
+
+        // Oversized existing file must be rejected with FileTooLarge without unbounded read.
+        let big = root.join("huge.txt");
+        let big_file = std::fs::File::create(&big).unwrap();
+        big_file
+            .set_len((DEFAULT_MAX_TEXT_BYTES + 1) as u64)
+            .unwrap();
+        drop(big_file);
+        let err = local_write_text_cas(&root, "huge.txt", "small", Some("deadbeef"))
+            .expect_err("oversized target must fail cleanly");
+        assert!(
+            matches!(
+                err,
+                HostFsError::FileTooLarge {
+                    size,
+                    max_bytes
+                } if size == (DEFAULT_MAX_TEXT_BYTES + 1) as u64
+                    && max_bytes == DEFAULT_MAX_TEXT_BYTES as u64
+            ),
+            "expected FileTooLarge, got {err:?}"
+        );
+
+        // Nonregular target (FIFO) must be rejected immediately with NotAFile without blocking.
+        #[cfg(unix)]
+        {
+            let fifo = root.join("pipe.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo should succeed");
+            let fifo_err = local_write_text_cas(&root, "pipe.fifo", "hello", Some("deadbeef"))
+                .expect_err("FIFO target must be rejected");
+            assert!(
+                matches!(fifo_err, HostFsError::NotAFile(_)),
+                "expected NotAFile for FIFO, got {fifo_err:?}"
             );
         }
 
