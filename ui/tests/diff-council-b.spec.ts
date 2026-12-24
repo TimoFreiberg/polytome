@@ -354,7 +354,7 @@ test.describe("Track B: DiffViewer content search, Changes options + ignoreWhite
     await expect(toolbar.locator("[data-diff-options-btn]")).toBeVisible();
     await expect(toolbar.locator("kbd")).toHaveCount(0);
     // Moved controls are hidden until Changes options popover is opened.
-    await expect(diffPane.locator("[data-diff-options-menu]")).toHaveCount(0);
+    await expect(page.locator("[data-diff-options-menu]")).toHaveCount(0);
     await expect(toolbar.locator("[data-diff-mode-toggle]")).toHaveCount(0);
 
     // Initially 4 hunks total (2 in whitespace_mix, 1 in ws_only_file, 1 in virtualized).
@@ -362,7 +362,7 @@ test.describe("Track B: DiffViewer content search, Changes options + ignoreWhite
 
     // Open Changes options popover and toggle options.
     await toolbar.locator("[data-diff-options-btn]").click();
-    const menu = diffPane.locator("[data-diff-options-menu]");
+    const menu = page.locator("[data-diff-options-menu]");
     await expect(menu).toBeVisible();
 
     await menu.locator('[data-diff-mode-btn="unified"]').click();
@@ -441,8 +441,8 @@ test.describe("Track B: DiffViewer content search, Changes options + ignoreWhite
 
     // Collapse all from Changes options menu collapses all files and closes the menu.
     await toolbar.locator("[data-diff-options-btn]").click();
-    await diffPane.locator("[data-diff-collapse-all]").click();
-    await expect(diffPane.locator("[data-diff-options-menu]")).toHaveCount(0);
+    await page.locator("[data-diff-collapse-all]").click();
+    await expect(page.locator("[data-diff-options-menu]")).toHaveCount(0);
     await expect(mixFile).toHaveAttribute("data-collapsed", "true");
   });
 

@@ -846,11 +846,16 @@ export function FileTree(p: {
 
   createEffect(() => {
     const id = watchId(), paths = watchedPaths();
-    if (id) {
-      void p.client.call({ type: "fs_watch_update", watch_id: id, paths }).catch((err) => {
-        console.warn("fs_watch_update failed:", err);
-      });
-    }
+    if (!id) return;
+    let cancelled = false;
+    onCleanup(() => {
+      cancelled = true;
+    });
+    void p.client.call({ type: "fs_watch_update", watch_id: id, paths }).catch((err) => {
+      if (cancelled) return;
+      console.warn("fs_watch_update failed:", err);
+      if (!isUnsupportedRemoteError(err)) setWatchPaused(true);
+    });
   });
 
   const vcsDirtyDirs = createMemo<Set<string>>(() => {

@@ -1514,7 +1514,7 @@ export function SessionFooter(p: {
                       }
                     }}
                   >
-                    {(starredOverride() ?? h().starred) ? "Unstar" : "Star"}
+                    {(starredOverride() ?? h().starred) ? "Unpin" : "Pin"}
                   </button>
                 </div>
                 <div class="pop-section">MCP servers</div>

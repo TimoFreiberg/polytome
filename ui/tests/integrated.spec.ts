@@ -578,9 +578,9 @@ test("real polytoken 0.10.3 daemon lifecycle through the GUI", async ({
     await expect(page.locator(".session")).toContainText("Wave 4 Real Daemon", {
       timeout: 15_000,
     });
-    await controls.getByRole("button", { name: "Star", exact: true }).click();
+    await controls.getByRole("button", { name: "Pin", exact: true }).click();
     await expect(
-      controls.getByRole("button", { name: "Unstar", exact: true }),
+      controls.getByRole("button", { name: "Unpin", exact: true }),
     ).toBeVisible({ timeout: 15_000 });
 
     await controls.locator("summary", { hasText: "Session info" }).click();

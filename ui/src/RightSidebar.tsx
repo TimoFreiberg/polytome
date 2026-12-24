@@ -794,7 +794,7 @@ export function RightSidebar(p: {
                     id={tabDomId(tab.id)}
                     class="rs-tab-btn"
                     tabIndex={
-                      isActive() || (!p.activeTabId && idx() === 0) ? 0 : -1
+                      (activeTab()?.id ?? p.tabs[0]?.id) === tab.id ? 0 : -1
                     }
                     aria-selected={isActive()}
                     aria-controls={panelDomId(tab.id)}

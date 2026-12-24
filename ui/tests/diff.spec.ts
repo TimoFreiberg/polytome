@@ -11,7 +11,7 @@ const hostBinary = process.env.PT_HOST;
 const simBinary = process.env.PT_SIM_FIXTURE;
 
 async function openDiffOptions(diffPane: import("@playwright/test").Locator) {
-  const menu = diffPane.locator("[data-diff-options-menu]");
+  const menu = diffPane.page().locator("[data-diff-options-menu]");
   if (!(await menu.isVisible())) {
     await diffPane.locator("[data-diff-options-btn]").click();
     await expect(menu).toBeVisible();

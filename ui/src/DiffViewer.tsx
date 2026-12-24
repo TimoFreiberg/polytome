@@ -10,6 +10,7 @@ import {
   Show,
   untrack,
 } from "solid-js";
+import { Portal } from "solid-js/web";
 import {
   Check,
   ChevronDown,
@@ -1082,6 +1083,12 @@ export function DiffViewer(p: DocumentProps) {
   let commitTabsEl: HTMLDivElement | undefined;
   let optionsWrapEl: HTMLDivElement | undefined;
   let optionsBtnEl: HTMLButtonElement | undefined;
+  let optionsMenuEl: HTMLDivElement | undefined;
+  const [optionsMenuPos, setOptionsMenuPos] = createSignal<{
+    top: number;
+    left: number;
+    maxHeight: number;
+  }>({ top: 8, left: 8, maxHeight: 420 });
   let findInputEl: HTMLInputElement | undefined;
   let commentScrollRaf = 0;
   let scrollRaf = 0;
@@ -2969,17 +2976,97 @@ export function DiffViewer(p: DocumentProps) {
     }
   });
 
+  function optionsMenuMount(): Element {
+    return (
+      optionsBtnEl?.closest(".shell") ??
+      document.querySelector(".shell") ??
+      document.body
+    );
+  }
+
+  function updateOptionsMenuPos() {
+    if (!optionsBtnEl) return;
+    const rect = optionsBtnEl.getBoundingClientRect();
+    const pad = 8;
+    const gap = 4;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const menuRect = optionsMenuEl?.isConnected
+      ? optionsMenuEl.getBoundingClientRect()
+      : null;
+    const width =
+      menuRect && menuRect.width > 0
+        ? menuRect.width
+        : Math.min(236, Math.max(180, vw - pad * 2));
+    const height = menuRect && menuRect.height > 0 ? menuRect.height : 260;
+
+    const rawLeft = rect.right - width;
+    const left = Math.round(
+      Math.max(pad, Math.min(rawLeft, Math.max(pad, vw - width - pad))),
+    );
+
+    const spaceBelow = vh - rect.bottom - gap - pad;
+    const spaceAbove = rect.top - gap - pad;
+    let top: number;
+    let maxHeight: number;
+    if (spaceBelow >= height || spaceBelow >= spaceAbove) {
+      top = Math.round(Math.max(pad, Math.min(rect.bottom + gap, vh - pad - 40)));
+      maxHeight = Math.round(Math.max(120, vh - top - pad));
+    } else {
+      maxHeight = Math.round(Math.max(120, spaceAbove));
+      const clampedH = Math.min(height, maxHeight);
+      top = Math.round(Math.max(pad, rect.top - gap - clampedH));
+    }
+    setOptionsMenuPos({ top, left, maxHeight });
+  }
+
+  function getOptionsMenuItems(): HTMLButtonElement[] {
+    if (!optionsMenuEl) return [];
+    return Array.from(
+      optionsMenuEl.querySelectorAll<HTMLButtonElement>("button:not([disabled])"),
+    ).filter((el) => el.offsetParent !== null);
+  }
+
+  function focusOptionsMenuItem(target: "first" | "last" | "next" | "prev") {
+    const items = getOptionsMenuItems();
+    if (items.length === 0) return;
+    const curIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+    let nextIdx: number;
+    if (target === "first") {
+      nextIdx = 0;
+    } else if (target === "last") {
+      nextIdx = items.length - 1;
+    } else if (target === "next") {
+      nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % items.length;
+    } else {
+      nextIdx = curIdx < 0 ? items.length - 1 : (curIdx - 1 + items.length) % items.length;
+    }
+    items[nextIdx]?.focus({ preventScroll: true });
+  }
+
   createEffect(() => {
-    if (!optionsOpen()) return;
+    if (!optionsOpen()) {
+      optionsMenuEl = undefined;
+      return;
+    }
+    updateOptionsMenuPos();
+    const rafId = requestAnimationFrame(() => updateOptionsMenuPos());
+    const onReflow = () => updateOptionsMenuPos();
     const onPointerDown = (ev: PointerEvent) => {
-      if (optionsWrapEl && ev.target instanceof Node && optionsWrapEl.contains(ev.target)) {
-        return;
+      if (ev.target instanceof Node) {
+        if (optionsWrapEl?.contains(ev.target)) return;
+        if (optionsMenuEl?.contains(ev.target)) return;
       }
       setOptionsOpen(false);
     };
     document.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("resize", onReflow);
+    window.addEventListener("scroll", onReflow, true);
     onCleanup(() => {
+      cancelAnimationFrame(rafId);
       document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("resize", onReflow);
+      window.removeEventListener("scroll", onReflow, true);
     });
   });
 
@@ -3046,6 +3133,10 @@ export function DiffViewer(p: DocumentProps) {
       const inRoot =
         (active instanceof Node && rootEl.contains(active)) ||
         (ev.target instanceof Node && rootEl.contains(ev.target));
+      const inOptionsMenu =
+        optionsOpen() &&
+        ((active instanceof Node && !!optionsMenuEl?.contains(active)) ||
+          (ev.target instanceof Node && !!optionsMenuEl?.contains(ev.target)));
 
       if (
         findOpen() &&
@@ -3061,7 +3152,7 @@ export function DiffViewer(p: DocumentProps) {
       }
 
       if (ev.key === "Escape") {
-        if (optionsOpen() && (inRoot || isDiffNavScoped())) {
+        if (optionsOpen() && (inRoot || inOptionsMenu || isDiffNavScoped())) {
           ev.preventDefault();
           ev.stopPropagation();
           setOptionsOpen(false);
@@ -4661,17 +4752,65 @@ export function DiffViewer(p: DocumentProps) {
                       aria-expanded={optionsOpen()}
                       title="Diff display and review options"
                       onClick={() => setOptionsOpen((v) => !v)}
+                      onKeyDown={(e) => {
+                        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const target = e.key === "ArrowDown" ? "first" : "last";
+                          if (!optionsOpen()) {
+                            setOptionsOpen(true);
+                            requestAnimationFrame(() => focusOptionsMenuItem(target));
+                          } else {
+                            focusOptionsMenuItem(target);
+                          }
+                        } else if (optionsOpen() && (e.key === "Home" || e.key === "End")) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          focusOptionsMenuItem(e.key === "Home" ? "first" : "last");
+                        }
+                      }}
                     >
                       <SlidersHorizontal />
                       <span>Changes options</span>
                     </button>
                     <Show when={optionsOpen()}>
-                      <div
-                        class="diff-options-menu"
-                        role="menu"
-                        aria-label="Changes options"
-                        data-diff-options-menu
-                      >
+                      <Portal mount={optionsMenuMount()}>
+                        <div
+                          ref={optionsMenuEl}
+                          class="diff-options-menu"
+                          role="menu"
+                          aria-label="Changes options"
+                          data-diff-options-menu
+                          style={{
+                            top: `${optionsMenuPos().top}px`,
+                            left: `${optionsMenuPos().left}px`,
+                            "max-height": `${optionsMenuPos().maxHeight}px`,
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "ArrowDown") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              focusOptionsMenuItem("next");
+                            } else if (e.key === "ArrowUp") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              focusOptionsMenuItem("prev");
+                            } else if (e.key === "Home") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              focusOptionsMenuItem("first");
+                            } else if (e.key === "End") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              focusOptionsMenuItem("last");
+                            } else if (e.key === "Escape") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setOptionsOpen(false);
+                              optionsBtnEl?.focus();
+                            }
+                          }}
+                        >
                         <div class="diff-options-section">
                           <span class="diff-options-label">Layout</span>
                           <div
@@ -4824,7 +4963,8 @@ export function DiffViewer(p: DocumentProps) {
                             </span>
                           </span>
                         </button>
-                      </div>
+                        </div>
+                      </Portal>
                     </Show>
                   </div>
                 </div>

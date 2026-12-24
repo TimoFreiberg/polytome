@@ -246,7 +246,7 @@ test.describe("R41 ctx split highlight and window-level editor/terminal pane fin
 
     // Switch to split view via Changes options menu.
     await diffPane.locator('button[title="Diff display and review options"]').click();
-    await diffPane.locator('[data-diff-mode-btn="split"]').click();
+    await page.locator('[data-diff-mode-btn="split"]').click();
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
 
     // Right column cells for new lines 2 and 3 must stay highlighted; left column cells must not.
@@ -276,7 +276,7 @@ test.describe("R41 ctx split highlight and window-level editor/terminal pane fin
     await expect(form).toBeVisible();
 
     // Switching back to unified view keeps both context rows highlighted.
-    await diffPane.locator('[data-diff-mode-btn="unified"]').click();
+    await page.locator('[data-diff-mode-btn="unified"]').click();
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
     await expect(diffPane.locator('.diff-line.ctx[data-diff-line="2"]')).toHaveAttribute(
       "data-diff-selected",
