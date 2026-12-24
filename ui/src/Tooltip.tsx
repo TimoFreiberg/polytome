@@ -184,6 +184,7 @@ export function TooltipHost(props: {
   let lastClosedAt = 0;
   let pointerInTooltip = false;
   let pointerDownInTooltip = false;
+  let selectingInTooltip = false;
 
   let targetAttrObserver: MutationObserver | null = null;
   let disconnectObserver: MutationObserver | null = null;
@@ -213,11 +214,18 @@ export function TooltipHost(props: {
     return anchorIn || focusIn;
   }
 
+  function isTooltipSelectionProtected(): boolean {
+    return (
+      activeTarget !== null &&
+      (selectingInTooltip || hasSelectionInsideTooltip())
+    );
+  }
+
   function scheduleClose(keepWarm: boolean) {
     clearCloseTimer();
     closeTimer = window.setTimeout(() => {
       closeTimer = undefined;
-      if (pointerInTooltip || hasSelectionInsideTooltip()) return;
+      if (pointerInTooltip || isTooltipSelectionProtected()) return;
       dismiss(keepWarm);
     }, TOOLTIP_CLOSE_DELAY_MS);
   }
@@ -419,6 +427,7 @@ export function TooltipHost(props: {
     clearDescribedBy();
     pointerInTooltip = false;
     pointerDownInTooltip = false;
+    selectingInTooltip = false;
     if (activeTarget) {
       lastClosedAt = keepWarm ? Date.now() : 0;
       restoreTitle(activeTarget);
@@ -503,12 +512,16 @@ export function TooltipHost(props: {
       return;
     }
     pointerInTooltip = false;
+    if (isTooltipSelectionProtected()) {
+      clearCloseTimer();
+      return;
+    }
     const candidate = findTooltipTarget(e.target);
     if (!candidate) {
       if (pendingTarget) {
         dismiss(false);
       } else if (activeTarget) {
-        if (!hasSelectionInsideTooltip() && closeTimer === undefined) {
+        if (closeTimer === undefined) {
           scheduleClose(true);
         }
       }
@@ -537,7 +550,7 @@ export function TooltipHost(props: {
         clearCloseTimer();
         return;
       }
-      if (activeTarget && !hasSelectionInsideTooltip()) {
+      if (activeTarget && !isTooltipSelectionProtected()) {
         scheduleClose(true);
       }
       return;
@@ -555,7 +568,7 @@ export function TooltipHost(props: {
       return;
     }
     if (activeTarget === current) {
-      if (!hasSelectionInsideTooltip()) {
+      if (!isTooltipSelectionProtected()) {
         scheduleClose(true);
       }
     } else {
@@ -566,11 +579,22 @@ export function TooltipHost(props: {
   function onPointerDown(e: PointerEvent) {
     if (tooltipEl && e.target instanceof Node && tooltipEl.contains(e.target)) {
       pointerDownInTooltip = true;
+      selectingInTooltip = true;
       clearCloseTimer();
       return;
     }
     pointerDownInTooltip = false;
+    selectingInTooltip = false;
     onDismissImmediate();
+  }
+
+  function onPointerUp() {
+    selectingInTooltip = false;
+  }
+
+  function onPointerCancel() {
+    selectingInTooltip = false;
+    pointerDownInTooltip = false;
   }
 
   function onClick(e: MouseEvent) {
@@ -666,6 +690,8 @@ export function TooltipHost(props: {
     document.addEventListener("pointerover", onPointerOver, true);
     document.addEventListener("pointerout", onPointerOut, true);
     document.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("pointerup", onPointerUp, true);
+    window.addEventListener("pointercancel", onPointerCancel, true);
     document.addEventListener("click", onClick, true);
     document.addEventListener("focusin", onFocusIn, true);
     document.addEventListener("focusout", onFocusOut, true);
@@ -678,6 +704,8 @@ export function TooltipHost(props: {
       document.removeEventListener("pointerover", onPointerOver, true);
       document.removeEventListener("pointerout", onPointerOut, true);
       document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("pointerup", onPointerUp, true);
+      window.removeEventListener("pointercancel", onPointerCancel, true);
       document.removeEventListener("click", onClick, true);
       document.removeEventListener("focusin", onFocusIn, true);
       document.removeEventListener("focusout", onFocusOut, true);

@@ -1342,4 +1342,125 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
       document.getElementById("pt-copyable-tip-trigger")?.remove(),
     );
   });
+
+  test("suppresses hover retargeting onto an adjacent titled control while selecting or holding a tooltip selection, while retaining Escape and outside-click dismissal", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1280, height: 840 });
+    await p.goto("/?demo");
+    await expect(p.locator(".operator")).toContainText("startup");
+
+    await p.evaluate(() => {
+      const wrap = document.createElement("div");
+      wrap.id = "pt-adjacent-sel-wrap";
+      wrap.style.position = "fixed";
+      wrap.style.left = "400px";
+      wrap.style.top = "260px";
+      wrap.style.display = "flex";
+      wrap.style.gap = "8px";
+      wrap.style.zIndex = "9999";
+
+      const btnA = document.createElement("button");
+      btnA.id = "pt-adjacent-sel-a";
+      btnA.textContent = "Control A";
+      btnA.setAttribute(
+        "title",
+        "/Users/timo/sessions-v1/alpha/report.md (⌘A)",
+      );
+
+      const btnB = document.createElement("button");
+      btnB.id = "pt-adjacent-sel-b";
+      btnB.textContent = "Control B";
+      btnB.setAttribute(
+        "title",
+        "/Users/timo/sessions-v1/beta/other.md (⌘B)",
+      );
+
+      wrap.append(btnA, btnB);
+      document.body.appendChild(wrap);
+    });
+
+    const btnA = p.locator("#pt-adjacent-sel-a");
+    const btnB = p.locator("#pt-adjacent-sel-b");
+    const tooltip = p.locator("[data-pt-tooltip]");
+    const label = tooltip.locator(".pt-tooltip-label");
+
+    const boxB = (await btnB.boundingBox())!;
+
+    // 1. Open tooltip for Control A and drag-select from the tooltip beyond it onto Control B.
+    await btnA.hover();
+    await expect(tooltip).toBeVisible({ timeout: 500 });
+    await expect(label).toHaveText("/Users/timo/sessions-v1/alpha/report.md");
+
+    const labelBox = (await label.boundingBox())!;
+    await p.mouse.move(labelBox.x + 4, labelBox.y + labelBox.height / 2);
+    await p.mouse.down();
+    await p.mouse.move(
+      labelBox.x + labelBox.width - 4,
+      labelBox.y + labelBox.height / 2,
+      { steps: 4 },
+    );
+    // Continue dragging directly onto adjacent titled Control B before releasing.
+    await p.mouse.move(boxB.x + boxB.width / 2, boxB.y + boxB.height / 2, {
+      steps: 4,
+    });
+
+    // While dragging over Control B, tooltip must NOT retarget to Control B.
+    await expect(tooltip).toBeVisible();
+    await expect(label).toHaveText("/Users/timo/sessions-v1/alpha/report.md");
+
+    await p.mouse.up();
+
+    // After releasing over Control B with a non-collapsed selection, tooltip and selection remain intact.
+    await p.waitForTimeout(220);
+    await expect(tooltip).toBeVisible();
+    await expect(label).toHaveText("/Users/timo/sessions-v1/alpha/report.md");
+    const selectedText = await p.evaluate(
+      () => window.getSelection()?.toString() ?? "",
+    );
+    expect(selectedText.length).toBeGreaterThan(5);
+    expect(selectedText).toContain("sessions-v1/alpha/report.md");
+
+    // Moving across Control B again while the selection exists must still not retarget.
+    await p.mouse.move(boxB.x + 6, boxB.y + boxB.height / 2);
+    await p.mouse.move(boxB.x + boxB.width - 6, boxB.y + boxB.height / 2);
+    await p.waitForTimeout(220);
+    await expect(tooltip).toBeVisible();
+    await expect(label).toHaveText("/Users/timo/sessions-v1/alpha/report.md");
+
+    // Escape still dismisses immediately.
+    await p.keyboard.press("Escape");
+    await expect(tooltip).toHaveCount(0);
+
+    // 2. Re-open Control A, select text inside tooltip, move over Control B, then click outside -> dismisses immediately.
+    await p.evaluate(() => window.getSelection()?.removeAllRanges());
+    await btnA.hover();
+    await expect(tooltip).toBeVisible({ timeout: 500 });
+    await expect(label).toHaveText("/Users/timo/sessions-v1/alpha/report.md");
+
+    const labelBox2 = (await label.boundingBox())!;
+    await p.mouse.move(labelBox2.x + 4, labelBox2.y + labelBox2.height / 2);
+    await p.mouse.down();
+    await p.mouse.move(
+      labelBox2.x + labelBox2.width - 4,
+      labelBox2.y + labelBox2.height / 2,
+      { steps: 4 },
+    );
+    await p.mouse.up();
+
+    await p.mouse.move(boxB.x + boxB.width / 2, boxB.y + boxB.height / 2);
+    await p.waitForTimeout(220);
+    await expect(tooltip).toBeVisible();
+    await expect(label).toHaveText("/Users/timo/sessions-v1/alpha/report.md");
+
+    await p.mouse.click(100, 100);
+    await expect(tooltip).toHaveCount(0);
+
+    await p.evaluate(() =>
+      document.getElementById("pt-adjacent-sel-wrap")?.remove(),
+    );
+  });
 });

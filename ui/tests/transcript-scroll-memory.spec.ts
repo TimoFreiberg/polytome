@@ -365,3 +365,120 @@ test("scrolled-up session restores saved scrollTop across session switch even wh
   const topAfterNewTurn = await thread.evaluate((el) => el.scrollTop);
   expect(Math.abs(topAfterNewTurn - afterWheelTop)).toBeLessThanOrEqual(20);
 });
+
+test("continuous streaming updates do not keep unpinned session locked to stale pixel offset on late resize above viewport", async ({
+  page,
+}) => {
+  const fullTurns = [
+    makeTurn("a-1", "Alpha turn 1", makeLongParagraphs("A1", 10)),
+    makeTurn("a-2", "Alpha turn 2", makeLongParagraphs("A2", 10)),
+    makeTurn("a-3", "Alpha turn 3", makeLongParagraphs("A3", 10)),
+    makeTurn("a-4", "Alpha turn 4", makeLongParagraphs("A4", 10)),
+  ];
+  const betaTurns = [
+    makeTurn("b-1", "Beta turn 1", "Short beta transcript."),
+  ];
+
+  const mock = await setupTwoSessionMock(page, {
+    getSessionATurns: () => fullTurns,
+    sessionBTurns: betaTurns,
+  });
+
+  await page.setViewportSize({ width: 1100, height: 680 });
+  await page.goto("/?pt_token=test");
+
+  const thread = page.locator('[data-pane="chat"] .thread');
+  await expect(page.locator('[data-turn="a-4"]')).toBeVisible();
+
+  // Scroll partway up in Session Alpha so a-1 is above the viewport and a-2/a-3 are in view.
+  const targetTop = 760;
+  await thread.evaluate((el, top) => {
+    el.scrollTop = top;
+    el.dispatchEvent(new Event("scroll"));
+  }, targetTop);
+  await expect(page.locator("[data-jump-latest]")).toBeVisible();
+
+  // Switch to Session Beta and return to Session Alpha.
+  await page.locator(".session", { hasText: "Session Beta" }).click();
+  await expect(page.locator('[data-turn="b-1"]')).toBeVisible();
+  await page.locator(".session", { hasText: "Session Alpha" }).click();
+  await expect(page.locator('[data-turn="a-4"]')).toBeVisible();
+
+  // Emit continuous streaming updates faster than the 150ms settle timer (>300ms total).
+  let streamedAnswer = fullTurns[3].final_answer_markdown;
+  for (let i = 1; i <= 7; i++) {
+    streamedAnswer += `\n\nStreamed chunk ${i}: continuous output arriving below the viewport.`;
+    mock.emit({
+      type: "session_turn_delta",
+      session_key: "local:alpha",
+      fyi_updates: [],
+      queued_inputs: [],
+      turn: makeTurn("a-4", "Alpha turn 4", streamedAnswer),
+    });
+    await page.waitForTimeout(50);
+  }
+
+  // Locate the first visible reading-anchor element inside the viewport and record its offset relative to .thread.
+  const beforeResize = await thread.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    const candidates = Array.from(
+      el.querySelectorAll<HTMLElement>(
+        ".operator, .duration, .markdown > *, .activity details > summary, .code-block",
+      ),
+    );
+    const anchor = candidates.find((node) => {
+      const r = node.getBoundingClientRect();
+      return r.height > 0 && r.bottom > box.top + 6;
+    });
+    if (!anchor) return null;
+    anchor.setAttribute("data-test-anchor", "1");
+    return {
+      scrollTop: el.scrollTop,
+      anchorOffsetTop: anchor.getBoundingClientRect().top - box.top,
+    };
+  });
+  expect(beforeResize).not.toBeNull();
+  expect(Math.abs(beforeResize!.scrollTop - targetTop)).toBeLessThanOrEqual(8);
+
+  // Simulate a late resize (e.g. image load / content reflow) above the viewport in turn a-1,
+  // while another streaming update arrives in turn a-4.
+  const resizeDelta = 240;
+  await page.evaluate((delta) => {
+    const turn1 = document.querySelector<HTMLElement>(
+      '[data-turn="a-1"] .markdown',
+    );
+    if (!turn1) throw new Error("missing turn a-1");
+    const spacer = document.createElement("div");
+    spacer.style.height = `${delta}px`;
+    turn1.appendChild(spacer);
+  }, resizeDelta);
+
+  streamedAnswer += "\n\nStreamed chunk 8: update right after late resize.";
+  mock.emit({
+    type: "session_turn_delta",
+    session_key: "local:alpha",
+    fyi_updates: [],
+    queued_inputs: [],
+    turn: makeTurn("a-4", "Alpha turn 4", streamedAnswer),
+  });
+
+  // Reading anchor should stay fixed in the viewport and scrollTop should advance by ~resizeDelta
+  // rather than snapping back to the stale targetTop pixel offset.
+  await expect
+    .poll(() => thread.evaluate((el) => el.scrollTop))
+    .toBeGreaterThanOrEqual(targetTop + resizeDelta - 24);
+
+  const afterResize = await thread.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    const anchor = el.querySelector<HTMLElement>('[data-test-anchor="1"]');
+    if (!anchor) return null;
+    return {
+      scrollTop: el.scrollTop,
+      anchorOffsetTop: anchor.getBoundingClientRect().top - box.top,
+    };
+  });
+  expect(afterResize).not.toBeNull();
+  expect(
+    Math.abs(afterResize!.anchorOffsetTop - beforeResize!.anchorOffsetTop),
+  ).toBeLessThanOrEqual(8);
+});

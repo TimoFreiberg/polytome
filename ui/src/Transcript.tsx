@@ -3357,6 +3357,7 @@ export function Transcript(p: {
     lastClientHeight = 0,
     lockedRestoreTop: number | null = null,
     lockedRestoreSettleTimer: number | undefined = undefined,
+    lockedRestoreSettleTarget: number | null = null,
     programmaticScrollTop: number | null = null,
     programmaticScrollRaf = 0,
     postLayoutScrollRaf = 0,
@@ -3632,6 +3633,7 @@ export function Transcript(p: {
       window.clearTimeout(lockedRestoreSettleTimer);
       lockedRestoreSettleTimer = undefined;
     }
+    lockedRestoreSettleTarget = null;
   }
 
   function clearLockedRestore() {
@@ -3697,25 +3699,38 @@ export function Transcript(p: {
     captureReadingAnchor();
     scheduleMinimapUpdate();
 
-    clearLockedRestoreSettleTimer();
     const maxScroll = el.scrollHeight - el.clientHeight;
-    if (
+    const reachedTarget =
       el.clientHeight > 0 &&
       el.scrollHeight > 0 &&
       maxScroll >= target - 1 &&
-      Math.abs(el.scrollTop - target) <= 2
-    ) {
-      lockedRestoreSettleTimer = window.setTimeout(() => {
-        lockedRestoreSettleTimer = undefined;
-        if (!el || lockedRestoreTop !== target) return;
-        const curMax = el.scrollHeight - el.clientHeight;
-        if (curMax >= target - 1 && Math.abs(el.scrollTop - target) <= 2) {
-          lockedRestoreTop = null;
-          captureReadingAnchor();
-          persistScroll();
-        }
-      }, LOCKED_RESTORE_SETTLE_MS);
+      Math.abs(el.scrollTop - target) <= 2;
+
+    if (!reachedTarget) {
+      clearLockedRestoreSettleTimer();
+      return;
     }
+
+    if (
+      lockedRestoreSettleTimer !== undefined &&
+      lockedRestoreSettleTarget === target
+    ) {
+      return;
+    }
+
+    clearLockedRestoreSettleTimer();
+    lockedRestoreSettleTarget = target;
+    lockedRestoreSettleTimer = window.setTimeout(() => {
+      lockedRestoreSettleTimer = undefined;
+      lockedRestoreSettleTarget = null;
+      if (!el || lockedRestoreTop !== target) return;
+      const curMax = el.scrollHeight - el.clientHeight;
+      if (curMax >= target - 1 && Math.abs(el.scrollTop - target) <= 2) {
+        lockedRestoreTop = null;
+        captureReadingAnchor();
+        persistScroll();
+      }
+    }, LOCKED_RESTORE_SETTLE_MS);
   }
 
   function schedulePostLayoutScroll() {
