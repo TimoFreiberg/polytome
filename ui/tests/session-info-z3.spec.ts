@@ -33,6 +33,7 @@ async function setupSessionInfoMock(
   let catalogRev = 1;
   let failDiagnostics = false;
   let failMcp = false;
+  let deferMcpCatalog = false;
   let sendEvent: ((ev: Record<string, unknown>) => void) | null = null;
 
   const makeCatalog = () => ({
@@ -188,13 +189,19 @@ async function setupSessionInfoMock(
             return s;
           });
           catalogRev += 1;
-          sendEvent?.({
-            type: "session_catalog_updated",
-            session_key: sessionKey,
-            catalog: makeCatalog(),
-          });
+          if (!deferMcpCatalog) {
+            sendEvent?.({
+              type: "session_catalog_updated",
+              session_key: sessionKey,
+              catalog: makeCatalog(),
+            });
+          }
           const server = currentMcpServers.find((s) => s.name === name)!;
-          return reply({ server_name: name, state: server.state, enabled: server.enabled, catalog: makeCatalog() });
+          return reply({
+            server_name: name,
+            state: server.state,
+            enabled: server.enabled,
+          });
         }
         case "read_vfs":
           return reply({ path: req.path, entries: ["default.yaml"] });
@@ -220,6 +227,14 @@ async function setupSessionInfoMock(
       });
     },
     failMcpActions: () => { failMcp = true; },
+    setDeferMcpCatalog: (defer: boolean) => { deferMcpCatalog = defer; },
+    pushCatalog: () => {
+      sendEvent?.({
+        type: "session_catalog_updated",
+        session_key: sessionKey,
+        catalog: makeCatalog(),
+      });
+    },
     updateEffectiveTools: (tools: string[]) => {
       currentTools = tools;
     },
@@ -444,7 +459,7 @@ test("failed refresh after switching model and facet hides both previous diagnos
   }
 });
 
-test("MCP feedback stays in the server row across catalog updates and announces failures", async ({
+test("MCP feedback stays across unrelated catalog updates, clears on authoritative state change, and announces failures", async ({
   page,
 }) => {
   const mock = await setupSessionInfoMock(page, {
@@ -464,10 +479,64 @@ test("MCP feedback stays in the server row across catalog updates and announces 
   await expect(github.locator("pre")).toBeHidden();
   await github.getByText("Response details").click();
   await expect(github.locator("pre")).toBeVisible();
-  await expect(github.locator("pre")).toContainText("catalog_revision");
+  await expect(github.locator("pre")).toContainText('"server_name": "github"');
+  await expect(github.locator("pre")).toContainText('"state": "disabled"');
+  await expect(github.locator("pre")).not.toContainText("catalog_revision");
+
+  // Unrelated catalog update (docs changes while github stays disabled) preserves feedback.
+  mock.updateMcpServers([
+    { name: "github", state: "disabled", enabled: false },
+    { name: "docs", state: "connecting", enabled: true },
+  ]);
+  await expect(github.getByRole("status")).toContainText("github: disabled");
+
+  // External authoritative state change for github invalidates the stale disabled feedback.
+  mock.updateMcpServers([
+    { name: "github", state: "connected", enabled: true },
+    { name: "docs", state: "connected", enabled: true },
+  ]);
+  await expect(github).toContainText("connected");
+  await expect(github.getByRole("status")).toBeEmpty();
+  await expect(github.locator("details")).toHaveCount(0);
+
   mock.failMcpActions();
   await docs.getByRole("button", { name: "Reconnect" }).click();
   await expect(docs.getByRole("alert")).toContainText("Server unreachable");
   await expect(github.getByRole("alert")).toHaveCount(0);
   await expect(page.locator(".session-info > .si-feedback")).toHaveCount(0);
+
+  // External authoritative state change for docs clears its stale error alert.
+  mock.updateMcpServers([
+    { name: "github", state: "connected", enabled: true },
+    { name: "docs", state: "disabled", enabled: false },
+  ]);
+  await expect(docs.getByRole("alert")).toHaveCount(0);
+});
+
+test("MCP feedback survives delayed catalog catch-up and clears if server later reverts", async ({
+  page,
+}) => {
+  const mock = await setupSessionInfoMock(page, {
+    mcpServers: [{ name: "github", state: "connected", enabled: true }],
+  });
+  mock.setDeferMcpCatalog(true);
+  await page.locator("[data-session-title-actions]").click();
+  await page.locator("[data-ctx-session-info]").click();
+  const github = page.locator('[data-si-mcp-server="github"]');
+
+  // RPC returns disabled before session_catalog_updated arrives.
+  await github.getByRole("button", { name: "Disable" }).click();
+  await expect(github.getByRole("status")).toContainText("github: disabled");
+
+  // Expected catalog state lands; feedback remains visible.
+  mock.pushCatalog();
+  await expect(github).toContainText("disabled");
+  await expect(github.getByRole("status")).toContainText("github: disabled");
+
+  // External re-enable back to connected invalidates the now-stale disabled feedback.
+  mock.updateMcpServers([
+    { name: "github", state: "connected", enabled: true },
+  ]);
+  await expect(github).toContainText("connected");
+  await expect(github.getByRole("status")).toBeEmpty();
 });

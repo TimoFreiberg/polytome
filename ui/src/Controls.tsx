@@ -146,6 +146,7 @@ export function SessionFooter(p: {
     onCleanup(() => clearInterval(t));
   });
   const cacheInfo = createMemo(() => {
+    if (isDraft()) return null;
     const wc = p.warmCache?.();
     if (!wc) return null;
     if (wc.state === "warm") {
@@ -176,10 +177,11 @@ export function SessionFooter(p: {
         title: "Prompt cache expired (cold)",
       };
     }
+    if (!wc.pause_reason) return null;
     return {
       state: "cold" as const,
       label: "Cold",
-      title: "Prompt cache status: cold or unknown",
+      title: `Prompt cache cold (${wc.pause_reason})`,
     };
   });
 
@@ -494,6 +496,15 @@ export function SessionFooter(p: {
           return;
         }
         if (e.key === "Tab") {
+          const items = getPopupControls(popEl, ".pop-item:not([disabled])");
+          if (items.length === 0) {
+            const trigger = rootEl?.querySelector<HTMLElement>(
+              `[data-popup-trigger="${kind}"]`,
+            );
+            openPopup("");
+            trigger?.focus({ preventScroll: true });
+            return;
+          }
           e.preventDefault();
           e.stopPropagation();
           cyclePopupFocus(
@@ -1345,11 +1356,11 @@ export function SessionFooter(p: {
           aria-haspopup="dialog"
           aria-expanded={popup() === "facet"}
           aria-controls={`${popupId}-facet`}
-          aria-label={`Facet: ${h().active_facet || "Project default"}`}
+          aria-label={`Facet: ${h().active_facet || "Default facet"}`}
           title={shortcutTitle("Switch facet", pretty(binding("facetMenu")))}
           onClick={() => togglePopup("facet")}
         >
-          {h().active_facet || "Project default"}
+          {h().active_facet || "Default facet"}
         </button>
 
         <button
@@ -1363,7 +1374,7 @@ export function SessionFooter(p: {
           aria-haspopup="dialog"
           aria-expanded={popup() === "model"}
           aria-controls={`${popupId}-model`}
-          aria-label={`Model: ${h().active_model || "Project default"}${h().reasoning_effort ? ", " + h().reasoning_effort : ""}`}
+          aria-label={`Model: ${h().active_model || "Default model"}${h().reasoning_effort ? ", " + h().reasoning_effort : ""}`}
           title={shortcutTitle(
             "Switch model & effort",
             pretty(binding("modelMenu")),
@@ -1371,7 +1382,7 @@ export function SessionFooter(p: {
           onClick={() => togglePopup("model")}
         >
           <span class="compose-model-name truncate">
-            {h().active_model || "Project default"}
+            {h().active_model || "Default model"}
           </span>
           <Show when={h().reasoning_effort}>
             <span class="compose-model-effort">{h().reasoning_effort}</span>

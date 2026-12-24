@@ -274,12 +274,16 @@ test("draft popups announce their state and only allow supported settings", asyn
 }) => {
   const { rpcCalls } = await setupHarness(page);
   await page.getByRole("button", { name: "New session in polytome" }).click();
-  const facet = page.getByRole("button", { name: "Facet: Project default" });
-  const model = page.getByRole("button", { name: "Model: Project default" });
+  const facet = page.getByRole("button", { name: "Facet: Default facet" });
+  const model = page.getByRole("button", { name: "Model: Default model" });
   const permissions = page.getByRole("button", {
     name: "Permission mode: Standard",
   });
   const context = page.getByRole("button", { name: "Context window" });
+  await expect(facet).toHaveText("Default facet");
+  await expect(model).toContainText("Default model");
+  // Cache pill is hidden when cache state is unknown / no turns yet.
+  await expect(page.locator("[data-cache-status]")).toHaveCount(0);
   for (const trigger of [facet, model, permissions, context]) {
     await expect(trigger).toHaveAttribute("aria-expanded", "false");
     await expect(trigger).toHaveAttribute("aria-haspopup", "dialog");
@@ -314,6 +318,21 @@ test("draft popups announce their state and only allow supported settings", asyn
     await expect(trigger).toHaveAttribute("aria-expanded", "false");
     await expect(trigger).toHaveAttribute("aria-controls", id!);
   }
+
+  // Read-only draft permissions popup must not trap Tab or Shift+Tab.
+  await permissions.click();
+  const permDialog = page.locator('[data-session-popup="permissions"]');
+  await expect(permDialog).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(permDialog).toHaveCount(0);
+  await expect(context).toBeFocused();
+
+  await permissions.click();
+  await expect(permDialog).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(permDialog).toHaveCount(0);
+  await expect(model).toBeFocused();
+
   await facet.click();
   await page
     .locator('[data-session-popup="facet"] .pop-item')

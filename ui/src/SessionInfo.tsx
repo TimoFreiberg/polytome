@@ -39,6 +39,47 @@ import { SwitchRow } from "./SwitchRow";
 
 export { hasMcpServerError, mcpStatusTone } from "./model";
 
+export interface McpFeedbackState {
+  session: string;
+  server: string;
+  message: string;
+  error: boolean;
+  response?: McpControlResponse;
+  stateSignature: string;
+  pendingBeforeSignature?: string;
+}
+
+export function mcpServerStateSignature(server: {
+  enabled: boolean;
+  state: string;
+}): string {
+  return JSON.stringify([server.enabled, server.state]);
+}
+
+export function reconcileMcpFeedback(
+  feedback: McpFeedbackState | undefined,
+  sessionKey: string,
+  servers: ReadonlyArray<{ name: string; enabled: boolean; state: string }>,
+): McpFeedbackState | undefined {
+  if (!feedback || feedback.session !== sessionKey) return undefined;
+  const server = servers.find((s) => s.name === feedback.server);
+  if (!server) return undefined;
+  const liveSig = mcpServerStateSignature(server);
+  if (liveSig === feedback.stateSignature) {
+    if (feedback.pendingBeforeSignature !== undefined) {
+      return { ...feedback, pendingBeforeSignature: undefined };
+    }
+    return feedback;
+  }
+  if (
+    feedback.pendingBeforeSignature !== undefined &&
+    liveSig === feedback.pendingBeforeSignature
+  ) {
+    return feedback;
+  }
+  return undefined;
+}
+
 function formatPermissionMode(mode: string): string {
   switch (mode) {
     case "standard":
@@ -127,13 +168,7 @@ export function SessionInfo(p: {
   const [busy, setBusy] = createSignal<string | null>(null);
   const [err, setErr] = createSignal<string | null>(null);
   const [out, setOut] = createSignal<string | null>(null);
-  const [mcpFeedback, setMcpFeedback] = createSignal<{
-    session: string;
-    server: string;
-    message: string;
-    error: boolean;
-    response?: McpControlResponse;
-  }>();
+  const [mcpFeedback, setMcpFeedback] = createSignal<McpFeedbackState>();
   const [cbs, setCbs] = createSignal<Record<string, string>>({});
   const [vfsPath, setVfsPath] = createSignal("polytoken://themes");
   const [vfsOut, setVfsOut] = createSignal<string | null>(null);
@@ -252,6 +287,14 @@ export function SessionInfo(p: {
     void refreshRuntimeDiagnostics();
   });
 
+  createEffect(() => {
+    const current = mcpFeedback();
+    const next = reconcileMcpFeedback(current, key(), mcpServers());
+    if (next !== current) {
+      setMcpFeedback(next);
+    }
+  });
+
   const off = () => busy() !== null || isDraft();
 
   const run = async (id: string, req: BridgeRequest) => {
@@ -264,6 +307,22 @@ export function SessionInfo(p: {
         setMcpFeedback(undefined);
         const response = await p.client.call(req);
         if (disposed) return;
+        const currentServer = mcpServers().find(
+          (s) => s.name === req.server_name,
+        );
+        const currentSig = currentServer
+          ? mcpServerStateSignature(currentServer)
+          : undefined;
+        const expectedSig = mcpServerStateSignature({
+          enabled:
+            typeof response.enabled === "boolean"
+              ? response.enabled
+              : (currentServer?.enabled ?? true),
+          state:
+            typeof response.state === "string"
+              ? response.state
+              : (currentServer?.state ?? ""),
+        });
         setMcpFeedback({
           session: req.session_key,
           server: req.server_name,
@@ -272,6 +331,9 @@ export function SessionInfo(p: {
             ? `${req.server_name}: ${response.state}`
             : `${req.server_name} request completed.`,
           response,
+          stateSignature: expectedSig,
+          pendingBeforeSignature:
+            currentSig && currentSig !== expectedSig ? currentSig : undefined,
         });
         return;
       }
@@ -291,12 +353,18 @@ export function SessionInfo(p: {
       if (disposed) return;
       const message = e instanceof Error ? e.message : String(e);
       if (req.type === "mcp_control") {
-        setMcpFeedback({
-          session: req.session_key,
-          server: req.server_name,
-          error: true,
-          message: `${req.server_name}: ${message}`,
-        });
+        const currentServer = mcpServers().find(
+          (s) => s.name === req.server_name,
+        );
+        if (currentServer) {
+          setMcpFeedback({
+            session: req.session_key,
+            server: req.server_name,
+            error: true,
+            message: `${req.server_name}: ${message}`,
+            stateSignature: mcpServerStateSignature(currentServer),
+          });
+        }
       } else setErr(message);
     } finally {
       if (!disposed) setBusy(null);
@@ -413,10 +481,12 @@ export function SessionInfo(p: {
           {(s) => {
             const tone = () => mcpStatusTone(s);
             const feedback = () => {
-              const result = mcpFeedback();
-              return result?.session === key() && result.server === s.name
-                ? result
-                : undefined;
+              const result = reconcileMcpFeedback(
+                mcpFeedback(),
+                key(),
+                mcpServers(),
+              );
+              return result?.server === s.name ? result : undefined;
             };
             return (
               <div
