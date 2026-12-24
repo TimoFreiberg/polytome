@@ -11,11 +11,12 @@ use axum::{
     Router,
 };
 use clap::Parser;
-use pt_core::{AppMode, Core, CoreOptions, StreamFrame};
+use pt_core::{AppMode, Core, CoreOptions, StreamFrame, StreamHub};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
+    future::Future,
     net::SocketAddr,
     path::PathBuf,
     sync::Arc,
@@ -23,8 +24,11 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{broadcast::error::RecvError, mpsc},
-    task::JoinHandle,
+    sync::{
+        broadcast::{self, error::RecvError},
+        mpsc, Semaphore,
+    },
+    task::{JoinHandle, JoinSet},
 };
 use tower_http::services::ServeDir;
 use uuid::Uuid;
@@ -139,9 +143,62 @@ fn accept_queued_frame(
     }))
 }
 
-async fn bridge(mut sock: WebSocket, core: Arc<Core>) {
-    let mut events = core.subscribe();
-    let (stream_tx, mut stream_rx) = mpsc::channel::<QueuedStreamFrame>(512);
+const MAX_INFLIGHT_RPCS: usize = 32;
+const RPC_REPLY_CHANNEL_CAPACITY: usize = 256;
+const STREAM_FRAME_CHANNEL_CAPACITY: usize = 512;
+
+enum BridgeSocket {
+    Ws(WebSocket),
+    #[cfg(test)]
+    Channel {
+        rx: mpsc::Receiver<Message>,
+        tx: mpsc::Sender<Message>,
+    },
+}
+
+impl BridgeSocket {
+    async fn recv(&mut self) -> Option<Result<Message, ()>> {
+        match self {
+            Self::Ws(ws) => ws.recv().await.map(|r| r.map_err(|_| ())),
+            #[cfg(test)]
+            Self::Channel { rx, .. } => rx.recv().await.map(Ok),
+        }
+    }
+
+    async fn send(&mut self, msg: Message) -> Result<(), ()> {
+        match self {
+            Self::Ws(ws) => ws.send(msg).await.map_err(|_| ()),
+            #[cfg(test)]
+            Self::Channel { tx, .. } => tx.send(msg).await.map_err(|_| ()),
+        }
+    }
+}
+
+async fn bridge(sock: WebSocket, core: Arc<Core>) {
+    let events = core.subscribe();
+    let streams = core.streams().clone();
+    bridge_with_rpc(BridgeSocket::Ws(sock), events, streams, move |req| {
+        let core = Arc::clone(&core);
+        async move { core.rpc(req).await }
+    })
+    .await;
+}
+
+async fn bridge_with_rpc<F, Fut>(
+    mut sock: BridgeSocket,
+    mut events: broadcast::Receiver<Value>,
+    streams: StreamHub,
+    rpc_fn: F,
+) where
+    F: Fn(Value) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Value> + Send + 'static,
+{
+    let (stream_tx, mut stream_rx) =
+        mpsc::channel::<QueuedStreamFrame>(STREAM_FRAME_CHANNEL_CAPACITY);
+    let (rpc_reply_tx, mut rpc_reply_rx) = mpsc::channel::<Value>(RPC_REPLY_CHANNEL_CAPACITY);
+    let rpc_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS));
+    let rpc_fn = Arc::new(rpc_fn);
+    let mut rpc_tasks: JoinSet<()> = JoinSet::new();
     let mut active_streams: HashMap<u64, ActiveStream> = HashMap::new();
 
     loop {
@@ -153,14 +210,24 @@ async fn bridge(mut sock: WebSocket, core: Arc<Core>) {
                     };
                     match msg {
                         ClientMessage::Rpc { id, req } => {
-                            json!({"id": id, "res": core.rpc(req).await})
+                            let sem = Arc::clone(&rpc_sem);
+                            let rpc_fn = Arc::clone(&rpc_fn);
+                            let tx = rpc_reply_tx.clone();
+                            rpc_tasks.spawn(async move {
+                                let Ok(_permit) = sem.acquire_owned().await else {
+                                    return;
+                                };
+                                let res = rpc_fn(req).await;
+                                let _ = tx.send(json!({"id": id, "res": res})).await;
+                            });
+                            continue;
                         }
                         ClientMessage::StreamSub { stream_sub } => {
                             if let Some(old) = active_streams.remove(&stream_sub.id) {
-                                core.streams().unsubscribe(old.hub_id);
+                                streams.unsubscribe(old.hub_id);
                                 old.task.abort();
                             }
-                            let mut sub = core.streams().subscribe(stream_sub.stream.clone());
+                            let mut sub = streams.subscribe(stream_sub.stream.clone());
                             let hub_id = sub.id();
                             let client_id = stream_sub.id;
                             let stream_name = stream_sub.stream;
@@ -186,7 +253,7 @@ async fn bridge(mut sock: WebSocket, core: Arc<Core>) {
                         }
                         ClientMessage::StreamUnsub { stream_unsub } => {
                             if let Some(active) = active_streams.remove(&stream_unsub.id) {
-                                core.streams().unsubscribe(active.hub_id);
+                                streams.unsubscribe(active.hub_id);
                                 active.task.abort();
                             }
                             continue;
@@ -196,6 +263,7 @@ async fn bridge(mut sock: WebSocket, core: Arc<Core>) {
                 Some(Ok(Message::Pong(_) | Message::Ping(_))) => continue,
                 _ => break,
             },
+            Some(reply) = rpc_reply_rx.recv() => reply,
             event = events.recv() => match event {
                 Ok(event) => json!({"event": event}),
                 Err(RecvError::Lagged(_)) => break,
@@ -207,6 +275,7 @@ async fn bridge(mut sock: WebSocket, core: Arc<Core>) {
                 };
                 out
             },
+            Some(_) = rpc_tasks.join_next(), if !rpc_tasks.is_empty() => continue,
         };
         if sock
             .send(Message::Text(out.to_string().into()))
@@ -217,8 +286,10 @@ async fn bridge(mut sock: WebSocket, core: Arc<Core>) {
         }
     }
 
+    rpc_tasks.abort_all();
+    while rpc_tasks.join_next().await.is_some() {}
     for (_, active) in active_streams.drain() {
-        core.streams().unsubscribe(active.hub_id);
+        streams.unsubscribe(active.hub_id);
         active.task.abort();
     }
 }
@@ -469,5 +540,174 @@ mod tests {
             },
         );
         assert!(discarded.is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_fast_rpc_and_events_complete_while_slow_rpc_is_in_flight() {
+        let (in_tx, in_rx) = mpsc::channel::<Message>(32);
+        let (out_tx, mut out_rx) = mpsc::channel::<Message>(32);
+        let (events_tx, events_rx) = broadcast::channel::<Value>(32);
+        let streams = StreamHub::new();
+
+        let (slow_started_tx, slow_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (slow_release_tx, slow_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let slow_started_tx = Arc::new(std::sync::Mutex::new(Some(slow_started_tx)));
+        let slow_release_rx = Arc::new(tokio::sync::Mutex::new(Some(slow_release_rx)));
+
+        let bridge_task = tokio::spawn(bridge_with_rpc(
+            BridgeSocket::Channel {
+                rx: in_rx,
+                tx: out_tx,
+            },
+            events_rx,
+            streams,
+            move |req| {
+                let slow_started_tx = Arc::clone(&slow_started_tx);
+                let slow_release_rx = Arc::clone(&slow_release_rx);
+                async move {
+                    if req.get("kind").and_then(Value::as_str) == Some("slow") {
+                        if let Some(tx) = slow_started_tx.lock().expect("lock").take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = slow_release_rx.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                        json!({"ok": true, "data": "slow_done"})
+                    } else {
+                        json!({"ok": true, "data": "fast_done"})
+                    }
+                }
+            },
+        ));
+
+        // 1. Send slow RPC #1 and wait until it is executing.
+        in_tx
+            .send(Message::Text(
+                json!({"id": 1, "req": {"kind": "slow"}}).to_string().into(),
+            ))
+            .await
+            .expect("send slow rpc");
+        tokio::time::timeout(Duration::from_secs(2), slow_started_rx)
+            .await
+            .expect("slow rpc did not start")
+            .expect("slow_started_tx dropped");
+
+        // 2. While RPC #1 is blocked, emit an app event and send fast RPC #2.
+        events_tx
+            .send(json!({"type": "sessions_updated", "seq": 1}))
+            .expect("send event");
+        in_tx
+            .send(Message::Text(
+                json!({"id": 2, "req": {"kind": "fast"}}).to_string().into(),
+            ))
+            .await
+            .expect("send fast rpc");
+
+        // 3. Both the event and fast RPC #2 must arrive BEFORE slow RPC #1 is released.
+        let mut saw_event = false;
+        let mut saw_fast = false;
+        for _ in 0..2 {
+            let msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .expect("timed out waiting for interleaved message")
+                .expect("outbound channel closed");
+            let Message::Text(text) = msg else {
+                panic!("expected text frame");
+            };
+            let parsed: Value = serde_json::from_str(&text).expect("parse json");
+            if parsed.get("event").is_some() {
+                assert_eq!(parsed["event"]["type"], "sessions_updated");
+                saw_event = true;
+            } else if parsed.get("id") == Some(&json!(2)) {
+                assert_eq!(parsed["res"]["data"], "fast_done");
+                saw_fast = true;
+            } else {
+                panic!("unexpected message before slow rpc release: {parsed}");
+            }
+        }
+        assert!(saw_event && saw_fast);
+
+        // 4. Release slow RPC #1 and verify its reply arrives with matching id.
+        let _ = slow_release_tx.send(());
+        let slow_msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("timed out waiting for slow rpc reply")
+            .expect("outbound channel closed");
+        let Message::Text(text) = slow_msg else {
+            panic!("expected text frame");
+        };
+        let parsed: Value = serde_json::from_str(&text).expect("parse json");
+        assert_eq!(parsed["id"], 1);
+        assert_eq!(parsed["res"]["data"], "slow_done");
+
+        drop(in_tx);
+        tokio::time::timeout(Duration::from_secs(2), bridge_task)
+            .await
+            .expect("bridge task did not exit")
+            .expect("bridge task join");
+    }
+
+    #[tokio::test]
+    async fn disconnect_aborts_inflight_rpcs() {
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let (in_tx, in_rx) = mpsc::channel::<Message>(8);
+        let (out_tx, _out_rx) = mpsc::channel::<Message>(8);
+        let (_events_tx, events_rx) = broadcast::channel::<Value>(8);
+        let streams = StreamHub::new();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+        let dropped_tx = Arc::new(std::sync::Mutex::new(Some(dropped_tx)));
+
+        let bridge_task = tokio::spawn(bridge_with_rpc(
+            BridgeSocket::Channel {
+                rx: in_rx,
+                tx: out_tx,
+            },
+            events_rx,
+            streams,
+            move |_req| {
+                let started_tx = Arc::clone(&started_tx);
+                let dropped_tx = Arc::clone(&dropped_tx);
+                async move {
+                    let _guard = DropSignal(dropped_tx.lock().expect("lock").take());
+                    if let Some(tx) = started_tx.lock().expect("lock").take() {
+                        let _ = tx.send(());
+                    }
+                    std::future::pending::<Value>().await
+                }
+            },
+        ));
+
+        in_tx
+            .send(Message::Text(
+                json!({"id": 99, "req": {"kind": "hang"}}).to_string().into(),
+            ))
+            .await
+            .expect("send hang rpc");
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("hang rpc did not start")
+            .expect("started_tx dropped");
+
+        // Closing the client side disconnects the bridge and must abort in-flight RPCs.
+        drop(in_tx);
+        tokio::time::timeout(Duration::from_secs(2), dropped_rx)
+            .await
+            .expect("in-flight rpc was not aborted on disconnect")
+            .expect("dropped_tx dropped");
+        tokio::time::timeout(Duration::from_secs(2), bridge_task)
+            .await
+            .expect("bridge task did not exit")
+            .expect("bridge task join");
     }
 }

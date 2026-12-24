@@ -17,10 +17,13 @@ use tokio::task::JoinHandle;
 use crate::client::{DaemonClient, Fetched};
 use crate::error::ClientError;
 use crate::reducer::{
-    parse_diff_preview_value, BaselineInput, ProjectedToolResultMeta, SessionMetadata,
-    SessionReducer,
+    parse_diff_preview_value, BaselineHistoryTruncation, BaselineInput, ProjectedToolResultMeta,
+    SessionMetadata, SessionReducer,
 };
 use crate::sse::WireFrame;
+
+pub const DEFAULT_MAX_BASELINE_HISTORY_PAGES: usize = 100;
+pub const DEFAULT_BASELINE_HISTORY_PAGE_SIZE: u64 = 500;
 
 /// Foreground subscriber: owns the reducer and can load baselines or ingest frames directly.
 #[derive(Clone)]
@@ -28,6 +31,8 @@ pub struct SessionSubscriber {
     client: Arc<DaemonClient>,
     metadata: SessionMetadata,
     reducer: Arc<Mutex<SessionReducer>>,
+    max_baseline_history_pages: usize,
+    baseline_history_page_size: u64,
 }
 
 impl SessionSubscriber {
@@ -37,7 +42,19 @@ impl SessionSubscriber {
             client,
             metadata,
             reducer: Arc::new(Mutex::new(reducer)),
+            max_baseline_history_pages: DEFAULT_MAX_BASELINE_HISTORY_PAGES,
+            baseline_history_page_size: DEFAULT_BASELINE_HISTORY_PAGE_SIZE,
         }
+    }
+
+    pub fn with_baseline_history_limits(mut self, max_pages: usize, page_size: u64) -> Self {
+        self.max_baseline_history_pages = max_pages.max(1);
+        self.baseline_history_page_size = page_size.max(1);
+        self
+    }
+
+    pub fn history_truncation(&self) -> Option<BaselineHistoryTruncation> {
+        self.lock_reducer().history_truncation().cloned()
     }
 
     pub fn metadata(&self) -> &SessionMetadata {
@@ -221,13 +238,16 @@ impl SessionSubscriber {
         let daemon_state = daemon_state_res?;
         let jobs = jobs_res?;
 
+        let max_pages = self.max_baseline_history_pages.max(1);
+        let page_size = self.baseline_history_page_size.max(1);
         let mut history_items = Vec::new();
         let mut history_diagnostics = Vec::new();
+        let mut history_truncation = None;
         let mut checkpoint = "fresh".to_string();
-        for _ in 0..100 {
+        for page_idx in 0..max_pages {
             let page = self
                 .client
-                .get_history(Some(checkpoint.as_str()), None, Some(500))
+                .get_history(Some(checkpoint.as_str()), None, Some(page_size))
                 .await?;
             let Fetched {
                 value,
@@ -236,7 +256,18 @@ impl SessionSubscriber {
             history_diagnostics.extend(diagnostics);
             history_items.extend(value.items.iter().cloned());
             match value.next_page {
-                Some(next) => checkpoint = next,
+                Some(next) => {
+                    if page_idx + 1 >= max_pages {
+                        history_truncation = Some(BaselineHistoryTruncation {
+                            loaded_items: history_items.len(),
+                            total_items: Some(value.total_items),
+                            max_pages,
+                            continuation_token: next,
+                        });
+                        break;
+                    }
+                    checkpoint = next;
+                }
                 None => break,
             }
         }
@@ -250,6 +281,7 @@ impl SessionSubscriber {
             daemon_state,
             history_items,
             history_diagnostics,
+            history_truncation,
             projected_tool_meta,
             jobs,
             permission_monitor,
@@ -381,6 +413,8 @@ pub struct SessionSubscriberConfig {
     pub reconnect_delay_ms: u64,
     pub initial_evidence: Vec<EvidenceEntry>,
     pub initial_reload_status: Option<SessionReloadStatus>,
+    pub max_baseline_history_pages: usize,
+    pub baseline_history_page_size: u64,
 }
 
 impl Default for SessionSubscriberConfig {
@@ -390,6 +424,8 @@ impl Default for SessionSubscriberConfig {
             reconnect_delay_ms: 50,
             initial_evidence: Vec::new(),
             initial_reload_status: None,
+            max_baseline_history_pages: DEFAULT_MAX_BASELINE_HISTORY_PAGES,
+            baseline_history_page_size: DEFAULT_BASELINE_HISTORY_PAGE_SIZE,
         }
     }
 }
@@ -429,6 +465,10 @@ impl SessionSubscription {
 
     pub fn cursor(&self) -> String {
         self.subscriber.cursor()
+    }
+
+    pub fn history_truncation(&self) -> Option<BaselineHistoryTruncation> {
+        self.subscriber.history_truncation()
     }
 
     pub fn warm_cache_at(&self, at_ms: i64) -> pt_bridge::WarmCacheStatus {
@@ -485,7 +525,12 @@ pub async fn start_subscription(
     metadata: SessionMetadata,
     config: SessionSubscriberConfig,
 ) -> Result<SessionSubscription, ClientError> {
-    let subscriber = Arc::new(SessionSubscriber::new(client, metadata));
+    let subscriber = Arc::new(
+        SessionSubscriber::new(client, metadata).with_baseline_history_limits(
+            config.max_baseline_history_pages,
+            config.baseline_history_page_size,
+        ),
+    );
     subscriber.set_cache_ttl_ms(config.cache_ttl_ms);
     if !config.initial_evidence.is_empty() {
         subscriber.seed_evidence(config.initial_evidence);

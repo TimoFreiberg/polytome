@@ -514,9 +514,7 @@ impl Drop for Core {
         self.delta_flush_task.abort();
         self.auto_reload_task.abort();
         if let Ok(mut subscriptions) = self.inner.subscriptions.lock() {
-            for (_, entry) in subscriptions.drain() {
-                entry.task.abort();
-            }
+            subscriptions.abort_all();
         }
         self.inner.pty.close_all();
         self.inner.watcher.stop_all();
@@ -623,7 +621,9 @@ impl Core {
                 ssh_hosts,
                 hosts: vec![local_host_summary()],
             }),
-            subscriptions: StdMutex::new(HashMap::new()),
+            subscriptions: StdMutex::new(SubscriptionTable::default()),
+            #[cfg(test)]
+            test_subscribe_after_baseline: StdMutex::new(None),
             reload_states: StdMutex::new(HashMap::new()),
             reload_locks: StdMutex::new(HashMap::new()),
             auto_reload: AutoReloadCoordinator::new(initial_watcher_status),
@@ -1064,7 +1064,9 @@ pub(crate) struct Inner {
     search: Arc<ConversationSearchIndex>,
     prompt_history: PromptHistoryStore,
     fleet: AsyncMutex<FleetState>,
-    subscriptions: StdMutex<HashMap<String, SubscriptionEntry>>,
+    subscriptions: StdMutex<SubscriptionTable>,
+    #[cfg(test)]
+    test_subscribe_after_baseline: StdMutex<Option<SubscribeTestHook>>,
     reload_states: StdMutex<HashMap<String, SessionReloadStatus>>,
     reload_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     auto_reload: AutoReloadCoordinator,
@@ -1228,7 +1230,7 @@ impl Inner {
             .subscriptions
             .lock()
             .ok()
-            .and_then(|subs| subs.get(session_key).map(|entry| entry.subscriber.clone()));
+            .and_then(|subs| subs.active_subscriber(session_key));
         if let Some(subscriber) = subscriber {
             if let Some(event) = subscriber.set_reload_status(status) {
                 self.emit_event(event);
@@ -1422,6 +1424,124 @@ struct SubscriptionEntry {
     subscriber: SessionSubscriber,
     task: JoinHandle<()>,
 }
+
+enum SubscriptionSlot {
+    Starting { gen: u64 },
+    Active { gen: u64, entry: SubscriptionEntry },
+}
+
+#[derive(Default)]
+struct SubscriptionTable {
+    next_gen: u64,
+    generations: HashMap<String, u64>,
+    slots: HashMap<String, SubscriptionSlot>,
+}
+
+impl SubscriptionTable {
+    fn bump_gen(&mut self, session_key: &str) -> u64 {
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        let gen = self.next_gen;
+        self.generations.insert(session_key.to_string(), gen);
+        gen
+    }
+
+    fn claim_start(&mut self, session_key: &str) -> (u64, Option<SubscriptionEntry>) {
+        let gen = self.bump_gen(session_key);
+        let prev = self
+            .slots
+            .insert(session_key.to_string(), SubscriptionSlot::Starting { gen });
+        let prev_entry = match prev {
+            Some(SubscriptionSlot::Active { entry, .. }) => Some(entry),
+            _ => None,
+        };
+        (gen, prev_entry)
+    }
+
+    fn invalidate_and_remove(&mut self, session_key: &str) -> Option<SubscriptionEntry> {
+        self.bump_gen(session_key);
+        match self.slots.remove(session_key) {
+            Some(SubscriptionSlot::Active { entry, .. }) => Some(entry),
+            _ => None,
+        }
+    }
+
+    fn release_starting(&mut self, session_key: &str, gen: u64) {
+        if matches!(
+            self.slots.get(session_key),
+            Some(SubscriptionSlot::Starting { gen: current }) if *current == gen
+        ) {
+            self.slots.remove(session_key);
+        }
+    }
+
+    fn is_starting_current(&self, session_key: &str, gen: u64) -> bool {
+        self.generations.get(session_key).copied() == Some(gen)
+            && matches!(
+                self.slots.get(session_key),
+                Some(SubscriptionSlot::Starting { gen: current }) if *current == gen
+            )
+    }
+
+    fn is_active_current(&self, session_key: &str, gen: u64) -> bool {
+        self.generations.get(session_key).copied() == Some(gen)
+            && matches!(
+                self.slots.get(session_key),
+                Some(SubscriptionSlot::Active { gen: current, .. }) if *current == gen
+            )
+    }
+
+    fn commit_active(
+        &mut self,
+        session_key: &str,
+        gen: u64,
+        entry: SubscriptionEntry,
+    ) -> Result<(), SubscriptionEntry> {
+        if !self.is_starting_current(session_key, gen) {
+            return Err(entry);
+        }
+        self.slots.insert(
+            session_key.to_string(),
+            SubscriptionSlot::Active { gen, entry },
+        );
+        Ok(())
+    }
+
+    fn active_subscriber(&self, session_key: &str) -> Option<SessionSubscriber> {
+        match self.slots.get(session_key) {
+            Some(SubscriptionSlot::Active { entry, .. }) => Some(entry.subscriber.clone()),
+            _ => None,
+        }
+    }
+
+    fn subscribed_or_starting_keys(&self) -> HashSet<String> {
+        self.slots.keys().cloned().collect()
+    }
+
+    fn abort_all(&mut self) {
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        self.generations.clear();
+        for (_, slot) in self.slots.drain() {
+            if let SubscriptionSlot::Active { entry, .. } = slot {
+                entry.task.abort();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn active_generation(&self, session_key: &str) -> Option<u64> {
+        match self.slots.get(session_key) {
+            Some(SubscriptionSlot::Active { gen, .. }) => Some(*gen),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+type SubscribeTestHook = Arc<
+    dyn Fn(&str, u64) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 struct SessionConnection {
     client: Arc<DaemonClient>,
@@ -2578,7 +2698,7 @@ async fn commit_scope_and_collect_polls(
     let subscribed_keys: HashSet<String> = inner
         .subscriptions
         .lock()
-        .map(|subs| subs.keys().cloned().collect())
+        .map(|subs| subs.subscribed_or_starting_keys())
         .unwrap_or_default();
 
     let is_local_scope = matches!(scope, DiscoveryScope::Local { .. });
@@ -2651,7 +2771,7 @@ async fn run_polls_and_apply(
     let subscribed_now: HashSet<String> = inner
         .subscriptions
         .lock()
-        .map(|subs| subs.keys().cloned().collect())
+        .map(|subs| subs.subscribed_or_starting_keys())
         .unwrap_or_default();
 
     for outcome in poll_outcomes {
@@ -2898,7 +3018,7 @@ fn stop_subscription_returning_seed(
     session_key: &str,
 ) -> Option<BackgroundTracker> {
     let entry = match inner.subscriptions.lock() {
-        Ok(mut subscriptions) => subscriptions.remove(session_key),
+        Ok(mut subscriptions) => subscriptions.invalidate_and_remove(session_key),
         Err(_) => None,
     }?;
     let cursor = entry.subscriber.cursor();
@@ -3135,7 +3255,7 @@ async fn reload_session_daemon(
         .subscriptions
         .lock()
         .ok()
-        .and_then(|subs| subs.get(session_key).map(|entry| entry.subscriber.clone()));
+        .and_then(|subs| subs.active_subscriber(session_key));
     let event_seq_before = subscriber
         .as_ref()
         .map(SessionSubscriber::reload_event_seq)
@@ -3624,7 +3744,7 @@ async fn attempt_auto_reload_for_session(
         .subscriptions
         .lock()
         .ok()
-        .and_then(|subs| subs.get(session_key).map(|entry| entry.subscriber.clone()));
+        .and_then(|subs| subs.active_subscriber(session_key));
     let event_seq_before = subscriber
         .as_ref()
         .map(SessionSubscriber::reload_event_seq)
@@ -3954,7 +4074,40 @@ async fn start_live_subscription(
     runtime: &SessionRuntime,
     replace_reason: Option<SnapshotReplaceReason>,
 ) -> Result<SessionViewSnapshot, RpcError> {
-    let connection = connect_runtime(inner, runtime).await?;
+    let gen = {
+        let mut subscriptions = inner
+            .subscriptions
+            .lock()
+            .map_err(|_| rpc_error("internal_error", "subscriptions lock poisoned"))?;
+        let (gen, prev_entry) = subscriptions.claim_start(session_key);
+        if let Some(prev) = prev_entry {
+            prev.task.abort();
+        }
+        gen
+    };
+
+    let connection = match connect_runtime(inner, runtime).await {
+        Ok(connection) => connection,
+        Err(err) => {
+            if let Ok(mut subscriptions) = inner.subscriptions.lock() {
+                subscriptions.release_starting(session_key, gen);
+            }
+            return Err(err);
+        }
+    };
+
+    let still_current = inner
+        .subscriptions
+        .lock()
+        .map(|subs| subs.is_starting_current(session_key, gen))
+        .unwrap_or(false);
+    if !still_current {
+        return Err(rpc_error(
+            "subscription_cancelled",
+            format!("subscription startup cancelled for {session_key}"),
+        ));
+    }
+
     let metadata = SessionMetadata {
         session_key: runtime.summary.session_key.clone(),
         host_id: runtime.summary.host_id.clone(),
@@ -3979,9 +4132,41 @@ async fn start_live_subscription(
         initial_reload_status: inner.get_reload_status(session_key),
         ..SessionSubscriberConfig::default()
     };
-    let mut subscription = start_subscription(client, metadata, config)
-        .await
-        .map_err(client_error_to_rpc)?;
+    let mut subscription = match start_subscription(client, metadata, config).await {
+        Ok(subscription) => subscription,
+        Err(err) => {
+            if let Ok(mut subscriptions) = inner.subscriptions.lock() {
+                subscriptions.release_starting(session_key, gen);
+            }
+            return Err(client_error_to_rpc(err));
+        }
+    };
+
+    #[cfg(test)]
+    {
+        let hook = inner
+            .test_subscribe_after_baseline
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(hook) = hook {
+            hook(session_key, gen).await;
+        }
+    }
+
+    let still_current = inner
+        .subscriptions
+        .lock()
+        .map(|subs| subs.is_starting_current(session_key, gen))
+        .unwrap_or(false);
+    if !still_current {
+        subscription.shutdown().await;
+        return Err(rpc_error(
+            "subscription_cancelled",
+            format!("subscription startup cancelled for {session_key}"),
+        ));
+    }
+
     let subscriber = subscription.subscriber().clone();
     sync_session_evidence(
         inner,
@@ -4005,80 +4190,125 @@ async fn start_live_subscription(
             }
         }
     }
-    let changed = update_runtime_summary(inner, session_key, summary).await;
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut subscription_opt = Some(subscription);
+    let mut tunnel_opt = Some(tunnel);
+    let committed = {
+        let mut subscriptions = inner
+            .subscriptions
+            .lock()
+            .map_err(|_| rpc_error("internal_error", "subscriptions lock poisoned"))?;
+        if !subscriptions.is_starting_current(session_key, gen) {
+            false
+        } else {
+            let mut subscription = subscription_opt
+                .take()
+                .expect("subscription present for commit");
+            let tunnel = tunnel_opt.take().expect("tunnel present for commit");
+            let weak = Arc::downgrade(inner);
+            let key = session_key.to_string();
+            let task = tokio::spawn(async move {
+                let _tunnel = tunnel;
+                if ready_rx.await.is_err() {
+                    subscription.shutdown().await;
+                    return;
+                }
+                loop {
+                    let Some(event) = subscription.next_event().await else {
+                        if let Some(inner) = weak.upgrade() {
+                            inner.flush_session_deltas(&key);
+                        }
+                        break;
+                    };
+                    let Some(inner) = weak.upgrade() else {
+                        break;
+                    };
+                    let active = inner
+                        .subscriptions
+                        .lock()
+                        .map(|subs| subs.is_active_current(&key, gen))
+                        .unwrap_or(false);
+                    if !active {
+                        break;
+                    }
+                    let summary = subscription.summary();
+                    let changed = update_runtime_summary(&inner, &key, summary).await;
+                    if let BridgeEvent::SessionSnapshotReplaced { reason, .. } = &event {
+                        sync_session_evidence(
+                            &inner,
+                            &key,
+                            subscription.subscriber(),
+                            true,
+                            *reason == SnapshotReplaceReason::Rewind,
+                        );
+                        last_evidence_revision = subscription.evidence_revision();
+                    } else {
+                        let rev = subscription.evidence_revision();
+                        if rev != last_evidence_revision {
+                            sync_session_evidence(&inner, &key, subscription.subscriber(), false, false);
+                            last_evidence_revision = rev;
+                        }
+                    }
+                    let cleared_status = match &event {
+                        BridgeEvent::SessionHeaderUpdated { header, .. } => {
+                            inner.set_persisted_reload_status(&key, header.reload_status.clone());
+                            header.reload_status.is_none()
+                        }
+                        BridgeEvent::SessionSnapshotReplaced { snapshot, .. } => {
+                            inner.set_persisted_reload_status(&key, snapshot.header.reload_status.clone());
+                            snapshot.header.reload_status.is_none()
+                        }
+                        _ => false,
+                    };
+                    inner.emit_event(event);
+                    if cleared_status
+                        && inner.auto_reload.on_sse_queued_cleared(&key)
+                            == QueuedClearOutcome::Exhausted
+                    {
+                        inner.update_session_reload_status(
+                            &key,
+                            Some(reload_status_queued_unconfirmed_exhausted()),
+                        );
+                    }
+                    if changed {
+                        inner.emit_sessions_updated().await;
+                        if inner.auto_reload.has_any_active_dirty() {
+                            inner.auto_reload.notify_wake();
+                        }
+                    }
+                }
+            });
+            subscriptions
+                .commit_active(session_key, gen, SubscriptionEntry { subscriber, task })
+                .is_ok()
+        }
+    };
+    if !committed {
+        if let Some(subscription) = subscription_opt {
+            subscription.shutdown().await;
+        }
+        return Err(rpc_error(
+            "subscription_cancelled",
+            format!("subscription startup cancelled for {session_key}"),
+        ));
+    }
+
     for event in baseline_events {
         inner.emit_event(event);
     }
-    let weak = Arc::downgrade(inner);
-    let key = session_key.to_string();
-    let task = tokio::spawn(async move {
-        let _tunnel = tunnel;
-        loop {
-            let Some(event) = subscription.next_event().await else {
-                if let Some(inner) = weak.upgrade() {
-                    inner.flush_session_deltas(&key);
-                }
-                break;
-            };
-            let Some(inner) = weak.upgrade() else {
-                break;
-            };
-            let summary = subscription.summary();
-            let changed = update_runtime_summary(&inner, &key, summary).await;
-            if let BridgeEvent::SessionSnapshotReplaced { reason, .. } = &event {
-                sync_session_evidence(
-                    &inner,
-                    &key,
-                    subscription.subscriber(),
-                    true,
-                    *reason == SnapshotReplaceReason::Rewind,
-                );
-                last_evidence_revision = subscription.evidence_revision();
-            } else {
-                let rev = subscription.evidence_revision();
-                if rev != last_evidence_revision {
-                    sync_session_evidence(&inner, &key, subscription.subscriber(), false, false);
-                    last_evidence_revision = rev;
-                }
-            }
-            let cleared_status = match &event {
-                BridgeEvent::SessionHeaderUpdated { header, .. } => {
-                    inner.set_persisted_reload_status(&key, header.reload_status.clone());
-                    header.reload_status.is_none()
-                }
-                BridgeEvent::SessionSnapshotReplaced { snapshot, .. } => {
-                    inner.set_persisted_reload_status(&key, snapshot.header.reload_status.clone());
-                    snapshot.header.reload_status.is_none()
-                }
-                _ => false,
-            };
-            inner.emit_event(event);
-            if cleared_status
-                && inner.auto_reload.on_sse_queued_cleared(&key) == QueuedClearOutcome::Exhausted
-            {
-                inner.update_session_reload_status(
-                    &key,
-                    Some(reload_status_queued_unconfirmed_exhausted()),
-                );
-            }
-            if changed {
-                inner.emit_sessions_updated().await;
-                if inner.auto_reload.has_any_active_dirty() {
-                    inner.auto_reload.notify_wake();
-                }
-            }
+    let _ = ready_tx.send(());
+
+    let still_active = inner
+        .subscriptions
+        .lock()
+        .map(|subs| subs.is_active_current(session_key, gen))
+        .unwrap_or(false);
+    if still_active {
+        let changed = update_runtime_summary(inner, session_key, summary).await;
+        if changed {
+            inner.emit_sessions_updated().await;
         }
-    });
-    if let Ok(mut subscriptions) = inner.subscriptions.lock() {
-        if let Some(previous) = subscriptions.insert(
-            session_key.to_string(),
-            SubscriptionEntry { subscriber, task },
-        ) {
-            previous.task.abort();
-        }
-    }
-    if changed {
-        inner.emit_sessions_updated().await;
     }
     Ok(snapshot)
 }
@@ -4568,8 +4798,8 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             if runtime.summary.lifecycle == SessionLifecycleState::Live {
                 let existing_snapshot = inner.subscriptions.lock().ok().and_then(|subscriptions| {
                     subscriptions
-                        .get(&session_key)
-                        .map(|entry| entry.subscriber.snapshot())
+                        .active_subscriber(&session_key)
+                        .map(|sub| sub.snapshot())
                 });
                 if let Some(snapshot) = existing_snapshot {
                     return encode(snapshot);
@@ -5762,7 +5992,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .subscriptions
                 .lock()
                 .ok()
-                .and_then(|subs| subs.get(&session_key).map(|entry| entry.subscriber.clone()));
+                .and_then(|subs| subs.active_subscriber(&session_key));
             let entries = if let Some(subscriber) = live_subscriber {
                 subscriber.evidence()
             } else {
@@ -5789,7 +6019,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     .subscriptions
                     .lock()
                     .ok()
-                    .and_then(|subs| subs.get(session_key).map(|entry| entry.subscriber.clone()));
+                    .and_then(|subs| subs.active_subscriber(session_key));
                 if let Some(subscriber) = live_subscriber {
                     subscriber.evidence()
                 } else {
@@ -9822,6 +10052,284 @@ mod tests {
             QuitProbeStart::Coalesced { probe_gen: gen3 }
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn subscribe_then_unsubscribe_during_baseline_does_not_install_or_emit_stale_events() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-sub-gen-unsub-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let handle = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id("0simgenunsub")
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Unsub race"),
+        )
+        .await
+        .expect("start simulator");
+        handle
+            .write_session_files(&sessions_v1)
+            .expect("write session files");
+
+        let core = Arc::new(
+            Core::with_options(CoreOptions {
+                app_mode: AppMode::Desktop,
+                state_dir_override: Some(state_dir),
+                polytoken_data_dir_override: Some(data_dir),
+                polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+                ..CoreOptions::default()
+            })
+            .await
+            .expect("create core"),
+        );
+
+        let session_key = "local:0simgenunsub";
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<u64>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(AsyncMutex::new(Some(release_rx)));
+
+        *core
+            .inner
+            .test_subscribe_after_baseline
+            .lock()
+            .expect("hook lock") = Some(Arc::new(move |_key: &str, gen: u64| {
+            let entered_tx = Arc::clone(&entered_tx);
+            let release_rx = Arc::clone(&release_rx);
+            Box::pin(async move {
+                if let Some(tx) = entered_tx.lock().expect("entered lock").take() {
+                    let _ = tx.send(gen);
+                }
+                if let Some(rx) = release_rx.lock().await.take() {
+                    let _ = rx.await;
+                }
+            })
+        }));
+
+        let mut events = core.subscribe();
+        let core_for_sub = Arc::clone(&core);
+        let sub_task = tokio::spawn(async move {
+            core_for_sub
+                .rpc(json!({
+                    "type": "subscribe_session",
+                    "session_key": session_key,
+                }))
+                .await
+        });
+
+        // Wait until baseline load has finished and startup is paused before commit/emit.
+        let started_gen = tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("timed out waiting for subscribe startup hook")
+            .expect("hook sender dropped");
+        assert!(started_gen >= 1);
+
+        // Unsubscribe while startup is still in flight.
+        let unsub_res = core
+            .rpc(json!({
+                "type": "unsubscribe_session",
+                "session_key": session_key,
+            }))
+            .await;
+        assert_eq!(unsub_res["ok"], json!(true));
+
+        // Resume the in-flight subscribe attempt and verify it is rejected cleanly.
+        let _ = release_tx.send(());
+        let sub_res = tokio::time::timeout(Duration::from_secs(5), sub_task)
+            .await
+            .expect("timed out waiting for subscribe task")
+            .expect("subscribe task join");
+        assert_eq!(sub_res["ok"], json!(false));
+        assert_eq!(sub_res["error"]["code"], json!("subscription_cancelled"));
+
+        // No active subscription should be installed.
+        assert_eq!(
+            core.inner
+                .subscriptions
+                .lock()
+                .expect("subs lock")
+                .active_generation(session_key),
+            None
+        );
+
+        // No stale baseline or session events may have been emitted for this session.
+        while let Ok(ev) = events.try_recv() {
+            assert_ne!(
+                ev.get("session_key").and_then(Value::as_str),
+                Some(session_key),
+                "unexpected stale session event emitted after unsubscribe: {ev}"
+            );
+        }
+
+        // Unsubscribe / drop Core before shutting down the simulator so the active SSE
+        // streams from subscribe #2 close before SimDaemon's graceful shutdown waits.
+        let unsub = core
+            .rpc(json!({
+                "type": "unsubscribe_session",
+                "session_key": session_key,
+            }))
+            .await;
+        assert_eq!(unsub["ok"], json!(true));
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn overlapping_subscribes_only_latest_generation_remains_active() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-sub-gen-overlap-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let handle = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id("0simgenover")
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Overlap race"),
+        )
+        .await
+        .expect("start simulator");
+        handle
+            .write_session_files(&sessions_v1)
+            .expect("write session files");
+
+        let core = Arc::new(
+            Core::with_options(CoreOptions {
+                app_mode: AppMode::Desktop,
+                state_dir_override: Some(state_dir),
+                polytoken_data_dir_override: Some(data_dir),
+                polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+                ..CoreOptions::default()
+            })
+            .await
+            .expect("create core"),
+        );
+
+        let session_key = "local:0simgenover";
+        let (first_entered_tx, first_entered_rx) = tokio::sync::oneshot::channel::<u64>();
+        let (first_release_tx, first_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let first_entered_tx = Arc::new(StdMutex::new(Some(first_entered_tx)));
+        let first_release_rx = Arc::new(AsyncMutex::new(Some(first_release_rx)));
+
+        *core
+            .inner
+            .test_subscribe_after_baseline
+            .lock()
+            .expect("hook lock") = Some(Arc::new(move |_key: &str, gen: u64| {
+            let idx = call_count.fetch_add(1, AtomicOrdering::SeqCst);
+            let first_entered_tx = Arc::clone(&first_entered_tx);
+            let first_release_rx = Arc::clone(&first_release_rx);
+            Box::pin(async move {
+                if idx == 0 {
+                    if let Some(tx) = first_entered_tx.lock().expect("entered lock").take() {
+                        let _ = tx.send(gen);
+                    }
+                    if let Some(rx) = first_release_rx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                }
+            })
+        }));
+
+        let mut events = core.subscribe();
+        let core_for_first = Arc::clone(&core);
+        let first_task = tokio::spawn(async move {
+            core_for_first
+                .rpc(json!({
+                    "type": "subscribe_session",
+                    "session_key": session_key,
+                }))
+                .await
+        });
+
+        let gen1 = tokio::time::timeout(Duration::from_secs(5), first_entered_rx)
+            .await
+            .expect("timed out waiting for subscribe #1 hook")
+            .expect("first_entered_tx dropped");
+
+        // Overlapping subscribe #2 starts and finishes while #1 is still paused.
+        let second_res = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+            }))
+            .await;
+        assert_eq!(second_res["ok"], json!(true), "subscribe #2 failed: {second_res}");
+
+        let gen2 = core
+            .inner
+            .subscriptions
+            .lock()
+            .expect("subs lock")
+            .active_generation(session_key)
+            .expect("subscribe #2 must be installed");
+        assert!(gen2 > gen1, "expected gen2 ({gen2}) > gen1 ({gen1})");
+
+        // Drain #2's baseline events before releasing #1.
+        let mut saw_snapshot_from_2 = false;
+        while let Ok(ev) = events.try_recv() {
+            if ev.get("type").and_then(Value::as_str) == Some("session_snapshot_replaced")
+                && ev.get("session_key").and_then(Value::as_str) == Some(session_key)
+            {
+                saw_snapshot_from_2 = true;
+            }
+        }
+        assert!(saw_snapshot_from_2, "expected baseline snapshot from subscribe #2");
+
+        // Now allow #1 to finish AFTER #2.
+        let _ = first_release_tx.send(());
+        let first_res = tokio::time::timeout(Duration::from_secs(5), first_task)
+            .await
+            .expect("timed out waiting for subscribe #1")
+            .expect("first task join");
+        assert_eq!(first_res["ok"], json!(false));
+        assert_eq!(first_res["error"]["code"], json!("subscription_cancelled"));
+
+        // #2 must still be the sole active generation, and #1 must not have emitted a stale snapshot.
+        assert_eq!(
+            core.inner
+                .subscriptions
+                .lock()
+                .expect("subs lock")
+                .active_generation(session_key),
+            Some(gen2)
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert_ne!(
+                ev.get("type").and_then(Value::as_str),
+                Some("session_snapshot_replaced"),
+                "stale subscribe #1 emitted a snapshot after #2 was active: {ev}"
+            );
+        }
+
+        // Unsubscribe / drop Core before shutting down the simulator so the active SSE
+        // streams from subscribe #2 close before SimDaemon's graceful shutdown waits.
+        let unsub = core
+            .rpc(json!({
+                "type": "unsubscribe_session",
+                "session_key": session_key,
+            }))
+            .await;
+        assert_eq!(unsub["ok"], json!(true));
+        drop(core);
+        handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1130,6 +1130,7 @@ async fn req006_permission_monitor_and_autodrain_hydrate_on_attach_and_reconnect
                 daemon_state: daemon_state.clone(),
                 history_items: Vec::new(),
                 history_diagnostics: Vec::new(),
+                history_truncation: None,
                 projected_tool_meta: Default::default(),
                 jobs: Vec::new(),
                 permission_monitor: Some("standard".to_string()),
@@ -1165,6 +1166,7 @@ async fn req006_permission_monitor_and_autodrain_hydrate_on_attach_and_reconnect
                 daemon_state,
                 history_items: vec![prompt_b_history],
                 history_diagnostics: Vec::new(),
+                history_truncation: None,
                 projected_tool_meta: Default::default(),
                 jobs: Vec::new(),
                 permission_monitor: None,
@@ -1624,6 +1626,7 @@ async fn history_replay_timestamps_use_emitted_at_or_uuidv7_and_never_transmissi
                 asst_dated_final,
             ],
             history_diagnostics: Vec::new(),
+            history_truncation: None,
             projected_tool_meta: Default::default(),
             jobs: Vec::new(),
             permission_monitor: Some("standard".to_string()),
@@ -1673,6 +1676,7 @@ async fn queue_item_removed_with_remaining_items_emits_updated_queued_inputs_and
             daemon_state,
             history_items: Vec::new(),
             history_diagnostics: Vec::new(),
+            history_truncation: None,
             projected_tool_meta: Default::default(),
             jobs: Vec::new(),
             permission_monitor: None,
@@ -1849,6 +1853,7 @@ async fn esc_drain_and_dequeue_daemon_events_clear_delivered_items_and_prevent_s
             daemon_state,
             history_items: Vec::new(),
             history_diagnostics: Vec::new(),
+            history_truncation: None,
             projected_tool_meta: Default::default(),
             jobs: Vec::new(),
             permission_monitor: None,
@@ -1995,6 +2000,7 @@ async fn queue_changed_size_zero_emits_session_queue_updated_without_turns() {
             daemon_state,
             history_items: Vec::new(),
             history_diagnostics: Vec::new(),
+            history_truncation: None,
             projected_tool_meta: Default::default(),
             jobs: Vec::new(),
             permission_monitor: None,
@@ -2055,6 +2061,7 @@ async fn queue_changed_nonzero_size_mismatch_requests_baseline_resync() {
             daemon_state,
             history_items: Vec::new(),
             history_diagnostics: Vec::new(),
+            history_truncation: None,
             projected_tool_meta: Default::default(),
             jobs: Vec::new(),
             permission_monitor: None,
@@ -2171,6 +2178,7 @@ async fn stale_pending_turn_input_queued_does_not_insert_after_newer_empty_queue
             daemon_state,
             history_items: Vec::new(),
             history_diagnostics: Vec::new(),
+            history_truncation: None,
             projected_tool_meta: Default::default(),
             jobs: Vec::new(),
             permission_monitor: None,
@@ -2250,6 +2258,7 @@ async fn newer_revision_enqueue_is_not_suppressed_by_earlier_removal_of_same_id(
             daemon_state,
             history_items: Vec::new(),
             history_diagnostics: Vec::new(),
+            history_truncation: None,
             projected_tool_meta: Default::default(),
             jobs: Vec::new(),
             permission_monitor: None,
@@ -2316,4 +2325,92 @@ async fn newer_revision_enqueue_is_not_suppressed_by_earlier_removal_of_same_id(
     assert_eq!(snap.queued_inputs[0].id, "q-reused");
     assert_eq!(snap.queued_inputs[0].preview, "Re-enqueued");
     assert_eq!(snap.queued_inputs[0].queue_revision, Some(8));
+}
+
+#[tokio::test]
+async fn baseline_history_truncation_surfaces_explicit_notice_and_preserves_ordering() {
+    let mut cfg = SimConfig::new();
+    for idx in 1..=5 {
+        cfg = cfg.with_seeded_turn(
+            format!("prompt {idx}"),
+            ScriptedTurn::new().with_prose(format!("answer {idx}")),
+        );
+    }
+    let handle = pt_sim::SimDaemon::start(cfg).await.expect("sim");
+
+    // 5 seeded turns produce 10 public history items (user + assistant per turn).
+    // Configure a 2-page budget of 2 items per page (4 items max) so baseline loading
+    // hits the cap while `next_page` is still Some(...).
+    let truncated_sub = start_sub(
+        &handle,
+        SessionSubscriberConfig {
+            max_baseline_history_pages: 2,
+            baseline_history_page_size: 2,
+            ..SessionSubscriberConfig::default()
+        },
+    )
+    .await;
+
+    let trunc = truncated_sub
+        .history_truncation()
+        .expect("exceeding baseline page budget must record truncation");
+    assert_eq!(trunc.loaded_items, 4);
+    assert_eq!(trunc.total_items, Some(10));
+    assert_eq!(trunc.max_pages, 2);
+    assert!(
+        trunc.continuation_token.ends_with(":4"),
+        "expected forward continuation token at offset 4, got {}",
+        trunc.continuation_token
+    );
+
+    let snap = truncated_sub.snapshot();
+    // Forward `next_page` must NOT be wired into backward `oldest_history_token`.
+    assert!(!snap.has_older_history);
+    assert_eq!(snap.oldest_history_token, None);
+
+    // Truncation must be surfaced explicitly in the transcript as a SystemNotice marker.
+    let notice = snap
+        .transcript
+        .iter()
+        .find_map(|item| match item {
+            TranscriptItem::LifecycleMarker(m) if m.id == "history-truncated" => Some(m),
+            _ => None,
+        })
+        .expect("expected explicit history-truncated SystemNotice marker");
+    assert_eq!(notice.marker_type, pt_bridge::LifecycleMarkerType::SystemNotice);
+    assert!(
+        notice.label.contains("4") && notice.label.contains("10"),
+        "unexpected truncation notice label: {}",
+        notice.label
+    );
+    let detail = notice.detail.as_ref().expect("truncation detail");
+    assert_eq!(detail["kind"], "history_truncated");
+    assert_eq!(detail["loaded_items"], 4);
+    assert_eq!(detail["total_items"], 10);
+    assert_eq!(detail["max_pages"], 2);
+    assert_eq!(detail["continuation_token"], trunc.continuation_token);
+
+    // Complete baseline within budget must NOT report truncation or emit the notice.
+    let complete_sub = start_sub(
+        &handle,
+        SessionSubscriberConfig {
+            max_baseline_history_pages: 10,
+            baseline_history_page_size: 2,
+            ..SessionSubscriberConfig::default()
+        },
+    )
+    .await;
+    assert_eq!(complete_sub.history_truncation(), None);
+    let complete_snap = complete_sub.snapshot();
+    assert!(
+        !complete_snap.transcript.iter().any(|item| matches!(
+            item,
+            TranscriptItem::LifecycleMarker(m) if m.id == "history-truncated"
+        )),
+        "complete history must not emit a truncation notice"
+    );
+
+    truncated_sub.shutdown().await;
+    complete_sub.shutdown().await;
+    handle.shutdown().await;
 }

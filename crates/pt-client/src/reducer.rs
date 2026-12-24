@@ -79,6 +79,16 @@ pub struct ProjectedToolResultMeta {
     pub diff_preview: Option<DiffPreviewSummary>,
 }
 
+/// Explicit metadata recorded when baseline history loading hits its page cap
+/// while the daemon still advertises additional forward pages (`next_page`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineHistoryTruncation {
+    pub loaded_items: usize,
+    pub total_items: Option<u64>,
+    pub max_pages: usize,
+    pub continuation_token: String,
+}
+
 /// One full baseline fetch used to replace the reducer state.
 #[derive(Debug, Clone)]
 pub struct BaselineInput {
@@ -87,6 +97,7 @@ pub struct BaselineInput {
     pub daemon_state: Fetched<DaemonCatalogV1>,
     pub history_items: Vec<PublicHistoryItemV1>,
     pub history_diagnostics: Vec<UnknownWireDiagnostic>,
+    pub history_truncation: Option<BaselineHistoryTruncation>,
     pub projected_tool_meta: HashMap<(u64, String), ProjectedToolResultMeta>,
     pub jobs: Vec<JobSummary>,
     pub permission_monitor: Option<String>,
@@ -1200,6 +1211,7 @@ pub struct SessionReducer {
     unknown_by_id: HashMap<String, UnknownWireDiagnostic>,
     history_seen: HashSet<u64>,
     history_item_count: usize,
+    history_truncation: Option<BaselineHistoryTruncation>,
     interrogatives: Vec<PendingInterrogative>,
     pending_resync: Option<(String, SnapshotReplaceReason)>,
     state_refresh_requested: bool,
@@ -2271,6 +2283,7 @@ impl SessionReducer {
             unknown_by_id: HashMap::new(),
             history_seen: HashSet::new(),
             history_item_count: 0,
+            history_truncation: None,
             interrogatives: Vec::new(),
             pending_resync: None,
             state_refresh_requested: false,
@@ -2293,6 +2306,10 @@ impl SessionReducer {
 
     pub fn reload_status(&self) -> Option<SessionReloadStatus> {
         self.reload_status.clone()
+    }
+
+    pub fn history_truncation(&self) -> Option<&BaselineHistoryTruncation> {
+        self.history_truncation.as_ref()
     }
 
     pub fn reload_event_seq(&self) -> u64 {
@@ -3050,6 +3067,11 @@ impl SessionReducer {
     }
 
     pub fn snapshot(&self) -> SessionViewSnapshot {
+        // `/history?checkpoint=...` paginates forward from offset 0, so a forward
+        // `next_page` continuation token is never wired into backward `oldest_history_token`
+        // (doing so would cause `LoadOlderHistory` to prepend newer items at the top).
+        // Baseline truncation is surfaced via `history_truncation()` and an explicit
+        // `SystemNotice` marker at the truncation boundary.
         SessionViewSnapshot {
             session_key: self.metadata.session_key.clone(),
             daemon_epoch: self.daemon_epoch.clone(),
@@ -3200,6 +3222,7 @@ impl SessionReducer {
             daemon_state,
             history_items,
             history_diagnostics,
+            history_truncation,
             projected_tool_meta,
             jobs,
             permission_monitor,
@@ -3238,6 +3261,7 @@ impl SessionReducer {
         self.markers.clear();
         self.history_seen.clear();
         self.history_item_count = 0;
+        self.history_truncation = history_truncation.clone();
         self.title_override = None;
         if self.monitor_event_seq == monitor_seq_before {
             self.permission_monitor =
@@ -3293,6 +3317,33 @@ impl SessionReducer {
 
         for item in &history_items {
             let _ = self.apply_history_item(item, false, false);
+        }
+
+        if let Some(trunc) = &history_truncation {
+            let label = match trunc.total_items {
+                Some(total) => format!(
+                    "History truncated after {} of {} items (page limit {} reached)",
+                    trunc.loaded_items, total, trunc.max_pages
+                ),
+                None => format!(
+                    "History truncated after {} items (page limit {} reached)",
+                    trunc.loaded_items, trunc.max_pages
+                ),
+            };
+            let marker = LifecycleMarkerItem {
+                id: "history-truncated".to_string(),
+                marker_type: LifecycleMarkerType::SystemNotice,
+                rewind_target_id: None,
+                label,
+                detail: Some(serde_json::json!({
+                    "kind": "history_truncated",
+                    "loaded_items": trunc.loaded_items,
+                    "total_items": trunc.total_items,
+                    "max_pages": trunc.max_pages,
+                    "continuation_token": trunc.continuation_token,
+                })),
+            };
+            let _ = self.add_marker(marker.id.clone(), marker, false);
         }
 
         if let Some(state_cwd) = state_value.cwd.as_deref().filter(|p| !p.trim().is_empty()) {
@@ -6233,6 +6284,7 @@ mod tests {
             },
             history_items,
             history_diagnostics: Vec::new(),
+            history_truncation: None,
             projected_tool_meta: HashMap::new(),
             jobs: Vec::new(),
             permission_monitor: None,
