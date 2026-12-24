@@ -680,3 +680,106 @@ test("Ctrl+Enter advances a text answer on non-Mac platforms", async ({ page }) 
   await page.keyboard.press("Control+Enter");
   await expect(page.getByRole("heading", { name: "Review answers" })).toBeVisible();
 });
+
+test("Enter and Space on <summary> toggle disclosures without approving a plan or advancing an interview", async ({
+  page,
+}) => {
+  const harness = await mountSession(page, {
+    sessionKey: "local:summary-disclosure-keys",
+    interrogatives: [
+      {
+        id: "plan-with-details",
+        kind: "plan_handoff",
+        payload: {
+          plan_text:
+            "# Release plan\n\n<details><summary>Rollback steps</summary><p>Revert the migration.</p></details>",
+        },
+      },
+    ],
+  });
+
+  const overlay = page.locator("[data-interview-expanded]");
+  const planDetails = overlay.locator("details").first();
+  const planSummary = planDetails.locator("summary");
+  await expect(planSummary).toHaveText("Rollback steps");
+
+  // Wait past activation grace so Enter on the overlay would approve the plan.
+  await page.waitForTimeout(320);
+
+  await overlay.focus();
+  let reachedPlanSummary = false;
+  for (let i = 0; i < 8; i++) {
+    await page.keyboard.press("Tab");
+    if (await planSummary.evaluate((el) => el === document.activeElement)) {
+      reachedPlanSummary = true;
+      break;
+    }
+  }
+  expect(reachedPlanSummary).toBe(true);
+  await expect(planSummary).toBeFocused();
+
+  await page.keyboard.press("Enter");
+  await expect(planDetails).toHaveAttribute("open", "");
+  await expect(planDetails).toContainText("Revert the migration.");
+  expect(harness.getSubmittedResponses()).toEqual([]);
+
+  await page.keyboard.press("Space");
+  await expect(planDetails).not.toHaveAttribute("open", "");
+  expect(harness.getSubmittedResponses()).toEqual([]);
+
+  // Now check an interview question disclosure when the question is already answered.
+  harness.sendInterrogatives([
+    {
+      id: "question-with-details",
+      kind: "ask_user_question",
+      question: "Proceed with rollout?",
+      payload: {
+        questions: [
+          {
+            id: "rollout",
+            question: "Proceed with rollout?",
+            context:
+              "<details><summary>Context notes</summary><p>Extra rationale.</p></details>",
+            mode: "single_select",
+            options: [{ id: "yes", label: "Yes, ship it" }],
+          },
+        ],
+      },
+    },
+  ]);
+
+  const questionDetails = overlay.locator(".interview-context details");
+  const questionSummary = questionDetails.locator("summary");
+  await expect(questionSummary).toHaveText("Context notes");
+
+  // Answer the question so pressing Enter on the prompt would advance to Review.
+  await overlay.locator("button.option", { hasText: "Yes, ship it" }).click();
+  await page.waitForTimeout(320);
+
+  await overlay.focus();
+  let reachedQuestionSummary = false;
+  for (let i = 0; i < 8; i++) {
+    await page.keyboard.press("Tab");
+    if (await questionSummary.evaluate((el) => el === document.activeElement)) {
+      reachedQuestionSummary = true;
+      break;
+    }
+  }
+  expect(reachedQuestionSummary).toBe(true);
+  await expect(questionSummary).toBeFocused();
+
+  await page.keyboard.press("Enter");
+  await expect(questionDetails).toHaveAttribute("open", "");
+  await expect(questionDetails).toContainText("Extra rationale.");
+  await expect(
+    overlay.getByRole("heading", { name: "Review answers" }),
+  ).toHaveCount(0);
+  expect(harness.getSubmittedResponses()).toEqual([]);
+
+  await page.keyboard.press("Space");
+  await expect(questionDetails).not.toHaveAttribute("open", "");
+  await expect(
+    overlay.getByRole("heading", { name: "Review answers" }),
+  ).toHaveCount(0);
+  expect(harness.getSubmittedResponses()).toEqual([]);
+});

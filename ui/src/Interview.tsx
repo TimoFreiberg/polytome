@@ -693,7 +693,7 @@ export function Interview(p: Props) {
       }
 
       if (e.key === "Enter") {
-        if (targetEl?.closest("button, a")) return;
+        if (targetEl?.closest("button, a, summary")) return;
         if (p.request.kind === "permission") {
           e.preventDefault();
           void submit({
@@ -819,7 +819,7 @@ export function Interview(p: Props) {
         e.preventDefault();
         return;
       }
-      if (!targetEl?.closest("button, a")) {
+      if (!targetEl?.closest("button, a, summary")) {
         e.preventDefault();
         next();
       }
