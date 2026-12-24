@@ -124,6 +124,7 @@ export interface Client {
     probeGen?: number;
     ignorePersistenceFailures?: boolean;
     retryFailedWrites?: boolean;
+    onPersistenceDrained?: () => void;
   }) => Promise<void>;
   hideWindow?: () => Promise<void>;
   syncMenuAccelerators?: (accelerators: Record<string, string>) => Promise<void>;

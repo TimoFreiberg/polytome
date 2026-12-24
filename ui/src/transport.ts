@@ -4,6 +4,7 @@ import type {
   BridgeEvent,
   BridgeRequest,
   RpcEnvelopeResult,
+  RpcError,
   StreamFrame,
 } from "./bridge-contract";
 import type { BridgeResponseFor } from "./responses";
@@ -138,23 +139,112 @@ export function openExternalUrl(url: string) {
   }
   window.open(url, "_blank", "noopener,noreferrer");
 }
+const TRANSPORT_DISCONNECT_TAG = Symbol("pt.transportDisconnect");
+
+function makeTransportDisconnectError(message: string): Error {
+  const err = new Error(message);
+  (err as Error & { [TRANSPORT_DISCONNECT_TAG]?: boolean })[
+    TRANSPORT_DISCONNECT_TAG
+  ] = true;
+  return err;
+}
+
 export class RpcCallError extends Error {
   readonly code: string;
+  readonly rpcMessage: string;
+  readonly httpStatus?: number;
+  readonly retryable: boolean;
   readonly raw?: unknown;
-  constructor(code: string, message: string, raw?: unknown) {
-    super(code + " · " + message);
+  readonly rpcError: RpcError;
+
+  constructor(error: RpcError);
+  constructor(
+    code: string,
+    message: string,
+    raw?: unknown,
+    opts?: { httpStatus?: number; retryable?: boolean },
+  );
+  constructor(
+    codeOrError: string | RpcError,
+    message?: string,
+    raw?: unknown,
+    opts?: { httpStatus?: number; retryable?: boolean },
+  ) {
+    const rpcError: RpcError =
+      typeof codeOrError === "string"
+        ? {
+            code: codeOrError,
+            message: message ?? "",
+            ...(opts?.httpStatus !== undefined
+              ? { http_status: opts.httpStatus }
+              : {}),
+            ...(opts?.retryable !== undefined
+              ? { retryable: opts.retryable }
+              : {}),
+            ...(raw !== undefined ? { raw } : {}),
+          }
+        : { ...codeOrError };
+    super(rpcError.code + " · " + rpcError.message);
     this.name = "RpcCallError";
-    this.code = code;
-    this.raw = raw;
+    this.code = rpcError.code;
+    this.rpcMessage = rpcError.message;
+    this.httpStatus = rpcError.http_status;
+    this.retryable = Boolean(rpcError.retryable);
+    this.raw = rpcError.raw;
+    this.rpcError = rpcError;
   }
 }
-function unwrap<T>(result: RpcEnvelopeResult<T>) {
-  if (!result.ok)
-    throw new RpcCallError(
-      result.error.code,
-      result.error.message,
-      result.error.raw,
+
+export function isRpcError(err: unknown): err is RpcCallError {
+  return err instanceof RpcCallError;
+}
+
+export function isQuitCancelledError(err: unknown): boolean {
+  if (isRpcError(err)) {
+    return err.code === "quit_cancelled";
+  }
+  const detail = err instanceof Error ? err.message : String(err ?? "");
+  return (
+    detail.includes("quit_cancelled") ||
+    detail.includes("Quit request was cancelled")
+  );
+}
+
+export function isTransportDisconnectError(err: unknown): boolean {
+  if (isRpcError(err)) {
+    return (
+      err.code === "bridge_disconnected" || err.code === "transport_error"
     );
+  }
+  if (
+    err instanceof Error &&
+    (err as Error & { [TRANSPORT_DISCONNECT_TAG]?: boolean })[
+      TRANSPORT_DISCONNECT_TAG
+    ] === true
+  ) {
+    return true;
+  }
+  const detail = err instanceof Error ? err.message : String(err ?? "");
+  return (
+    detail.includes("Bridge disconnected") ||
+    detail.includes("Bridge connection disposed")
+  );
+}
+
+export function isRetryableRpcError(err: unknown): boolean {
+  return isRpcError(err) && err.retryable;
+}
+
+export function isConflictRpcError(err: unknown): boolean {
+  if (isRpcError(err)) {
+    return err.code === "file_conflict" || err.httpStatus === 409;
+  }
+  const detail = err instanceof Error ? err.message : String(err ?? "");
+  return detail.includes("file_conflict");
+}
+
+function unwrap<T>(result: RpcEnvelopeResult<T>) {
+  if (!result.ok) throw new RpcCallError(result.error);
   return result.data;
 }
 export async function connect(
@@ -400,7 +490,11 @@ export async function connect(
         if (disposed || sock !== ws) return;
         for (const r of Array.from(pending.values())) {
           try {
-            r.fail(Error("Bridge disconnected. Check session before retrying."));
+            r.fail(
+              makeTransportDisconnectError(
+                "Bridge disconnected. Check session before retrying.",
+              ),
+            );
           } catch {
             // Isolate pending RPC failure handling so reconnect still runs.
           }
@@ -503,7 +597,7 @@ export async function connect(
     }
     for (const r of Array.from(pending.values())) {
       try {
-        r.fail(Error("Bridge connection disposed"));
+        r.fail(makeTransportDisconnectError("Bridge connection disposed"));
       } catch {
         // Isolate pending RPC failure handling during disposal.
       }
@@ -559,7 +653,7 @@ export async function connect(
   };
   const rpc = (async <T>(req: BridgeRequest) => {
     if (disposed || !ws || ws.readyState !== WebSocket.OPEN)
-      throw Error("Bridge disconnected");
+      throw makeTransportDisconnectError("Bridge disconnected");
     const currentWs = ws;
     const id = next++;
     const result = await new Promise<RpcEnvelopeResult<unknown>>(

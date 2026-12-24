@@ -15,6 +15,7 @@ import type {
 import type { ArchiveSessionResponse } from "./responses";
 import {
   connect,
+  isTransportDisconnectError,
   reconnectBridgeNow,
   setExternalOpener,
   type BridgeConnectionState,
@@ -2412,6 +2413,7 @@ export async function live(): Promise<Live> {
       if (opts?.shouldAbort?.()) {
         return;
       }
+      opts?.onPersistenceDrained?.();
       await call({
         type: "confirm_quit",
         ...(opts?.probeGen !== undefined ? { probe_gen: opts.probeGen } : {}),
@@ -2488,10 +2490,7 @@ export async function live(): Promise<Live> {
         setHistoryFailure("");
       } catch (e) {
         const msg = String(e);
-        if (
-          bridgeState() !== "connected" ||
-          msg.includes("Bridge disconnected")
-        ) {
+        if (bridgeState() !== "connected" || isTransportDisconnectError(e)) {
           setRecoveryFailure(msg);
         } else {
           setHistoryFailure(msg);

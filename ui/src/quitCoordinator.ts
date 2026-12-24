@@ -1,0 +1,422 @@
+import { createSignal } from "solid-js";
+import type { DocumentBuffersService } from "./documentBuffers";
+import { isQuitCancelledError } from "./transport";
+
+export type QuitPhase =
+  | "idle"
+  | "probing"
+  | "awaiting_decision"
+  | "saving_documents"
+  | "draining_persistence"
+  | "confirming"
+  | "completed";
+
+export interface ConfirmQuitOptions {
+  shouldAbort?: () => boolean;
+  flushTimeoutMs?: number;
+  probeGen?: number;
+  ignorePersistenceFailures?: boolean;
+  retryFailedWrites?: boolean;
+  onPersistenceDrained?: () => void;
+}
+
+export interface QuitCoordinatorDeps {
+  buffers: Pick<
+    DocumentBuffersService,
+    | "getAllDirtyBuffers"
+    | "hasAnyDirtyBuffers"
+    | "saveAllDirtyBuffers"
+    | "discardAllDirtyBuffers"
+  >;
+  flushPendingDraftWrites?: () => void;
+  setDirtyBufferCount?: (count: number) => Promise<void>;
+  ackQuitProbe?: (
+    probeGen?: number,
+  ) => Promise<{ acknowledged: boolean; probe_gen: number }>;
+  confirmQuit?: (opts?: ConfirmQuitOptions) => Promise<void>;
+  blurActiveElement?: () => void;
+  onNotifyError?: (message: string) => void;
+  dirtySyncBaseRetryMs?: number;
+  dirtySyncMaxRetryMs?: number;
+}
+
+export interface QuitCoordinator {
+  phase: () => QuitPhase;
+  promptOpen: () => boolean;
+  busy: () => boolean;
+  confirming: () => boolean;
+  error: () => string;
+  persistenceFailure: () => boolean;
+  activeProbeGen: () => number | undefined;
+  shouldPreventUnload: () => boolean;
+  syncDirtyCount: (count: number, force?: boolean) => void;
+  requestQuit: (eventProbeGen?: number) => Promise<void>;
+  requestConfirmQuit: (opts?: {
+    probeGen?: number;
+    ignorePersistenceFailures?: boolean;
+    retryFailedWrites?: boolean;
+  }) => Promise<void>;
+  saveAllAndQuit: () => Promise<void>;
+  discardAndQuit: () => Promise<void>;
+  cancelQuit: () => void;
+  dispose: () => void;
+}
+
+export function isPersistenceQuitError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.name === "PersistenceQuitError" || err.name === "QuitPersistenceError")
+  );
+}
+
+const DEFAULT_DIRTY_SYNC_BASE_RETRY_MS = 200;
+const DEFAULT_DIRTY_SYNC_MAX_RETRY_MS = 3200;
+
+export function createQuitCoordinator(
+  deps: QuitCoordinatorDeps,
+): QuitCoordinator {
+  const baseRetryMs =
+    deps.dirtySyncBaseRetryMs ?? DEFAULT_DIRTY_SYNC_BASE_RETRY_MS;
+  const maxRetryMs =
+    deps.dirtySyncMaxRetryMs ?? DEFAULT_DIRTY_SYNC_MAX_RETRY_MS;
+
+  const [phase, setPhase] = createSignal<QuitPhase>("idle");
+  const [error, setError] = createSignal("");
+  const [persistenceFailure, setPersistenceFailure] = createSignal(false);
+
+  let ackedDirtyCount: number | null = null;
+  let desiredDirtyCount = 0;
+  let dirtySyncInFlight = false;
+  let dirtySyncForce = false;
+  let dirtySyncRetryDelayMs = baseRetryMs;
+  let dirtySyncRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
+  let allowUnloadWithoutPrompt = false;
+  let confirmQuitSeq = 0;
+  let probeAttemptSeq = 0;
+  let activeQuitProbeGen: number | undefined;
+
+  const promptOpen = () => {
+    const p = phase();
+    return p === "awaiting_decision" || p === "saving_documents";
+  };
+
+  const busy = () => phase() === "saving_documents";
+
+  const confirming = () => {
+    const p = phase();
+    return p === "draining_persistence" || p === "confirming";
+  };
+
+  function clearDirtySyncRetryTimer() {
+    if (dirtySyncRetryTimer !== undefined) {
+      clearTimeout(dirtySyncRetryTimer);
+      dirtySyncRetryTimer = undefined;
+    }
+  }
+
+  function scheduleDirtySyncRetry() {
+    if (disposed || !deps.setDirtyBufferCount) return;
+    if (!dirtySyncForce && desiredDirtyCount === ackedDirtyCount) return;
+    if (dirtySyncRetryTimer !== undefined) return;
+    const delay = dirtySyncRetryDelayMs;
+    dirtySyncRetryDelayMs = Math.min(dirtySyncRetryDelayMs * 2, maxRetryMs);
+    dirtySyncRetryTimer = setTimeout(() => {
+      dirtySyncRetryTimer = undefined;
+      void flushDirtyBufferCount();
+    }, delay);
+  }
+
+  async function flushDirtyBufferCount() {
+    if (disposed || dirtySyncInFlight || !deps.setDirtyBufferCount) return;
+    clearDirtySyncRetryTimer();
+    dirtySyncInFlight = true;
+    try {
+      while (
+        !disposed &&
+        (dirtySyncForce || desiredDirtyCount !== ackedDirtyCount)
+      ) {
+        const nextCount = desiredDirtyCount;
+        const wasForced = dirtySyncForce;
+        dirtySyncForce = false;
+        try {
+          await deps.setDirtyBufferCount(nextCount);
+          ackedDirtyCount = nextCount;
+          dirtySyncRetryDelayMs = baseRetryMs;
+        } catch {
+          // Any failed update leaves Rust's state uncertain (e.g. request reached
+          // Rust but its response was lost), so invalidate ackedDirtyCount and
+          // preserve forced sync across failures with bounded backoff.
+          ackedDirtyCount = null;
+          if (wasForced) dirtySyncForce = true;
+          scheduleDirtySyncRetry();
+          break;
+        }
+      }
+    } finally {
+      dirtySyncInFlight = false;
+      if (
+        !disposed &&
+        dirtySyncRetryTimer === undefined &&
+        (dirtySyncForce || desiredDirtyCount !== ackedDirtyCount)
+      ) {
+        void flushDirtyBufferCount();
+      }
+    }
+  }
+
+  function scheduleDirtyBufferSync(count: number, force = false) {
+    const countChanged = count !== desiredDirtyCount;
+    desiredDirtyCount = count;
+    if (force) dirtySyncForce = true;
+    if (dirtySyncForce || desiredDirtyCount !== ackedDirtyCount) {
+      if (dirtySyncRetryTimer !== undefined) {
+        if (!force && !countChanged) return;
+        clearDirtySyncRetryTimer();
+        dirtySyncRetryDelayMs = baseRetryMs;
+      }
+      void flushDirtyBufferCount();
+    }
+  }
+
+  function syncDirtyCount(count: number, force = false) {
+    if (count > 0) {
+      allowUnloadWithoutPrompt = false;
+      if (phase() === "completed") {
+        setPhase("idle");
+      }
+    }
+    scheduleDirtyBufferSync(count, force);
+  }
+
+  function openDecisionPrompt(
+    nextError = "",
+    isPersistenceError = false,
+  ): void {
+    setError(nextError);
+    setPersistenceFailure(isPersistenceError);
+    setPhase("awaiting_decision");
+  }
+
+  async function requestConfirmQuit(opts?: {
+    probeGen?: number;
+    ignorePersistenceFailures?: boolean;
+    retryFailedWrites?: boolean;
+  }): Promise<void> {
+    if (disposed || !deps.confirmQuit || confirming()) return;
+    deps.flushPendingDraftWrites?.();
+    const initialDirty = deps.buffers.getAllDirtyBuffers().length;
+    if (deps.buffers.hasAnyDirtyBuffers() || initialDirty > 0) {
+      allowUnloadWithoutPrompt = false;
+      scheduleDirtyBufferSync(Math.max(initialDirty, 1), true);
+      openDecisionPrompt("", false);
+      return;
+    }
+
+    const seq = ++confirmQuitSeq;
+    allowUnloadWithoutPrompt = false;
+    setPhase(
+      opts?.ignorePersistenceFailures ? "confirming" : "draining_persistence",
+    );
+    deps.blurActiveElement?.();
+
+    try {
+      await deps.confirmQuit({
+        shouldAbort: () =>
+          deps.buffers.hasAnyDirtyBuffers() ||
+          deps.buffers.getAllDirtyBuffers().length > 0,
+        probeGen: opts?.probeGen ?? activeQuitProbeGen,
+        ignorePersistenceFailures: opts?.ignorePersistenceFailures,
+        retryFailedWrites: opts?.retryFailedWrites,
+        onPersistenceDrained: () => {
+          if (seq === confirmQuitSeq && !disposed) {
+            setPhase("confirming");
+          }
+        },
+      });
+      if (disposed) return;
+      const remainingDirty = deps.buffers.getAllDirtyBuffers().length;
+      if (deps.buffers.hasAnyDirtyBuffers() || remainingDirty > 0) {
+        allowUnloadWithoutPrompt = false;
+        scheduleDirtyBufferSync(Math.max(remainingDirty, 1), true);
+        openDecisionPrompt("", false);
+        return;
+      }
+      if (seq === confirmQuitSeq) {
+        allowUnloadWithoutPrompt = true;
+        setPhase("completed");
+      }
+    } catch (err) {
+      if (disposed) return;
+      if (seq === confirmQuitSeq) {
+        allowUnloadWithoutPrompt = false;
+      }
+      const detail = err instanceof Error ? err.message : String(err ?? "");
+      if (isPersistenceQuitError(err)) {
+        openDecisionPrompt(detail, true);
+      } else if (isQuitCancelledError(err)) {
+        // Fallback dialog already cancelled or superseded this quit request.
+        if (seq === confirmQuitSeq) {
+          setPhase("idle");
+        }
+      } else {
+        deps.onNotifyError?.(
+          detail ? `Could not quit: ${detail}` : "Could not quit.",
+        );
+        if (seq === confirmQuitSeq) {
+          setPhase("idle");
+        }
+      }
+    }
+  }
+
+  async function requestQuit(eventProbeGen?: number): Promise<void> {
+    if (disposed) return;
+    const attemptSeq = ++probeAttemptSeq;
+    if (phase() === "idle" || phase() === "completed") {
+      setPhase("probing");
+    }
+
+    let probeGen: number | undefined = eventProbeGen;
+    if (deps.ackQuitProbe) {
+      try {
+        const ack = await deps.ackQuitProbe(eventProbeGen);
+        if (disposed) return;
+        if (ack && ack.acknowledged === false) {
+          if (attemptSeq === probeAttemptSeq && phase() === "probing") {
+            setPhase("idle");
+          }
+          return;
+        }
+        if (ack && typeof ack.probe_gen === "number") {
+          probeGen = ack.probe_gen;
+        }
+      } catch {
+        // Proceed with quit handshake even if ack_quit_probe fails on a mock bridge.
+      }
+    }
+
+    if (disposed) return;
+
+    // Reject superseded or stale probes.
+    if (attemptSeq !== probeAttemptSeq) {
+      return;
+    }
+    if (
+      probeGen !== undefined &&
+      activeQuitProbeGen !== undefined &&
+      probeGen < activeQuitProbeGen
+    ) {
+      if (phase() === "probing") {
+        setPhase("idle");
+      }
+      return;
+    }
+
+    if (probeGen !== undefined) {
+      activeQuitProbeGen = probeGen;
+    }
+
+    if (confirming() || promptOpen()) {
+      return;
+    }
+
+    const dirtyCount = deps.buffers.getAllDirtyBuffers().length;
+    if (deps.buffers.hasAnyDirtyBuffers() || dirtyCount > 0) {
+      allowUnloadWithoutPrompt = false;
+      scheduleDirtyBufferSync(Math.max(dirtyCount, 1), true);
+      openDecisionPrompt("", false);
+    } else if (deps.confirmQuit) {
+      await requestConfirmQuit({ probeGen });
+    } else if (phase() === "probing") {
+      setPhase("idle");
+    }
+  }
+
+  async function saveAllAndQuit(): Promise<void> {
+    if (disposed || busy()) return;
+    setPhase("saving_documents");
+    setError("");
+    setPersistenceFailure(false);
+
+    const result = await deps.buffers.saveAllDirtyBuffers();
+    if (disposed) return;
+
+    if (result.failed.length > 0) {
+      const names = result.failed.map((f) => f.title).join(", ");
+      openDecisionPrompt(
+        `Could not save ${names}. Cancel to resolve conflicts or discard changes.`,
+        false,
+      );
+      return;
+    }
+
+    if (deps.buffers.hasAnyDirtyBuffers()) {
+      const remaining = deps.buffers.getAllDirtyBuffers();
+      const names = remaining.map((item) => item.title).join(", ");
+      scheduleDirtyBufferSync(Math.max(remaining.length, 1), true);
+      openDecisionPrompt(
+        names
+          ? `Unsaved changes remain in ${names}. Save again or cancel to review.`
+          : "Unsaved changes remain. Save again or cancel to review.",
+        false,
+      );
+      return;
+    }
+
+    if (!deps.confirmQuit) {
+      setPhase("idle");
+      return;
+    }
+    await requestConfirmQuit({ retryFailedWrites: true });
+  }
+
+  async function discardAndQuit(): Promise<void> {
+    if (disposed || busy()) return;
+    const consentedToDiscardPersistence = persistenceFailure();
+    deps.buffers.discardAllDirtyBuffers();
+    setError("");
+    setPersistenceFailure(false);
+    if (!deps.confirmQuit) {
+      setPhase("idle");
+      return;
+    }
+    await requestConfirmQuit({
+      ignorePersistenceFailures: consentedToDiscardPersistence,
+    });
+  }
+
+  function cancelQuit(): void {
+    if (busy()) return;
+    setError("");
+    setPersistenceFailure(false);
+    setPhase("idle");
+  }
+
+  function shouldPreventUnload(): boolean {
+    return !allowUnloadWithoutPrompt && deps.buffers.hasAnyDirtyBuffers();
+  }
+
+  function dispose(): void {
+    disposed = true;
+    clearDirtySyncRetryTimer();
+  }
+
+  return {
+    phase,
+    promptOpen,
+    busy,
+    confirming,
+    error,
+    persistenceFailure,
+    activeProbeGen: () => activeQuitProbeGen,
+    shouldPreventUnload,
+    syncDirtyCount,
+    requestQuit,
+    requestConfirmQuit,
+    saveAllAndQuit,
+    discardAndQuit,
+    cancelQuit,
+    dispose,
+  };
+}

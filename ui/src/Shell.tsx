@@ -124,12 +124,11 @@ import {
 } from "./drafts";
 import {
   clearSessionFileBuffers,
-  discardAllDirtyBuffers,
+  documentBuffers,
   getAllDirtyBuffers,
   getDirtyFilesForSession,
-  hasAnyDirtyBuffers,
-  saveAllDirtyBuffers,
-} from "./Documents";
+} from "./documentBuffers";
+import { createQuitCoordinator } from "./quitCoordinator";
 import { Workbench, type StripActions } from "./Workbench";
 import { CommandPalette, type PaletteExtraAction } from "./CommandPalette";
 import { requestTranscriptJump } from "./Transcript";
@@ -666,10 +665,6 @@ export function Shell(p: {
       ids: string[];
       confirmIds: Set<string>;
     }>(),
-    [quitPrompt, setQuitPrompt] = createSignal(false),
-    [quitBusy, setQuitBusy] = createSignal(false),
-    [quitError, setQuitError] = createSignal(""),
-    [quitPersistenceFailure, setQuitPersistenceFailure] = createSignal(false),
     [selected, setSelected] = createSignal<string[]>([]),
     [anchor, setAnchor] = createSignal(""),
     [ctxMenu, setCtxMenu] = createSignal<{
@@ -3357,165 +3352,23 @@ export function Shell(p: {
       }
     }
   }
-  const DIRTY_SYNC_BASE_RETRY_MS = 200;
-  const DIRTY_SYNC_MAX_RETRY_MS = 3200;
-  let ackedDirtyCount: number | null = null;
-  let desiredDirtyCount = 0;
-  let dirtySyncInFlight = false;
-  let dirtySyncForce = false;
-  let dirtySyncRetryDelayMs = DIRTY_SYNC_BASE_RETRY_MS;
-  let dirtySyncRetryTimer: ReturnType<typeof setTimeout> | undefined;
-  let shellDisposed = false;
-  let allowUnloadWithoutPrompt = false;
-  let confirmQuitSeq = 0;
-  let activeQuitProbeGen: number | undefined;
-  const [confirmingQuit, setConfirmingQuit] = createSignal(false);
   let quitSaveBtnEl: HTMLButtonElement | undefined;
-  function clearDirtySyncRetryTimer() {
-    if (dirtySyncRetryTimer !== undefined) {
-      clearTimeout(dirtySyncRetryTimer);
-      dirtySyncRetryTimer = undefined;
-    }
-  }
-  function scheduleDirtySyncRetry() {
-    if (shellDisposed || !c.setDirtyBufferCount) return;
-    if (!dirtySyncForce && desiredDirtyCount === ackedDirtyCount) return;
-    if (dirtySyncRetryTimer !== undefined) return;
-    const delay = dirtySyncRetryDelayMs;
-    dirtySyncRetryDelayMs = Math.min(
-      dirtySyncRetryDelayMs * 2,
-      DIRTY_SYNC_MAX_RETRY_MS,
-    );
-    dirtySyncRetryTimer = setTimeout(() => {
-      dirtySyncRetryTimer = undefined;
-      void flushDirtyBufferCount();
-    }, delay);
-  }
-  async function flushDirtyBufferCount() {
-    if (shellDisposed || dirtySyncInFlight || !c.setDirtyBufferCount) return;
-    clearDirtySyncRetryTimer();
-    dirtySyncInFlight = true;
-    try {
-      while (
-        !shellDisposed &&
-        (dirtySyncForce || desiredDirtyCount !== ackedDirtyCount)
-      ) {
-        const nextCount = desiredDirtyCount;
-        const wasForced = dirtySyncForce;
-        dirtySyncForce = false;
-        try {
-          await c.setDirtyBufferCount(nextCount);
-          ackedDirtyCount = nextCount;
-          dirtySyncRetryDelayMs = DIRTY_SYNC_BASE_RETRY_MS;
-        } catch {
-          // Any failed update leaves Rust's state uncertain (e.g. request reached
-          // Rust but its response was lost), so invalidate ackedDirtyCount and
-          // preserve forced sync across failures with bounded backoff.
-          ackedDirtyCount = null;
-          if (wasForced) dirtySyncForce = true;
-          scheduleDirtySyncRetry();
-          break;
-        }
+  const quitCoordinator = createQuitCoordinator({
+    buffers: documentBuffers,
+    flushPendingDraftWrites,
+    setDirtyBufferCount: c.setDirtyBufferCount,
+    ackQuitProbe: c.ackQuitProbe,
+    confirmQuit: c.confirmQuit,
+    blurActiveElement: () => {
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
       }
-    } finally {
-      dirtySyncInFlight = false;
-      if (
-        !shellDisposed &&
-        dirtySyncRetryTimer === undefined &&
-        (dirtySyncForce || desiredDirtyCount !== ackedDirtyCount)
-      ) {
-        void flushDirtyBufferCount();
-      }
-    }
-  }
-  function scheduleDirtyBufferSync(count: number, force = false) {
-    const countChanged = count !== desiredDirtyCount;
-    desiredDirtyCount = count;
-    if (force) dirtySyncForce = true;
-    if (dirtySyncForce || desiredDirtyCount !== ackedDirtyCount) {
-      if (dirtySyncRetryTimer !== undefined) {
-        if (!force && !countChanged) return;
-        clearDirtySyncRetryTimer();
-        dirtySyncRetryDelayMs = DIRTY_SYNC_BASE_RETRY_MS;
-      }
-      void flushDirtyBufferCount();
-    }
-  }
-  async function requestConfirmQuit(opts?: {
-    probeGen?: number;
-    ignorePersistenceFailures?: boolean;
-    retryFailedWrites?: boolean;
-  }) {
-    if (!c.confirmQuit || confirmingQuit()) return;
-    flushPendingDraftWrites();
-    const initialDirty = getAllDirtyBuffers().length;
-    if (hasAnyDirtyBuffers() || initialDirty > 0) {
-      allowUnloadWithoutPrompt = false;
-      scheduleDirtyBufferSync(Math.max(initialDirty, 1), true);
-      setQuitError("");
-      setQuitPersistenceFailure(false);
-      setQuitPrompt(true);
-      return;
-    }
-    const seq = ++confirmQuitSeq;
-    allowUnloadWithoutPrompt = false;
-    setConfirmingQuit(true);
-    if (document.activeElement instanceof HTMLElement) {
-      document.activeElement.blur();
-    }
-    try {
-      await c.confirmQuit({
-        shouldAbort: () =>
-          hasAnyDirtyBuffers() || getAllDirtyBuffers().length > 0,
-        probeGen: opts?.probeGen ?? activeQuitProbeGen,
-        ignorePersistenceFailures: opts?.ignorePersistenceFailures,
-        retryFailedWrites: opts?.retryFailedWrites,
-      });
-      const remainingDirty = getAllDirtyBuffers().length;
-      if (hasAnyDirtyBuffers() || remainingDirty > 0) {
-        allowUnloadWithoutPrompt = false;
-        scheduleDirtyBufferSync(Math.max(remainingDirty, 1), true);
-        setQuitError("");
-        setQuitPersistenceFailure(false);
-        setQuitPrompt(true);
-        return;
-      }
-      if (seq === confirmQuitSeq) {
-        allowUnloadWithoutPrompt = true;
-      }
-    } catch (err) {
-      if (seq === confirmQuitSeq) {
-        allowUnloadWithoutPrompt = false;
-      }
-      const detail = err instanceof Error ? err.message : String(err ?? "");
-      if (
-        err instanceof Error &&
-        (err.name === "PersistenceQuitError" ||
-          err.name === "QuitPersistenceError")
-      ) {
-        setQuitError(detail);
-        setQuitPersistenceFailure(true);
-        setQuitPrompt(true);
-      } else if (
-        detail.includes("quit_cancelled") ||
-        detail.includes("Quit request was cancelled")
-      ) {
-        // Fallback dialog already cancelled or superseded this quit request.
-      } else {
-        note(detail ? `Could not quit: ${detail}` : "Could not quit.", 8000);
-      }
-    } finally {
-      if (seq === confirmQuitSeq) {
-        setConfirmingQuit(false);
-      }
-    }
-  }
+    },
+    onNotifyError: (message) => note(message, 8000),
+  });
   createEffect(() => {
     const count = getAllDirtyBuffers().length;
-    if (count > 0) {
-      allowUnloadWithoutPrompt = false;
-    }
-    scheduleDirtyBufferSync(count);
+    quitCoordinator.syncDirtyCount(count);
   });
   let lastScrolledActiveId = "";
   createEffect(() => {
@@ -3605,38 +3458,7 @@ export function Shell(p: {
     });
     c.onMenuAction?.((action, eventProbeGen) => {
       if (action === "requestQuit") {
-        void (async () => {
-          let probeGen: number | undefined = eventProbeGen;
-          if (c.ackQuitProbe) {
-            try {
-              const ack = await c.ackQuitProbe(eventProbeGen);
-              if (ack && ack.acknowledged === false) {
-                return;
-              }
-              if (ack && typeof ack.probe_gen === "number") {
-                probeGen = ack.probe_gen;
-                activeQuitProbeGen = ack.probe_gen;
-              }
-            } catch {
-              // Proceed with quit handshake even if ack_quit_probe fails on a mock bridge.
-            }
-          }
-          if (probeGen !== undefined) {
-            activeQuitProbeGen = probeGen;
-          }
-          if (confirmingQuit() || quitPrompt()) {
-            return;
-          }
-          const dirtyCount = getAllDirtyBuffers().length;
-          if (hasAnyDirtyBuffers() || dirtyCount > 0) {
-            scheduleDirtyBufferSync(Math.max(dirtyCount, 1), true);
-            setQuitError("");
-            setQuitPersistenceFailure(false);
-            setQuitPrompt(true);
-          } else {
-            await requestConfirmQuit({ probeGen });
-          }
-        })();
+        void quitCoordinator.requestQuit(eventProbeGen);
         return;
       }
       const isZoomAction =
@@ -3841,7 +3663,7 @@ export function Shell(p: {
       setViewportWidth(window.innerWidth);
     };
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (allowUnloadWithoutPrompt || !hasAnyDirtyBuffers()) return;
+      if (!quitCoordinator.shouldPreventUnload()) return;
       e.preventDefault();
       e.returnValue = "";
     };
@@ -3874,7 +3696,7 @@ export function Shell(p: {
       }
     };
     const onConfirmingQuitBlockEvent = (e: Event) => {
-      if (!confirmingQuit()) return;
+      if (!quitCoordinator.confirming()) return;
       e.preventDefault();
       e.stopImmediatePropagation();
     };
@@ -3906,8 +3728,7 @@ export function Shell(p: {
     window.addEventListener("pt-open-project-picker", openPickerEvent);
     window.addEventListener("pt-ui-command", onUiCommand);
     onCleanup(() => {
-      shellDisposed = true;
-      clearDirtySyncRetryTimer();
+      quitCoordinator.dispose();
       disposeCommands();
       for (const evName of confirmingQuitBlockedEvents) {
         window.removeEventListener(evName, onConfirmingQuitBlockEvent, true);
@@ -3988,7 +3809,7 @@ export function Shell(p: {
       data-variant={resolvedVariant()}
       data-macos-overlay={macOverlay ? "true" : undefined}
       data-sidebar-open={side() ? "true" : "false"}
-      data-confirming-quit={confirmingQuit() ? "true" : undefined}
+      data-confirming-quit={quitCoordinator.confirming() ? "true" : undefined}
       style={shellStyle() as JSX.CSSProperties}
     >
       <div class="topbar-left" data-tauri-drag-region>
@@ -6195,13 +6016,13 @@ export function Shell(p: {
           );
         }}
       </Show>
-      <Show when={quitPrompt()}>
+      <Show when={quitCoordinator.promptOpen()}>
         {(() => {
           const dirtyList = () => getAllDirtyBuffers();
           const summary = () => {
             const list = dirtyList();
             if (list.length === 0) {
-              return quitError()
+              return quitCoordinator.error()
                 ? "Some settings or drafts could not be saved."
                 : "No unsaved changes remain.";
             }
@@ -6215,48 +6036,6 @@ export function Shell(p: {
             const more = list.length > 3 ? ` and ${list.length - 3} more` : "";
             return `You have ${list.length} unsaved files: ${preview}${more}.`;
           };
-          const handleSaveAllAndQuit = async () => {
-            if (quitBusy()) return;
-            setQuitBusy(true);
-            setQuitError("");
-            setQuitPersistenceFailure(false);
-            try {
-              const result = await saveAllDirtyBuffers();
-              if (result.failed.length > 0) {
-                const names = result.failed.map((f) => f.title).join(", ");
-                setQuitError(
-                  `Could not save ${names}. Cancel to resolve conflicts or discard changes.`,
-                );
-                return;
-              }
-              if (hasAnyDirtyBuffers()) {
-                const remaining = getAllDirtyBuffers();
-                const names = remaining.map((item) => item.title).join(", ");
-                scheduleDirtyBufferSync(Math.max(remaining.length, 1), true);
-                setQuitError(
-                  names
-                    ? `Unsaved changes remain in ${names}. Save again or cancel to review.`
-                    : "Unsaved changes remain. Save again or cancel to review.",
-                );
-                return;
-              }
-              setQuitPrompt(false);
-              await requestConfirmQuit({ retryFailedWrites: true });
-            } finally {
-              setQuitBusy(false);
-            }
-          };
-          const handleDiscardAndQuit = () => {
-            if (quitBusy()) return;
-            const consentedToDiscardPersistence = quitPersistenceFailure();
-            discardAllDirtyBuffers();
-            setQuitError("");
-            setQuitPersistenceFailure(false);
-            setQuitPrompt(false);
-            void requestConfirmQuit({
-              ignorePersistenceFailures: consentedToDiscardPersistence,
-            });
-          };
           return (
             <Modal
               mount={shellEl}
@@ -6264,13 +6043,7 @@ export function Shell(p: {
               dialogClass="modal"
               ariaLabel="Unsaved changes"
               initialFocus={() => quitSaveBtnEl}
-              onClose={() => {
-                if (!quitBusy()) {
-                  setQuitError("");
-                  setQuitPersistenceFailure(false);
-                  setQuitPrompt(false);
-                }
-              }}
+              onClose={() => quitCoordinator.cancelQuit()}
             >
               <div data-quit-confirm-modal style={{ padding: "18px 20px", "max-width": "440px" }}>
                 <h2 style={{ margin: "0 0 8px", "font-size": "calc(15px * var(--pt-font-scale, 1))" }}>
@@ -6279,21 +6052,17 @@ export function Shell(p: {
                 <p class="muted" style={{ margin: "0 0 14px", "line-height": "1.45" }}>
                   {summary()}
                 </p>
-                <Show when={quitError()}>
+                <Show when={quitCoordinator.error()}>
                   <p class="error" role="alert" style={{ margin: "0 0 12px" }}>
-                    {quitError()}
+                    {quitCoordinator.error()}
                   </p>
                 </Show>
                 <div class="row" style={{ "justify-content": "flex-end", gap: "8px" }}>
                   <button
                     type="button"
                     data-quit-cancel
-                    disabled={quitBusy()}
-                    onClick={() => {
-                      setQuitError("");
-                      setQuitPersistenceFailure(false);
-                      setQuitPrompt(false);
-                    }}
+                    disabled={quitCoordinator.busy()}
+                    onClick={() => quitCoordinator.cancelQuit()}
                   >
                     Cancel
                   </button>
@@ -6301,8 +6070,8 @@ export function Shell(p: {
                     type="button"
                     class="danger"
                     data-quit-discard
-                    disabled={quitBusy()}
-                    onClick={handleDiscardAndQuit}
+                    disabled={quitCoordinator.busy()}
+                    onClick={() => void quitCoordinator.discardAndQuit()}
                   >
                     Discard &amp; quit
                   </button>
@@ -6311,10 +6080,10 @@ export function Shell(p: {
                     type="button"
                     class="primary"
                     data-quit-save
-                    disabled={quitBusy()}
-                    onClick={() => void handleSaveAllAndQuit()}
+                    disabled={quitCoordinator.busy()}
+                    onClick={() => void quitCoordinator.saveAllAndQuit()}
                   >
-                    {quitBusy() ? "Saving…" : "Save all & quit"}
+                    {quitCoordinator.busy() ? "Saving…" : "Save all & quit"}
                   </button>
                 </div>
               </div>
@@ -6322,7 +6091,7 @@ export function Shell(p: {
           );
         })()}
       </Show>
-      <Show when={confirmingQuit()}>
+      <Show when={quitCoordinator.confirming()}>
         <div
           class="overlay"
           data-quit-confirming-overlay
