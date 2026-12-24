@@ -43,7 +43,8 @@ export function Point(p: { client: Live; sessionKey: string }) {
   let hovered: HTMLElement | undefined,
     ta: HTMLTextAreaElement | undefined,
     actionBtn: HTMLButtonElement | undefined,
-    pendingSelectTimer: number | undefined;
+    pendingSelectTimer: number | undefined,
+    stashedDomSelection: NewReferenceInput | null = null;
   function cancelPendingSelect() {
     if (pendingSelectTimer !== undefined) {
       window.clearTimeout(pendingSelectTimer);
@@ -477,8 +478,67 @@ export function Point(p: { client: Live; sessionKey: string }) {
       pop(inspect(el, text, sel), clientX, clientY, false);
     }, 0);
   }
+  function captureNonTerminalDomSelection(): NewReferenceInput | null {
+    const sel = getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
+    const text = sel.toString();
+    if (!text.trim()) return null;
+    const anchorEl =
+      sel.anchorNode instanceof Element
+        ? sel.anchorNode
+        : sel.anchorNode?.parentElement ?? null;
+    if (anchorEl?.closest("[data-terminal-pane]")) return null;
+    const el = element(anchorEl);
+    if (!el || !el.closest(".pane")) return null;
+    return inspect(el, text, sel);
+  }
+  function handlePaletteOpen(e: Event) {
+    const detail = (e as CustomEvent<{ sessionKey?: string }>).detail;
+    if (detail?.sessionKey && detail.sessionKey !== p.sessionKey) {
+      stashedDomSelection = null;
+      return;
+    }
+    const domSel = captureNonTerminalDomSelection();
+    if (domSel) {
+      stashedDomSelection = domSel;
+      return;
+    }
+    const h = hit();
+    stashedDomSelection = h && h.r.source !== "terminal" ? h.r : null;
+  }
+  function handlePaletteClose() {
+    stashedDomSelection = null;
+  }
+  function handleTerminalSelectionChange(e: Event) {
+    const detail = (
+      e as CustomEvent<{ sessionKey?: string; hasSelection?: boolean }>
+    ).detail;
+    if (detail?.sessionKey && detail.sessionKey !== p.sessionKey) return;
+    if (detail?.hasSelection) return;
+    const h = hit();
+    if (!h || h.editing || h.r.source !== "terminal") return;
+    cancelPendingSelect();
+    set();
+  }
   function referSelection(): boolean {
+    const liveDom = captureNonTerminalDomSelection();
+    const stashedDom = stashedDomSelection;
+    stashedDomSelection = null;
     const stashedTerminal = consumeStashedTerminalSelection(p.sessionKey);
+    if (liveDom) {
+      cancelPendingSelect();
+      addReference(p.sessionKey, liveDom);
+      set();
+      mode(false);
+      return true;
+    }
+    if (stashedDom) {
+      cancelPendingSelect();
+      addReference(p.sessionKey, stashedDom);
+      set();
+      mode(false);
+      return true;
+    }
     if (stashedTerminal) {
       cancelPendingSelect();
       addReference(p.sessionKey, buildTerminalReferenceInput(stashedTerminal));
@@ -487,14 +547,16 @@ export function Point(p: { client: Live; sessionKey: string }) {
       return true;
     }
     if (!hit()) {
-      const liveTerminal = captureTerminalSelection(p.sessionKey);
+      const activeTerminalPane =
+        document.activeElement instanceof Element
+          ? document.activeElement.closest<HTMLElement>("[data-terminal-pane]")
+          : null;
+      const liveTerminal =
+        activeTerminalPane?.dataset.terminalSessionKey === p.sessionKey
+          ? captureTerminalSelection(p.sessionKey)
+          : null;
       if (liveTerminal) {
         pop(buildTerminalReferenceInput(liveTerminal), 20, 20, false);
-      } else {
-        const sel = getSelection(),
-          el = element(sel?.anchorNode?.parentElement || null);
-        if (el && sel?.toString())
-          pop(inspect(el, sel.toString(), sel), 20, 20, false);
       }
     }
     if (hit()) {
@@ -585,9 +647,16 @@ export function Point(p: { client: Live; sessionKey: string }) {
     window.addEventListener("pointerover", hover);
     window.addEventListener("mouseup", select);
     document.addEventListener("selectionchange", handleSelectionChange);
+    window.addEventListener(
+      "pt-terminal-selection-change",
+      handleTerminalSelectionChange,
+    );
+    window.addEventListener("pt-palette-open", handlePaletteOpen);
+    window.addEventListener("pt-palette-close", handlePaletteClose);
     window.addEventListener("pt-point", toggle);
     onCleanup(() => {
       cancelPendingSelect();
+      stashedDomSelection = null;
       disposeRefer();
       mode(false);
       window.removeEventListener("keydown", key, true);
@@ -600,6 +669,12 @@ export function Point(p: { client: Live; sessionKey: string }) {
       window.removeEventListener("pointerover", hover);
       window.removeEventListener("mouseup", select);
       document.removeEventListener("selectionchange", handleSelectionChange);
+      window.removeEventListener(
+        "pt-terminal-selection-change",
+        handleTerminalSelectionChange,
+      );
+      window.removeEventListener("pt-palette-open", handlePaletteOpen);
+      window.removeEventListener("pt-palette-close", handlePaletteClose);
       window.removeEventListener("pt-point", toggle);
     });
   });

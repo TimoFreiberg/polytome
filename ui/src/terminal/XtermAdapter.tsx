@@ -46,6 +46,7 @@ export interface TerminalHandle {
   getSize(): TerminalSize;
   onData(cb: (data: string) => void): () => void;
   onResize(cb: (size: TerminalSize) => void): () => void;
+  onSelectionChange(cb: (selection: string) => void): () => void;
   onClipboardError(cb: (message: string) => void): () => void;
   dispose(): void;
 }
@@ -326,12 +327,17 @@ export function createTerminalHandle(): TerminalHandle {
 
   const dataCbs = new Set<(data: string) => void>();
   const resizeCbs = new Set<(size: TerminalSize) => void>();
+  const selectionChangeCbs = new Set<(selection: string) => void>();
   const dataDisp = term.onData((d) => dataCbs.forEach((cb) => cb(d)));
   const resizeDisp = term.onResize(({ cols, rows }) => {
     if (cols === lastCols && rows === lastRows) return;
     lastCols = cols;
     lastRows = rows;
     resizeCbs.forEach((cb) => cb({ cols, rows }));
+  });
+  const selectionDisp = term.onSelectionChange(() => {
+    const sel = disposed ? "" : term.getSelection();
+    selectionChangeCbs.forEach((cb) => cb(sel));
   });
 
   function unloadWebgl() {
@@ -535,6 +541,10 @@ export function createTerminalHandle(): TerminalHandle {
       resizeCbs.add(cb);
       return () => resizeCbs.delete(cb);
     },
+    onSelectionChange(cb) {
+      selectionChangeCbs.add(cb);
+      return () => selectionChangeCbs.delete(cb);
+    },
     onClipboardError(cb) {
       clipboardErrorCbs.add(cb);
       return () => clipboardErrorCbs.delete(cb);
@@ -546,10 +556,12 @@ export function createTerminalHandle(): TerminalHandle {
       hideLinkTooltip();
       dataCbs.clear();
       resizeCbs.clear();
+      selectionChangeCbs.clear();
       clipboardErrorCbs.clear();
       searchResultCbs.clear();
       dataDisp.dispose();
       resizeDisp.dispose();
+      selectionDisp.dispose();
       searchDisp.dispose();
       unloadWebgl();
       hostEl.remove();

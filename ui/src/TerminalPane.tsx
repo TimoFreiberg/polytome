@@ -23,7 +23,7 @@ import type {
   StreamFrame,
   WorkbenchLayout,
 } from "./bridge-contract";
-import { isImeEvent } from "./keys";
+import { executeCommand, isImeEvent } from "./keys";
 import type { Live } from "./live";
 import { local, persist, type Pane } from "./model";
 import { registerPaneHandle } from "./paneRouter";
@@ -124,7 +124,22 @@ export function captureTerminalSelection(
   };
 }
 
+function hasNonTerminalDomSelection(): boolean {
+  if (typeof window === "undefined") return false;
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.toString().trim()) return false;
+  const anchorEl =
+    sel.anchorNode instanceof Element
+      ? sel.anchorNode
+      : sel.anchorNode?.parentElement ?? null;
+  return !anchorEl?.closest("[data-terminal-pane]");
+}
+
 export function stashTerminalSelectionForPalette(sessionKey?: string): void {
+  if (hasNonTerminalDomSelection()) {
+    stashedPaletteSelection = null;
+    return;
+  }
   const activeEl =
     typeof document !== "undefined" ? document.activeElement : null;
   const activePane =
@@ -132,14 +147,11 @@ export function stashTerminalSelectionForPalette(sessionKey?: string): void {
       ? activeEl.closest<HTMLElement>("[data-terminal-pane]")
       : null;
   const activeKey = activePane?.dataset.terminalSessionKey || undefined;
-  const targetKey =
-    activeKey ??
-    (sessionKey && lastFocusedTerminalSessionKey === sessionKey
-      ? sessionKey
-      : lastFocusedTerminalSessionKey ?? sessionKey);
-  stashedPaletteSelection = targetKey
-    ? captureTerminalSelection(targetKey)
-    : null;
+  if (!activeKey || (sessionKey && activeKey !== sessionKey)) {
+    stashedPaletteSelection = null;
+    return;
+  }
+  stashedPaletteSelection = captureTerminalSelection(activeKey);
 }
 
 export function consumeStashedTerminalSelection(
@@ -273,6 +285,16 @@ export function disposeSessionTerminal(
     }
     entry.handle.dispose();
     entry.disposeRoot();
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("pt-terminal-selection-change", {
+          detail: {
+            sessionKey,
+            hasSelection: false,
+          },
+        }),
+      );
+    }
   }
   if (opts?.closeTab) {
     notifyTerminalExited(sessionKey, opts.client ?? entry?.client);
@@ -339,6 +361,25 @@ function getOrCreateEntry(client: Live, sessionKey: string): SessionTerminalEntr
       client,
       disposeRoot,
     };
+    handle.onSelectionChange((selection) => {
+      const hasSelection = Boolean(selection && selection.trim());
+      if (
+        !hasSelection &&
+        stashedPaletteSelection?.sessionKey === created.sessionKey
+      ) {
+        stashedPaletteSelection = null;
+      }
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("pt-terminal-selection-change", {
+            detail: {
+              sessionKey: created.sessionKey,
+              hasSelection,
+            },
+          }),
+        );
+      }
+    });
     handle.onClipboardError((message) => {
       if (created.clipboardTimer) clearTimeout(created.clipboardTimer);
       created.setClipboardNotice(message);
@@ -1072,6 +1113,20 @@ export function TerminalPane(p: {
         e.preventDefault();
         e.stopPropagation();
         openFind();
+        return;
+      }
+      // On non-Mac, Ctrl+Shift+P opens the command palette so Ctrl+K still reaches the shell.
+      const isPaletteShortcut =
+        !isMac && e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && e.code === "KeyP";
+      if (isPaletteShortcut) {
+        e.preventDefault();
+        e.stopPropagation();
+        executeCommand("search", {
+          hasSession: true,
+          inEditable: true,
+          modalOpen: !!document.querySelector(".modal"),
+          event: e,
+        });
       }
     };
     const onPaneFocusIn = () => {

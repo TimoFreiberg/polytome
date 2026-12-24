@@ -1839,10 +1839,19 @@ export function Shell(p: {
   function dialog(t = "", restoreFocus = true) {
     if (t === "Search sessions") {
       stashTerminalSelectionForPalette(current()?.id);
+      window.dispatchEvent(
+        new CustomEvent("pt-palette-open", {
+          detail: { sessionKey: current()?.id },
+        }),
+      );
     } else if (t === "") {
-      queueMicrotask(() => clearStashedTerminalSelection());
+      queueMicrotask(() => {
+        clearStashedTerminalSelection();
+        window.dispatchEvent(new Event("pt-palette-close"));
+      });
     } else {
       clearStashedTerminalSelection();
+      window.dispatchEvent(new Event("pt-palette-close"));
     }
     clearSshHostForm();
     skipRestore = !restoreFocus;

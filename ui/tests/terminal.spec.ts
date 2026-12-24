@@ -3070,6 +3070,8 @@ test("#12 Terminal selection references: ⌘K captures explicit selection, seria
     await expect(page.locator("[data-overview-trigger]")).toBeVisible({ timeout: 10_000 });
 
     const modKey = process.platform === "darwin" ? "Meta" : "Control";
+    const paletteShortcut =
+      process.platform === "darwin" ? "Meta+KeyK" : "Control+Shift+KeyP";
 
     // 1. Open Terminal via Mod+J and print two distinct lines at top of viewport.
     await page.keyboard.press(`${modKey}+KeyJ`);
@@ -3098,8 +3100,8 @@ test("#12 Terminal selection references: ⌘K captures explicit selection, seria
     await page.mouse.move(box!.x + 240, row1Y, { steps: 6 });
     await page.mouse.up();
 
-    // 3. Press Mod+K while terminal is focused -> run "refer" (Add selection reference).
-    await page.keyboard.press(`${modKey}+KeyK`);
+    // 3. Open command palette while terminal is focused -> run "refer" (Add selection reference).
+    await page.keyboard.press(paletteShortcut);
     const paletteInput = page.locator("[data-palette-input], .palette-input").first();
     await expect(paletteInput).toBeVisible({ timeout: 5_000 });
     await paletteInput.fill("refer");
@@ -3168,4 +3170,528 @@ test("#12 Terminal selection references: ⌘K captures explicit selection, seria
     await repo?.cleanup();
     await rm(runtimeDir, { recursive: true, force: true });
   }
+});
+
+test("#13 Command-palette refer prioritizes transcript selection over stale terminal selection", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  let terminalAlive = false;
+  await page.routeWebSocket(/\/api\/bridge/, (ws) => {
+    ws.onMessage((raw) => {
+      const parsed = JSON.parse(String(raw));
+      if (parsed.stream_sub || parsed.stream_unsub) return;
+      const { req, id } = parsed;
+      if (!req || typeof req.type !== "string") return;
+
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+      if (req.type === "get_bootstrap") {
+        return reply({
+          sessions: [
+            {
+              session_key: "local:sess-r13",
+              host_id: "local",
+              session_id: "sess-r13",
+              title: "Terminal Ref Priority",
+              project_path: "/tmp/r13-proj",
+              lifecycle: "live",
+              activity: "idle",
+              active_model: "Model",
+              active_facet: "execute",
+              updated_at: "2026-12-24T00:00:00Z",
+              unread: false,
+              pinned: false,
+              pending_interrogatives: 0,
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+      }
+      if (req.type === "subscribe_session") {
+        return reply({
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          header: {
+            active_model: "Model",
+            permission_monitor: "ask",
+            active_facet: "execute",
+            project_cwd: "/tmp/r13-proj",
+            cwd: "/tmp/r13-proj",
+          },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [
+            {
+              kind: "turn",
+              turn_id: "turn-r13-1",
+              generation: 1,
+              prompt_id: "p-r13-1",
+              user_prompt: {
+                text: "Explain the error",
+                images_count: 0,
+                attachments: [],
+              },
+              activity_groups: [],
+              pre_answer_prose: [],
+              final_answer_markdown:
+                "TRANSCRIPT_TARGET_QUOTE is the actual explanation.",
+              completion: {
+                state: "completed_collapsed",
+                duration_ms: 120,
+              },
+            },
+          ],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        });
+      }
+      if (req.type === "terminal_list") {
+        return reply({
+          terminals: terminalAlive
+            ? [
+                {
+                  terminal_id: "term-r13-1",
+                  stream_name: "term-stream-r13-1",
+                  cwd: "/tmp/r13-proj",
+                  cols: 80,
+                  rows: 24,
+                  alive: true,
+                },
+              ]
+            : [],
+        });
+      }
+      if (req.type === "terminal_create") {
+        terminalAlive = true;
+        return reply({
+          terminal_id: "term-r13-1",
+          stream_name: "term-stream-r13-1",
+          cwd: "/tmp/r13-proj",
+          cols: req.cols ?? 80,
+          rows: req.rows ?? 24,
+          alive: true,
+        });
+      }
+      if (req.type === "terminal_attach") {
+        return reply({
+          terminal: {
+            terminal_id: "term-r13-1",
+            stream_name: "term-stream-r13-1",
+            cwd: "/tmp/r13-proj",
+            cols: 80,
+            rows: 24,
+            alive: true,
+          },
+          scrollback_base64: Buffer.from("STALE_TERMINAL_LINE\r\n", "utf8").toString(
+            "base64",
+          ),
+          scrollback_seq: 1,
+        });
+      }
+      if (
+        req.type === "terminal_write" ||
+        req.type === "terminal_resize" ||
+        req.type === "terminal_close"
+      ) {
+        return reply({ ok: true });
+      }
+      if (req.type === "put_client_store_entry") return reply({ saved: true });
+      if (req.type === "get_prompt_history") return reply({ entries: [] });
+      return reply();
+    });
+  });
+
+  await page.setViewportSize({ width: 1340, height: 870 });
+  await page.goto("/?pt_token=test");
+  const row = page.locator(".session", { hasText: "Terminal Ref Priority" });
+  await expect(row).toBeVisible({ timeout: 10_000 });
+  await row.locator("button.fill").click();
+
+  const modKey = process.platform === "darwin" ? "Meta" : "Control";
+  await page.keyboard.press(`${modKey}+KeyJ`);
+  const pane = page.locator("[data-terminal-pane]");
+  await expect(pane).toHaveAttribute("data-terminal-status", "running", {
+    timeout: 10_000,
+  });
+  await expect.poll(() => terminalText(page), { timeout: 5_000 }).toContain(
+    "STALE_TERMINAL_LINE",
+  );
+
+  // 1. Select text in the terminal so xterm holds a non-empty selection.
+  const screen = page.locator("[data-terminal-viewport] .xterm-screen");
+  const termBox = await screen.boundingBox();
+  expect(termBox).not.toBeNull();
+  await page.mouse.move(termBox!.x + 2, termBox!.y + 10);
+  await page.mouse.down();
+  await page.mouse.move(termBox!.x + 220, termBox!.y + 10, { steps: 6 });
+  await page.mouse.up();
+  await expect(page.locator(".pin")).toBeVisible({ timeout: 5_000 });
+
+  // 2. Now select text in the transcript (another surface takes selection ownership).
+  const transcriptPara = page
+    .locator(".markdown p", { hasText: "TRANSCRIPT_TARGET_QUOTE" })
+    .first();
+  await expect(transcriptPara).toBeVisible({ timeout: 5_000 });
+  const pBox = await transcriptPara.boundingBox();
+  expect(pBox).not.toBeNull();
+  await page.mouse.move(pBox!.x + 2, pBox!.y + pBox!.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(pBox!.x + 220, pBox!.y + pBox!.height / 2, { steps: 6 });
+  await page.mouse.up();
+
+  // 3. Open command palette and invoke "refer" -> MUST reference transcript, NOT stale terminal!
+  await page.keyboard.press(`${modKey}+KeyK`);
+  const paletteInput = page.locator("[data-palette-input], .palette-input").first();
+  await expect(paletteInput).toBeVisible({ timeout: 5_000 });
+  await paletteInput.fill("refer");
+  const referOption = page.locator('[data-palette-item="action:refer"]').first();
+  await expect(referOption).toBeVisible({ timeout: 5_000 });
+  await referOption.click();
+
+  const chip = page.locator("[data-composer] .chip").first();
+  await expect(chip).toBeVisible({ timeout: 5_000 });
+  const chipLink = chip.locator("[data-chip-link]");
+  await chipLink.hover();
+  const hoverPreview = page.locator("pre.preview");
+  await expect(hoverPreview).toBeVisible({ timeout: 5_000 });
+  await expect(hoverPreview).toContainText("TRANSCRIPT_TARGET_QUOTE");
+  await expect(hoverPreview).not.toContainText("STALE_TERMINAL_LINE");
+  await expect(hoverPreview).not.toContainText("[Terminal ·");
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("#14 Terminal selection popover dismisses immediately when xterm clears selection on shell input and does not intercept Escape", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  let terminalAlive = false;
+  const receivedWrites: string[] = [];
+  await page.routeWebSocket(/\/api\/bridge/, (ws) => {
+    ws.onMessage((raw) => {
+      const parsed = JSON.parse(String(raw));
+      if (parsed.stream_sub || parsed.stream_unsub) return;
+      const { req, id } = parsed;
+      if (!req || typeof req.type !== "string") return;
+
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+      if (req.type === "get_bootstrap") {
+        return reply({
+          sessions: [
+            {
+              session_key: "local:sess-r14",
+              host_id: "local",
+              session_id: "sess-r14",
+              title: "Terminal Popover Dismiss",
+              project_path: "/tmp/r14-proj",
+              lifecycle: "live",
+              activity: "idle",
+              active_model: "Model",
+              active_facet: "execute",
+              updated_at: "2026-12-24T00:00:00Z",
+              unread: false,
+              pinned: false,
+              pending_interrogatives: 0,
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+      }
+      if (req.type === "subscribe_session") {
+        return reply({
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          header: {
+            active_model: "Model",
+            permission_monitor: "ask",
+            active_facet: "execute",
+            project_cwd: "/tmp/r14-proj",
+            cwd: "/tmp/r14-proj",
+          },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        });
+      }
+      if (req.type === "terminal_list") {
+        return reply({
+          terminals: terminalAlive
+            ? [
+                {
+                  terminal_id: "term-r14-1",
+                  stream_name: "term-stream-r14-1",
+                  cwd: "/tmp/r14-proj",
+                  cols: 80,
+                  rows: 24,
+                  alive: true,
+                },
+              ]
+            : [],
+        });
+      }
+      if (req.type === "terminal_create") {
+        terminalAlive = true;
+        return reply({
+          terminal_id: "term-r14-1",
+          stream_name: "term-stream-r14-1",
+          cwd: "/tmp/r14-proj",
+          cols: req.cols ?? 80,
+          rows: req.rows ?? 24,
+          alive: true,
+        });
+      }
+      if (req.type === "terminal_attach") {
+        return reply({
+          terminal: {
+            terminal_id: "term-r14-1",
+            stream_name: "term-stream-r14-1",
+            cwd: "/tmp/r14-proj",
+            cols: 80,
+            rows: 24,
+            alive: true,
+          },
+          scrollback_base64: Buffer.from("CLEAR_ME_SELECTION\r\n", "utf8").toString(
+            "base64",
+          ),
+          scrollback_seq: 1,
+        });
+      }
+      if (req.type === "terminal_write") {
+        receivedWrites.push(String(req.data ?? ""));
+        return reply({ ok: true });
+      }
+      if (req.type === "terminal_resize" || req.type === "terminal_close") {
+        return reply({ ok: true });
+      }
+      if (req.type === "put_client_store_entry") return reply({ saved: true });
+      if (req.type === "get_prompt_history") return reply({ entries: [] });
+      return reply();
+    });
+  });
+
+  await page.setViewportSize({ width: 1340, height: 870 });
+  await page.goto("/?pt_token=test");
+  const row = page.locator(".session", { hasText: "Terminal Popover Dismiss" });
+  await expect(row).toBeVisible({ timeout: 10_000 });
+  await row.locator("button.fill").click();
+
+  const modKey = process.platform === "darwin" ? "Meta" : "Control";
+  await page.keyboard.press(`${modKey}+KeyJ`);
+  const pane = page.locator("[data-terminal-pane]");
+  await expect(pane).toHaveAttribute("data-terminal-status", "running", {
+    timeout: 10_000,
+  });
+  await expect.poll(() => terminalText(page), { timeout: 5_000 }).toContain(
+    "CLEAR_ME_SELECTION",
+  );
+
+  // Drag-select in xterm -> non-editing .pin popover appears.
+  const screen = page.locator("[data-terminal-viewport] .xterm-screen");
+  const box = await screen.boundingBox();
+  expect(box).not.toBeNull();
+  await page.mouse.move(box!.x + 2, box!.y + 10);
+  await page.mouse.down();
+  await page.mouse.move(box!.x + 200, box!.y + 10, { steps: 6 });
+  await page.mouse.up();
+  await expect(page.locator(".pin")).toBeVisible({ timeout: 5_000 });
+
+  // Shell input clears xterm's internal selection -> .pin MUST dismiss immediately.
+  await page.keyboard.press("KeyX");
+  await expect(page.locator(".pin")).toHaveCount(0, { timeout: 3_000 });
+
+  // Pressing Escape must now reach the shell (\x1b) without being intercepted by point.tsx.
+  await page.keyboard.press("Escape");
+  await expect.poll(() => receivedWrites, { timeout: 5_000 }).toContain("\x1b");
+  expect(pageErrors).toEqual([]);
+});
+
+test("#15 Non-macOS terminal: Ctrl+K reaches shell as \\x0b and Ctrl+Shift+P opens command palette with terminal selection", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "platform", {
+      get: () => "Linux x86_64",
+      configurable: true,
+    });
+  });
+
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  let terminalAlive = false;
+  const receivedWrites: string[] = [];
+  await page.routeWebSocket(/\/api\/bridge/, (ws) => {
+    ws.onMessage((raw) => {
+      const parsed = JSON.parse(String(raw));
+      if (parsed.stream_sub || parsed.stream_unsub) return;
+      const { req, id } = parsed;
+      if (!req || typeof req.type !== "string") return;
+
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+      if (req.type === "get_bootstrap") {
+        return reply({
+          sessions: [
+            {
+              session_key: "local:sess-r15",
+              host_id: "local",
+              session_id: "sess-r15",
+              title: "Non-Mac CtrlK",
+              project_path: "/tmp/r15-proj",
+              lifecycle: "live",
+              activity: "idle",
+              active_model: "Model",
+              active_facet: "execute",
+              updated_at: "2026-12-24T00:00:00Z",
+              unread: false,
+              pinned: false,
+              pending_interrogatives: 0,
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+      }
+      if (req.type === "subscribe_session") {
+        return reply({
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          header: {
+            active_model: "Model",
+            permission_monitor: "ask",
+            active_facet: "execute",
+            project_cwd: "/tmp/r15-proj",
+            cwd: "/tmp/r15-proj",
+          },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        });
+      }
+      if (req.type === "terminal_list") {
+        return reply({
+          terminals: terminalAlive
+            ? [
+                {
+                  terminal_id: "term-r15-1",
+                  stream_name: "term-stream-r15-1",
+                  cwd: "/tmp/r15-proj",
+                  cols: 80,
+                  rows: 24,
+                  alive: true,
+                },
+              ]
+            : [],
+        });
+      }
+      if (req.type === "terminal_create") {
+        terminalAlive = true;
+        return reply({
+          terminal_id: "term-r15-1",
+          stream_name: "term-stream-r15-1",
+          cwd: "/tmp/r15-proj",
+          cols: req.cols ?? 80,
+          rows: req.rows ?? 24,
+          alive: true,
+        });
+      }
+      if (req.type === "terminal_attach") {
+        return reply({
+          terminal: {
+            terminal_id: "term-r15-1",
+            stream_name: "term-stream-r15-1",
+            cwd: "/tmp/r15-proj",
+            cols: 80,
+            rows: 24,
+            alive: true,
+          },
+          scrollback_base64: Buffer.from("LINUX_TERM_TARGET\r\n", "utf8").toString(
+            "base64",
+          ),
+          scrollback_seq: 1,
+        });
+      }
+      if (req.type === "terminal_write") {
+        receivedWrites.push(String(req.data ?? ""));
+        return reply({ ok: true });
+      }
+      if (req.type === "terminal_resize" || req.type === "terminal_close") {
+        return reply({ ok: true });
+      }
+      if (req.type === "put_client_store_entry") return reply({ saved: true });
+      if (req.type === "get_prompt_history") return reply({ entries: [] });
+      return reply();
+    });
+  });
+
+  await page.setViewportSize({ width: 1340, height: 870 });
+  await page.goto("/?pt_token=test");
+  const row = page.locator(".session", { hasText: "Non-Mac CtrlK" });
+  await expect(row).toBeVisible({ timeout: 10_000 });
+  await row.locator("button.fill").click();
+
+  // Open terminal with non-macOS Ctrl+J.
+  await page.keyboard.press("Control+KeyJ");
+  const pane = page.locator("[data-terminal-pane]");
+  await expect(pane).toHaveAttribute("data-terminal-status", "running", {
+    timeout: 10_000,
+  });
+  await expect.poll(() => terminalText(page), { timeout: 5_000 }).toContain(
+    "LINUX_TERM_TARGET",
+  );
+  await page.locator("[data-terminal-viewport]").click();
+
+  // Ctrl+K on non-macOS must reach the shell as \x0b (kill-line) and NOT open palette.
+  await page.keyboard.press("Control+KeyK");
+  await expect.poll(() => receivedWrites, { timeout: 5_000 }).toContain("\x0b");
+  await expect(page.locator("[data-palette-input], .palette-input")).toHaveCount(0);
+
+  // Drag-select text in xterm, then open palette via non-conflicting Ctrl+Shift+P.
+  const screen = page.locator("[data-terminal-viewport] .xterm-screen");
+  const box = await screen.boundingBox();
+  expect(box).not.toBeNull();
+  await page.mouse.move(box!.x + 2, box!.y + 10);
+  await page.mouse.down();
+  await page.mouse.move(box!.x + 200, box!.y + 10, { steps: 6 });
+  await page.mouse.up();
+
+  await page.keyboard.press("Control+Shift+KeyP");
+  const paletteInput = page.locator("[data-palette-input], .palette-input").first();
+  await expect(paletteInput).toBeVisible({ timeout: 5_000 });
+  await paletteInput.fill("refer");
+  const referOption = page.locator('[data-palette-item="action:refer"]').first();
+  await expect(referOption).toBeVisible({ timeout: 5_000 });
+  await referOption.click();
+
+  const chip = page.locator("[data-composer] .chip").first();
+  await expect(chip).toBeVisible({ timeout: 5_000 });
+  const chipLink = chip.locator("[data-chip-link]");
+  await chipLink.hover();
+  const hoverPreview = page.locator("pre.preview");
+  await expect(hoverPreview).toBeVisible({ timeout: 5_000 });
+  await expect(hoverPreview).toContainText("[Terminal ·");
+  await expect(hoverPreview).toContainText("> LINUX_TERM_TARGET");
+
+  expect(pageErrors).toEqual([]);
 });
