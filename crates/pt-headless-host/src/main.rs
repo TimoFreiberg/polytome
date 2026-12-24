@@ -413,10 +413,21 @@ async fn bridge_with_rpc<F, Fut>(
                                         let res = rpc_fn(req).await;
                                         if let Some(key) = sub_key {
                                             if res.get("ok") != Some(&Value::Bool(true)) {
-                                                subscriptions
-                                                    .lock()
-                                                    .expect("connection subscriptions lock")
-                                                    .remove_if_exact(&key, sub_owner);
+                                                let rejected_stale = res
+                                                    .pointer("/error/code")
+                                                    .and_then(Value::as_str)
+                                                    == Some("subscription_cancelled");
+                                                if rejected_stale
+                                                    || matches!(
+                                                        sub_owner,
+                                                        ConnectionSubscriptionOwner::Untagged
+                                                    )
+                                                {
+                                                    subscriptions
+                                                        .lock()
+                                                        .expect("connection subscriptions lock")
+                                                        .remove_if_exact(&key, sub_owner);
+                                                }
                                             }
                                         }
                                         let _ = tx.send(json!({"id": id, "res": res})).await;
@@ -1731,6 +1742,286 @@ mod tests {
         assert_eq!(retry_b_after_conn2["ok"], json!(false));
         assert_eq!(
             retry_b_after_conn2["error"]["code"],
+            json!("subscription_cancelled")
+        );
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn failed_subscribe_session_retains_tracking_and_conditionally_releases_on_disconnect() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-headless-failed-sub-cleanup-{}",
+            Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&state_dir).expect("create state_dir");
+        std::fs::create_dir_all(&sessions_v1).expect("create sessions-v1");
+        std::fs::create_dir_all(&project_dir).expect("create project");
+
+        // Allocate an ephemeral port and drop the listener immediately so the session's
+        // record.json has a live PID (our test process) but connecting fails with transport_error.
+        let closed_port = {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+            listener.local_addr().expect("local_addr").port()
+        };
+
+        for session_id in ["0wsfail01", "0wsfail02"] {
+            let dir = sessions_v1.join(session_id);
+            std::fs::create_dir_all(&dir).expect("create session dir");
+            let cred_path = dir.join("credential.json");
+            std::fs::write(
+                &cred_path,
+                serde_json::to_string(&json!({
+                    "version": 1,
+                    "kind": "polytoken-daemon-credential",
+                    "token": "test-token",
+                }))
+                .expect("serialize credential"),
+            )
+            .expect("write credential.json");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&cred_path, std::fs::Permissions::from_mode(0o600))
+                    .expect("chmod credential");
+            }
+            let record = json!({
+                "session_id": session_id,
+                "pid": std::process::id(),
+                "port": closed_port,
+                "project_path": project_dir.to_string_lossy(),
+                "parent_session_id": {"kind": "standalone"},
+                "started_at": "2026-01-01T00:00:00Z",
+                "last_heartbeat_at": "2026-01-01T00:00:00Z",
+                "model": "test-model",
+                "session_title": session_id,
+                "credential_file_path": cred_path.to_string_lossy(),
+            });
+            std::fs::write(
+                dir.join("record.json"),
+                format!("{}\n", serde_json::to_string(&record).expect("serialize record")),
+            )
+            .expect("write record.json");
+            let session = json!({
+                "version": 2,
+                "session_id": session_id,
+                "project_path": project_dir.to_string_lossy(),
+                "created_at": "2026-01-01T00:00:00Z",
+                "last_activity_at": "2026-01-01T00:00:00Z",
+                "usage_tracking": true,
+                "first_user_activity_at": Value::Null,
+                "last_user_message_preview": "",
+                "initial_model_name": "test-model",
+                "initial_selection": {
+                    "from_model": Value::Null,
+                    "to_model": "test-model",
+                    "reasoning_effort": "medium",
+                    "assignments": {},
+                    "effective_options": {},
+                    "nondefault_explicit": {},
+                    "quarantined": false,
+                    "created_seq": 0,
+                },
+                "initial_facet": { "name": "default" },
+                "harness_type": "simulator",
+                "inferred_title": session_id,
+                "parent_session_id": {"kind": "standalone"},
+            });
+            std::fs::write(
+                dir.join("session.json"),
+                format!("{}\n", serde_json::to_string(&session).expect("serialize session")),
+            )
+            .expect("write session.json");
+        }
+
+        let core = Arc::new(
+            Core::with_options(CoreOptions {
+                app_mode: AppMode::HeadlessDev,
+                state_dir_override: Some(state_dir),
+                polytoken_data_dir_override: Some(data_dir),
+                polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+                ..CoreOptions::default()
+            })
+            .await
+            .expect("create shared core"),
+        );
+
+        let (in_tx1, in_rx1) = mpsc::channel::<Message>(32);
+        let (out_tx1, mut out_rx1) = mpsc::channel::<Message>(32);
+        let core1 = Arc::clone(&core);
+        let bridge1 = tokio::spawn(bridge_with_rpc(
+            BridgeSocket::Channel {
+                rx: in_rx1,
+                tx: out_tx1,
+            },
+            core1.subscribe(),
+            core1.streams().clone(),
+            move |req| {
+                let core = Arc::clone(&core1);
+                async move { core.rpc(req).await }
+            },
+        ));
+
+        let (in_tx2, in_rx2) = mpsc::channel::<Message>(32);
+        let (out_tx2, mut out_rx2) = mpsc::channel::<Message>(32);
+        let core2 = Arc::clone(&core);
+        let bridge2 = tokio::spawn(bridge_with_rpc(
+            BridgeSocket::Channel {
+                rx: in_rx2,
+                tx: out_tx2,
+            },
+            core2.subscribe(),
+            core2.streams().clone(),
+            move |req| {
+                let core = Arc::clone(&core2);
+                async move { core.rpc(req).await }
+            },
+        ));
+
+        async fn rpc_roundtrip(
+            tx: &mpsc::Sender<Message>,
+            rx: &mut mpsc::Receiver<Message>,
+            id: u64,
+            req: Value,
+        ) -> Value {
+            tx.send(Message::Text(json!({"id": id, "req": req}).to_string().into()))
+                .await
+                .expect("send rpc");
+            loop {
+                let msg = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                    .await
+                    .expect("timed out waiting for rpc reply")
+                    .expect("channel closed");
+                let Message::Text(text) = msg else {
+                    continue;
+                };
+                let parsed: Value = serde_json::from_str(&text).expect("parse json");
+                if parsed.get("id").and_then(Value::as_u64) == Some(id) {
+                    return parsed["res"].clone();
+                }
+            }
+        }
+
+        let boot1 = rpc_roundtrip(&in_tx1, &mut out_rx1, 1, json!({"type": "get_bootstrap"})).await;
+        let epoch1 = boot1["data"]["client_epoch"].as_u64().expect("epoch1");
+        let boot2 = rpc_roundtrip(&in_tx2, &mut out_rx2, 1, json!({"type": "get_bootstrap"})).await;
+        let epoch2 = boot2["data"]["client_epoch"].as_u64().expect("epoch2");
+        assert!(epoch2 > epoch1);
+
+        // Connection 1 attempts subscribe_session on 0wsfail01 and 0wsfail02; both fail
+        // transiently with transport_error AFTER Core has recorded ownership and intent.
+        for (id, key) in [(2, "local:0wsfail01"), (3, "local:0wsfail02")] {
+            let res = rpc_roundtrip(
+                &in_tx1,
+                &mut out_rx1,
+                id,
+                json!({
+                    "type": "subscribe_session",
+                    "session_key": key,
+                    "client_epoch": epoch1,
+                    "generation": 1,
+                }),
+            )
+            .await;
+            assert_eq!(res["ok"], json!(false), "expected transient failure for {key}: {res}");
+            assert_eq!(res["error"]["code"], json!("transport_error"), "res: {res}");
+        }
+
+        // Connection 2 takes over ownership of 0wsfail02 with newer epoch2 (also failing
+        // transiently, leaving (epoch2, 1) as the active owner on Core).
+        let sub2 = rpc_roundtrip(
+            &in_tx2,
+            &mut out_rx2,
+            2,
+            json!({
+                "type": "subscribe_session",
+                "session_key": "local:0wsfail02",
+                "client_epoch": epoch2,
+                "generation": 1,
+            }),
+        )
+        .await;
+        assert_eq!(sub2["ok"], json!(false));
+        assert_eq!(sub2["error"]["code"], json!("transport_error"));
+
+        // Before Connection 1 disconnects, retrying (epoch1, 1) on 0wsfail01 is still owned
+        // (not released), so Core attempts startup again and returns transport_error, not
+        // subscription_cancelled.
+        let before_disconnect = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": "local:0wsfail01",
+                "client_epoch": epoch1,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(before_disconnect["error"]["code"], json!("transport_error"));
+
+        // Disconnect Connection 1: it must still issue the conditional unsubscribe_session
+        // for its failed subscribe_session attempts.
+        drop(in_tx1);
+        tokio::time::timeout(Duration::from_secs(3), bridge1)
+            .await
+            .expect("bridge1 did not exit on disconnect")
+            .expect("bridge1 join");
+
+        // 0wsfail01's intent must now be released on Core: retrying (epoch1, 1) is rejected
+        // with subscription_cancelled.
+        let after_disconnect = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": "local:0wsfail01",
+                "client_epoch": epoch1,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(after_disconnect["ok"], json!(false));
+        assert_eq!(
+            after_disconnect["error"]["code"],
+            json!("subscription_cancelled"),
+            "failed subscribe_session intent must be released on disconnect: {after_disconnect}"
+        );
+
+        // 0wsfail02 was taken over by Connection 2 (epoch2, 1), so Connection 1's conditional
+        // release must NOT have disturbed Connection 2's ownership: retrying (epoch2, 1) still
+        // hits transport_error rather than subscription_cancelled.
+        let conn2_still_owned = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": "local:0wsfail02",
+                "client_epoch": epoch2,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(
+            conn2_still_owned["error"]["code"],
+            json!("transport_error"),
+            "disconnecting older connection must not release newer connection's failed subscribe intent: {conn2_still_owned}"
+        );
+
+        // Disconnecting Connection 2 now releases 0wsfail02.
+        drop(in_tx2);
+        tokio::time::timeout(Duration::from_secs(3), bridge2)
+            .await
+            .expect("bridge2 did not exit on disconnect")
+            .expect("bridge2 join");
+
+        let after_conn2 = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": "local:0wsfail02",
+                "client_epoch": epoch2,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(after_conn2["ok"], json!(false));
+        assert_eq!(
+            after_conn2["error"]["code"],
             json!("subscription_cancelled")
         );
 
