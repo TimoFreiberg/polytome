@@ -26,6 +26,7 @@ import {
   pruneSessionTerminals,
   reconcileTerminalsOnReconnect,
 } from "./TerminalPane";
+import { clearSessionFileBuffers } from "./documentBuffers";
 import { applyKeyOverrides, keyOverrides, setKeySync } from "./keys";
 import {
   cloneDraftBasePayload,
@@ -497,7 +498,10 @@ export async function live(): Promise<Live> {
     return { sessions, archive, settled };
   };
   const notifyArchiveSettled = (settled: ArchiveSettledEvent[]) => {
-    for (const event of settled) archiveSettledCb?.(event);
+    for (const event of settled) {
+      if (event.status === "stopped") clearSessionFileBuffers(event.id);
+      archiveSettledCb?.(event);
+    }
   };
   const [active, select] = createSignal("");
   const replace = (id: string, v: SessionViewSnapshot) =>
@@ -2668,6 +2672,7 @@ export async function live(): Promise<Live> {
         disposeSessionTerminal(id, call, { closeTab: true, client: { putStore } });
         removeDraftStorage(id);
         persistDraftSessions(next);
+        clearSessionFileBuffers(id);
         return "stopped";
       }
       // Drop the row before the RPC so archived sessions leave the sidebar immediately,
@@ -2770,6 +2775,7 @@ export async function live(): Promise<Live> {
               : [...archive.filter((x) => x.session_key !== id), obs.entry],
           );
           pruneStaleSessionTerminals();
+          clearSessionFileBuffers(id);
           return "stopped";
         }
         // obs.state === "stopping": fall through to register this exact token in stoppingArchives.
@@ -2804,7 +2810,10 @@ export async function live(): Promise<Live> {
         });
         return "stopping";
       }
-      if (entry.archived.stop_outcome === "stopped") return "stopped";
+      if (entry.archived.stop_outcome === "stopped") {
+        clearSessionFileBuffers(id);
+        return "stopped";
+      }
       throw Error(entry.archived.stop_detail || entry.archived.stop_outcome);
     },
     restore: async (id) => {

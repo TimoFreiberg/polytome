@@ -1891,7 +1891,6 @@ export function Shell(p: {
     stop(targets[0].id);
     targets.forEach((toolTarget) => {
       asyncArchiveFailures.delete(toolTarget.id);
-      clearSessionFileBuffers(toolTarget.id);
     });
     // Each call drops its own row before its first await, so the sidebar empties right away
     // even when a daemon is slow to shut down.
@@ -1913,7 +1912,10 @@ export function Shell(p: {
           } else {
             lastArchivedId = targets[index].id;
             if (result.value === "stopping") stoppingCount += 1;
-            else stoppedCount += 1;
+            else {
+              stoppedCount += 1;
+              clearSessionFileBuffers(targets[index].id);
+            }
           }
         } else if (!firstError) {
           firstError = String(result.reason);
@@ -2102,7 +2104,6 @@ export function Shell(p: {
     clear();
     stop(x.id);
     asyncArchiveFailures.delete(x.id);
-    clearSessionFileBuffers(x.id);
     const was = current()?.id === x.id,
       rows = c.sessions(),
       idx = rows.findIndex((r) => r.id === x.id);
@@ -2122,6 +2123,7 @@ export function Shell(p: {
         toastOwnerId = x.id;
         allow(x.id);
       } else {
+        clearSessionFileBuffers(x.id);
         note("Archived “" + x.title + "”");
         toastOwnerId = x.id;
         allow(x.id);
@@ -3475,6 +3477,7 @@ export function Shell(p: {
     c.onArchiveSettled?.((event) => {
       if (event.status === "stopped") {
         asyncArchiveFailures.delete(event.id);
+        clearSessionFileBuffers(event.id);
         if (toastOwnerId === event.id || undo() === event.id) {
           const title =
             c.archived().find((a) => a.id === event.id)?.title || "session";

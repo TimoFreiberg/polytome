@@ -23,7 +23,6 @@ describe("DocumentBuffers service", () => {
     const firstWrite = deferred<{ rel_path: string; sha256: string; size: number }>();
     const secondWrite = deferred<{ rel_path: string; sha256: string; size: number }>();
     const writes: Array<{ content: string; expectedSha256: string | null }> = [];
-    const onSaved = vi.fn();
 
     const save = vi.fn(
       (content: string, expectedSha256: string | null) => {
@@ -39,7 +38,6 @@ describe("DocumentBuffers service", () => {
       dirty: true,
       relPath: "notes.txt",
       save,
-      onSaved,
     });
 
     const p1 = svc.saveFileBuffer("local:s1", "fs:notes.txt");
@@ -74,7 +72,13 @@ describe("DocumentBuffers service", () => {
     expect(svc.hasPendingWriteContent(key, "v2")).toBe(false);
     expect(svc.hasAnyDirtyBuffers()).toBe(false);
     expect(svc.getFileBuffer(key)).toBeUndefined();
-    expect(onSaved).toHaveBeenCalledTimes(2);
+    expect(svc.getSavedSnapshot(key)).toEqual({
+      rel_path: "notes.txt",
+      content: "v2",
+      sha256: "sha-2",
+      size: 2,
+      seq: 2,
+    });
   });
 
   it("handles file_conflict via structured RpcCallError and adopts identical disk content", async () => {
@@ -117,7 +121,6 @@ describe("DocumentBuffers service", () => {
 
     // If disk already matches buffer content, conflict is auto-adopted as saved.
     const key2 = fileStateKey("local:s1", "fs:b.txt");
-    const onSaved = vi.fn();
     svc.setFileBuffer(key2, {
       content: "same content",
       baseSha256: "sha-0",
@@ -137,15 +140,15 @@ describe("DocumentBuffers service", () => {
         sha256: "sha-same",
         size: 12,
       }),
-      onSaved,
     });
 
     expect(await svc.saveFileBuffer("local:s1", "fs:b.txt")).toBe("saved");
-    expect(onSaved).toHaveBeenCalledWith({
+    expect(svc.getSavedSnapshot(key2)).toEqual({
       rel_path: "b.txt",
       content: "same content",
       sha256: "sha-same",
       size: 12,
+      seq: 1,
     });
     expect(svc.isFileDirty(key2)).toBe(false);
   });
@@ -271,5 +274,179 @@ describe("DocumentBuffers service", () => {
     svc.setFileDirty(k1, true); // after unsubscribe
 
     expect(counts).toEqual([1, 2, 1, 0]);
+  });
+
+  it("publishes authoritative saved disk snapshot without component-owned onSaved callbacks", async () => {
+    const svc = createDocumentBuffers();
+    const key = fileStateKey("local:s1", "fs:notes.md");
+    const writes: Array<{ content: string; expectedSha256: string | null }> = [];
+    let writeCount = 0;
+
+    const save = vi.fn(async (content: string, expectedSha256: string | null) => {
+      writes.push({ content, expectedSha256 });
+      writeCount += 1;
+      return { rel_path: "notes.md", sha256: `sha-${writeCount}`, size: content.length };
+    });
+
+    // Viewer #1 dirties the file; no onSaved callback is attached to the buffer.
+    svc.setFileBuffer(key, {
+      content: "edited-v1",
+      baseSha256: "sha-0",
+      diskContent: "orig-v0",
+      dirty: true,
+      relPath: "notes.md",
+      save,
+    });
+
+    // Viewer #2 saves the dirty buffer after viewer #1 is gone.
+    expect(await svc.saveFileBuffer("local:s1", "fs:notes.md")).toBe("saved");
+    expect(svc.getFileBuffer(key)).toBeUndefined();
+    const snap1 = svc.getSavedSnapshot(key);
+    expect(snap1).toEqual({
+      rel_path: "notes.md",
+      content: "edited-v1",
+      sha256: "sha-1",
+      size: "edited-v1".length,
+      seq: 1,
+    });
+
+    // Next edit & save uses the authoritative saved snapshot's sha-1 as expectedSha256.
+    svc.setFileBuffer(key, {
+      content: "edited-v2",
+      baseSha256: snap1!.sha256,
+      diskContent: snap1!.content,
+      dirty: true,
+      relPath: "notes.md",
+      save,
+    });
+    expect(await svc.saveFileBuffer("local:s1", "fs:notes.md")).toBe("saved");
+    expect(writes).toEqual([
+      { content: "edited-v1", expectedSha256: "sha-0" },
+      { content: "edited-v2", expectedSha256: "sha-1" },
+    ]);
+    expect(svc.getSavedSnapshot(key)).toEqual({
+      rel_path: "notes.md",
+      content: "edited-v2",
+      sha256: "sha-2",
+      size: "edited-v2".length,
+      seq: 2,
+    });
+  });
+
+  it("reports deleted: true only on not_found conflict reads and preserves dirty buffer on other read errors", async () => {
+    const svc = createDocumentBuffers();
+
+    // Case 1: non-not_found RpcCallError must NOT report deleted: true.
+    const kIo = fileStateKey("local:s1", "fs:io-fail.txt");
+    const onConflictIo = vi.fn();
+    const onErrorIo = vi.fn();
+    svc.setFileBuffer(kIo, {
+      content: "unsaved local work",
+      baseSha256: "sha-0",
+      diskContent: "orig",
+      dirty: true,
+      relPath: "io-fail.txt",
+      save: async () => {
+        throw new RpcCallError({
+          code: "file_conflict",
+          message: "Stale sha",
+          http_status: 409,
+        });
+      },
+      readLatest: async () => {
+        throw new RpcCallError({
+          code: "permission_denied",
+          message: "Permission denied",
+          http_status: 403,
+        });
+      },
+    });
+
+    const ioOutcome = await svc.runQueuedSave("local:s1", "fs:io-fail.txt", {
+      onConflict: onConflictIo,
+      onError: onErrorIo,
+    });
+    expect(ioOutcome).toBe("error");
+    expect(onConflictIo).not.toHaveBeenCalled();
+    expect(onErrorIo).toHaveBeenCalledTimes(1);
+    const ioBuf = svc.getFileBuffer(kIo);
+    expect(ioBuf?.dirty).toBe(true);
+    expect(ioBuf?.content).toBe("unsaved local work");
+    expect(ioBuf?.conflict).toBeUndefined();
+    expect(ioBuf?.saveError).toContain("Permission denied");
+
+    // Case 2: generic Error (e.g. transport disconnect) must NOT report deleted: true.
+    const kNet = fileStateKey("local:s1", "fs:net-fail.txt");
+    svc.setFileBuffer(kNet, {
+      content: "local draft",
+      baseSha256: "sha-0",
+      diskContent: "orig",
+      dirty: true,
+      relPath: "net-fail.txt",
+      save: async () => {
+        throw new RpcCallError({ code: "file_conflict", message: "Stale sha" });
+      },
+      readLatest: async () => {
+        throw new Error("Bridge disconnected");
+      },
+    });
+
+    expect(await svc.saveFileBuffer("local:s1", "fs:net-fail.txt")).toBe("error");
+    const netBuf = svc.getFileBuffer(kNet);
+    expect(netBuf?.dirty).toBe(true);
+    expect(netBuf?.content).toBe("local draft");
+    expect(netBuf?.conflict).toBeUndefined();
+    expect(netBuf?.saveError).toContain("Bridge disconnected");
+
+    // Case 3: structured RpcCallError with code === "not_found" DOES report deleted: true.
+    const kDel = fileStateKey("local:s1", "fs:deleted.txt");
+    const onConflictDel = vi.fn();
+    svc.setFileBuffer(kDel, {
+      content: "orphan edit",
+      baseSha256: "sha-0",
+      diskContent: "orig",
+      dirty: true,
+      relPath: "deleted.txt",
+      save: async () => {
+        throw new RpcCallError({ code: "file_conflict", message: "Stale sha" });
+      },
+      readLatest: async () => {
+        throw new RpcCallError({
+          code: "not_found",
+          message: "No such file",
+          http_status: 404,
+        });
+      },
+    });
+
+    const delOutcome = await svc.runQueuedSave("local:s1", "fs:deleted.txt", {
+      onConflict: onConflictDel,
+    });
+    expect(delOutcome).toBe("conflict");
+    expect(onConflictDel).toHaveBeenCalledTimes(1);
+    expect(svc.getFileBuffer(kDel)?.conflict).toEqual({
+      diskContent: "",
+      currentHash: null,
+      deleted: true,
+    });
+  });
+
+  it("tracks monotonic editRev per buffer and clears it on session clear", () => {
+    const svc = createDocumentBuffers();
+    const key = fileStateKey("local:s1", "fs:doc.txt");
+
+    expect(svc.getEditRev(key)).toBe(0);
+    expect(svc.bumpEditRev(key)).toBe(1);
+    expect(svc.bumpEditRev(key)).toBe(2);
+    expect(svc.getEditRev(key)).toBe(2);
+
+    // Clearing the buffer entry alone does not reset editRev.
+    svc.clearFileBuffer("local:s1", "fs:doc.txt");
+    expect(svc.getEditRev(key)).toBe(2);
+    expect(svc.bumpEditRev(key)).toBe(3);
+
+    // Clearing the session resets editRev.
+    svc.clearSessionFileBuffers("local:s1");
+    expect(svc.getEditRev(key)).toBe(0);
   });
 });

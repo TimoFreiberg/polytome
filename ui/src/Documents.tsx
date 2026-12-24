@@ -66,13 +66,16 @@ import {
 } from "./ImageViewer";
 import { openExternalUrl, subscribeStream, type StreamSubscription } from "./transport";
 import {
+  bumpEditRev,
   clearFileBuffer,
   clearSessionFileBuffers,
   discardAllDirtyBuffers,
   fileStateKey,
   getAllDirtyBuffers,
   getDirtyFilesForSession,
+  getEditRev,
   getFileBuffer,
+  getSavedSnapshot,
   hasActiveSave,
   hasAnyDirtyBuffers,
   hasPendingWriteContent,
@@ -1672,6 +1675,11 @@ function FileViewer(
   const bufKey = () => fileStateKey(p.view.session_key, p.pane.id);
   const dirtyKey = () => fileStateKey(p.view.session_key, p.relPath);
   const buffer = () => getFileBuffer(bufKey());
+  const savedSnapshot = () => getSavedSnapshot(bufKey());
+  const [baselineSaveSeq, setBaselineSaveSeq] = createSignal(
+    untrack(() => savedSnapshot()?.seq ?? 0),
+  );
+  let lastAppliedSaveSeq = untrack(baselineSaveSeq);
   const saving = () => isFileSaving(bufKey());
   const saveConflict = () => buffer()?.conflict ?? null;
   const displayedSaveError = () => saveError() || buffer()?.saveError || "";
@@ -1717,11 +1725,62 @@ function FileViewer(
     }
   }
 
-  const [data, { refetch, mutate }] = createResource(requestKey, (req) =>
-    p.client.call({ type: "fs_read", ...req }),
-  );
+  const [data, { refetch, mutate }] = createResource(requestKey, async (req) => {
+    const key = untrack(bufKey);
+    const preReadSeq = untrack(() => getSavedSnapshot(key)?.seq ?? 0);
+    const res = await p.client.call({ type: "fs_read", ...req });
+    const postSnap = untrack(() => getSavedSnapshot(key));
+    if (postSnap && postSnap.seq > preReadSeq) {
+      return {
+        rel_path: postSnap.rel_path,
+        content: postSnap.content,
+        sha256: postSnap.sha256,
+        size: postSnap.size,
+        truncated: false,
+      };
+    }
+    return res;
+  });
 
-  const loadedData = () => (data.state === "ready" ? data() : undefined);
+  createEffect(() => {
+    void requestKey();
+    const curSeq = untrack(() => getSavedSnapshot(bufKey())?.seq ?? 0);
+    setBaselineSaveSeq(curSeq);
+    lastAppliedSaveSeq = curSeq;
+  });
+
+  createEffect(() => {
+    const snap = savedSnapshot();
+    if (!snap || snap.seq <= lastAppliedSaveSeq) return;
+    lastAppliedSaveSeq = snap.seq;
+    syncSeq += 1;
+    batch(() => {
+      mutate({
+        rel_path: snap.rel_path,
+        content: snap.content,
+        sha256: snap.sha256,
+        size: snap.size,
+        truncated: false,
+      });
+      setExternalChange(false);
+      setCompareOpen(false);
+      setSaveError("");
+    });
+  });
+
+  const loadedData = () => {
+    const snap = savedSnapshot();
+    if (snap && snap.seq > baselineSaveSeq()) {
+      return {
+        rel_path: snap.rel_path,
+        content: snap.content,
+        sha256: snap.sha256,
+        size: snap.size,
+        truncated: false,
+      };
+    }
+    return data.state === "ready" ? data() : undefined;
+  };
   const displayedContent = () => buffer()?.content ?? loadedData()?.content ?? "";
 
   const lineCount = createMemo(() => {
@@ -1798,37 +1857,13 @@ function FileViewer(
           expected_sha256: expectedSha256,
         }),
       readLatest: async () => {
-        try {
-          const latest = await p.client.call({ type: "fs_read", ...req });
-          return {
-            rel_path: latest.rel_path,
-            content: latest.content,
-            sha256: latest.sha256,
-            size: latest.size,
-          };
-        } catch {
-          return null;
-        }
-      },
-      onSaved: (res: {
-        rel_path: string;
-        content: string;
-        sha256: string;
-        size: number;
-      }) => {
-        syncSeq += 1;
-        batch(() => {
-          mutate({
-            rel_path: res.rel_path,
-            content: res.content,
-            sha256: res.sha256,
-            size: res.size,
-            truncated: false,
-          });
-          setExternalChange(false);
-          setCompareOpen(false);
-          setSaveError("");
-        });
+        const latest = await p.client.call({ type: "fs_read", ...req });
+        return {
+          rel_path: latest.rel_path,
+          content: latest.content,
+          sha256: latest.sha256,
+          size: latest.size,
+        };
       },
     };
   }
@@ -1857,6 +1892,7 @@ function FileViewer(
     if (!disk) return;
     lastEditAt = Date.now();
     const key = untrack(bufKey);
+    const editRev = bumpEditRev(key);
     const existing = untrack(buffer);
     const baseSha256 = existing?.baseSha256 ?? disk.sha256;
     const diskContent = existing?.diskContent ?? disk.content;
@@ -1871,7 +1907,6 @@ function FileViewer(
       ? {
           save: existing.save,
           readLatest: existing.readLatest,
-          onSaved: existing.onSaved ?? makeBufferHelpers()?.onSaved,
         }
       : (makeBufferHelpers() ?? {});
     setFileBuffer(key, {
@@ -1880,6 +1915,7 @@ function FileViewer(
       diskContent,
       dirty: dirty || !!existing?.conflict || inFlightSave,
       relPath: p.relPath,
+      editRev,
       ...(existing?.conflict ? { conflict: existing.conflict } : {}),
       ...helpers,
     });
@@ -1951,6 +1987,7 @@ function FileViewer(
       if (baselineSha && fresh.sha256 === baselineSha && !untrack(saveConflict)) return;
       if (hasPendingWriteContent(key, fresh.content)) {
         batch(() => {
+          setBaselineSaveSeq(untrack(() => getSavedSnapshot(key)?.seq ?? 0));
           mutate(fresh);
           setExternalChange(false);
           if (curBuf) {
@@ -1985,6 +2022,7 @@ function FileViewer(
       if (untrack(isDirty)) setExternalChange(true);
       else {
         batch(() => {
+          setBaselineSaveSeq(untrack(() => getSavedSnapshot(key)?.seq ?? 0));
           setExternalChange(false);
           applyContentPreservingScroll(fresh);
           setReloadRev((n) => n + 1);
@@ -2007,12 +2045,33 @@ function FileViewer(
     const req = untrack(requestKey);
     if (!req) return;
     clearDeferredSyncTimer();
+    const key = untrack(bufKey);
+    const startEditRev = getEditRev(key);
     const seq = ++syncSeq;
     try {
       const fresh = await p.client.call({ type: "fs_read", ...req });
       if (seq !== syncSeq) return;
+      if (getEditRev(key) !== startEditRev && untrack(isDirty)) {
+        const curBuf = untrack(buffer);
+        batch(() => {
+          if (curBuf?.conflict) {
+            updateFileBuffer(key, (entry) => ({
+              ...entry,
+              conflict: {
+                diskContent: fresh.content,
+                currentHash: fresh.sha256,
+                deleted: false,
+              },
+            }));
+          } else {
+            setExternalChange(true);
+          }
+        });
+        return;
+      }
       batch(() => {
         clearFileBuffer(p.view.session_key, p.pane.id);
+        setBaselineSaveSeq(untrack(() => getSavedSnapshot(key)?.seq ?? 0));
         applyContentPreservingScroll(fresh);
         setExternalChange(false);
         setCompareOpen(false);
@@ -2022,7 +2081,6 @@ function FileViewer(
     } catch (err) {
       if (seq !== syncSeq) return;
       const message = formatFileReadError(err, p.relPath) || "Reload failed";
-      const key = untrack(bufKey);
       batch(() => {
         setSaveError(message);
         updateFileBuffer(key, (entry) => ({
@@ -2091,6 +2149,7 @@ function FileViewer(
   });
 
   const [watchPaused, setWatchPaused] = createSignal(false);
+  const [watchPauseReason, setWatchPauseReason] = createSignal<string | null>(null);
   const [watchRetrySeq, setWatchRetrySeq] = createSignal(0);
 
   createEffect(() => {
@@ -2100,6 +2159,7 @@ function FileViewer(
     clearDeferredSyncTimer();
     setExternalChange(false);
     setWatchPaused(false);
+    setWatchPauseReason(null);
     if (!req) return;
     const { rel_path, ...target } = req;
     let disposed = false, watchId: string | null = null, sub: StreamSubscription | null = null;
@@ -2108,8 +2168,24 @@ function FileViewer(
         if (disposed) { void p.client.call({ type: "fs_watch_stop", watch_id: res.watch_id }).catch(() => {}); return; }
         watchId = res.watch_id;
         setWatchPaused(false);
-        sub = subscribeStream(res.stream_name, (frame) => {
-          if (disposed) return;
+        setWatchPauseReason(null);
+        let streamClosed = false;
+        const nextSub = subscribeStream(res.stream_name, (frame) => {
+          if (disposed || streamClosed) return;
+          if (frame.kind === "closed") {
+            streamClosed = true;
+            const retiredWatchId = watchId;
+            watchId = null;
+            const retiredSub = sub;
+            sub = null;
+            retiredSub?.unsubscribe();
+            if (retiredWatchId) {
+              void p.client.call({ type: "fs_watch_stop", watch_id: retiredWatchId }).catch(() => {});
+            }
+            setWatchPauseReason(frame.reason?.trim() || null);
+            setWatchPaused(true);
+            return;
+          }
           if (frame.kind === "overflow") return scheduleExternalChange();
           if (frame.kind !== "json") return;
           const ev = frame.data as FsWatchEvent | null;
@@ -2117,16 +2193,28 @@ function FileViewer(
             scheduleExternalChange();
           }
         });
+        if (streamClosed) {
+          nextSub.unsubscribe();
+        } else {
+          sub = nextSub;
+        }
       })
       .catch((err) => {
         if (disposed) return;
-        if (!isUnsupportedRemoteError(err)) setWatchPaused(true);
+        if (!isUnsupportedRemoteError(err)) {
+          const reason = err instanceof Error ? err.message : String(err ?? "");
+          setWatchPauseReason(reason.trim() || null);
+          setWatchPaused(true);
+        }
       });
     onCleanup(() => {
       disposed = true;
       clearDeferredSyncTimer();
       sub?.unsubscribe();
-      if (watchId) void p.client.call({ type: "fs_watch_stop", watch_id: watchId }).catch(() => {});
+      sub = null;
+      const activeWatchId = watchId;
+      watchId = null;
+      if (activeWatchId) void p.client.call({ type: "fs_watch_stop", watch_id: activeWatchId }).catch(() => {});
     });
   });
 
@@ -2750,8 +2838,18 @@ function FileViewer(
         </div>
       </Show>
       <Show when={!isMissingFile() && watchPaused()}>
-        <div class="watch-paused-notice" data-watch-paused-notice role="status">
-          <span class="muted">Auto-refresh paused</span>
+        <div
+          class="watch-paused-notice"
+          data-watch-paused-notice
+          data-watch-pause-reason={watchPauseReason() ?? undefined}
+          title={watchPauseReason() ?? undefined}
+          role="status"
+        >
+          <span class="muted">
+            {watchPauseReason()
+              ? `Auto-refresh paused: ${watchPauseReason()}`
+              : "Auto-refresh paused"}
+          </span>
           <button
             type="button"
             class="file-external-btn"
