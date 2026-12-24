@@ -611,15 +611,31 @@ export function TooltipHost(props: {
   }
 
   function onFocusIn(e: FocusEvent) {
+    if (tooltipEl && e.target instanceof Node && tooltipEl.contains(e.target)) {
+      return;
+    }
     const candidate = findTooltipTarget(e.target);
-    if (!candidate) return;
+    if (!candidate) {
+      if (activeTarget || pendingTarget) {
+        dismiss(false);
+      }
+      return;
+    }
     let focusVisible = false;
     try {
       focusVisible = candidate.matches(":focus-visible");
     } catch {
       focusVisible = false;
     }
-    if (!focusVisible) return;
+    if (!focusVisible) {
+      if (
+        (activeTarget && candidate !== activeTarget) ||
+        (pendingTarget && candidate !== pendingTarget)
+      ) {
+        dismiss(false);
+      }
+      return;
+    }
     scheduleFor(candidate);
   }
 
@@ -628,6 +644,20 @@ export function TooltipHost(props: {
     if (!current) return;
     if (!(e.target instanceof Node) || !current.contains(e.target)) return;
     if (e.relatedTarget instanceof Node && current.contains(e.relatedTarget)) {
+      return;
+    }
+    if (
+      e.relatedTarget instanceof Node &&
+      tooltipEl &&
+      tooltipEl.contains(e.relatedTarget)
+    ) {
+      return;
+    }
+    if (
+      e.relatedTarget === null &&
+      activeTarget === current &&
+      isTooltipSelectionProtected()
+    ) {
       return;
     }
     dismiss(false);

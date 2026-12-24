@@ -1463,4 +1463,113 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
       document.getElementById("pt-adjacent-sel-wrap")?.remove(),
     );
   });
+
+  test("keyboard-focused trigger keeps tooltip open when drag-selecting text from it, and dismisses cleanly on Tab-away, Escape, or outside click", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1280, height: 840 });
+    await p.goto("/?demo");
+    await expect(p.locator(".operator")).toContainText("startup");
+
+    await p.evaluate(() => {
+      const wrap = document.createElement("div");
+      wrap.id = "pt-kbd-sel-wrap";
+      wrap.style.position = "fixed";
+      wrap.style.left = "420px";
+      wrap.style.top = "260px";
+      wrap.style.display = "flex";
+      wrap.style.gap = "12px";
+      wrap.style.zIndex = "9999";
+
+      const beforeFocus = document.createElement("input");
+      beforeFocus.id = "pt-kbd-sel-before";
+      beforeFocus.type = "text";
+      beforeFocus.setAttribute("aria-label", "Before focusable control");
+
+      const trigger = document.createElement("button");
+      trigger.id = "pt-kbd-sel-trigger";
+      trigger.textContent = "Inspect path";
+      trigger.setAttribute(
+        "title",
+        "/Users/timo/sessions-v1/kbd/report.md (⌘F)",
+      );
+
+      const nextFocus = document.createElement("input");
+      nextFocus.id = "pt-kbd-sel-next";
+      nextFocus.type = "text";
+      nextFocus.setAttribute("aria-label", "Next focusable control");
+
+      wrap.append(beforeFocus, trigger, nextFocus);
+      document.body.appendChild(wrap);
+    });
+
+    const beforeFocus = p.locator("#pt-kbd-sel-before");
+    const trigger = p.locator("#pt-kbd-sel-trigger");
+    const nextFocus = p.locator("#pt-kbd-sel-next");
+    const tooltip = p.locator("[data-pt-tooltip]");
+    const label = tooltip.locator(".pt-tooltip-label");
+
+    async function focusTriggerViaKeyboard() {
+      await p.mouse.move(100, 100);
+      await p.keyboard.press("Shift");
+      await trigger.focus();
+      await expect(trigger).toBeFocused();
+      await expect(tooltip).toBeVisible({ timeout: 500 });
+      await expect(label).toHaveText("/Users/timo/sessions-v1/kbd/report.md");
+    }
+
+    async function dragSelectTooltipLabel() {
+      const labelBox = (await label.boundingBox())!;
+      await p.mouse.move(labelBox.x + 2, labelBox.y + labelBox.height / 2);
+      await p.mouse.down();
+      // Even if mouse-down blurs the focused trigger, the tooltip must stay open.
+      await expect(tooltip).toBeVisible();
+      await p.mouse.move(
+        labelBox.x + labelBox.width - 2,
+        labelBox.y + labelBox.height / 2,
+        { steps: 6 },
+      );
+      await p.mouse.up();
+      await expect(tooltip).toBeVisible();
+      const selectedText = await p.evaluate(
+        () => window.getSelection()?.toString() ?? "",
+      );
+      expect(selectedText.length).toBeGreaterThan(10);
+      expect("/Users/timo/sessions-v1/kbd/report.md").toContain(selectedText);
+    }
+
+    // 1. Keyboard focus -> normal Tab-away to next focusable element still dismisses immediately.
+    await focusTriggerViaKeyboard();
+    await p.keyboard.press("Tab");
+    await expect(nextFocus).toBeFocused();
+    await expect(tooltip).toHaveCount(0);
+
+    // 2. Keyboard focus -> drag-select inside tooltip -> stays open -> Tab-away dismisses cleanly.
+    await focusTriggerViaKeyboard();
+    await dragSelectTooltipLabel();
+    await p.keyboard.press("Tab");
+    await expect(beforeFocus).toBeFocused();
+    await expect(tooltip).toHaveCount(0);
+
+    // 3. Keyboard focus -> drag-select inside tooltip -> Escape dismisses cleanly.
+    await p.evaluate(() => window.getSelection()?.removeAllRanges());
+    await focusTriggerViaKeyboard();
+    await dragSelectTooltipLabel();
+    await p.keyboard.press("Escape");
+    await expect(tooltip).toHaveCount(0);
+
+    // 4. Keyboard focus -> drag-select inside tooltip -> outside click dismisses cleanly.
+    await p.evaluate(() => window.getSelection()?.removeAllRanges());
+    await focusTriggerViaKeyboard();
+    await dragSelectTooltipLabel();
+    await p.mouse.click(100, 100);
+    await expect(tooltip).toHaveCount(0);
+
+    await p.evaluate(() =>
+      document.getElementById("pt-kbd-sel-wrap")?.remove(),
+    );
+  });
 });
