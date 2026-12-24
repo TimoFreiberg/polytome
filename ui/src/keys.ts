@@ -502,45 +502,6 @@ function readStoredKeys(): string | null {
   }
 }
 
-const LEGACY_PREVIOUS_DEFAULTS: Partial<Record<Action, readonly string[]>> = {
-  newSession: ["Alt+KeyN"],
-  archive: ["Alt+KeyA"],
-  nextWaiting: ["Alt+KeyW"],
-  nextUnread: ["Alt+KeyU"],
-  overview: ["Alt+KeyO"],
-  zoom: ["Alt+KeyZ"],
-  refer: ["Alt+KeyR"],
-  composer: ["Alt+KeyM"],
-  nextPane: ["Alt+ArrowRight", "Meta+Alt+ArrowRight", "Ctrl+Alt+ArrowRight"],
-  prevPane: ["Alt+ArrowLeft", "Meta+Alt+ArrowLeft", "Ctrl+Alt+ArrowLeft"],
-  prevSession: ["Meta+Shift+BracketLeft", "Ctrl+Shift+BracketLeft"],
-  nextSession: ["Meta+Shift+BracketRight", "Ctrl+Shift+BracketRight"],
-  prevPrompt: ["Meta+Alt+BracketLeft", "Ctrl+Alt+BracketLeft"],
-  nextPrompt: ["Meta+Alt+BracketRight", "Ctrl+Alt+BracketRight"],
-  toggleDrawer: ["Meta+Shift+KeyD", "Ctrl+Shift+KeyD"],
-  toggleSidebar: ["Meta+Backslash", "Ctrl+Backslash"],
-  ...(!isMacPlatform
-    ? {
-        search: ["Meta+KeyK"],
-        projectPicker: ["Meta+KeyP"],
-        restoreArchived: ["Meta+Shift+KeyT"],
-        back: ["Meta+BracketLeft"],
-        forward: ["Meta+BracketRight"],
-        prevSession: ["Meta+Shift+BracketLeft"],
-        nextSession: ["Meta+Shift+BracketRight"],
-        toggleTerminal: ["Meta+KeyJ"],
-        annotate: ["Meta+Shift+KeyA"],
-        facetMenu: ["Meta+Shift+KeyF"],
-        modelMenu: ["Meta+Shift+KeyM"],
-        mcpMenu: ["Meta+Shift+KeyS"],
-        shortcuts: ["Meta+Slash"],
-        zoomIn: ["Meta+Equal"],
-        zoomOut: ["Meta+Minus"],
-        zoomReset: ["Meta+Digit0"],
-      }
-    : {}),
-};
-
 const [extraCommands, setExtraCommands] = createSignal<readonly CommandSpec[]>(
   [],
 );
@@ -651,48 +612,44 @@ function sanitizeKeys(raw: unknown): {
   const record = raw as Record<string, unknown>;
   const parsedOverrides: Record<string, string[]> = {};
   const used = new Set<string>();
-  let needsRewrite = false;
+  let needsRewrite = Object.keys(record).some((k) => !ACTION_SET.has(k));
 
-  // Validate stored entries and migrate legacy full-keymap default records.
+  // Validate per-binding in canonical override-array format so one invalid or
+  // duplicate saved shortcut never wipes other valid custom shortcuts.
   for (const action of ACTIONS) {
     const rawValue = record[action];
     if (rawValue === undefined) continue;
 
-    if (Array.isArray(rawValue) && rawValue.length === 0) {
-      parsedOverrides[action] = [];
-      continue;
-    }
-
-    let rawChord: string;
-    let isLegacyString = false;
-    if (typeof rawValue === "string") {
-      rawChord = rawValue;
-      isLegacyString = true;
+    if (!Array.isArray(rawValue)) {
       needsRewrite = true;
-    } else if (
-      Array.isArray(rawValue) &&
-      typeof rawValue[0] === "string"
-    ) {
-      rawChord = rawValue[0];
-      if (rawValue.length > 1) needsRewrite = true;
-    } else {
-      return { map: cloneDefaults(), overrides: {}, needsRewrite: true };
-    }
-
-    const normalized = normalizeChord(rawChord);
-    if (normalized === null) {
-      return { map: cloneDefaults(), overrides: {}, needsRewrite: true };
-    }
-
-    if (
-      isLegacyString &&
-      LEGACY_PREVIOUS_DEFAULTS[action]?.includes(normalized)
-    ) {
       continue;
     }
 
-    if (RESERVED_CHORD_OWNERS.has(normalized) || used.has(normalized)) {
-      return { map: cloneDefaults(), overrides: {}, needsRewrite: true };
+    if (rawValue.length === 0) {
+      if (defaults[action] === "") {
+        needsRewrite = true;
+      } else {
+        parsedOverrides[action] = [];
+      }
+      continue;
+    }
+
+    if (typeof rawValue[0] !== "string") {
+      needsRewrite = true;
+      continue;
+    }
+    if (rawValue.length > 1) {
+      needsRewrite = true;
+    }
+
+    const normalized = normalizeChord(rawValue[0]);
+    if (
+      normalized === null ||
+      RESERVED_CHORD_OWNERS.has(normalized) ||
+      used.has(normalized)
+    ) {
+      needsRewrite = true;
+      continue;
     }
 
     if (normalized === defaults[action]) {

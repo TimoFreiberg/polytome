@@ -20,6 +20,7 @@ import type { StripActions } from "./Workbench";
 import type { LoadOlderHistoryStatus, Pane } from "./model";
 import type { Rpc } from "./transport";
 import { registerCommandHandlers } from "./keys";
+import { shouldAutoPageOlderHistory } from "./historyPaging";
 import { hasDraggedFiles } from "./imageAttachments";
 import { Composer } from "./Composer";
 import { Transcript } from "./Transcript";
@@ -180,9 +181,25 @@ export function SessionPane(p: {
       stage?.querySelector<HTMLElement>(".thread") ??
       null;
     if (!threadEl) return;
+    let lastScrollTop = threadEl.scrollTop;
     const onScroll = () => {
-      if (threadEl.scrollTop >= 120) {
+      const nextScrollTop = threadEl.scrollTop;
+      const prevScrollTop = lastScrollTop;
+      lastScrollTop = nextScrollTop;
+      if (
+        !shouldAutoPageOlderHistory({
+          scrollTop: nextScrollTop,
+          prevScrollTop,
+          scrollHeight: threadEl.scrollHeight,
+          clientHeight: threadEl.clientHeight,
+          requireUpwardScroll: false,
+        }) ||
+        nextScrollTop > prevScrollTop + 0.5
+      ) {
         clearOlderHistoryAutoTimer();
+        return;
+      }
+      if (nextScrollTop >= prevScrollTop - 0.5) {
         return;
       }
       const view = c.view(session_key);
@@ -197,7 +214,18 @@ export function SessionPane(p: {
       if (olderHistoryAutoTimer !== undefined) return;
       olderHistoryAutoTimer = window.setTimeout(() => {
         olderHistoryAutoTimer = undefined;
-        if (sessionDisposed || threadEl.scrollTop >= 120) return;
+        if (
+          sessionDisposed ||
+          !shouldAutoPageOlderHistory({
+            scrollTop: threadEl.scrollTop,
+            prevScrollTop: threadEl.scrollTop,
+            scrollHeight: threadEl.scrollHeight,
+            clientHeight: threadEl.clientHeight,
+            requireUpwardScroll: false,
+          })
+        ) {
+          return;
+        }
         const latest = c.view(session_key);
         if (
           !latest?.has_older_history ||

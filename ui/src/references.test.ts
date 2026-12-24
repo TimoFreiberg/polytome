@@ -346,4 +346,38 @@ describe("terminal selection references (#12)", () => {
 
     clearSessionReferences(sessionKey);
   });
+
+  it("drops references missing a canonical source or required structured anchor on draft sync", () => {
+    const sessionKey = `test-canonical-sync-${Math.random()}`;
+    clearSessionReferences(sessionKey);
+
+    syncSessionReferencesFromDraft(sessionKey, [
+      {
+        uid: "missing-source",
+        title: "Old item",
+        text: "legacy text",
+        pane: "file:src/app.ts",
+      },
+      {
+        uid: "diff-without-anchor",
+        source: "diff",
+        title: "Broken diff",
+        text: "code",
+        pane: "diff",
+      },
+      {
+        uid: "valid-transcript",
+        source: "transcript",
+        title: "Turn 1",
+        text: "quoted",
+        note: "",
+        pane: "chat",
+      },
+    ]);
+
+    const refs = getSessionReferences(sessionKey);
+    expect(refs.map((r) => r.uid)).toEqual(["valid-transcript"]);
+
+    clearSessionReferences(sessionKey);
+  });
 });

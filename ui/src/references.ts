@@ -123,7 +123,15 @@ function notifyReferencesRemoved(
   }
 }
 
-function normalizeLegacyOrStoredItem(
+const VALID_REFERENCE_SOURCES = new Set<ReferenceSourceKind>([
+  "diff",
+  "file",
+  "artifact",
+  "transcript",
+  "terminal",
+]);
+
+function normalizeStoredItem(
   sessionKey: string,
   raw: unknown,
 ): ReferenceItem | null {
@@ -131,7 +139,13 @@ function normalizeLegacyOrStoredItem(
   const obj = raw as Partial<ReferenceItem>;
   if (typeof obj.uid !== "string" || !obj.uid) return null;
   if (typeof obj.title !== "string") return null;
-  const now = Date.now();
+  if (
+    typeof obj.source !== "string" ||
+    !VALID_REFERENCE_SOURCES.has(obj.source as ReferenceSourceKind)
+  ) {
+    return null;
+  }
+  const source = obj.source as ReferenceSourceKind;
   const normalizedDiff =
     obj.diff && typeof obj.diff === "object" ? { ...obj.diff } : undefined;
   const normalizedTerminal =
@@ -154,37 +168,16 @@ function normalizeLegacyOrStoredItem(
               : "Terminal",
         }
       : undefined;
-  const inferredSource: ReferenceSourceKind =
-    obj.source === "diff"
-      ? normalizedDiff
-        ? "diff"
-        : typeof obj.pane === "string" && obj.pane.startsWith("file:")
-          ? "file"
-          : "transcript"
-      : obj.source === "terminal"
-        ? normalizedTerminal
-          ? "terminal"
-          : "transcript"
-        : obj.source === "file" ||
-            obj.source === "artifact" ||
-            obj.source === "transcript"
-          ? obj.source
-          : normalizedDiff
-            ? "diff"
-            : normalizedTerminal
-              ? "terminal"
-              : obj.selector
-                ? "artifact"
-                : typeof obj.pane === "string" && obj.pane.startsWith("file:")
-                  ? "file"
-                  : "transcript";
+  if (source === "diff" && !normalizedDiff) return null;
+  if (source === "terminal" && !normalizedTerminal) return null;
+  const now = Date.now();
   return {
     uid: obj.uid,
     sessionKey:
       typeof obj.sessionKey === "string" && obj.sessionKey
         ? obj.sessionKey
         : sessionKey,
-    source: inferredSource,
+    source,
     title: obj.title,
     text: typeof obj.text === "string" ? obj.text : "",
     note: typeof obj.note === "string" ? obj.note : "",
@@ -194,8 +187,8 @@ function normalizeLegacyOrStoredItem(
     subpath: Array.isArray(obj.subpath) ? obj.subpath : undefined,
     inActivity: typeof obj.inActivity === "boolean" ? obj.inActivity : undefined,
     selector: typeof obj.selector === "string" ? obj.selector : undefined,
-    diff: inferredSource === "diff" ? normalizedDiff : undefined,
-    terminal: inferredSource === "terminal" ? normalizedTerminal : undefined,
+    diff: source === "diff" ? normalizedDiff : undefined,
+    terminal: source === "terminal" ? normalizedTerminal : undefined,
     stale: typeof obj.stale === "boolean" ? obj.stale : undefined,
     createdAt: typeof obj.createdAt === "number" ? obj.createdAt : now,
     updatedAt: typeof obj.updatedAt === "number" ? obj.updatedAt : now,
@@ -346,7 +339,7 @@ export function syncSessionReferencesFromDraft(
   if (!sessionKey) return;
   const byUid = new Map<string, ReferenceItem>();
   for (const raw of draftRefs) {
-    const normalized = normalizeLegacyOrStoredItem(sessionKey, raw);
+    const normalized = normalizeStoredItem(sessionKey, raw);
     if (normalized) byUid.set(normalized.uid, normalized);
   }
   const next = Array.from(byUid.values());

@@ -123,12 +123,6 @@ export const DRAFT_SESSIONS_STORE_KEY = "__draft_sessions__";
 export const QUEUED_PAYLOADS_STORE_PREFIX = "__queued__:";
 export const RECALL_RECOVERY_STORE_PREFIX = "__recall_recovery__:";
 
-const LEGACY_DRAFT_PREFIX = "pt:draft:";
-const LEGACY_DRAFT_SESSIONS_KEY = "pt:draft-sessions";
-const LEGACY_QUEUED_PREFIX = "pt:queued-payloads:";
-const LEGACY_INTERVIEW_PREFIX = "pt:interview:";
-const LEGACY_REFERENCES_PREFIX = "pt:references:";
-
 type StoredQueuedEntry = {
   payload: DraftBasePayload;
   seen_in_queue?: boolean;
@@ -284,32 +278,10 @@ function extractDraftReferenceItems(draft: DraftPayload): ReferenceItem[] {
   return out;
 }
 
-function payloadEquals(a: DraftPayload, b: DraftPayload): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
-}
-
 function basePayloadEquals(a: DraftBasePayload, b: DraftBasePayload): boolean {
   return (
     JSON.stringify({ parts: a.parts, images: a.images }) ===
     JSON.stringify({ parts: b.parts, images: b.images })
-  );
-}
-
-function storedDraftSessionEquals(
-  a: StoredDraftSession,
-  b: StoredDraftSession,
-): boolean {
-  return (
-    a.id === b.id &&
-    a.hostId === b.hostId &&
-    a.hostLabel === b.hostLabel &&
-    a.projectPath === b.projectPath &&
-    a.projectName === b.projectName &&
-    a.title === b.title &&
-    (a.explicitTitle ?? null) === (b.explicitTitle ?? null) &&
-    (a.explicitModel ?? undefined) === (b.explicitModel ?? undefined) &&
-    (a.explicitEffort ?? undefined) === (b.explicitEffort ?? undefined) &&
-    (a.explicitFacet ?? undefined) === (b.explicitFacet ?? undefined)
   );
 }
 
@@ -321,7 +293,7 @@ function appendIntoFailedPrompt(
   if (!merged.failed_prompt) {
     merged.failed_prompt = {
       payload: cloneDraftBasePayload(extra),
-      error: error || "Recovered differing browser draft",
+      error: error || "Recovered previous draft",
     };
     return;
   }
@@ -335,7 +307,7 @@ function appendIntoFailedPrompt(
   }
   merged.failed_prompt = {
     payload: combined,
-    error: merged.failed_prompt.error || error || "Recovered differing browser draft",
+    error: merged.failed_prompt.error || error || "Recovered previous draft",
   };
 }
 
@@ -393,44 +365,44 @@ function mergePayloadIntoDraft(
   mergeRecoveryPayloadIntoDraft(merged, candidate, error);
 }
 
-function mergeDifferingLegacyDraft(
-  rustDraft: DraftPayload,
-  legacyDraft: DraftPayload,
+function mergeDraftPayloads(
+  primary: DraftPayload,
+  secondary: DraftPayload,
 ): DraftPayload {
-  const merged = cloneDraftPayload(rustDraft)!;
+  const merged = cloneDraftPayload(primary)!;
 
-  // Preserve preferred recovery slots first when the corresponding Rust slot is empty.
+  // Preserve preferred recovery slots first when the corresponding primary slot is empty.
   if (
-    isBaseDraftPayloadNonEmpty(legacyDraft.recall_stash) &&
-    !draftAlreadyContainsBase(merged, legacyDraft.recall_stash!)
+    isBaseDraftPayloadNonEmpty(secondary.recall_stash) &&
+    !draftAlreadyContainsBase(merged, secondary.recall_stash!)
   ) {
     if (!isBaseDraftPayloadNonEmpty(merged.recall_stash)) {
-      merged.recall_stash = cloneDraftBasePayload(legacyDraft.recall_stash!);
+      merged.recall_stash = cloneDraftBasePayload(secondary.recall_stash!);
     } else {
-      mergePayloadIntoDraft(merged, legacyDraft.recall_stash!);
+      mergePayloadIntoDraft(merged, secondary.recall_stash!);
     }
   }
 
   if (
-    legacyDraft.failed_prompt &&
-    isBaseDraftPayloadNonEmpty(legacyDraft.failed_prompt.payload) &&
-    !draftAlreadyContainsBase(merged, legacyDraft.failed_prompt.payload)
+    secondary.failed_prompt &&
+    isBaseDraftPayloadNonEmpty(secondary.failed_prompt.payload) &&
+    !draftAlreadyContainsBase(merged, secondary.failed_prompt.payload)
   ) {
     if (!merged.failed_prompt) {
       merged.failed_prompt = {
-        payload: cloneDraftBasePayload(legacyDraft.failed_prompt.payload),
-        error: legacyDraft.failed_prompt.error || "Recovered differing browser draft",
+        payload: cloneDraftBasePayload(secondary.failed_prompt.payload),
+        error: secondary.failed_prompt.error || "Recovered previous draft",
       };
     } else {
       mergePayloadIntoDraft(
         merged,
-        legacyDraft.failed_prompt.payload,
-        legacyDraft.failed_prompt.error,
+        secondary.failed_prompt.payload,
+        secondary.failed_prompt.error,
       );
     }
   }
 
-  mergePayloadIntoDraft(merged, cloneDraftBasePayload(legacyDraft));
+  mergePayloadIntoDraft(merged, cloneDraftBasePayload(secondary));
   return merged;
 }
 
@@ -488,12 +460,6 @@ type PendingRecallCleanup = {
 
 const pendingRecallCleanups = new Set<PendingRecallCleanup>();
 
-type PendingLegacyCleanup = {
-  storageKey: string;
-  minWriteSeq: number;
-  rewriteValue?: unknown;
-};
-
 type PostWriteSuccessEntry = {
   cb: () => void;
   minWriteSeq: number;
@@ -508,7 +474,6 @@ const latestWriteOpId = new Map<string, number>();
 const confirmedWriteOpId = new Map<string, number>();
 const writeTails = new Map<string, Promise<void>>();
 const inDurableDispatch = new Set<string>();
-const pendingLegacyCleanupKeys = new Map<string, PendingLegacyCleanup[]>();
 const postWriteSuccessCallbacks = new Map<string, Set<PostWriteSuccessEntry>>();
 
 function writeQueueKey(namespace: DraftNamespace, key: string): string {
@@ -522,53 +487,6 @@ function clearFailureForQueueKey(queueKey: string): void {
     delete next[queueKey];
     return next;
   });
-}
-
-function registerPendingLegacyCleanup(
-  namespace: DraftNamespace,
-  key: string,
-  legacyStorageKey: string,
-  minWriteSeq: number,
-  rewriteValue?: unknown,
-): void {
-  const queueKey = writeQueueKey(namespace, key);
-  let list = pendingLegacyCleanupKeys.get(queueKey);
-  if (!list) {
-    list = [];
-    pendingLegacyCleanupKeys.set(queueKey, list);
-  }
-  const existing = list.find((entry) => entry.storageKey === legacyStorageKey);
-  if (existing) {
-    existing.minWriteSeq = Math.max(existing.minWriteSeq, minWriteSeq);
-    existing.rewriteValue = rewriteValue;
-  } else {
-    list.push({ storageKey: legacyStorageKey, minWriteSeq, rewriteValue });
-  }
-}
-
-function flushPendingLegacyCleanup(
-  queueKey: string,
-  completedSeq: number,
-): void {
-  const list = pendingLegacyCleanupKeys.get(queueKey);
-  if (!list) return;
-  const remaining: PendingLegacyCleanup[] = [];
-  for (const entry of list) {
-    if (completedSeq >= entry.minWriteSeq) {
-      if (entry.rewriteValue !== undefined) {
-        safeWriteLocalStorageJson(entry.storageKey, entry.rewriteValue);
-      } else {
-        safeRemoveLocalStorageKey(entry.storageKey);
-      }
-    } else {
-      remaining.push(entry);
-    }
-  }
-  if (remaining.length === 0) {
-    pendingLegacyCleanupKeys.delete(queueKey);
-  } else {
-    pendingLegacyCleanupKeys.set(queueKey, remaining);
-  }
 }
 
 function flushPostWriteSuccessCallbacks(
@@ -625,7 +543,6 @@ function enqueueDurableWrite(
   key: string,
   value: unknown | null,
   writerOverride?: DraftStoreWriter,
-  legacyCleanup?: string | { storageKey: string; rewriteValue?: unknown },
   opIdOverride?: number,
 ): Promise<void> {
   const writerFn: (() => Promise<void>) | null =
@@ -641,19 +558,6 @@ function enqueueDurableWrite(
   const opId = opIdOverride ?? ++nextWriteOpId;
   latestWriteSeq.set(queueKey, seq);
   latestWriteOpId.set(queueKey, opId);
-  if (legacyCleanup) {
-    if (typeof legacyCleanup === "string") {
-      registerPendingLegacyCleanup(namespace, key, legacyCleanup, seq);
-    } else {
-      registerPendingLegacyCleanup(
-        namespace,
-        key,
-        legacyCleanup.storageKey,
-        seq,
-        legacyCleanup.rewriteValue,
-      );
-    }
-  }
   // Immediately invalidate any superseded failure for this key so a retry can never queue stale data after a newer write.
   clearFailureForQueueKey(queueKey);
   const prev = writeTails.get(queueKey);
@@ -675,7 +579,6 @@ function enqueueDurableWrite(
           confirmedWriteSeq.set(queueKey, seq);
         }
         confirmedWriteOpId.set(queueKey, opId);
-        flushPendingLegacyCleanup(queueKey, seq);
         if (latestWriteSeq.get(queueKey) === seq) {
           clearFailureForQueueKey(queueKey);
         }
@@ -786,7 +689,6 @@ export async function retryDraftWrite(
       key,
       failed.value,
       writerOverride,
-      undefined,
       failed.opId,
     );
     return true;
@@ -815,7 +717,6 @@ export async function retryAllFailedDraftWrites(): Promise<void> {
         f.namespace,
         f.key,
         f.value,
-        undefined,
         undefined,
         f.opId,
       );
@@ -2810,180 +2711,8 @@ export function flushPendingDraftWrites(): number {
 }
 
 // ============================================================================
-// Bootstrap Hydration & One-Time Legacy localStorage Import
+// Bootstrap Hydration
 // ============================================================================
-
-function safeRemoveLocalStorageKey(key: string): void {
-  try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.removeItem(key);
-    }
-  } catch {
-    // Ignore storage removal errors.
-  }
-}
-
-function safeWriteLocalStorageJson(key: string, value: unknown): void {
-  try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(key, JSON.stringify(value));
-    }
-  } catch {
-    // Ignore storage write errors.
-  }
-}
-
-function safeReadLocalStorageJson(key: string): unknown | undefined {
-  try {
-    if (typeof localStorage === "undefined") return undefined;
-    const raw = localStorage.getItem(key);
-    if (raw === null) return undefined;
-    return JSON.parse(raw);
-  } catch {
-    return undefined;
-  }
-}
-
-function listLegacyLocalStorageKeys(): string[] {
-  const keys: string[] = [];
-  try {
-    if (typeof localStorage === "undefined") return keys;
-    for (let i = 0; i < localStorage.length; i += 1) {
-      const k = localStorage.key(i);
-      if (!k) continue;
-      if (
-        k.startsWith(LEGACY_DRAFT_PREFIX) ||
-        k === LEGACY_DRAFT_SESSIONS_KEY ||
-        k.startsWith(LEGACY_QUEUED_PREFIX) ||
-        k.startsWith(LEGACY_INTERVIEW_PREFIX) ||
-        k.startsWith(LEGACY_REFERENCES_PREFIX)
-      ) {
-        keys.push(k);
-      }
-    }
-  } catch {
-    // Ignore storage iteration errors.
-  }
-  return keys;
-}
-
-function mergeLegacyInterviewDraft(
-  rustObj: Record<string, unknown>,
-  legacyObj: Record<string, unknown>,
-): { merged: Record<string, unknown>; lossless: boolean; changed: boolean } {
-  if (rustObj.fingerprint !== legacyObj.fingerprint) {
-    return { merged: rustObj, lossless: false, changed: false };
-  }
-
-  let lossless = true;
-  let changed = false;
-  const merged: Record<string, unknown> = { ...rustObj };
-
-  const rustFeedback =
-    typeof rustObj.feedback === "string" ? rustObj.feedback : "";
-  const legacyFeedback =
-    typeof legacyObj.feedback === "string" ? legacyObj.feedback : "";
-  if (legacyFeedback.trim() && legacyFeedback !== rustFeedback) {
-    if (!rustFeedback.trim()) {
-      merged.feedback = legacyFeedback;
-      changed = true;
-    } else {
-      lossless = false;
-    }
-  }
-
-  const rustAnswersRaw = Array.isArray(rustObj.answers) ? rustObj.answers : [];
-  const legacyAnswersRaw = Array.isArray(legacyObj.answers)
-    ? legacyObj.answers
-    : [];
-
-  if (legacyAnswersRaw.length > 0) {
-    const mergedAnswers = rustAnswersRaw.map((a) =>
-      isPlainObject(a)
-        ? {
-            ...a,
-            selected_option_ids: Array.isArray(a.selected_option_ids)
-              ? [...a.selected_option_ids]
-              : [],
-          }
-        : a,
-    );
-    const byId = new Map<string, Record<string, unknown>>();
-    for (const a of mergedAnswers) {
-      if (isPlainObject(a) && typeof a.question_id === "string") {
-        byId.set(a.question_id, a);
-      }
-    }
-
-    for (const rawLegacyAns of legacyAnswersRaw) {
-      if (
-        !isPlainObject(rawLegacyAns) ||
-        typeof rawLegacyAns.question_id !== "string"
-      ) {
-        lossless = false;
-        continue;
-      }
-      const legacySelected = Array.isArray(rawLegacyAns.selected_option_ids)
-        ? rawLegacyAns.selected_option_ids.filter(
-            (x): x is string => typeof x === "string",
-          )
-        : [];
-      const legacyFreeText =
-        typeof rawLegacyAns.free_text === "string"
-          ? rawLegacyAns.free_text
-          : null;
-      const legacyHasContent =
-        legacySelected.length > 0 ||
-        Boolean(legacyFreeText && legacyFreeText.trim().length > 0);
-      if (!legacyHasContent) continue;
-
-      const target = byId.get(rawLegacyAns.question_id);
-      if (!target) {
-        lossless = false;
-        continue;
-      }
-
-      const rustSelected = Array.isArray(target.selected_option_ids)
-        ? target.selected_option_ids.filter(
-            (x): x is string => typeof x === "string",
-          )
-        : [];
-      const rustFreeText =
-        typeof target.free_text === "string" ? target.free_text : null;
-
-      if (
-        legacySelected.length > 0 &&
-        JSON.stringify(rustSelected) !== JSON.stringify(legacySelected)
-      ) {
-        if (rustSelected.length === 0) {
-          target.selected_option_ids = [...legacySelected];
-          changed = true;
-        } else {
-          lossless = false;
-        }
-      }
-
-      if (
-        legacyFreeText &&
-        legacyFreeText.trim().length > 0 &&
-        legacyFreeText !== rustFreeText
-      ) {
-        if (!rustFreeText || !rustFreeText.trim()) {
-          target.free_text = legacyFreeText;
-          changed = true;
-        } else {
-          lossless = false;
-        }
-      }
-    }
-
-    if (changed) {
-      merged.answers = mergedAnswers;
-    }
-  }
-
-  return { merged, lossless, changed };
-}
 
 export function hydrateDraftRegistry(
   store: ClientStoreSnapshot | undefined,
@@ -3018,7 +2747,6 @@ export function hydrateDraftRegistry(
   commentDrafts.clear();
   storedDraftSessions = [];
   confirmedWriteSeq.clear();
-  pendingLegacyCleanupKeys.clear();
   postWriteSuccessCallbacks.clear();
   setDraftWriteFailureMap({});
   canonicalWriter = writer;
@@ -3081,22 +2809,16 @@ export function hydrateDraftRegistry(
 
     for (const [key, value] of Object.entries(store.comment_drafts ?? {})) {
       if (!key) continue;
-      if (typeof value === "string" && value) {
-        commentDrafts.set(key, value);
-      } else if (
-        isPlainObject(value) &&
-        typeof value.text === "string" &&
-        value.text
-      ) {
+      if (isPlainObject(value) && typeof value.text === "string" && value.text) {
         commentDrafts.set(key, value.text);
       }
     }
   }
 
-  // 1b. Reconcile any interrupted multi-item queue recall recovery payloads
-  //     after all session drafts have been hydrated. Clear each recovery entry
-  //     only after the restored draft write succeeds.
-  const importPromises: Promise<void>[] = [];
+  // 2. Reconcile any interrupted multi-item queue recall recovery payloads
+  //    after all session drafts have been hydrated. Clear each recovery entry
+  //    only after the restored draft write succeeds.
+  const recoveryPromises: Promise<void>[] = [];
   for (const [sessionKey, recovered] of pendingRecallRecoveries.entries()) {
     // Every new recall installs a fresh clone, even for identical content.
     const generation = cloneDraftBasePayload(recovered);
@@ -3121,10 +2843,10 @@ export function hydrateDraftRegistry(
       const p = enqueueDurableWrite("prompt_drafts", sessionKey, restored)
         .then(clearIfCurrent)
         .catch(() => {});
-      importPromises.push(p);
+      recoveryPromises.push(p);
     } else if (draftAlreadyContainsBase(existing, recovered)) {
       const p = clearRecallRecoveryPayload(sessionKey).catch(() => {});
-      importPromises.push(p);
+      recoveryPromises.push(p);
     } else {
       const merged = cloneDraftPayload(existing)!;
       mergePayloadIntoDraft(
@@ -3140,7 +2862,7 @@ export function hydrateDraftRegistry(
       const p = enqueueDurableWrite("prompt_drafts", sessionKey, merged)
         .then(clearIfCurrent)
         .catch(() => {});
-      importPromises.push(p);
+      recoveryPromises.push(p);
     }
   }
 
@@ -3154,7 +2876,7 @@ export function hydrateDraftRegistry(
     const original = normalizeDraftPayload(transaction.original);
     const current = promptDrafts.get(session);
     const draft = current && original
-      ? mergeDifferingLegacyDraft(current, original)
+      ? mergeDraftPayloads(current, original)
       : cloneDraftPayload(current ?? original) ?? { parts: [], images: [] };
     const cached = normalizeDraftBasePayload(item.payload);
     const uncertain = cached ?? { parts: [item.preview || "Queued attachment unavailable"], images: [] };
@@ -3165,288 +2887,13 @@ export function hydrateDraftRegistry(
     }
     promptDrafts.set(session, draft);
     syncSessionReferencesFromDraft(session, extractDraftReferenceItems(draft));
-    importPromises.push(enqueueDurableWrite("prompt_drafts", session, draft)
+    recoveryPromises.push(enqueueDurableWrite("prompt_drafts", session, draft)
       .then(() => enqueueDurableWrite("prompt_drafts", key, null))
       .catch(() => {}));
   }
 
-  // 2. One-time import of any legacy browser-only localStorage drafts.
-  //    Delete legacy localStorage keys ONLY after the Rust write succeeds.
-  const legacyKeys = listLegacyLocalStorageKeys();
-
-  for (const rawKey of legacyKeys) {
-    if (rawKey.startsWith(LEGACY_DRAFT_PREFIX)) {
-      const sessionKey = rawKey.slice(LEGACY_DRAFT_PREFIX.length);
-      if (
-        !sessionKey ||
-        sessionKey === DRAFT_SESSIONS_STORE_KEY ||
-        sessionKey.startsWith(QUEUED_PAYLOADS_STORE_PREFIX) ||
-        sessionKey.startsWith(RECALL_RECOVERY_STORE_PREFIX)
-      ) {
-        safeRemoveLocalStorageKey(rawKey);
-        continue;
-      }
-      const parsed = safeReadLocalStorageJson(rawKey);
-      const legacyDraft = normalizeDraftPayload(parsed);
-      if (!legacyDraft || !isDraftPayloadNonEmpty(legacyDraft)) {
-        safeRemoveLocalStorageKey(rawKey);
-        continue;
-      }
-      const existingRust = promptDrafts.get(sessionKey);
-      if (!existingRust || !isDraftPayloadNonEmpty(existingRust)) {
-        promptDrafts.set(sessionKey, legacyDraft);
-        const refs = extractDraftReferenceItems(legacyDraft);
-        if (refs.length > 0) {
-          syncSessionReferencesFromDraft(sessionKey, refs);
-        }
-        const p = enqueueDurableWrite(
-          "prompt_drafts",
-          sessionKey,
-          legacyDraft,
-          undefined,
-          rawKey,
-        ).catch(() => {
-          // Keep legacy localStorage key intact until a retry or superseding save succeeds.
-        });
-        importPromises.push(p);
-      } else if (payloadEquals(existingRust, legacyDraft)) {
-        safeRemoveLocalStorageKey(rawKey);
-      } else {
-        const merged = mergeDifferingLegacyDraft(existingRust, legacyDraft);
-        promptDrafts.set(sessionKey, merged);
-        const refs = extractDraftReferenceItems(merged);
-        if (refs.length > 0) {
-          syncSessionReferencesFromDraft(sessionKey, refs);
-        }
-        const p = enqueueDurableWrite(
-          "prompt_drafts",
-          sessionKey,
-          merged,
-          undefined,
-          rawKey,
-        ).catch(() => {
-          // Keep legacy localStorage key intact until a retry or superseding save succeeds.
-        });
-        importPromises.push(p);
-      }
-      continue;
-    }
-
-    if (rawKey === LEGACY_DRAFT_SESSIONS_KEY) {
-      const parsed = safeReadLocalStorageJson(rawKey);
-      const legacyList = Array.isArray(parsed)
-        ? parsed
-            .map((d) => normalizeStoredDraftSession(d))
-            .filter((d): d is StoredDraftSession => d !== null)
-        : [];
-      if (legacyList.length === 0) {
-        safeRemoveLocalStorageKey(rawKey);
-        continue;
-      }
-      const byId = new Map(storedDraftSessions.map((d) => [d.id, d]));
-      let added = false;
-      const conflictingEntries: StoredDraftSession[] = [];
-      for (const item of legacyList) {
-        const existing = byId.get(item.id);
-        if (!existing) {
-          const copy = { ...item };
-          storedDraftSessions.push(copy);
-          byId.set(item.id, copy);
-          added = true;
-        } else if (!storedDraftSessionEquals(existing, item)) {
-          conflictingEntries.push({ ...item });
-        }
-      }
-      if (!added) {
-        if (conflictingEntries.length === 0) {
-          safeRemoveLocalStorageKey(rawKey);
-        } else if (conflictingEntries.length < legacyList.length) {
-          safeWriteLocalStorageJson(rawKey, conflictingEntries);
-        }
-      } else {
-        const snapshot = storedDraftSessions.map((d) => ({ ...d }));
-        const p = enqueueDurableWrite(
-          "prompt_drafts",
-          DRAFT_SESSIONS_STORE_KEY,
-          snapshot,
-          undefined,
-          conflictingEntries.length > 0
-            ? { storageKey: rawKey, rewriteValue: conflictingEntries }
-            : rawKey,
-        ).catch(() => {});
-        importPromises.push(p);
-      }
-      continue;
-    }
-
-    if (rawKey.startsWith(LEGACY_QUEUED_PREFIX)) {
-      const sessionKey = rawKey.slice(LEGACY_QUEUED_PREFIX.length);
-      const parsed = safeReadLocalStorageJson(rawKey);
-      if (!sessionKey || !isPlainObject(parsed)) {
-        safeRemoveLocalStorageKey(rawKey);
-        continue;
-      }
-      const existing = readQueuedMap(sessionKey);
-      let added = false;
-      const conflictingEntries: StoredQueuedMap = {};
-      let validLegacyCount = 0;
-      let conflictCount = 0;
-      for (const [itemId, entry] of Object.entries(
-        parsed as StoredQueuedMap,
-      )) {
-        if (!entry || !isPlainObject(entry)) continue;
-        const normPayload = normalizeDraftBasePayload(entry.payload);
-        if (!normPayload) continue;
-        validLegacyCount += 1;
-        const existingEntry = existing[itemId];
-        if (!existingEntry) {
-          existing[itemId] = {
-            payload: normPayload,
-            seen_in_queue: Boolean(entry.seen_in_queue),
-            saved_at_ms:
-              typeof entry.saved_at_ms === "number"
-                ? entry.saved_at_ms
-                : Date.now(),
-          };
-          added = true;
-        } else if (!basePayloadEquals(existingEntry.payload, normPayload)) {
-          conflictingEntries[itemId] = {
-            payload: normPayload,
-            seen_in_queue: Boolean(entry.seen_in_queue),
-            saved_at_ms:
-              typeof entry.saved_at_ms === "number"
-                ? entry.saved_at_ms
-                : Date.now(),
-          };
-          conflictCount += 1;
-        }
-      }
-      if (!added) {
-        if (conflictCount === 0) {
-          safeRemoveLocalStorageKey(rawKey);
-        } else if (
-          conflictCount < validLegacyCount ||
-          conflictCount < Object.keys(parsed).length
-        ) {
-          safeWriteLocalStorageJson(rawKey, conflictingEntries);
-        }
-      } else {
-        queuedPayloads.set(sessionKey, existing);
-        const queuedStoreKey = QUEUED_PAYLOADS_STORE_PREFIX + sessionKey;
-        const p = enqueueDurableWrite(
-          "prompt_drafts",
-          queuedStoreKey,
-          existing,
-          undefined,
-          conflictCount > 0
-            ? { storageKey: rawKey, rewriteValue: conflictingEntries }
-            : rawKey,
-        ).catch(() => {});
-        importPromises.push(p);
-      }
-      continue;
-    }
-
-    if (rawKey.startsWith(LEGACY_INTERVIEW_PREFIX)) {
-      const suffix = rawKey.slice(LEGACY_INTERVIEW_PREFIX.length);
-      const normalizedKey = normalizeInterviewKey(suffix);
-      const parsed = safeReadLocalStorageJson(rawKey);
-      if (!normalizedKey || !isPlainObject(parsed)) {
-        safeRemoveLocalStorageKey(rawKey);
-        continue;
-      }
-      const existing = interviewDrafts.get(normalizedKey);
-      if (!existing) {
-        interviewDrafts.set(normalizedKey, parsed);
-        const p = enqueueDurableWrite(
-          "interview_drafts",
-          normalizedKey,
-          parsed,
-          undefined,
-          rawKey,
-        ).catch(() => {});
-        importPromises.push(p);
-      } else if (JSON.stringify(existing) === JSON.stringify(parsed)) {
-        safeRemoveLocalStorageKey(rawKey);
-      } else {
-        const rustObj = existing as Record<string, unknown>;
-        const { merged, lossless, changed } = mergeLegacyInterviewDraft(
-          rustObj,
-          parsed,
-        );
-        if (lossless) {
-          if (changed) {
-            interviewDrafts.set(normalizedKey, merged);
-            const p = enqueueDurableWrite(
-              "interview_drafts",
-              normalizedKey,
-              merged,
-              undefined,
-              rawKey,
-            ).catch(() => {});
-            importPromises.push(p);
-          } else {
-            safeRemoveLocalStorageKey(rawKey);
-          }
-        } else {
-          // Conflict cannot be losslessly merged (differing answers, feedback, or fingerprint);
-          // retain the legacy localStorage key intact so nothing is dropped.
-          if (changed) {
-            interviewDrafts.set(normalizedKey, merged);
-            const p = enqueueDurableWrite(
-              "interview_drafts",
-              normalizedKey,
-              merged,
-            ).catch(() => {});
-            importPromises.push(p);
-          }
-        }
-      }
-      continue;
-    }
-
-    if (rawKey.startsWith(LEGACY_REFERENCES_PREFIX)) {
-      const sessionKey = rawKey.slice(LEGACY_REFERENCES_PREFIX.length);
-      const parsed = safeReadLocalStorageJson(rawKey);
-      if (!sessionKey || !Array.isArray(parsed) || parsed.length === 0) {
-        safeRemoveLocalStorageKey(rawKey);
-        continue;
-      }
-      const existingDraft =
-        promptDrafts.get(sessionKey) ??
-        ({ parts: [], images: [], recall_stash: null, failed_prompt: null } as DraftPayload);
-      const existingUids = new Set(
-        extractDraftReferenceItems(existingDraft).map((r) => r.uid),
-      );
-      const missingRefs = parsed.filter(
-        (r): r is ReferenceItem =>
-          isPlainObject(r) &&
-          typeof r.uid === "string" &&
-          r.uid.length > 0 &&
-          typeof r.title === "string" &&
-          !existingUids.has(r.uid),
-      );
-      if (missingRefs.length === 0) {
-        safeRemoveLocalStorageKey(rawKey);
-      } else {
-        const nextDraft = cloneDraftPayload(existingDraft)!;
-        nextDraft.parts.push(...missingRefs);
-        promptDrafts.set(sessionKey, nextDraft);
-        syncSessionReferencesFromDraft(sessionKey, extractDraftReferenceItems(nextDraft));
-        const p = enqueueDurableWrite(
-          "prompt_drafts",
-          sessionKey,
-          nextDraft,
-          undefined,
-          rawKey,
-        ).catch(() => {});
-        importPromises.push(p);
-      }
-    }
-  }
-
   recomputeUnsentDraftFlags();
-  return importPromises;
+  return recoveryPromises;
 }
 
 export function resetDraftRegistryForTest(): void {
@@ -3482,7 +2929,6 @@ export function resetDraftRegistryForTest(): void {
   confirmedWriteOpId.clear();
   writeTails.clear();
   inDurableDispatch.clear();
-  pendingLegacyCleanupKeys.clear();
   postWriteSuccessCallbacks.clear();
   recallProtectionClaims.clear();
   ambiguousRecallProtectionTokens.clear();
