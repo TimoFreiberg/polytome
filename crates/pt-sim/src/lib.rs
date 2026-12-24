@@ -898,6 +898,13 @@ struct SimToolResultMeta {
     live_display: Option<ScriptedLiveDisplay>,
 }
 
+#[derive(Debug, Clone)]
+struct SimQueuedPayload {
+    admission_prompt_id: String,
+    content: String,
+    images: Vec<PromptImagePart>,
+}
+
 struct SimState {
     session_id: String,
     version: String,
@@ -951,7 +958,7 @@ struct SimState {
     turn_generation: u64,
     active_blocks: Vec<PublicBlockV1>,
     queue_items: Vec<PublicQueuedInputV1>,
-    queue_full_payloads: HashMap<String, (String, Vec<Value>)>,
+    queue_full_payloads: HashMap<String, SimQueuedPayload>,
     queue_revision: u64,
     pending_interrogatives: BTreeMap<String, PendingInterrogative>,
     last_interrogative_response: Option<(String, Value)>,
@@ -2910,6 +2917,20 @@ fn bounded_text(text: &str) -> PublicBoundedTextV1 {
     }
 }
 
+fn prompt_images_to_attachments(images: &[PromptImagePart]) -> Vec<PublicAttachmentV1> {
+    images
+        .iter()
+        .map(|image| PublicAttachmentV1 {
+            media_type: image.media_type.clone(),
+            byte_length: image.data.len() as u64,
+            text_fallback: None,
+            availability: "unavailable".to_string(),
+            artifact_id: None,
+            unknown_fields: BTreeMap::new(),
+        })
+        .collect()
+}
+
 fn push_history_item_locked(
     st: &mut SimState,
     body: PublicHistoryBodyV1,
@@ -3690,14 +3711,13 @@ async fn post_prompt(
                 image_count,
                 unknown_fields: BTreeMap::new(),
             };
-            let serialized_images: Vec<Value> = request
-                .images
-                .iter()
-                .filter_map(|img| serde_json::to_value(img).ok())
-                .collect();
             st.queue_full_payloads.insert(
                 item_id.clone(),
-                (request.content.clone(), serialized_images),
+                SimQueuedPayload {
+                    admission_prompt_id: prompt_id.clone(),
+                    content: request.content.clone(),
+                    images: request.images.clone(),
+                },
             );
             st.queue_items.push(queued_input.clone());
             st.queue_revision += 1;
@@ -3734,7 +3754,7 @@ async fn post_prompt(
                 PublicHistoryBodyV1::UserMessage(PublicUserMessageBodyV1 {
                     content: bounded_text(&request.content),
                     kind: None,
-                    attachments: Vec::new(),
+                    attachments: prompt_images_to_attachments(&request.images),
                     unknown_fields: BTreeMap::new(),
                 }),
                 Some(prompt_id.clone()),
@@ -4829,16 +4849,25 @@ async fn post_turn_cancel(
                 let mut item_ids = Vec::with_capacity(drained_items.len());
                 let mut admission_prompt_ids = Vec::with_capacity(drained_items.len());
                 let mut combined_parts = Vec::with_capacity(drained_items.len());
+                let mut combined_images = Vec::new();
                 for item in drained_items {
-                    let (content, _images) = st
+                    let payload = st
                         .queue_full_payloads
                         .remove(&item.queue_item_id)
-                        .unwrap_or_else(|| (item.content_preview.clone(), Vec::new()));
-                    item_ids.push(item.queue_item_id.clone());
-                    admission_prompt_ids.push(item.queue_item_id);
-                    combined_parts.push(content);
+                        .unwrap_or_else(|| SimQueuedPayload {
+                            admission_prompt_id: item.queue_item_id.clone(),
+                            content: item.content_preview.clone(),
+                            images: Vec::new(),
+                        });
+                    item_ids.push(item.queue_item_id);
+                    admission_prompt_ids.push(payload.admission_prompt_id);
+                    if !payload.content.is_empty() {
+                        combined_parts.push(payload.content);
+                    }
+                    combined_images.extend(payload.images);
                 }
                 let combined_content = combined_parts.join("\n\n");
+                let combined_attachments = prompt_images_to_attachments(&combined_images);
                 st.queue_revision += 1;
                 let queue_revision = st.queue_revision;
                 let final_prompt_id = Uuid::new_v4().to_string();
@@ -4848,7 +4877,7 @@ async fn post_turn_cancel(
                     PublicHistoryBodyV1::UserMessage(PublicUserMessageBodyV1 {
                         content: bounded_text(&combined_content),
                         kind: None,
-                        attachments: Vec::new(),
+                        attachments: combined_attachments,
                         unknown_fields: BTreeMap::new(),
                     }),
                     Some(final_prompt_id.clone()),
@@ -5000,13 +5029,16 @@ async fn delete_turn_input_newest(
             "queue_revision": st.queue_revision,
             "items": st.queue_items,
             "dequeued_item": dequeued.map(|item| {
-                let (content, images) = full_payload
-                    .unwrap_or_else(|| (item.content_preview.clone(), Vec::new()));
+                let payload = full_payload.unwrap_or_else(|| SimQueuedPayload {
+                    admission_prompt_id: item.queue_item_id.clone(),
+                    content: item.content_preview.clone(),
+                    images: Vec::new(),
+                });
                 json!({
                     "id": item.queue_item_id,
-                    "admission_prompt_id": item.queue_item_id,
-                    "content": content,
-                    "images": images,
+                    "admission_prompt_id": payload.admission_prompt_id,
+                    "content": payload.content,
+                    "images": payload.images,
                 })
             }),
             "resulting_cursor": cursor,
@@ -7786,9 +7818,14 @@ mod tests {
                     .leave_open(),
             );
 
-        // Queue two prompts while the turn is running.
+        // Queue two prompts with attachments while the turn is running.
         let q1: Value = auth_post(&client, &handle, "/prompt")
-            .json(&json!({ "content": "queued line one" }))
+            .json(&json!({
+                "content": "queued line one",
+                "images": [
+                    { "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUg==" }
+                ]
+            }))
             .send()
             .await
             .expect("queue 1")
@@ -7796,15 +7833,39 @@ mod tests {
             .await
             .expect("queue 1 json");
         let q2: Value = auth_post(&client, &handle, "/prompt")
-            .json(&json!({ "content": "queued line two" }))
+            .json(&json!({
+                "content": "queued line two",
+                "images": [
+                    { "media_type": "image/webp", "data": "UklGRh4AAABXRUJQVlA4" },
+                    { "media_type": "image/jpeg", "data": "/9j/4AAQSkZJRg==" }
+                ]
+            }))
             .send()
             .await
             .expect("queue 2")
             .json()
             .await
             .expect("queue 2 json");
-        assert!(q1["queued_item"]["id"].as_str().is_some());
-        assert!(q2["queued_item"]["id"].as_str().is_some());
+        let q1_item_id = q1["queued_item"]["id"]
+            .as_str()
+            .expect("q1 queued_item.id")
+            .to_string();
+        let q1_admission_id = q1["queued_item"]["admission_prompt_id"]
+            .as_str()
+            .expect("q1 queued_item.admission_prompt_id")
+            .to_string();
+        let q2_item_id = q2["queued_item"]["id"]
+            .as_str()
+            .expect("q2 queued_item.id")
+            .to_string();
+        let q2_admission_id = q2["queued_item"]["admission_prompt_id"]
+            .as_str()
+            .expect("q2 queued_item.admission_prompt_id")
+            .to_string();
+        assert_eq!(q1["prompt_id"].as_str(), Some(q1_admission_id.as_str()));
+        assert_eq!(q2["prompt_id"].as_str(), Some(q2_admission_id.as_str()));
+        assert_ne!(q1_item_id, q1_admission_id);
+        assert_ne!(q2_item_id, q2_admission_id);
 
         let sync_before: Value = auth_get(&client, &handle, "/sync")
             .send()
@@ -7840,6 +7901,32 @@ mod tests {
         );
         assert_eq!(sync_after["queue"]["revision"], "3");
 
+        let drained_event = handle
+            .controller()
+            .emitted_events()
+            .into_iter()
+            .filter_map(|raw| {
+                let decoded = decode_strict::<DaemonEventEnvelope>(
+                    WireStreamKind::DaemonEvent,
+                    &raw.to_string(),
+                )
+                .ok()?;
+                assert!(decoded.is_clean());
+                match decoded.value.event {
+                    DaemonEvent::PendingTurnInputDrained(ev) => Some(ev),
+                    _ => None,
+                }
+            })
+            .last()
+            .expect("PendingTurnInputDrained event emitted");
+        assert_eq!(drained_event.item_ids, vec![q1_item_id, q2_item_id]);
+        assert_eq!(
+            drained_event.admission_prompt_ids,
+            vec![q1_admission_id, q2_admission_id]
+        );
+        assert_eq!(drained_event.content, "queued line one\n\nqueued line two");
+        assert_eq!(drained_event.queue_revision, 3);
+
         let history: Value = auth_get(&client, &handle, "/history?checkpoint=fresh&limit=10")
             .send()
             .await
@@ -7848,11 +7935,31 @@ mod tests {
             .await
             .expect("history json");
         let items = history["items"].as_array().expect("history items");
-        let last_user_text = items
-            .last()
-            .and_then(|item| item["body"]["content"]["text"].as_str())
-            .expect("combined user message in history");
-        assert_eq!(last_user_text, "queued line one\n\nqueued line two");
+        let last_item = items.last().expect("combined user message in history");
+        assert_eq!(
+            last_item["prompt_id"].as_str(),
+            Some(drained_event.final_prompt_id.as_str())
+        );
+        assert_eq!(
+            last_item["body"]["content"]["text"].as_str(),
+            Some("queued line one\n\nqueued line two")
+        );
+        let attachments = last_item["body"]["attachments"]
+            .as_array()
+            .expect("combined attachments in history");
+        assert_eq!(attachments.len(), 3);
+        assert_eq!(attachments[0]["media_type"], "image/png");
+        assert_eq!(
+            attachments[0]["byte_length"],
+            "iVBORw0KGgoAAAANSUhEUg==".len() as u64
+        );
+        assert_eq!(attachments[1]["media_type"], "image/webp");
+        assert_eq!(
+            attachments[1]["byte_length"],
+            "UklGRh4AAABXRUJQVlA4".len() as u64
+        );
+        assert_eq!(attachments[2]["media_type"], "image/jpeg");
+        assert_eq!(attachments[2]["byte_length"], "/9j/4AAQSkZJRg==".len() as u64);
 
         handle.shutdown().await;
     }
