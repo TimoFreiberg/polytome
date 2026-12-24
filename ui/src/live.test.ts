@@ -2277,4 +2277,368 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       client.dispose();
     }
   });
+
+  it("R56 Fix 1: coalesces concurrent subscribe, refresh, and reconnect recovery into one subscribe_session RPC", async () => {
+    let hooks: { onReconnected?: () => void } | undefined;
+    connectMock.mockImplementationOnce(
+      (_events?: unknown, _setFail?: unknown, h?: unknown) => {
+        hooks = h as { onReconnected?: () => void };
+        return rpcCallMock;
+      },
+    );
+
+    let resolveReconnectBoot: ((v: unknown) => void) | undefined;
+    let bootCount = 0;
+    const subscribeCalls: Array<Record<string, unknown>> = [];
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        bootCount += 1;
+        if (bootCount === 1) {
+          return {
+            client_epoch: 1,
+            backend_incarnation_id: "inc-1",
+            sessions: [],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+            themes: [],
+            client_store: {
+              preferences: {},
+              prompt_drafts: {},
+              interview_drafts: {},
+              view_strips: {},
+              workbench_tabs: {},
+            },
+          };
+        }
+        return await new Promise((resolve) => {
+          resolveReconnectBoot = resolve;
+        });
+      }
+      if (req.type === "subscribe_session") {
+        subscribeCalls.push(req);
+        return makeSnapshot(String(req.session_key));
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const unsub1 = client.subscribe("local:s1");
+      await new Promise((r) => setTimeout(r, 0));
+      expect(subscribeCalls).toHaveLength(1);
+      subscribeCalls.length = 0;
+
+      // Trigger reconnect recovery (bootstrap pending).
+      hooks?.onReconnected?.();
+      await new Promise((r) => setTimeout(r, 0));
+
+      // Switch to local:s2 and also trigger refresh while reconnect bootstrap is pending.
+      unsub1();
+      const unsub2 = client.subscribe("local:s2");
+      const refreshPromise = client.refresh("local:s2");
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(subscribeCalls).toHaveLength(0);
+
+      // Resolve reconnect bootstrap: subscribe, refresh, and runLagRecoveryLoop all wake up
+      // for the same (subHandle, recoveryEpoch) and must coalesce into ONE subscribe_session.
+      resolveReconnectBoot?.({
+        client_epoch: 2,
+        backend_incarnation_id: "inc-1",
+        sessions: [],
+        archived_recent: [],
+        slash_commands: [],
+        hosts: [],
+        themes: [],
+        client_store: {
+          preferences: {},
+          prompt_drafts: {},
+          interview_drafts: {},
+          view_strips: {},
+          workbench_tabs: {},
+        },
+      });
+      await refreshPromise;
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(subscribeCalls).toHaveLength(1);
+      expect(subscribeCalls[0]).toMatchObject({
+        type: "subscribe_session",
+        session_key: "local:s2",
+        client_epoch: 2,
+      });
+      expect(client.isSubscriptionReady("local:s2")).toBe(true);
+      unsub2();
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("R56 Fix 2: defers unsubscribe_session across reconnect bootstrap when incarnation is unchanged and suppresses on new incarnation", async () => {
+    let hooks: { onReconnected?: () => void } | undefined;
+    connectMock.mockImplementationOnce(
+      (_events?: unknown, _setFail?: unknown, h?: unknown) => {
+        hooks = h as { onReconnected?: () => void };
+        return rpcCallMock;
+      },
+    );
+
+    let resolveNextBoot: ((v: unknown) => void) | undefined;
+    let bootCount = 0;
+    const unsubCalls: Array<Record<string, unknown>> = [];
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        bootCount += 1;
+        if (bootCount === 1) {
+          return {
+            client_epoch: 1,
+            backend_incarnation_id: "inc-1",
+            sessions: [],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+            themes: [],
+            client_store: {
+              preferences: {},
+              prompt_drafts: {},
+              interview_drafts: {},
+              view_strips: {},
+              workbench_tabs: {},
+            },
+          };
+        }
+        return await new Promise((resolve) => {
+          resolveNextBoot = resolve;
+        });
+      }
+      if (req.type === "subscribe_session") {
+        return makeSnapshot(String(req.session_key));
+      }
+      if (req.type === "unsubscribe_session") {
+        unsubCalls.push(req);
+        return { ok: true };
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      // 1. Subscribe on inc-1, epoch 1.
+      const unsub1 = client.subscribe("local:s1");
+      await new Promise((r) => setTimeout(r, 0));
+
+      // Reconnect starts; switch away while bootstrap is pending.
+      hooks?.onReconnected?.();
+      await new Promise((r) => setTimeout(r, 0));
+      unsub1();
+
+      // Must defer unsubscribe while reconnect bootstrap is pending.
+      expect(unsubCalls).toHaveLength(0);
+
+      // Bootstrap resolves with SAME backend_incarnation_id ("inc-1") and ADVANCED client_epoch (2).
+      resolveNextBoot?.({
+        client_epoch: 2,
+        backend_incarnation_id: "inc-1",
+        sessions: [],
+        archived_recent: [],
+        slash_commands: [],
+        hosts: [],
+        themes: [],
+        client_store: {
+          preferences: {},
+          prompt_drafts: {},
+          interview_drafts: {},
+          view_strips: {},
+          workbench_tabs: {},
+        },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Deferred unsubscribe MUST fire with original owner { client_epoch: 1, generation: 1 }.
+      expect(unsubCalls).toHaveLength(1);
+      expect(unsubCalls[0]).toMatchObject({
+        type: "unsubscribe_session",
+        session_key: "local:s1",
+        client_epoch: 1,
+        generation: 1,
+      });
+
+      // 2. Subscribe on inc-1, epoch 2; reconnect to a NEW backend_incarnation_id ("inc-2").
+      const unsub2 = client.subscribe("local:s2");
+      await new Promise((r) => setTimeout(r, 0));
+      hooks?.onReconnected?.();
+      await new Promise((r) => setTimeout(r, 0));
+      unsub2();
+      expect(unsubCalls).toHaveLength(1);
+
+      resolveNextBoot?.({
+        client_epoch: 1,
+        backend_incarnation_id: "inc-2",
+        sessions: [],
+        archived_recent: [],
+        slash_commands: [],
+        hosts: [],
+        themes: [],
+        client_store: {
+          preferences: {},
+          prompt_drafts: {},
+          interview_drafts: {},
+          view_strips: {},
+          workbench_tabs: {},
+        },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+
+      // New backend incarnation restarted -> MUST suppress unsubscribe for old incarnation.
+      expect(unsubCalls).toHaveLength(1);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("R56 Fix 3: migration retains source draft when destination write fails even if a newer debounced edit clears recorded failure", async () => {
+    resetDraftRegistryForTest();
+    const persistedPromptDrafts = new Map<string, unknown>();
+    let failFirstRealWrite = true;
+    let resolveFirstRealWrite: (() => void) | undefined;
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 7,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "create_session") {
+        return {
+          session: {
+            session_key: "local:real-r56-3",
+            host_id: "local",
+            remote_host_label: null,
+            session_id: "real-r56-3",
+            project_path: "/work/r56-3",
+            project_name: "r56-3",
+            title: "R56-3",
+            starred: false,
+            lifecycle: "live",
+            activity: {
+              turn_in_flight: false,
+              active_job_count: 0,
+              active_service_count: 0,
+              waiting_interrogative: null,
+              unread_completion: false,
+              discreet_error: null,
+            },
+            warm_cache: { state: "unknown_or_cold" },
+            archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+          },
+          config_error: null,
+        };
+      }
+      if (req.type === "send_prompt") {
+        return {
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        };
+      }
+      if (
+        req.type === "put_client_store_entry" &&
+        req.namespace === "prompt_drafts"
+      ) {
+        const key = String(req.key);
+        if (key === "local:real-r56-3" && failFirstRealWrite) {
+          failFirstRealWrite = false;
+          await new Promise<void>((resolve) => {
+            resolveFirstRealWrite = resolve;
+          });
+          throw new Error("dest write failed");
+        }
+        if (req.value === null) {
+          persistedPromptDrafts.delete(key);
+        } else {
+          persistedPromptDrafts.set(key, req.value);
+        }
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const draftId = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/r56-3",
+        projectName: "r56-3",
+      });
+      recordDraftEdit(
+        draftId,
+        {
+          parts: ["First prompt"],
+          images: [],
+          recall_stash: { parts: ["Stashed text"], images: [] },
+          failed_prompt: null,
+        },
+        undefined,
+        { immediate: true },
+      );
+      await new Promise((r) => setTimeout(r, 10));
+      expect(persistedPromptDrafts.has(draftId)).toBe(true);
+
+      const launchPromise = client.launchDraft(draftId, {
+        text: "First prompt",
+        images: [],
+        client_draft_id: "cid-r56-3",
+      });
+
+      // Wait until the first real-key write is in flight.
+      await new Promise((r) => setTimeout(r, 10));
+      expect(resolveFirstRealWrite).toBeTypeOf("function");
+
+      // Record a newer debounced edit (clears failure map) and fail the in-flight migration write.
+      recordDraftEdit("local:real-r56-3", {
+        parts: ["Newer edit while failing"],
+        images: [],
+        recall_stash: { parts: ["Stashed text"], images: [] },
+      });
+      resolveFirstRealWrite!();
+      await launchPromise;
+
+      // Failure map was cleared by the newer edit, AND no write has confirmed yet:
+      // source draft MUST NOT be deleted yet!
+      expect(persistedPromptDrafts.has("local:real-r56-3")).toBe(false);
+      expect(persistedPromptDrafts.has(draftId)).toBe(true);
+      expect(getStoredDraftSessions().some((d) => d.id === draftId)).toBe(true);
+
+      // Once the superseding edit flushes and succeeds, source draft IS cleaned up.
+      recordDraftEdit(
+        "local:real-r56-3",
+        {
+          parts: ["Newer edit confirmed"],
+          images: [],
+          recall_stash: { parts: ["Stashed text"], images: [] },
+        },
+        undefined,
+        { immediate: true },
+      );
+      await new Promise((r) => setTimeout(r, 10));
+      expect(persistedPromptDrafts.has("local:real-r56-3")).toBe(true);
+      expect(persistedPromptDrafts.has(draftId)).toBe(false);
+    } finally {
+      client.dispose();
+    }
+  });
 });

@@ -1,13 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  awaitDraftPersistence,
   beginPromptRecall,
   cancelDraftSubmission,
   clearInterviewDraft,
   finishPromptRecallPastNewest,
   flushPendingDraftWrites,
   getAllDraftWriteFailures,
+  getConfirmedDraftWriteSeq,
   getInterviewDraft,
   getInterviewDraftWriteFailure,
+  getLatestDraftWriteSeq,
   getPendingDraftWritePromises,
   getPromptDraft,
   getQueuedItemPayload,
@@ -21,6 +24,7 @@ import {
   recordDraftEdit,
   recordDraftSubmission,
   recordInterviewDraftEdit,
+  recordRejectedFirstPrompt,
   registerMountedDraftEditor,
   resetDraftRegistryForTest,
   restoreRejectedFirstPromptPayload,
@@ -1053,5 +1057,238 @@ describe("R50 durable draft retry, legacy conflict merging, and deferred legacy 
     } finally {
       unreg();
     }
+  });
+
+  it("R56 Fix 3: awaitDraftPersistence requires confirmedWriteSeq >= migrationWriteSeq even if a newer edit clears failure state", async () => {
+    let rejectFirst: ((err: Error) => void) | undefined;
+    let writeCount = 0;
+    const writer = vi.fn(async () => {
+      writeCount += 1;
+      if (writeCount === 1) {
+        await new Promise<void>((_, reject) => {
+          rejectFirst = reject;
+        });
+      }
+    });
+
+    await Promise.all(hydrateDraftRegistry(emptyStoreSnapshot(), writer));
+
+    recordDraftEdit(
+      "local:r56-seq",
+      { parts: ["Migration payload"], images: [] },
+      undefined,
+      { immediate: true },
+    );
+    const migrationSeq = getLatestDraftWriteSeq("prompt_drafts", "local:r56-seq");
+    expect(migrationSeq).toBeGreaterThan(0);
+
+    const waitPromise = awaitDraftPersistence("local:r56-seq", migrationSeq);
+
+    // A newer debounced edit clears any failure map entry before write 1 rejects.
+    recordDraftEdit("local:r56-seq", { parts: ["Debounced edit"], images: [] });
+    rejectFirst!(new Error("disk full"));
+
+    expect(await waitPromise).toBe(false);
+    expect(getConfirmedDraftWriteSeq("prompt_drafts", "local:r56-seq")).toBe(0);
+
+    // Once a subsequent write actually succeeds, confirmedWriteSeq advances >= migrationSeq.
+    recordDraftEdit(
+      "local:r56-seq",
+      { parts: ["Confirmed edit"], images: [] },
+      undefined,
+      { immediate: true },
+    );
+    expect(await awaitDraftPersistence("local:r56-seq", migrationSeq)).toBe(true);
+    expect(
+      getConfirmedDraftWriteSeq("prompt_drafts", "local:r56-seq"),
+    ).toBeGreaterThanOrEqual(migrationSeq);
+  });
+
+  it("R56 Fix 4: recordRejectedFirstPrompt merges distinct existing and preserved recall_stash and failed_prompt without dropping any", () => {
+    const imgExistingStash = {
+      media_type: "image/png",
+      data_base64: "ZXhpc3Rpbmctc3Rhc2g=",
+      name: "existing-stash.png",
+    };
+    const imgPreservedStash = {
+      media_type: "image/png",
+      data_base64: "cHJlc2VydmVkLXN0YXNo",
+      name: "preserved-stash.png",
+    };
+    const imgExistingFailed = {
+      media_type: "image/png",
+      data_base64: "ZXhpc3RpbmctZmFpbGVk",
+      name: "existing-failed.png",
+    };
+    const imgPreservedFailed = {
+      media_type: "image/png",
+      data_base64: "cHJlc2VydmVkLWZhaWxlZA==",
+      name: "preserved-failed.png",
+    };
+
+    recordDraftEdit(
+      "local:r56-merge",
+      {
+        parts: ["Active composer text"],
+        images: [],
+        recall_stash: {
+          parts: ["Existing recall stash"],
+          images: [imgExistingStash],
+        },
+        failed_prompt: {
+          payload: {
+            parts: ["Existing failed prompt"],
+            images: [imgExistingFailed],
+          },
+          error: "Existing failure",
+        },
+      },
+      undefined,
+      { immediate: true },
+    );
+
+    recordRejectedFirstPrompt(
+      "local:r56-merge",
+      { parts: ["Rejected first prompt"], images: [] },
+      "First prompt failed",
+      undefined,
+      { parts: ["Preserved source stash"], images: [imgPreservedStash] },
+      {
+        payload: {
+          parts: ["Preserved source failed"],
+          images: [imgPreservedFailed],
+        },
+        error: "Source failure",
+      },
+    );
+
+    const merged = getPromptDraft("local:r56-merge");
+    expect(merged).not.toBeNull();
+    // Active composer text and existing recall_stash stay intact.
+    expect(merged?.parts).toEqual(["Active composer text"]);
+    expect(merged?.recall_stash).toEqual({
+      parts: ["Existing recall stash"],
+      images: [imgExistingStash],
+    });
+    // Rejected first prompt PLUS distinct preserved stash, existing failed, and preserved failed are all retained!
+    const failedParts = merged?.failed_prompt?.payload.parts.join("") ?? "";
+    expect(failedParts).toContain("Rejected first prompt");
+    expect(failedParts).toContain("Preserved source stash");
+    expect(failedParts).toContain("Existing failed prompt");
+    expect(failedParts).toContain("Preserved source failed");
+    expect(merged?.failed_prompt?.payload.images).toEqual([
+      imgPreservedStash,
+      imgExistingFailed,
+      imgPreservedFailed,
+    ]);
+  });
+
+  it("R56 Fix 5: mixed-conflict legacy draft-sessions and queued-payloads rewrite localStorage to retain only unresolved conflicts after confirmed persistence", async () => {
+    let failWrites = true;
+    const writer = vi.fn(async () => {
+      if (failWrites) throw new Error("transient write failure");
+    });
+
+    localStorage.setItem(
+      "pt:draft-sessions",
+      JSON.stringify([
+        {
+          id: "new:conflict-1",
+          hostId: "local",
+          hostLabel: "local",
+          projectPath: "/legacy/path",
+          projectName: "legacy",
+          title: "Legacy conflict",
+          explicitModel: "legacy-model",
+        },
+        {
+          id: "new:fresh-2",
+          hostId: "local",
+          hostLabel: "local",
+          projectPath: "/fresh/path",
+          projectName: "fresh",
+          title: "Fresh draft",
+        },
+      ]),
+    );
+
+    localStorage.setItem(
+      "pt:queued-payloads:local:q-mixed",
+      JSON.stringify({
+        q1: {
+          payload: { parts: ["Legacy conflicting q1"], images: [] },
+          seen_in_queue: false,
+          saved_at_ms: 100,
+        },
+        q2: {
+          payload: { parts: ["Fresh non-conflicting q2"], images: [] },
+          seen_in_queue: false,
+          saved_at_ms: 200,
+        },
+      }),
+    );
+
+    const store = emptyStoreSnapshot({
+      prompt_drafts: {
+        __draft_sessions__: [
+          {
+            id: "new:conflict-1",
+            hostId: "local",
+            hostLabel: "local",
+            projectPath: "/rust/path",
+            projectName: "rust",
+            title: "Rust conflict",
+            explicitModel: "rust-model",
+          },
+        ],
+        "__queued__:local:q-mixed": {
+          q1: {
+            payload: { parts: ["Rust q1"], images: [] },
+            seen_in_queue: false,
+            saved_at_ms: 100,
+          },
+        },
+      },
+    });
+
+    // Initial import write fails -> full original localStorage keys must remain untouched.
+    await Promise.all(hydrateDraftRegistry(store, writer));
+    expect(
+      JSON.parse(localStorage.getItem("pt:draft-sessions") ?? "[]").map(
+        (d: { id: string }) => d.id,
+      ),
+    ).toEqual(["new:conflict-1", "new:fresh-2"]);
+    expect(
+      Object.keys(
+        JSON.parse(
+          localStorage.getItem("pt:queued-payloads:local:q-mixed") ?? "{}",
+        ),
+      ),
+    ).toEqual(["q1", "q2"]);
+
+    // Once retry succeeds, localStorage is rewritten to retain ONLY unresolved conflicting entries.
+    failWrites = false;
+    await retryAllFailedDraftWrites();
+
+    const remainingSessions = JSON.parse(
+      localStorage.getItem("pt:draft-sessions") ?? "[]",
+    );
+    expect(remainingSessions).toHaveLength(1);
+    expect(remainingSessions[0].id).toBe("new:conflict-1");
+
+    const remainingQueued = JSON.parse(
+      localStorage.getItem("pt:queued-payloads:local:q-mixed") ?? "{}",
+    );
+    expect(Object.keys(remainingQueued)).toEqual(["q1"]);
+    expect(remainingQueued.q1.payload.parts).toEqual(["Legacy conflicting q1"]);
+
+    // Simulate restart after user deleted new:fresh-2 and consumed q2 from Rust store:
+    // neither already-imported entry resurrects!
+    const restartWriter = vi.fn(async () => {});
+    await Promise.all(hydrateDraftRegistry(store, restartWriter));
+    expect(getStoredDraftSessions().map((d) => d.id)).toEqual([
+      "new:conflict-1",
+    ]);
+    expect(getQueuedItemPayload("local:q-mixed", "q2")).toBeNull();
   });
 });

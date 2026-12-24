@@ -42,7 +42,9 @@ import {
   enqueueDraftStoreWrite,
   flushPendingDraftWrites,
   getAllDraftWriteFailures,
+  getConfirmedDraftWriteSeq,
   getDraftRevision,
+  getLatestDraftWriteSeq,
   getPendingDraftWritePromises,
   getPromptDraft,
   getStoredDraftSessions,
@@ -625,14 +627,61 @@ export async function live(): Promise<Live> {
   let subClientEpoch = 0;
   let subOwnerGen = 0;
   type SubscriptionOwner = { client_epoch: number; generation: number };
+  type InFlightSubscription = {
+    epoch: number;
+    owner: SubscriptionOwner;
+    shouldApplyFns: Set<() => boolean>;
+    promise: Promise<void>;
+  };
   type ActiveSubscriptionHandle = {
     id: string;
     rev: number;
     owner: SubscriptionOwner | null;
     incarnationId: string | null;
     connectionSeq: number;
+    inFlight: InFlightSubscription | null;
+    lastCompletedEpoch: number | null;
+  };
+  type PendingUnsubscribe = {
+    id: string;
+    owner: SubscriptionOwner;
+    incarnationId: string | null;
+    isCurrent: boolean;
+    cleanupGen: number | undefined;
   };
   let currentSub: ActiveSubscriptionHandle | null = null;
+  const pendingUnsubscribes: PendingUnsubscribe[] = [];
+  function dispatchUnsubscribe(entry: PendingUnsubscribe) {
+    if (disposed || !rpcRef) return;
+    if (entry.incarnationId !== backendIncarnationId) return;
+    void rpcRef({
+      type: "unsubscribe_session",
+      session_key: entry.id,
+      client_epoch: entry.owner.client_epoch,
+      generation: entry.owner.generation,
+    }).catch((e) => {
+      if (
+        entry.isCurrent &&
+        entry.cleanupGen === generation &&
+        active() === ""
+      ) {
+        setRecoveryFailure(String(e));
+      }
+    });
+  }
+  function flushPendingUnsubscribes() {
+    if (
+      disposed ||
+      isReconnectBootstrapPending() ||
+      pendingUnsubscribes.length === 0
+    ) {
+      return;
+    }
+    const drained = pendingUnsubscribes.splice(0, pendingUnsubscribes.length);
+    for (const entry of drained) {
+      dispatchUnsubscribe(entry);
+    }
+  }
   function adoptInstanceClientEpoch(
     epoch: number | undefined,
     incarnationId?: string | null,
@@ -1362,13 +1411,36 @@ export async function live(): Promise<Live> {
     explicitOwner?: SubscriptionOwner | null,
   ): Promise<void> {
     if (disposed || !rpcRef || !targetId || targetId.startsWith("new:")) return;
-    if (isReconnectBootstrapPending()) {
+    const waitedForBootstrap = isReconnectBootstrapPending();
+    if (waitedForBootstrap) {
       const ready = await awaitFreshReconnectBootstrap();
       if (!ready || disposed || !shouldApply()) return;
+    }
+    const subHandle = currentSub;
+    if (
+      !subHandle ||
+      subHandle.id !== targetId ||
+      subHandle.rev !== targetGen
+    ) {
+      return;
     }
     const owner = ownerForReplay(targetId, targetGen, explicitOwner);
     if (!owner) return;
     const startEpoch = recoveryEpoch;
+    const existingInFlight = subHandle.inFlight;
+    if (
+      existingInFlight &&
+      existingInFlight.epoch === startEpoch &&
+      existingInFlight.owner.client_epoch === owner.client_epoch &&
+      existingInFlight.owner.generation === owner.generation
+    ) {
+      existingInFlight.shouldApplyFns.add(shouldApply);
+      return existingInFlight.promise;
+    }
+    if (waitedForBootstrap && subHandle.lastCompletedEpoch === startEpoch) {
+      return;
+    }
+    const shouldApplyFns = new Set<() => boolean>([shouldApply]);
     const buffer: BridgeEvent[] = [];
     let setForId = inFlightSnapshotBuffers.get(targetId);
     if (!setForId) {
@@ -1376,46 +1448,64 @@ export async function live(): Promise<Live> {
       inFlightSnapshotBuffers.set(targetId, setForId);
     }
     setForId.add(buffer);
-    try {
-      const snap = await rpcRef({
-        type: "subscribe_session",
-        session_key: targetId,
-        client_epoch: owner.client_epoch,
-        generation: owner.generation,
-      });
-      if (
-        disposed ||
-        !shouldApply() ||
-        startEpoch !== recoveryEpoch ||
-        snap?.session_key !== targetId
-      ) {
-        return;
-      }
-      batch(() => {
-        replace(targetId, snap);
-        cacheProjectCatalog(targetId, snap.catalog, snap);
-        for (const ev of buffer) {
-          if ("session_key" in ev && ev.session_key === targetId) {
-            applySessionEvent(targetId, ev, true);
-            if (ev.type === "session_snapshot_replaced") {
-              cacheProjectCatalog(targetId, ev.snapshot.catalog, ev.snapshot);
-            } else if (ev.type === "session_catalog_updated") {
-              cacheProjectCatalog(targetId, ev.catalog, views[targetId]);
+    let run!: Promise<void>;
+    run = (async () => {
+      try {
+        const snap = await rpcRef!({
+          type: "subscribe_session",
+          session_key: targetId,
+          client_epoch: owner.client_epoch,
+          generation: owner.generation,
+        });
+        if (
+          disposed ||
+          startEpoch !== recoveryEpoch ||
+          snap?.session_key !== targetId ||
+          !Array.from(shouldApplyFns).some((fn) => fn())
+        ) {
+          return;
+        }
+        batch(() => {
+          replace(targetId, snap);
+          cacheProjectCatalog(targetId, snap.catalog, snap);
+          for (const ev of buffer) {
+            if ("session_key" in ev && ev.session_key === targetId) {
+              applySessionEvent(targetId, ev, true);
+              if (ev.type === "session_snapshot_replaced") {
+                cacheProjectCatalog(targetId, ev.snapshot.catalog, ev.snapshot);
+              } else if (ev.type === "session_catalog_updated") {
+                cacheProjectCatalog(targetId, ev.catalog, views[targetId]);
+              }
             }
           }
+          setReadySubscription({
+            id: targetId,
+            gen: targetGen,
+            epoch: startEpoch,
+          });
+        });
+        subHandle.lastCompletedEpoch = startEpoch;
+        if (!lagRecoveryInFlight && lagRetryTimer === undefined) {
+          setRecoveryFailure("");
+          setHistoryFailure("");
         }
-        setReadySubscription({ id: targetId, gen: targetGen, epoch: startEpoch });
-      });
-      if (!lagRecoveryInFlight && lagRetryTimer === undefined) {
-        setRecoveryFailure("");
-        setHistoryFailure("");
+      } finally {
+        if (subHandle.inFlight?.promise === run) {
+          subHandle.inFlight = null;
+        }
+        setForId!.delete(buffer);
+        if (setForId!.size === 0) {
+          inFlightSnapshotBuffers.delete(targetId);
+        }
       }
-    } finally {
-      setForId.delete(buffer);
-      if (setForId.size === 0) {
-        inFlightSnapshotBuffers.delete(targetId);
-      }
-    }
+    })();
+    subHandle.inFlight = {
+      epoch: startEpoch,
+      owner,
+      shouldApplyFns,
+      promise: run,
+    };
+    return run;
   }
 
   let disposed = false;
@@ -1536,6 +1626,9 @@ export async function live(): Promise<Live> {
             bootstrapRetryDelayMs = 200;
             setBootstrapFailure("");
           }
+          if (!isReconnectBootstrapPending()) {
+            flushPendingUnsubscribes();
+          }
           if (
             pendingBootstrapBeforeRecoveryEpoch > 0 &&
             bootstrapSyncedEpoch >= pendingBootstrapBeforeRecoveryEpoch &&
@@ -1574,6 +1667,7 @@ export async function live(): Promise<Live> {
     clearTimeout(bootstrapRetryTimer);
     bootstrapRetryTimer = undefined;
     inFlightSnapshotBuffers.clear();
+    pendingUnsubscribes.length = 0;
   }
 
   function hasPendingLagRerun(): boolean {
@@ -2249,14 +2343,20 @@ export async function live(): Promise<Live> {
     realKey: string,
     sourceEntry: RuntimeDraftSession,
     requiresDestPersistence: boolean,
+    migrationWriteSeq?: number,
   ) {
     if (!requiresDestPersistence) {
       removeDraftStorage(draftId);
       persistDraftSessions(drafts());
       return;
     }
-    const persisted = await awaitDraftPersistence(realKey);
-    if (persisted) {
+    const targetSeq =
+      migrationWriteSeq ?? getLatestDraftWriteSeq("prompt_drafts", realKey);
+    const persisted = await awaitDraftPersistence(realKey, targetSeq);
+    if (
+      persisted &&
+      getConfirmedDraftWriteSeq("prompt_drafts", realKey) >= targetSeq
+    ) {
       if (pendingMigrationSources.get(realKey)?.id === draftId) {
         pendingMigrationSources.delete(realKey);
       }
@@ -2264,17 +2364,22 @@ export async function live(): Promise<Live> {
       persistDraftSessions(drafts());
       return;
     }
-    // Destination write failed: retain source draft intact in durable storage & storedDraftSessions
+    // Destination write failed or has not yet been confirmed: retain source draft intact in durable storage & storedDraftSessions
     // until a subsequent retry or superseding save on realKey succeeds.
     pendingMigrationSources.set(realKey, { ...sourceEntry, launching: false });
     persistDraftSessions(drafts());
-    onNextDraftWriteSuccess("prompt_drafts", realKey, () => {
-      if (pendingMigrationSources.get(realKey)?.id === draftId) {
-        pendingMigrationSources.delete(realKey);
-        removeDraftStorage(draftId);
-        persistDraftSessions(drafts());
-      }
-    });
+    onNextDraftWriteSuccess(
+      "prompt_drafts",
+      realKey,
+      () => {
+        if (pendingMigrationSources.get(realKey)?.id === draftId) {
+          pendingMigrationSources.delete(realKey);
+          removeDraftStorage(draftId);
+          persistDraftSessions(drafts());
+        }
+      },
+      targetSeq,
+    );
   }
   function removeDraftStorage(draftId: string) {
     deletePromptDraft(draftId, writeDraftStore);
@@ -2678,12 +2783,14 @@ export async function live(): Promise<Live> {
 
       // If the operator edited the draft (text or attachments) while create_session was pending, migrate that newer draft onto realKey before promoting!
       let migratedPostEdit = false;
+      let migrationWriteSeq: number | undefined;
       if (getDraftRevision(draftId) !== preCreateRev) {
         const postSubmitDraft = getPromptDraft(draftId);
         if (isDraftPayloadNonEmpty(postSubmitDraft)) {
           recordDraftEdit(realKey, postSubmitDraft!, writeDraftStore, {
             immediate: true,
           });
+          migrationWriteSeq = getLatestDraftWriteSeq("prompt_drafts", realKey);
           migratedPostEdit = true;
         }
       }
@@ -2710,7 +2817,14 @@ export async function live(): Promise<Live> {
           preservedRecallStash,
           preservedFailedPrompt,
         );
-        await finalizeDraftMigrationSource(draftId, realKey, cur, true);
+        const rejectedSeq = getLatestDraftWriteSeq("prompt_drafts", realKey);
+        await finalizeDraftMigrationSource(
+          draftId,
+          realKey,
+          cur,
+          true,
+          rejectedSeq,
+        );
         throw Error(msg);
       }
 
@@ -2744,7 +2858,14 @@ export async function live(): Promise<Live> {
           preservedRecallStash,
           preservedFailedPrompt,
         );
-        await finalizeDraftMigrationSource(draftId, realKey, cur, true);
+        const rejectedSeq = getLatestDraftWriteSeq("prompt_drafts", realKey);
+        await finalizeDraftMigrationSource(
+          draftId,
+          realKey,
+          cur,
+          true,
+          rejectedSeq,
+        );
         throw e;
       }
 
@@ -2759,6 +2880,7 @@ export async function live(): Promise<Live> {
           writeDraftStore,
           preservedFailedPrompt,
         );
+        migrationWriteSeq = getLatestDraftWriteSeq("prompt_drafts", realKey);
       }
       await finalizeDraftMigrationSource(
         draftId,
@@ -2767,6 +2889,7 @@ export async function live(): Promise<Live> {
         migratedPostEdit ||
           Boolean(preservedRecallStash) ||
           Boolean(preservedFailedPrompt),
+        migrationWriteSeq,
       );
       if (active() === realKey) {
         const curGen = generation;
@@ -3112,6 +3235,8 @@ export async function live(): Promise<Live> {
           owner: null,
           incarnationId: null,
           connectionSeq,
+          inFlight: null,
+          lastCompletedEpoch: null,
         };
         currentSub = subHandle;
         setReadySubscription(null);
@@ -3138,6 +3263,8 @@ export async function live(): Promise<Live> {
         owner: pendingBootstrap ? null : nextSubscriptionOwner(),
         incarnationId: pendingBootstrap ? null : backendIncarnationId,
         connectionSeq,
+        inFlight: null,
+        lastCompletedEpoch: null,
       };
       currentSub = subHandle;
       setReadySubscription(null);
@@ -3168,25 +3295,21 @@ export async function live(): Promise<Live> {
           select("");
         }
         const ownerToRelease = subHandle.owner;
-        if (
-          !ownerToRelease ||
-          isReconnectBootstrapPending() ||
-          subHandle.connectionSeq !== connectionSeq ||
-          subHandle.incarnationId !== backendIncarnationId ||
-          ownerToRelease.client_epoch !== subClientEpoch
-        ) {
+        if (!ownerToRelease) {
           return;
         }
-        void call({
-          type: "unsubscribe_session",
-          session_key: id,
-          client_epoch: ownerToRelease.client_epoch,
-          generation: ownerToRelease.generation,
-        }).catch((e) => {
-          if (isCurrent && cleanupGen === generation && active() === "") {
-            setRecoveryFailure(String(e));
-          }
-        });
+        const entry: PendingUnsubscribe = {
+          id,
+          owner: ownerToRelease,
+          incarnationId: subHandle.incarnationId,
+          isCurrent,
+          cleanupGen,
+        };
+        if (isReconnectBootstrapPending()) {
+          pendingUnsubscribes.push(entry);
+          return;
+        }
+        dispatchUnsubscribe(entry);
       };
     },
     sessions: () => memoSessions(),
