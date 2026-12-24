@@ -2265,6 +2265,20 @@ fn artifact_error(code: &str, message: impl Into<String>) -> RpcError {
     rpc_error(code, message)
 }
 
+async fn apply_model(
+    client: &DaemonClient,
+    model: &str,
+    effort: Option<&str>,
+) -> Result<(), ClientError> {
+    match client.set_model(model, effort).await {
+        Ok(_) => Ok(()),
+        Err(ClientError::OperationConflict {
+            status: 409, code, ..
+        }) if code == "no_change" => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 fn client_error_to_rpc(error: ClientError) -> RpcError {
     match error {
         ClientError::Unauthorized(message) => RpcError {
@@ -6582,6 +6596,19 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     "Project path must not be empty",
                 ));
             }
+            let model = model.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let effort = reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            // Launch with the requested effort to avoid a synthetic ModelSwitch.
+            // Preserve a supplied suffix and apply any separate override to the resolved model.
+            let (launch_model, pending_effort) = match (model, effort) {
+                (Some(m), Some(e)) if !(m.ends_with(')') && m.contains('(')) => {
+                    (Some(format!("{m}({e})")), None)
+                }
+                _ => (model.map(str::to_owned), effort),
+            };
             let gen_before_launch = inner.auto_reload.current_generation();
             let mut local_managed_discovered: Option<DiscoveredSession> = None;
             let mut runtime = if host_id == "local" {
@@ -6597,7 +6624,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     .local
                     .create_session(
                         &canonical,
-                        model.as_deref(),
+                        launch_model.as_deref(),
                         facet.as_deref(),
                         initial_prompt.as_deref(),
                     )
@@ -6617,7 +6644,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 let discovered = provider
                     .create_session(
                         trimmed_path,
-                        model.as_deref(),
+                        launch_model.as_deref(),
                         facet.as_deref(),
                         initial_prompt.as_deref(),
                     )
@@ -6630,39 +6657,27 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     format!("unknown host_id: {host_id}"),
                 ));
             };
-            let cleaned_effort = reasoning_effort
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
             let cleaned_title = title
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let mut config_errors: Vec<String> = Vec::new();
             if runtime.summary.lifecycle == SessionLifecycleState::Live
-                && (cleaned_effort.is_some() || cleaned_title.is_some())
+                && (pending_effort.is_some() || cleaned_title.is_some())
             {
                 match connect_runtime(inner, &runtime).await {
                     Ok(connection) => {
-                        if let Some(effort) = cleaned_effort {
-                            let target_model = match model
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                Some(m) => Ok(m.to_string()),
-                                None => match connection.client.get_state().await {
-                                    Ok(st) => st.value.active_model.ok_or_else(|| {
-                                        "daemon has no active model to apply reasoning effort"
-                                            .to_string()
-                                    }),
-                                    Err(err) => Err(format!("failed to read daemon state: {err}")),
-                                },
+                        if let Some(effort) = pending_effort {
+                            let target_model = match connection.client.get_state().await {
+                                Ok(st) => st.value.active_model.ok_or_else(|| {
+                                    "daemon has no active model to apply reasoning effort".to_string()
+                                }),
+                                Err(err) => Err(format!("failed to read daemon state: {err}")),
                             };
                             match target_model {
                                 Ok(m) => {
                                     if let Err(err) =
-                                        connection.client.set_model(&m, Some(effort)).await
+                                        apply_model(&connection.client, &m, Some(effort)).await
                                     {
                                         config_errors.push(format!(
                                             "failed to set reasoning effort: {err}"
@@ -7463,9 +7478,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             reasoning_effort,
         } => {
             let connection = connect_session(inner, &session_key).await?;
-            connection
-                .client
-                .set_model(&model, reasoning_effort.as_deref())
+            apply_model(&connection.client, &model, reasoning_effort.as_deref())
                 .await
                 .map_err(client_error_to_rpc)?;
             encode(AckResponse::default())

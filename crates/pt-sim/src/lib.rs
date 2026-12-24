@@ -1027,6 +1027,7 @@ struct SimState {
     terminated: bool,
     terminate_behavior: SimTerminateBehavior,
     reload_behavior: SimReloadBehavior,
+    next_model_conflict: Option<String>,
     reload_count: usize,
     fixture_provider: Option<String>,
     pending_queued_reload: Option<SimReloadOutcome>,
@@ -1117,12 +1118,13 @@ impl SimDaemonHandle {
             )?;
         }
 
-        let (project_path, model, title, started_at, active_facet, pid, start_token) = {
+        let (project_path, model, effort, title, started_at, active_facet, pid, start_token) = {
             let mut st = self.shared.state();
             st.written_record_path = Some(session_dir.join("record.json"));
             (
                 st.project_path.clone(),
                 st.active_model.clone(),
+                st.active_reasoning_effort.clone(),
                 st.session_title.clone(),
                 st.started_at.clone(),
                 st.active_facet.clone(),
@@ -1163,7 +1165,7 @@ impl SimDaemonHandle {
             "initial_selection": {
                 "from_model": null,
                 "to_model": model,
-                "reasoning_effort": "medium",
+                "reasoning_effort": effort,
                 "assignments": {},
                 "effective_options": {},
                 "nondefault_explicit": {},
@@ -1274,6 +1276,10 @@ impl SimController {
         let mut st = self.shared.state();
         st.reload_behavior = behavior;
         st.pending_queued_reload = None;
+    }
+
+    pub fn conflict_next_model_change(&self, code: &str) {
+        self.shared.state().next_model_conflict = Some(code.to_owned());
     }
 
     pub fn reload_count(&self) -> usize {
@@ -2269,10 +2275,12 @@ impl SimDaemon {
             .project_path
             .clone()
             .unwrap_or_else(|| ".".to_string());
-        let model = config
-            .model
-            .clone()
-            .unwrap_or_else(|| "deepseek/deepseek-v4-flash".to_string());
+        let selection = config.model.as_deref().unwrap_or("deepseek/deepseek-v4-flash");
+        let (model, effort) = selection
+            .strip_suffix(')')
+            .and_then(|s| s.rsplit_once('('))
+            .filter(|(name, level)| !name.is_empty() && !level.is_empty())
+            .unwrap_or((selection, "medium"));
         let facet = config.facet.clone().unwrap_or_else(|| "execute".to_string());
         let daemon_epoch = config
             .daemon_epoch
@@ -2403,8 +2411,8 @@ impl SimDaemon {
             tools_catalog,
             mcp_catalog,
             active_facet: facet,
-            active_model: model,
-            active_reasoning_effort: Some("medium".to_string()),
+            active_model: model.to_string(),
+            active_reasoning_effort: Some(effort.to_string()),
             model_options: None,
             permission_monitor: json!({"type": "standard"}),
             cwd: project_path.clone(),
@@ -2492,6 +2500,7 @@ impl SimDaemon {
             terminated: false,
             terminate_behavior: SimTerminateBehavior::Shutdown,
             reload_behavior: SimReloadBehavior::Immediate,
+            next_model_conflict: None,
             reload_count: 0,
             fixture_provider: None,
             pending_queued_reload: None,
@@ -4250,12 +4259,21 @@ async fn post_model(
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
     let mut st = shared.state();
+    if let Some(code) = st.next_model_conflict.take() {
+        return conflict_code_response(StatusCode::CONFLICT, &code, "model change blocked");
+    }
+    let reasoning_effort = reasoning_effort.or_else(|| st.active_reasoning_effort.clone());
+    if model == st.active_model && reasoning_effort == st.active_reasoning_effort {
+        return conflict_code_response(
+            StatusCode::CONFLICT,
+            "no_change",
+            &format!("model is already '{model}'"),
+        );
+    }
     let from_model = st.active_model.clone();
     let from_effort = st.active_reasoning_effort.clone();
     st.active_model = model.clone();
-    if reasoning_effort.is_some() {
-        st.active_reasoning_effort = reasoning_effort.clone();
-    }
+    st.active_reasoning_effort = reasoning_effort.clone();
     let first_idx = push_history_item_locked(
         &mut st,
         PublicHistoryBodyV1::ModelSwitch(PublicModelSwitchBodyV1 {
@@ -7313,6 +7331,28 @@ mod tests {
         assert_eq!(session["version"], 2);
 
         let _ = std::fs::remove_dir_all(&root);
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unchanged_model_and_effective_effort_conflict_without_history() {
+        let handle = SimDaemon::start(SimConfig::new().with_model("neon(high)"))
+            .await
+            .unwrap();
+        let client = reqwest::Client::new();
+        for body in [
+            json!({"model": "neon", "reasoning_effort": "high"}),
+            json!({"model": "neon"}),
+        ] {
+            let response = auth_post(&client, &handle, "/model")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(response.json::<Value>().await.unwrap()["code"], "no_change");
+        }
+        assert!(handle.shared.state().history.is_empty());
         handle.shutdown().await;
     }
 

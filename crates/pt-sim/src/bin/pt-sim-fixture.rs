@@ -25,6 +25,8 @@ struct Args {
     session_id: Option<String>,
     #[arg(long)]
     title: Option<String>,
+    #[arg(long, default_value = MODEL)]
+    model: String,
     #[arg(long, default_value = "default")]
     scenario: String,
 }
@@ -409,7 +411,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         project_path: Some(project_dir.to_string_lossy().into_owned()),
         session_dir: Some(session_dir.to_string_lossy().into_owned()),
         session_title: Some(title.clone()),
-        model: Some(MODEL.to_string()),
+        model: Some(args.model),
         facet: Some("execute".to_string()),
         facets: facets(),
         models: models(),

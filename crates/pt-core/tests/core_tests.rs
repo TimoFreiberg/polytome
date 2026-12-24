@@ -4278,3 +4278,146 @@ async fn subagent_history_accumulates_raw_pages_preserving_cross_page_tool_resul
     assert_eq!(poll["message_count"], 0);
     assert_eq!(poll["items"], json!([]));
 }
+
+#[tokio::test]
+async fn create_ssh_session_quotes_model_with_effort() {
+    let root = TempDir::new("ssh-model");
+    let ssh = std::sync::Arc::new(pt_fleet::MockSshRunner::new());
+    ssh.add_session(
+        "box",
+        pt_fleet::MockRemoteSession::new("000001-mock", "/srv/app", 4000, "test-token"),
+    );
+    let core = Core::with_ssh_runner(
+        core_options(&root.path().join("state"), &root.path().join("data")),
+        ssh.clone(),
+    )
+    .await
+    .unwrap();
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "configure_ssh_hosts", "hosts": [{"alias": "box"}],
+            }))
+            .await,
+    );
+    let result = core
+        .rpc(json!({
+            "type": "create_session", "host_id": "ssh:box", "project_path": "/srv/app",
+            "model": "neon", "reasoning_effort": "medium",
+        }))
+        .await;
+    assert!(expect_ok(&result)["config_error"].is_null(), "{result}");
+    assert!(ssh
+        .recorded_commands()
+        .iter()
+        .any(|(_, cmd)| { cmd.ends_with("new --no-attach --model 'neon(medium)'") }));
+}
+
+#[cfg(unix)]
+mod session_models {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    async fn fixture(selection: &str) -> (TempDir, Core, pt_sim::SimDaemonHandle) {
+        let root = TempDir::new("session-model");
+        let data = root.path().join("data");
+        let sim = SimDaemon::start(
+            SimConfig::new()
+                .with_session_id("model-test")
+                .with_project_path(root.path().to_string_lossy())
+                .with_model(selection),
+        )
+        .await
+        .unwrap();
+        sim.write_session_files(&data.join("staging")).unwrap();
+        let bin = root.path().join("polytoken");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+set -eu
+cd "$POLYTOKEN_DATA_PATH"
+printf '%s\n' "$@" > args
+mkdir -p sessions-v1
+cp -R staging/model-test sessions-v1/
+echo session_id=model-test
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let core = Core::with_options(CoreOptions {
+            polytoken_bin_override: Some(bin),
+            ..core_options(&root.path().join("state"), &data)
+        })
+        .await
+        .unwrap();
+        (root, core, sim)
+    }
+
+    async fn create(core: &Core, root: &TempDir, model: Option<&str>, effort: &str) -> Value {
+        let result = core
+            .rpc(json!({
+                "type": "create_session", "host_id": "local", "project_path": root.path(),
+                "model": model, "reasoning_effort": effort,
+            }))
+            .await;
+        expect_ok(&result).clone()
+    }
+
+    #[tokio::test]
+    async fn explicit_effort_launches_inline_and_leaves_first_model_post_for_live_session() {
+        let (root, core, sim) = fixture("neon(high)").await;
+        sim.controller().conflict_next_model_change("model_busy");
+        let created = create(&core, &root, Some("neon"), "high").await;
+        assert!(created["config_error"].is_null(), "{created}");
+        let args = std::fs::read_to_string(root.path().join("data/args")).unwrap();
+        assert!(args.ends_with("--model\nneon(high)\n"), "{args}");
+
+        let request = json!({
+            "type": "set_model", "session_key": created["session"]["session_key"],
+            "model": "neon", "reasoning_effort": "high",
+        });
+        let blocked = core.rpc(request.clone()).await;
+        assert_eq!(expect_err(&blocked)["code"], "model_busy");
+        assert_eq!(expect_err(&blocked)["http_status"], 409);
+        let unchanged = core.rpc(request).await;
+        assert_eq!(expect_ok(&unchanged)["applied"], true);
+    }
+
+    #[tokio::test]
+    async fn effort_only_accepts_unchanged_default() {
+        let (root, core, _sim) = fixture("neon").await;
+        let created = create(&core, &root, None, "medium").await;
+        assert!(created["config_error"].is_null(), "{created}");
+    }
+
+    #[tokio::test]
+    async fn effort_only_reports_other_conflicts() {
+        let (root, core, sim) = fixture("neon").await;
+        sim.controller().conflict_next_model_change("model_busy");
+        let created = create(&core, &root, None, "high").await;
+        assert!(created["config_error"]
+            .as_str()
+            .unwrap()
+            .contains("model_busy"));
+    }
+
+    #[tokio::test]
+    async fn separate_effort_overrides_existing_suffix_on_resolved_model() {
+        let (root, core, sim) = fixture("neon(low)").await;
+        let created = create(&core, &root, Some("neon(low)"), "high").await;
+        assert!(created["config_error"].is_null(), "{created}");
+        let args = std::fs::read_to_string(root.path().join("data/args")).unwrap();
+        assert!(args.ends_with("--model\nneon(low)\n"), "{args}");
+        let state: Value = reqwest::Client::new()
+            .get(format!("{}/state", sim.base_url()))
+            .bearer_auth(sim.token())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(state["active_model"], "neon");
+        assert_eq!(state["active_reasoning_effort"], "high");
+    }
+}
