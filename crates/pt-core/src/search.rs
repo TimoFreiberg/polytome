@@ -453,46 +453,104 @@ fn load_indexed_sessions(conn: &Connection) -> anyhow::Result<HashMap<String, In
 fn sync_index(conn: &mut Connection, sessions_v1_dir: &Path) -> anyhow::Result<Vec<String>> {
     let existing = load_indexed_sessions(conn)?;
     let mut seen = HashSet::new();
+    let mut unreadable = HashSet::new();
     let mut warnings = Vec::new();
+    let mut complete = true;
 
-    if let Ok(entries) = std::fs::read_dir(sessions_v1_dir) {
-        let mut dirs: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        dirs.sort();
+    match std::fs::read_dir(sessions_v1_dir) {
+        Ok(entries) => {
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            for entry_res in entries {
+                let entry = match entry_res {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        complete = false;
+                        warnings.push(format!(
+                            "failed to read entry in {}: {err}",
+                            sessions_v1_dir.display()
+                        ));
+                        continue;
+                    }
+                };
+                let path = entry.path();
+                match std::fs::metadata(&path) {
+                    Ok(meta) if meta.is_dir() => dirs.push(path),
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        if let Some(session_id) = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            unreadable.insert(session_id.to_string());
+                            warnings.push(format!(
+                                "session {session_id}: failed to inspect session directory: {err}"
+                            ));
+                        } else {
+                            complete = false;
+                            warnings.push(format!(
+                                "failed to inspect {}: {err}",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+            dirs.sort();
 
-        for session_dir in dirs {
-            let Some(session_id) = session_dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let log_path = session_dir.join("log.jsonl");
-            if !log_path.is_file() {
-                continue;
+            for session_dir in dirs {
+                let Some(session_id) = session_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let log_path = session_dir.join("log.jsonl");
+                match std::fs::metadata(&log_path) {
+                    Ok(meta) if meta.is_file() => {}
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        unreadable.insert(session_id.to_string());
+                        warnings.push(format!(
+                            "session {session_id}: failed to inspect log.jsonl: {err}"
+                        ));
+                        continue;
+                    }
+                }
+                seen.insert(session_id.to_string());
+                let prev = existing.get(session_id);
+                if let Some(warn) =
+                    index_single_session(conn, session_id, &session_dir, &log_path, prev)?
+                {
+                    warnings.extend(
+                        warn.lines()
+                            .map(str::trim)
+                            .filter(|line| !line.is_empty())
+                            .map(str::to_string),
+                    );
+                }
             }
-            seen.insert(session_id.to_string());
-            let prev = existing.get(session_id);
-            if let Some(warn) =
-                index_single_session(conn, session_id, &session_dir, &log_path, prev)?
-            {
-                warnings.extend(
-                    warn.lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty())
-                        .map(str::to_string),
-                );
-            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Directory does not exist: treat as a complete empty scan.
+        }
+        Err(err) => {
+            complete = false;
+            warnings.push(format!(
+                "failed to read sessions directory {}: {err}",
+                sessions_v1_dir.display()
+            ));
         }
     }
 
-    for stale_id in existing.keys() {
-        if !seen.contains(stale_id) {
-            delete_session_rows(conn, stale_id)?;
+    if complete {
+        for stale_id in existing.keys() {
+            if !seen.contains(stale_id) && !unreadable.contains(stale_id) {
+                delete_session_rows(conn, stale_id)?;
+            }
         }
     }
 
@@ -2242,6 +2300,110 @@ mod tests {
 
         let meta = read_session_meta(&session_dir, "sess-ignore-title");
         assert_eq!(meta.title, "Inferred");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_or_unreadable_directory_scan_preserves_existing_search_rows() {
+        let (root, state_dir, data_dir) = temp_dirs("unreadable-scan-preserves");
+        write_session(
+            &data_dir,
+            "sess-keep",
+            "Keep Me",
+            "/tmp/keep",
+            Some(r#"{"format_version":1}"#),
+            &[user_record(0, "p-1", "Preserve obsidian_keep_token")],
+        );
+        write_session(
+            &data_dir,
+            "sess-delete",
+            "Delete Me",
+            "/tmp/delete",
+            Some(r#"{"format_version":1}"#),
+            &[user_record(0, "p-1", "Deleteable obsidian_delete_token")],
+        );
+
+        let index = ConversationSearchIndex::new(&state_dir, &data_dir);
+        assert_eq!(index.search("obsidian_keep_token", None).unwrap().hits.len(), 1);
+        assert_eq!(index.search("obsidian_delete_token", None).unwrap().hits.len(), 1);
+
+        // 1. Replace sessions-v1 with a regular file so read_dir fails with a non-NotFound I/O error
+        // (works deterministically across all platforms and even under root).
+        let sessions_dir = data_dir.join("sessions-v1");
+        let backup_dir = data_dir.join("sessions-v1.bak");
+        std::fs::rename(&sessions_dir, &backup_dir).unwrap();
+        std::fs::write(&sessions_dir, "not a directory").unwrap();
+
+        index.force_rescan();
+        let during_err = index.search("obsidian_keep_token", None).unwrap();
+        assert_eq!(
+            during_err.hits.len(),
+            1,
+            "failed read_dir must preserve existing indexed rows"
+        );
+        assert!(
+            during_err
+                .warnings
+                .iter()
+                .any(|w| w.contains("failed to read sessions directory")),
+            "expected directory read warning, got: {:?}",
+            during_err.warnings
+        );
+
+        // Restore directory.
+        std::fs::remove_file(&sessions_dir).unwrap();
+        std::fs::rename(&backup_dir, &sessions_dir).unwrap();
+
+        // 2. On Unix (when non-root), verify an unreadable individual session directory preserves
+        // that session's rows while still pruning genuinely deleted sessions.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let keep_dir = sessions_dir.join("sess-keep");
+            let delete_dir = sessions_dir.join("sess-delete");
+            let orig_perms = std::fs::metadata(&keep_dir).unwrap().permissions();
+            std::fs::set_permissions(&keep_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+            let blocked = std::fs::metadata(keep_dir.join("log.jsonl")).is_err();
+            if blocked {
+                std::fs::remove_dir_all(&delete_dir).unwrap();
+                index.force_rescan();
+                let keep_res = index.search("obsidian_keep_token", None).unwrap();
+                assert_eq!(
+                    keep_res.hits.len(),
+                    1,
+                    "unreadable session directory must preserve its indexed rows"
+                );
+                assert!(
+                    keep_res
+                        .warnings
+                        .iter()
+                        .any(|w| w.contains("sess-keep") && w.contains("log.jsonl")),
+                    "expected unreadable session warning, got: {:?}",
+                    keep_res.warnings
+                );
+                let deleted_res = index.search("obsidian_delete_token", None).unwrap();
+                assert!(
+                    deleted_res.hits.is_empty(),
+                    "genuinely deleted session should still be pruned on complete scan"
+                );
+            }
+
+            std::fs::set_permissions(&keep_dir, orig_perms).unwrap();
+        }
+
+        // 3. Removing sessions-v1 completely (ErrorKind::NotFound) is a complete empty scan
+        // and prunes all rows.
+        std::fs::remove_dir_all(&sessions_dir).unwrap();
+        index.force_rescan();
+        let after_not_found = index.search("obsidian_keep_token", None).unwrap();
+        assert!(
+            after_not_found.hits.is_empty(),
+            "NotFound sessions directory should prune stale rows"
+        );
+        assert!(after_not_found.warnings.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

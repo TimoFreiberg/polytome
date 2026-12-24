@@ -159,10 +159,9 @@ fn is_priority_rpc(req: &Value) -> bool {
             "terminal_close"
                 | "unsubscribe_session"
                 | "fs_watch_stop"
-                | "cancel_quit"
                 | "ack_quit_probe"
                 | "confirm_quit"
-                | "abort_turn"
+                | "cancel_turn"
                 | "archive_session"
         )
     )
@@ -1188,5 +1187,102 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cancel_turn_priority_rpc_succeeds_while_ordinary_permits_are_saturated() {
+        assert!(is_priority_rpc(
+            &json!({"type": "cancel_turn", "session_key": "local:s1"})
+        ));
+        assert!(!is_priority_rpc(&json!({"type": "abort_turn"})));
+        assert!(!is_priority_rpc(&json!({"type": "cancel_quit"})));
+
+        let (in_tx, in_rx) = mpsc::channel::<Message>(64);
+        let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
+        let (_events_tx, events_rx) = broadcast::channel::<Value>(8);
+        let streams = StreamHub::new();
+
+        let (started_tx, mut started_rx) = mpsc::channel::<()>(MAX_INFLIGHT_RPCS + 4);
+
+        let bridge_task = tokio::spawn(bridge_with_rpc(
+            BridgeSocket::Channel {
+                rx: in_rx,
+                tx: out_tx,
+            },
+            events_rx,
+            streams,
+            move |req| {
+                let started_tx = started_tx.clone();
+                async move {
+                    match req.get("type").and_then(Value::as_str) {
+                        Some("terminal_write") => {
+                            let _ = started_tx.send(()).await;
+                            std::future::pending::<Value>().await
+                        }
+                        Some("cancel_turn") => {
+                            let session_key = req
+                                .get("session_key")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            json!({"ok": true, "data": {"cancelled": session_key}})
+                        }
+                        _ => json!({"ok": true, "data": null}),
+                    }
+                }
+            },
+        ));
+
+        // Saturate all ordinary RPC permits.
+        for id in 1..=(MAX_INFLIGHT_RPCS as u64) {
+            in_tx
+                .send(Message::Text(
+                    json!({"id": id, "req": {"type": "terminal_write", "terminal_id": "t1", "data": "x"}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .expect("send terminal_write");
+        }
+        for _ in 0..MAX_INFLIGHT_RPCS {
+            tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+                .await
+                .expect("ordinary rpc did not start")
+                .expect("started_rx closed");
+        }
+
+        // Serialized BridgeRequest::CancelTurn wire payload must use the priority lane
+        // and succeed promptly while ordinary permits are saturated.
+        let cancel_turn_req = json!({
+            "type": "cancel_turn",
+            "session_key": "local:s1",
+            "generation": 3,
+            "prompt_id": "p-42",
+        });
+        in_tx
+            .send(Message::Text(
+                json!({"id": 2001, "req": cancel_turn_req})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send cancel_turn");
+
+        let reply_msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("timed out waiting for priority cancel_turn reply")
+            .expect("outbound channel closed");
+        let Message::Text(reply_text) = reply_msg else {
+            panic!("expected text frame");
+        };
+        let reply: Value = serde_json::from_str(&reply_text).expect("parse cancel_turn reply");
+        assert_eq!(reply["id"], 2001);
+        assert_eq!(reply["res"]["ok"], true);
+        assert_eq!(reply["res"]["data"]["cancelled"], "local:s1");
+
+        drop(in_tx);
+        tokio::time::timeout(Duration::from_secs(2), bridge_task)
+            .await
+            .expect("bridge task did not exit")
+            .expect("bridge task join");
     }
 }

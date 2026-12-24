@@ -6,7 +6,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -21,6 +22,7 @@ use crate::stream_hub::StreamHub;
 
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(120);
 pub const MAX_PENDING_WATCH_PATHS: usize = 256;
+pub const RAW_EVENT_CHANNEL_CAPACITY: usize = 512;
 
 #[derive(Debug, Error)]
 pub enum WatcherError {
@@ -66,18 +68,31 @@ struct ActiveWatch {
     scope: Arc<StdMutex<WatchScope>>,
     os_dirs: HashSet<PathBuf>,
     watcher: RecommendedWatcher,
-    tx: Sender<WorkerMsg>,
+    tx: SyncSender<WorkerMsg>,
+    shutdown: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl ActiveWatch {
     fn shutdown(mut self, streams: &StreamHub) {
-        let _ = self.tx.send(WorkerMsg::Stop);
+        self.shutdown.store(true, Ordering::Release);
+        let _ = self.tx.try_send(WorkerMsg::Stop);
         drop(self.watcher);
+        drop(self.tx);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
         streams.close(&self.stream_name, Some("unwatched".into()));
+    }
+}
+
+fn enqueue_raw_msg(tx: &SyncSender<WorkerMsg>, overflow: &AtomicBool, msg: WorkerMsg) {
+    match tx.try_send(msg) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            overflow.store(true, Ordering::Release);
+        }
+        Err(TrySendError::Disconnected(_)) => {}
     }
 }
 
@@ -110,10 +125,17 @@ impl FsWatcherManager {
             watched_files: resolved.watched_files,
         }));
 
-        let (tx, rx) = mpsc::channel::<WorkerMsg>();
+        let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(RAW_EVENT_CHANNEL_CAPACITY);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
         let cb_tx = tx.clone();
+        let cb_overflow = Arc::clone(&overflow);
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            let _ = cb_tx.send(match res { Ok(ev) => WorkerMsg::Event(ev), Err(_) => WorkerMsg::Rescan });
+            let msg = match res {
+                Ok(ev) => WorkerMsg::Event(ev),
+                Err(_) => WorkerMsg::Rescan,
+            };
+            enqueue_raw_msg(&cb_tx, &cb_overflow, msg);
         })
         .map_err(|e| WatcherError::Notify(e.to_string()))?;
         for dir in &resolved.os_dirs {
@@ -123,14 +145,18 @@ impl FsWatcherManager {
 
         let (w_streams, w_name, w_scope, debounce) =
             (self.streams.clone(), stream_name.clone(), Arc::clone(&scope), self.debounce);
+        let w_overflow = Arc::clone(&overflow);
+        let w_shutdown = Arc::clone(&shutdown);
         let worker = std::thread::Builder::new()
             .name(format!("pt-fs-watch-{}", &watch_id[..watch_id.len().min(14)]))
-            .spawn(move || run_debounce_loop(rx, w_scope, w_streams, w_name, debounce))
+            .spawn(move || {
+                run_debounce_loop(rx, w_scope, w_streams, w_name, debounce, w_overflow, w_shutdown)
+            })
             .map_err(WatcherError::Io)?;
 
         self.watches.lock().expect("watcher lock").insert(watch_id.clone(), ActiveWatch {
             stream_name: stream_name.clone(), canon_root, scope, os_dirs: resolved.os_dirs,
-            watcher, tx, worker: Some(worker),
+            watcher, tx, shutdown, worker: Some(worker),
         });
         Ok(FsWatchResponse { watch_id, stream_name })
     }
@@ -138,11 +164,12 @@ impl FsWatcherManager {
     pub fn update(&self, watch_id: &str, paths: &[String]) -> Result<(), WatcherError> {
         let mut watches = self.watches.lock().expect("watcher lock");
         let active = watches.get_mut(watch_id).ok_or_else(|| WatcherError::WatchNotFound(watch_id.into()))?;
-        let resolved = resolve_scope(&active.canon_root, paths)?;
-        sync_os_dirs(
+        apply_watch_update(
+            &active.canon_root,
+            paths,
             &mut active.watcher,
             &mut active.os_dirs,
-            &resolved.os_dirs,
+            &active.scope,
             |watcher, old_dir| match watcher.unwatch(old_dir) {
                 Ok(()) => Ok(()),
                 Err(e) if matches!(e.kind, notify::ErrorKind::WatchNotFound) => Ok(()),
@@ -153,11 +180,7 @@ impl FsWatcherManager {
                     .watch(new_dir, RecursiveMode::NonRecursive)
                     .map_err(|e| e.to_string())
             },
-        )?;
-        let mut scope = active.scope.lock().expect("watch scope lock");
-        scope.watched_dirs = resolved.watched_dirs;
-        scope.watched_files = resolved.watched_files;
-        Ok(())
+        )
     }
 
     pub fn stop(&self, watch_id: &str) -> Result<(), WatcherError> {
@@ -183,6 +206,27 @@ impl Drop for FsWatcherManager {
     fn drop(&mut self) { let _ = self.stop_all(); }
 }
 
+fn apply_watch_update<T, U, W>(
+    canon_root: &Path,
+    paths: &[String],
+    target: &mut T,
+    os_dirs: &mut HashSet<PathBuf>,
+    scope: &StdMutex<WatchScope>,
+    unwatch: U,
+    watch: W,
+) -> Result<(), WatcherError>
+where
+    U: FnMut(&mut T, &Path) -> Result<(), String>,
+    W: FnMut(&mut T, &Path) -> Result<(), String>,
+{
+    let resolved = resolve_scope(canon_root, paths)?;
+    sync_os_dirs(target, os_dirs, &resolved.os_dirs, unwatch, watch)?;
+    let mut scope_guard = scope.lock().expect("watch scope lock");
+    scope_guard.watched_dirs = resolved.watched_dirs;
+    scope_guard.watched_files = resolved.watched_files;
+    Ok(())
+}
+
 fn sync_os_dirs<T, U, W>(
     target: &mut T,
     os_dirs: &mut HashSet<PathBuf>,
@@ -194,17 +238,31 @@ where
     U: FnMut(&mut T, &Path) -> Result<(), String>,
     W: FnMut(&mut T, &Path) -> Result<(), String>,
 {
+    let to_add: Vec<PathBuf> = desired.difference(os_dirs).cloned().collect();
     let to_remove: Vec<PathBuf> = os_dirs.difference(desired).cloned().collect();
+
+    // Stage new replacement OS watches before removing obsolete ones so a failure
+    // rolls back cleanly without dropping existing watches.
+    let mut added: Vec<PathBuf> = Vec::with_capacity(to_add.len());
+    for new_dir in to_add {
+        if let Err(e) = watch(target, &new_dir) {
+            for rollback_dir in added.into_iter().rev() {
+                if unwatch(target, &rollback_dir).is_err() {
+                    os_dirs.insert(rollback_dir);
+                }
+            }
+            return Err(WatcherError::Notify(format!("{}: {e}", new_dir.display())));
+        }
+        added.push(new_dir);
+    }
+    for dir in added {
+        os_dirs.insert(dir);
+    }
+
     for old_dir in to_remove {
         unwatch(target, &old_dir)
             .map_err(|e| WatcherError::Notify(format!("{}: {e}", old_dir.display())))?;
         os_dirs.remove(&old_dir);
-    }
-    let to_add: Vec<PathBuf> = desired.difference(os_dirs).cloned().collect();
-    for new_dir in to_add {
-        watch(target, &new_dir)
-            .map_err(|e| WatcherError::Notify(format!("{}: {e}", new_dir.display())))?;
-        os_dirs.insert(new_dir);
     }
     Ok(())
 }
@@ -367,33 +425,101 @@ fn flush_pending(streams: &StreamHub, stream_name: &str, pending: &mut BTreeMap<
     }
 }
 
-fn run_debounce_loop(rx: mpsc::Receiver<WorkerMsg>, scope: Arc<StdMutex<WatchScope>>, streams: StreamHub, stream_name: String, debounce: Duration) {
+fn run_debounce_loop(
+    rx: mpsc::Receiver<WorkerMsg>,
+    scope: Arc<StdMutex<WatchScope>>,
+    streams: StreamHub,
+    stream_name: String,
+    debounce: Duration,
+    overflow: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+) {
     let (mut pending, mut rescan, mut deadline) = (BTreeMap::new(), false, None::<Instant>);
     loop {
-        let msg = match deadline {
-            None => match rx.recv() { Ok(m) => m, Err(_) => break },
-            Some(dl) => match rx.recv_timeout(dl.saturating_duration_since(Instant::now())) {
-                Ok(m) => m,
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        if overflow.swap(false, Ordering::AcqRel) {
+            pending.clear();
+            rescan = true;
+            deadline.get_or_insert_with(|| Instant::now() + debounce);
+        }
+        if let Some(dl) = deadline {
+            let now = Instant::now();
+            if now >= dl {
+                flush_pending(&streams, &stream_name, &mut pending, &mut rescan);
+                deadline = None;
+                continue;
+            }
+            match rx.recv_timeout(dl.saturating_duration_since(now)) {
+                Ok(msg) => {
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match msg {
+                        WorkerMsg::Stop => break,
+                        WorkerMsg::Rescan => {
+                            pending.clear();
+                            rescan = true;
+                        }
+                        WorkerMsg::Event(ev) => {
+                            fold_event(
+                                ev,
+                                &scope.lock().expect("watch scope lock"),
+                                &mut pending,
+                                &mut rescan,
+                            );
+                        }
+                    }
+                    if Instant::now() >= dl {
+                        if overflow.swap(false, Ordering::AcqRel) {
+                            pending.clear();
+                            rescan = true;
+                        }
+                        flush_pending(&streams, &stream_name, &mut pending, &mut rescan);
+                        deadline = None;
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => {
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if overflow.swap(false, Ordering::AcqRel) {
+                        pending.clear();
+                        rescan = true;
+                    }
                     flush_pending(&streams, &stream_name, &mut pending, &mut rescan);
                     deadline = None;
-                    continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
-            },
-        };
-        match msg {
-            WorkerMsg::Stop => break,
-            WorkerMsg::Rescan => {
-                pending.clear();
-                rescan = true;
-                deadline.get_or_insert_with(|| Instant::now() + debounce);
             }
-            WorkerMsg::Event(ev) => {
-                fold_event(ev, &scope.lock().expect("watch scope lock"), &mut pending, &mut rescan);
-                if !pending.is_empty() || rescan {
-                    deadline.get_or_insert_with(|| Instant::now() + debounce);
+        } else {
+            match rx.recv() {
+                Ok(msg) => {
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match msg {
+                        WorkerMsg::Stop => break,
+                        WorkerMsg::Rescan => {
+                            pending.clear();
+                            rescan = true;
+                            deadline = Some(Instant::now() + debounce);
+                        }
+                        WorkerMsg::Event(ev) => {
+                            fold_event(
+                                ev,
+                                &scope.lock().expect("watch scope lock"),
+                                &mut pending,
+                                &mut rescan,
+                            );
+                            if !pending.is_empty() || rescan {
+                                deadline = Some(Instant::now() + debounce);
+                            }
+                        }
+                    }
                 }
+                Err(_) => break,
             }
         }
     }
@@ -602,7 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_os_dirs_updates_atomically_on_partial_watch_failure() {
+    fn sync_os_dirs_rolls_back_new_watches_on_partial_watch_failure() {
         let keep = PathBuf::from("/proj/keep");
         let old = PathBuf::from("/proj/old");
         let ok_new = PathBuf::from("/proj/ok_new");
@@ -631,14 +757,15 @@ mod tests {
         );
         let (unwatched, watched) = state;
         assert!(matches!(res, Err(WatcherError::Notify(_))));
-        assert_eq!(unwatched, vec![old.clone()]);
-        assert!(!os_dirs.contains(&old), "unwatched dir must be removed from os_dirs");
+        assert!(os_dirs.contains(&old), "existing old dir must NOT be removed when replacement watch fails");
         assert!(os_dirs.contains(&keep), "retained dir must remain in os_dirs");
         assert!(!os_dirs.contains(&bad_new), "failed dir must not be inserted into os_dirs");
-        // Every dir that succeeded in watch() must be present in os_dirs (in sync with OS watcher).
-        for w in &watched {
-            assert!(os_dirs.contains(w));
-        }
+        assert!(!os_dirs.contains(&ok_new), "newly added dir must be rolled back on failure");
+        assert_eq!(os_dirs, HashSet::from([keep, old]));
+        // Every newly added dir that succeeded before failure must have been unwatched in rollback.
+        let unwatched_set: HashSet<_> = unwatched.into_iter().collect();
+        let watched_set: HashSet<_> = watched.into_iter().collect();
+        assert_eq!(unwatched_set, watched_set);
     }
 
     #[test]
@@ -673,10 +800,208 @@ mod tests {
         assert!(matches!(res, Err(WatcherError::Notify(_))));
         assert!(os_dirs.contains(&keep), "retained dir must remain in os_dirs");
         assert!(os_dirs.contains(&bad_old), "failed unwatch dir must remain in os_dirs");
+        assert_eq!(watched, vec![new_dir.clone()], "new dir is staged before unwatching old dirs");
+        assert!(os_dirs.contains(&new_dir), "staged new dir must be tracked in os_dirs");
         for u in &unwatched {
             assert!(!os_dirs.contains(u), "successfully unwatched dir must be removed from os_dirs");
         }
-        assert!(watched.is_empty(), "watch must not run after unwatch fails");
-        assert!(!os_dirs.contains(&new_dir));
+    }
+
+    #[test]
+    fn failed_update_leaves_existing_os_watches_and_logical_scope_consistent() {
+        let root = temp_dir("update-rollback");
+        let canon_root = canonicalize_root(&root).unwrap();
+        let old_dir = canon_root.join("old");
+        let new_ok = canon_root.join("new_ok");
+        let new_bad = canon_root.join("new_bad");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_ok).unwrap();
+        std::fs::create_dir_all(&new_bad).unwrap();
+
+        let mut os_dirs = HashSet::from([old_dir.clone()]);
+        let scope = StdMutex::new(WatchScope {
+            canon_root: canon_root.clone(),
+            watched_dirs: HashSet::from(["old".to_string()]),
+            watched_files: HashSet::new(),
+        });
+        let mut fake_os_watches = HashSet::from([old_dir.clone()]);
+
+        let res = apply_watch_update(
+            &canon_root,
+            &["new_ok".into(), "new_bad".into()],
+            &mut fake_os_watches,
+            &mut os_dirs,
+            &scope,
+            |active, dir| {
+                active.remove(dir);
+                Ok(())
+            },
+            |active, dir| {
+                if dir == new_bad.as_path() {
+                    Err("watch limit exceeded".into())
+                } else {
+                    active.insert(dir.to_path_buf());
+                    Ok(())
+                }
+            },
+        );
+
+        assert!(matches!(res, Err(WatcherError::Notify(_))));
+        assert_eq!(fake_os_watches, HashSet::from([old_dir.clone()]));
+        assert_eq!(os_dirs, HashSet::from([old_dir]));
+        let scope_guard = scope.lock().unwrap();
+        assert_eq!(scope_guard.watched_dirs, HashSet::from(["old".to_string()]));
+        assert!(scope_guard.watched_files.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn bounded_ingress_signals_overflow_and_flushes_promptly_under_continuous_traffic() {
+        let root = temp_dir("bounded-ingress");
+        let canon_root = canonicalize_root(&root).unwrap();
+        let file_path = canon_root.join("hot.txt");
+        std::fs::write(&file_path, "v0").unwrap();
+
+        // 1. Bounded ingress overflow test: filling the sync_channel sets overflow without blocking
+        // and emits a Rescan event on flush.
+        {
+            let hub = StreamHub::new();
+            let stream_name = "fs_watch:overflow-test".to_string();
+            let mut sub = hub.subscribe(&stream_name);
+            let scope = Arc::new(StdMutex::new(WatchScope {
+                canon_root: canon_root.clone(),
+                watched_dirs: HashSet::from([String::new()]),
+                watched_files: HashSet::new(),
+            }));
+            let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(4);
+            let overflow = Arc::new(AtomicBool::new(false));
+            let shutdown = Arc::new(AtomicBool::new(false));
+
+            // Fill channel past capacity before worker starts so TrySendError::Full triggers.
+            for _ in 0..8 {
+                enqueue_raw_msg(
+                    &tx,
+                    &overflow,
+                    WorkerMsg::Event(Event {
+                        kind: EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any)),
+                        paths: vec![file_path.clone()],
+                        attrs: Default::default(),
+                    }),
+                );
+            }
+            assert!(
+                overflow.load(Ordering::Acquire),
+                "exceeding bounded channel capacity must set overflow flag"
+            );
+
+            let worker_hub = hub.clone();
+            let worker_stream = stream_name.clone();
+            let worker_overflow = Arc::clone(&overflow);
+            let worker_shutdown = Arc::clone(&shutdown);
+            let handle = std::thread::spawn(move || {
+                run_debounce_loop(
+                    rx,
+                    scope,
+                    worker_hub,
+                    worker_stream,
+                    Duration::from_millis(30),
+                    worker_overflow,
+                    worker_shutdown,
+                )
+            });
+
+            let ev = recv_event(&mut sub, Duration::from_secs(2))
+                .await
+                .expect("expected Rescan event from overflow");
+            assert_eq!(ev.kind, FsWatchEventKind::Rescan);
+
+            shutdown.store(true, Ordering::Release);
+            let _ = tx.try_send(WorkerMsg::Stop);
+            drop(tx);
+            handle.join().expect("worker exit");
+        }
+
+        // 2. Continuous event traffic test: debounce deadline flushes promptly without starvation
+        // AND shutdown exits immediately without draining queued events.
+        {
+            let hub = StreamHub::new();
+            let stream_name = "fs_watch:continuous-test".to_string();
+            let mut sub = hub.subscribe(&stream_name);
+            let scope = Arc::new(StdMutex::new(WatchScope {
+                canon_root: canon_root.clone(),
+                watched_dirs: HashSet::from([String::new()]),
+                watched_files: HashSet::new(),
+            }));
+            let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(RAW_EVENT_CHANNEL_CAPACITY);
+            let overflow = Arc::new(AtomicBool::new(false));
+            let shutdown = Arc::new(AtomicBool::new(false));
+
+            let worker_hub = hub.clone();
+            let worker_stream = stream_name.clone();
+            let worker_overflow = Arc::clone(&overflow);
+            let worker_shutdown = Arc::clone(&shutdown);
+            let worker = std::thread::spawn(move || {
+                run_debounce_loop(
+                    rx,
+                    scope,
+                    worker_hub,
+                    worker_stream,
+                    Duration::from_millis(60),
+                    worker_overflow,
+                    worker_shutdown,
+                )
+            });
+
+            let stop_producer = Arc::new(AtomicBool::new(false));
+            let prod_stop = Arc::clone(&stop_producer);
+            let prod_tx = tx.clone();
+            let prod_overflow = Arc::clone(&overflow);
+            let prod_path = file_path.clone();
+            let producer = std::thread::spawn(move || {
+                while !prod_stop.load(Ordering::Relaxed) {
+                    enqueue_raw_msg(
+                        &prod_tx,
+                        &prod_overflow,
+                        WorkerMsg::Event(Event {
+                            kind: EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any)),
+                            paths: vec![prod_path.clone()],
+                            attrs: Default::default(),
+                        }),
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+
+            // Even under continuous traffic arriving every 2ms (< 60ms debounce),
+            // a flush must arrive promptly once the debounce deadline elapses.
+            let started = Instant::now();
+            let ev = recv_event(&mut sub, Duration::from_millis(800))
+                .await
+                .expect("expected prompt flush under continuous traffic");
+            assert!(
+                started.elapsed() < Duration::from_millis(800),
+                "flush should not be starved by continuous traffic"
+            );
+            assert!(matches!(
+                ev.kind,
+                FsWatchEventKind::Changed | FsWatchEventKind::Rescan
+            ));
+
+            // Shutdown must exit promptly even while producer is active.
+            let shut_start = Instant::now();
+            shutdown.store(true, Ordering::Release);
+            let _ = tx.try_send(WorkerMsg::Stop);
+            worker.join().expect("worker should exit immediately on shutdown");
+            assert!(
+                shut_start.elapsed() < Duration::from_millis(500),
+                "shutdown should not wait behind queued events"
+            );
+
+            stop_producer.store(true, Ordering::Relaxed);
+            producer.join().expect("producer exit");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
