@@ -40,6 +40,10 @@ async function nextLine(child: ChildProcess, label: string): Promise<string> {
   }
 }
 
+test.use({
+  launchOptions: { ignoreDefaultArgs: ["--hide-scrollbars"] },
+});
+
 test.describe("N4 sidebar pinning and activity filters", () => {
   test("pinning projects & sessions persists across reload and preserves stable order", async ({
     page: p,
@@ -782,5 +786,129 @@ test.describe("N4 sidebar pinning and activity filters", () => {
     expect(narrow.pinClearance).toBeGreaterThanOrEqual(16);
     expect(narrow.projectActionsClearance).toBeGreaterThanOrEqual(16);
     expect(narrow.snoozedCountClearance).toBeGreaterThanOrEqual(16);
+  });
+
+  test("sidebar resize handle does not overlap outer scrollbar thumb, allowing vertical scrollbar drag without resizing", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1340, height: 600 });
+    await p.goto("/?demo");
+    await expect(p.locator(".operator")).toContainText("startup");
+    await expect(p.locator('[data-session-id="a"]')).toBeVisible();
+
+    // Populate enough rows inside .sidebar > .scroll so it overflows vertically,
+    // and exercise the 7px non-overlay ::-webkit-scrollbar rule deterministically
+    // regardless of host overlay-scrollbar preferences.
+    const metrics = await p.evaluate(() => {
+      const scroll = document.querySelector<HTMLElement>(".sidebar > .scroll");
+      const sample = scroll?.querySelector<HTMLElement>('[data-session-id="a"]');
+      if (!scroll || !sample || !sample.parentElement) {
+        throw new Error("Missing .sidebar > .scroll or sample session row");
+      }
+      scroll.style.scrollbarWidth = "auto";
+      scroll.style.scrollbarColor = "auto";
+      for (let i = 0; i < 24; i += 1) {
+        const clone = sample.cloneNode(true) as HTMLElement;
+        clone.setAttribute("data-session-id", `overflow-${i}`);
+        sample.parentElement.appendChild(clone);
+      }
+      scroll.scrollTop = 0;
+      const sidebar = document.querySelector<HTMLElement>("aside.sidebar")!;
+      const resizer = document.querySelector<HTMLElement>(".sidebar-resize")!;
+      const sidebarRect = sidebar.getBoundingClientRect();
+      const scrollRect = scroll.getBoundingClientRect();
+      const resizerRect = resizer.getBoundingClientRect();
+
+      // Hit-test along the rightmost 1-2px of .sidebar > .scroll (outer scrollbar thumb area).
+      const sampleYs = [
+        scrollRect.top + 12,
+        scrollRect.top + scrollRect.height / 2,
+        scrollRect.bottom - 12,
+      ];
+      const hitResizerAtOuterEdge = sampleYs.some((y) =>
+        [scrollRect.right - 1, scrollRect.right - 2].some((x) => {
+          const hit = document.elementFromPoint(x, y);
+          return !!hit?.closest(".sidebar-resize");
+        }),
+      );
+
+      return {
+        scrollHeight: scroll.scrollHeight,
+        clientHeight: scroll.clientHeight,
+        scrollbarWidth: scroll.offsetWidth - scroll.clientWidth,
+        sidebarWidth: sidebarRect.width,
+        scrollTop: scroll.scrollTop,
+        scrollRect: {
+          top: scrollRect.top,
+          bottom: scrollRect.bottom,
+          right: scrollRect.right,
+          height: scrollRect.height,
+        },
+        resizerRect: {
+          left: resizerRect.left,
+          top: resizerRect.top,
+          width: resizerRect.width,
+          height: resizerRect.height,
+        },
+        hitResizerAtOuterEdge,
+      };
+    });
+
+    expect(metrics.scrollHeight).toBeGreaterThan(metrics.clientHeight + 200);
+    expect(metrics.scrollbarWidth).toBeGreaterThanOrEqual(7);
+    expect(metrics.resizerRect.left).toBeGreaterThanOrEqual(
+      metrics.scrollRect.right - 0.5,
+    );
+    expect(metrics.hitResizerAtOuterEdge).toBe(false);
+
+    // Drag vertically at the outer scrollbar thumb (2px inside scrollRect.right)
+    // and verify .sidebar > .scroll scrolls without changing the sidebar width.
+    const thumbX = metrics.scrollRect.right - 2;
+    const thumbStartY = metrics.scrollRect.top + 12;
+    const thumbEndY = Math.min(
+      metrics.scrollRect.bottom - 12,
+      thumbStartY + 180,
+    );
+    await p.mouse.move(thumbX, thumbStartY);
+    await p.mouse.down();
+    await p.waitForTimeout(50);
+    await p.mouse.move(thumbX, thumbEndY, { steps: 10 });
+    await expect(p.locator(".shell")).not.toHaveAttribute("data-resizing", "true");
+    await p.waitForTimeout(50);
+    await p.mouse.up();
+
+    const afterScrollDrag = await p.evaluate(() => {
+      const sidebar = document.querySelector<HTMLElement>("aside.sidebar")!;
+      const scroll = document.querySelector<HTMLElement>(".sidebar > .scroll")!;
+      return {
+        sidebarWidth: sidebar.getBoundingClientRect().width,
+        scrollTop: scroll.scrollTop,
+      };
+    });
+    expect(afterScrollDrag.scrollTop).toBeGreaterThan(0);
+    expect(Math.round(afterScrollDrag.sidebarWidth)).toBe(
+      Math.round(metrics.sidebarWidth),
+    );
+
+    // Dragging .sidebar-resize horizontally still resizes the sidebar cleanly.
+    const resizeStartX =
+      metrics.resizerRect.left + metrics.resizerRect.width / 2;
+    const resizeY = metrics.resizerRect.top + metrics.resizerRect.height / 2;
+    await p.mouse.move(resizeStartX, resizeY);
+    await p.mouse.down();
+    await p.mouse.move(resizeStartX + 60, resizeY, { steps: 6 });
+    await expect(p.locator(".shell")).toHaveAttribute("data-resizing", "true");
+    await p.mouse.up();
+    await expect(p.locator(".shell")).not.toHaveAttribute("data-resizing", "true");
+
+    const resizedWidth = await p
+      .locator("aside.sidebar")
+      .evaluate((el) => Math.round(el.getBoundingClientRect().width));
+    expect(resizedWidth).toBeGreaterThanOrEqual(
+      Math.round(metrics.sidebarWidth) + 50,
+    );
   });
 });

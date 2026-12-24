@@ -489,8 +489,8 @@ small svg.lucide {
 .sidebar-resize {
   flex: none;
   width: 6px;
-  margin-left: -3px;
-  margin-right: -3px;
+  margin-left: 0;
+  margin-right: -6px;
   cursor: col-resize;
   z-index: 4;
   position: relative;
@@ -501,7 +501,7 @@ small svg.lucide {
 .sidebar-resize:focus-visible::after {
   content: "";
   position: absolute;
-  inset: 0 2px;
+  inset: 0 4px 0 0;
   background: var(--accent);
 }
 @container sidebar (max-width: 175px) {
