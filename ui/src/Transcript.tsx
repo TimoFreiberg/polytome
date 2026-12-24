@@ -58,7 +58,20 @@ import {
   isTurnActivityExpanded,
   summarizeActivityGroups,
 } from "./transcriptActivity";
-export { writeClipboard };
+import {
+  buildTurnEdits,
+  chooseDiffWorkspace,
+  type TurnDiffScope,
+  type TurnEditFile,
+  type TurnEditKind,
+} from "./turnDiff";
+export {
+  writeClipboard,
+  buildTurnEdits,
+  chooseDiffWorkspace,
+  type TurnEditFile,
+  type TurnEditKind,
+};
 
 const isMacPlatform =
   typeof navigator !== "undefined" &&
@@ -2298,123 +2311,6 @@ function Group(p: {
 const LONG_PROMPT_CHAR_THRESHOLD = 560;
 const LONG_PROMPT_LINE_THRESHOLD = 10;
 
-export type TurnEditKind = "write" | "edit" | "delete";
-
-export type TurnEditFile = {
-  absPath: string;
-  relPath: string;
-  displayPath: string;
-  workspace: string | null;
-  kind: TurnEditKind;
-  addedLines: number;
-  removedLines: number;
-  hasCounts: boolean;
-};
-
-function toRepoRelative(
-  absPath: string,
-  projectPath?: string,
-): { relPath: string; displayPath: string; workspace: string | null } {
-  const normRoot = projectPath?.replace(/\/+$/, "") || "";
-  const relPath =
-    normRoot && absPath.startsWith(`${normRoot}/`)
-      ? absPath.slice(normRoot.length + 1)
-      : absPath;
-  if (relPath.startsWith(".workspaces/")) {
-    const rest = relPath.slice(".workspaces/".length);
-    const slash = rest.indexOf("/");
-    if (slash > 0) {
-      return {
-        relPath,
-        workspace: rest.slice(0, slash),
-        displayPath: rest.slice(slash + 1),
-      };
-    }
-  }
-  return { relPath, displayPath: relPath, workspace: null };
-}
-
-export function buildTurnEdits(
-  entries: EvidenceEntry[],
-  projectPath?: string,
-): TurnEditFile[] {
-  const byPath = new Map<string, TurnEditFile>();
-  const seenCallsByPath = new Map<string, Set<string>>();
-  for (const entry of entries) {
-    if (
-      entry.kind !== "write" &&
-      entry.kind !== "edit" &&
-      entry.kind !== "delete"
-    ) {
-      continue;
-    }
-    let item = byPath.get(entry.abs_path);
-    if (!item) {
-      const { relPath, displayPath, workspace } = toRepoRelative(
-        entry.abs_path,
-        projectPath,
-      );
-      item = {
-        absPath: entry.abs_path,
-        relPath,
-        displayPath,
-        workspace,
-        kind: entry.kind,
-        addedLines: 0,
-        removedLines: 0,
-        hasCounts: false,
-      };
-      byPath.set(entry.abs_path, item);
-    } else {
-      item.kind = entry.kind;
-    }
-    const preview = entry.diff_preview;
-    if (preview) {
-      let dup = false;
-      if (entry.call_id) {
-        const callKey = `${entry.subagent_id ?? ""}\0${entry.call_id}`;
-        let seen = seenCallsByPath.get(entry.abs_path);
-        if (!seen) {
-          seen = new Set<string>();
-          seenCallsByPath.set(entry.abs_path, seen);
-        }
-        if (seen.has(callKey)) {
-          dup = true;
-        } else {
-          seen.add(callKey);
-        }
-      }
-      if (!dup) {
-        item.addedLines += preview.added_lines;
-        item.removedLines += preview.removed_lines;
-        item.hasCounts = true;
-      }
-    }
-  }
-  return Array.from(byPath.values());
-}
-
-export function chooseDiffWorkspace(files: TurnEditFile[]): string | null {
-  const counts = new Map<string, number>();
-  for (const f of files) {
-    const key = f.workspace ?? "";
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-  }
-  let bestKey = "";
-  let bestCount = -1;
-  for (const [key, count] of counts.entries()) {
-    if (
-      count > bestCount ||
-      (count === bestCount &&
-        (key === "" || (bestKey !== "" && key.localeCompare(bestKey) < 0)))
-    ) {
-      bestKey = key;
-      bestCount = count;
-    }
-  }
-  return bestKey || null;
-}
-
 export function editKindBadge(kind: TurnEditKind): {
   code: "W" | "E" | "D";
   label: string;
@@ -2426,11 +2322,13 @@ export function editKindBadge(kind: TurnEditKind): {
 }
 
 function TurnEditsCard(p: {
+  turnId: string;
   files: () => TurnEditFile[];
   onOpenFile?: (absPath: string) => void;
   onViewWorkingCopyDiff?: (req: {
     paths: string[];
     workspace: string | null;
+    turnScope?: TurnDiffScope;
   }) => void;
 }) {
   const [open, setOpen] = createSignal(false);
@@ -2488,6 +2386,7 @@ function TurnEditsCard(p: {
               p.onViewWorkingCopyDiff?.({
                 paths: list.map((f) => f.relPath),
                 workspace: chooseDiffWorkspace(list),
+                turnScope: `turn:${p.turnId}`,
               });
             }}
           >
@@ -2579,6 +2478,7 @@ function TurnView(p: {
   onViewWorkingCopyDiff?: (req: {
     paths: string[];
     workspace: string | null;
+    turnScope?: TurnDiffScope;
   }) => void;
   rewind?: (target: string) => Promise<void>;
 }) {
@@ -3106,6 +3006,7 @@ function TurnView(p: {
       </Show>
       <Show when={done() && p.editedFiles().length > 0}>
         <TurnEditsCard
+          turnId={p.t().turn_id}
           files={p.editedFiles}
           onOpenFile={p.onOpenFileLink}
           onViewWorkingCopyDiff={p.onViewWorkingCopyDiff}
@@ -3212,6 +3113,7 @@ export function Transcript(p: {
   onViewWorkingCopyDiff?: (req: {
     paths: string[];
     workspace: string | null;
+    turnScope?: TurnDiffScope;
   }) => void;
   rewind?: (id: string) => Promise<void>;
   children?: JSX.Element;

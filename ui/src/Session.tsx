@@ -623,6 +623,7 @@ export function SessionPane(p: {
                     filterPaths: paths,
                     filterBanner: "Working copy · may include other edits",
                     workspace,
+                    turnScope: "agent_all",
                   });
                 }}
                 onOpenJob={(job) => {
@@ -760,11 +761,12 @@ export function SessionPane(p: {
                   v().header.cwd ||
                   c.summary(session_key)?.project_path
                 }
-                onViewWorkingCopyDiff={({ paths, workspace }) => {
+                onViewWorkingCopyDiff={({ paths, workspace, turnScope }) => {
                   p.api().openDiff({
                     filterPaths: paths,
                     filterBanner: "Working copy · may include other edits",
                     workspace,
+                    turnScope,
                   });
                 }}
                 onResolveFileLink={(req) => resolveAndOpenFileLink(req)}

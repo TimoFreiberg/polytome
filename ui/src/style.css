@@ -6118,7 +6118,8 @@ input.jj-rev-input,
   gap: 4px;
 }
 .diff-preset-select,
-.diff-workspace-select {
+.diff-workspace-select,
+.diff-turn-select {
   width: auto;
   flex: 0 1 auto;
   min-width: 0;
@@ -6131,6 +6132,9 @@ input.jj-rev-input,
   background: var(--bg);
   color: var(--fg);
   max-width: 100%;
+}
+.diff-turn-select {
+  max-width: 260px;
 }
 .diff-custom-group {
   display: flex;
@@ -8403,9 +8407,68 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   background: var(--line);
 }
 .diff-preset-select.pt-select-trigger,
-.diff-workspace-select.pt-select-trigger {
+.diff-workspace-select.pt-select-trigger,
+.diff-turn-select.pt-select-trigger {
   height: 24px;
   background: var(--bg);
+}
+
+/* Z4: Retained built-in tool DiffPreview drawer inside DiffViewer */
+.diff-turn-previews {
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--rail);
+  overflow: hidden;
+}
+.diff-turn-previews-toggle {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: calc(12px * var(--pt-font-scale, 1));
+  text-align: left;
+  cursor: pointer;
+}
+.diff-turn-previews-toggle:hover {
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+}
+.diff-turn-previews-title {
+  font-weight: 500;
+}
+.diff-turn-previews-hint {
+  font-size: calc(11.5px * var(--pt-font-scale, 1));
+}
+.diff-turn-previews-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+}
+.diff-turn-preview-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.diff-turn-preview-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: calc(12px * var(--pt-font-scale, 1));
+}
+.diff-turn-preview-turn {
+  margin-left: auto;
+  flex: none;
+  font-size: calc(11px * var(--pt-font-scale, 1));
 }
 
 /* 2-column left-rail Settings modal */

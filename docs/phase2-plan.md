@@ -331,7 +331,7 @@ flowchart TD
 | **`Z1`** | **Open in External Editor** (local files/projects via `$VISUAL` / `code -g path:line` / `open`) | `pt-core`, `FileTree.tsx`, `Documents.tsx` | `C2` | `R` (opener stub) + `U` + `W`. **🖐** Real launch. |
 | **`Z2`** | **Shortcut Search & Rebinding** (filterable table, rebind, conflict detection, reset defaults) | `keys.ts`, `Shell.tsx` | `A2`, `N1` | `U` + `W` (rebind, conflict, reset). |
 | **`Z3`** | **Read-Only Session Info Tab** (plugins, skills, MCP, LSP, effective tools, permissions via existing routes) | `ui/src/SessionInfo.tsx`, `RightSidebar.tsx` | `B3` | `U` + `W` (against `pt-sim` MCP/plugin fixtures). |
-| **`Z4`** | **Agent Edits Across Earlier Turns** (per-turn filter in Diff/Changes tab built on `E1`/`F4`) | `DiffViewer.tsx` | `F4` | `U` + `W` (multi-turn fixture). |
+| **`Z4`** | **Agent Edits Across Earlier Turns** (optional per-turn filter in Diff/Changes tab built on `E1`/`F4`; operator is skeptical of per-turn diff filtering, preferring agents ending turns with clickable commit-range IDs for real workflows and finding per-turn diff useful only for quick ad-hoc sessions) | `turnDiff.ts`, `DiffViewer.tsx` | `F4` | `U` + `W` (multi-turn fixture). |
 | **`Z5`** | **Free Native PDF Preview** (`application/pdf` in `sandbox.rs` iframe; drop if non-trivial) | `pt-core/src/sandbox.rs`, `Documents.tsx` | `C2`, `E4` | `R` + **🖐** Bundled `.app` WKWebView check. |
 | **`Z9`** | **Final Integrated Release & Signed Bundle** (full `I` checkpoint + `./scripts/build-macos-app.sh` + `codesign --verify --deep --strict` + end-to-end journey tests + batched 🖐 checklist for Timo) | All crates + `ui/` | All landed slices | `I` + signed `.app` + handoff summary. |
 

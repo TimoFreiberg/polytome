@@ -48,6 +48,7 @@ import {
   subscribePaneScroll,
 } from "./Documents";
 import { setDiffFilterRequest } from "./DiffViewer";
+import type { TurnDiffScope } from "./turnDiff";
 import {
   RightSidebar,
   closeWorkbenchTabs,
@@ -73,6 +74,7 @@ export type WorkbenchActions = {
     filterPaths?: string[];
     filterBanner?: string;
     workspace?: string | null;
+    turnScope?: TurnDiffScope;
     pin?: boolean;
   }) => void;
   pinTab: (tabId: string) => void;
@@ -604,6 +606,7 @@ export function Workbench(p: {
     filterPaths?: string[];
     filterBanner?: string;
     workspace?: string | null;
+    turnScope?: TurnDiffScope;
     pin?: boolean;
   }) {
     if (opts?.filterPaths && opts.filterPaths.length > 0) {
@@ -611,6 +614,7 @@ export function Workbench(p: {
         paths: opts.filterPaths,
         banner: opts.filterBanner ?? "Working copy · may include other edits",
         workspace: opts.workspace ?? null,
+        turnScope: opts.turnScope,
       });
     }
     openPane(

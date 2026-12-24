@@ -35,10 +35,18 @@ import {
   X,
 } from "lucide-solid";
 import type {
+  EvidenceEntry,
   VcsCommitSummary,
   VcsDiffDocument,
   VcsDiffSpec,
 } from "./bridge-contract";
+import { RetainedDiffPreviewView, editKindBadge } from "./Transcript";
+import {
+  buildSessionTurnDiffSummary,
+  resolveTurnScope,
+  turnScopeOptionLabel,
+  type TurnDiffScope,
+} from "./turnDiff";
 import { RpcCallError } from "./transport";
 import { writeClipboard } from "./model";
 import { hasOpenModal } from "./Modal";
@@ -125,6 +133,7 @@ export interface DiffFilterRequest {
   paths: string[];
   banner: string;
   workspace?: string | null;
+  turnScope?: TurnDiffScope;
   seq: number;
 }
 
@@ -149,6 +158,7 @@ export function setDiffFilterRequest(
         paths: [...req.paths],
         banner: req.banner,
         workspace: req.workspace ?? null,
+        turnScope: req.turnScope,
         seq: ++diffFilterSeq,
       },
     };
@@ -1112,6 +1122,21 @@ export function DiffViewer(p: DocumentProps) {
   const [filterBanner, setFilterBanner] = createSignal<string>("");
   const [refreshSeq, setRefreshSeq] = createSignal<number>(0);
 
+  // Z4: Per-turn agent edits filter state backed by persisted SessionEvidence.
+  // Operator note: The operator is skeptical of per-turn diff filtering (prefers
+  // agents ending turns with clickable commit-range IDs for real workflows, and
+  // only finds per-turn diff useful for quick ad-hoc sessions). Keep the selector
+  // hidden unless tool-edit evidence exists and never attribute dirty working-copy
+  // edits to an agent turn.
+  const [evidenceEntries, setEvidenceEntries] = createSignal<EvidenceEntry[]>(
+    [],
+  );
+  const [evidenceLoaded, setEvidenceLoaded] = createSignal<boolean>(false);
+  const [turnScope, setTurnScope] = createSignal<TurnDiffScope>("all");
+  const [turnPreviewsOpen, setTurnPreviewsOpen] = createSignal<boolean | null>(
+    null,
+  );
+
   // Commit tabs state: remembers the range's commits when drilling into a single commit tab.
   const [rangeCommits, setRangeCommits] = createSignal<VcsCommitSummary[]>([]);
   const [rangeBaseSpec, setRangeBaseSpec] = createSignal<VcsDiffSpec | null>(
@@ -1284,6 +1309,8 @@ export function DiffViewer(p: DocumentProps) {
       lastAppliedFilterKey = reqKey;
       batch(() => {
         setPendingJumpRef(null);
+        setTurnScope(req.turnScope ?? "all");
+        setTurnPreviewsOpen(null);
         setFilterPaths(req.paths);
         setFilterBanner(req.banner);
         setPreset("working_copy");
@@ -1301,6 +1328,8 @@ export function DiffViewer(p: DocumentProps) {
     if (!req && !lastAppliedFilterKey.startsWith(`${sessionKey}:`)) {
       lastAppliedFilterKey = reqKey;
       batch(() => {
+        setTurnScope("all");
+        setTurnPreviewsOpen(null);
         setFilterPaths([]);
         setFilterBanner("");
         setWorkspace("");
@@ -1311,10 +1340,179 @@ export function DiffViewer(p: DocumentProps) {
 
   function clearFilter() {
     batch(() => {
+      setTurnScope("all");
+      setTurnPreviewsOpen(null);
       setFilterPaths([]);
       setFilterBanner("");
     });
     clearDiffFilterRequest(p.view.session_key);
+  }
+
+  const evidenceTrigger = createMemo(
+    () => {
+      const key = p.view.session_key;
+      if (!key || key.startsWith("new:")) return null;
+      const turns = p.view.transcript.filter((item) => item.kind === "turn");
+      const turnIds = turns.map((t) => `${t.turn_id}:${t.prompt_id ?? ""}`);
+      const turnSig = turns
+        .map(
+          (t) =>
+            `${t.turn_id}:${t.prompt_id ?? ""}:${t.completion.state}:${t.activity_groups.reduce((n, g) => n + g.items.length, 0)}`,
+        )
+        .join("|");
+      const jobSig = p.view.attached.jobs
+        .map((j) => `${j.handle}:${j.status}`)
+        .join(",");
+      return {
+        key,
+        epoch: p.view.daemon_epoch,
+        turnIds,
+        sig: `${key}\0${p.view.daemon_epoch}\0${turnSig}\0${jobSig}`,
+      };
+    },
+    undefined,
+    { equals: (a, b) => a?.sig === b?.sig },
+  );
+
+  let evidenceReqSeq = 0;
+  let lastEvidenceScope: {
+    key: string;
+    epoch: string;
+    turnIds: string[];
+  } | null = null;
+  onCleanup(() => {
+    evidenceReqSeq += 1;
+  });
+  createEffect(() => {
+    const trig = evidenceTrigger();
+    const reqId = ++evidenceReqSeq;
+    if (!trig) {
+      lastEvidenceScope = null;
+      batch(() => {
+        setEvidenceEntries([]);
+        setEvidenceLoaded(true);
+      });
+      return;
+    }
+    const prev = lastEvidenceScope;
+    const scopeInvalidated =
+      prev !== null &&
+      (prev.key !== trig.key ||
+        prev.epoch !== trig.epoch ||
+        trig.turnIds.length < prev.turnIds.length ||
+        prev.turnIds.some((id, i) => trig.turnIds[i] !== id));
+    if (scopeInvalidated) {
+      batch(() => {
+        setEvidenceEntries([]);
+        setEvidenceLoaded(false);
+      });
+    }
+    lastEvidenceScope = {
+      key: trig.key,
+      epoch: trig.epoch,
+      turnIds: trig.turnIds,
+    };
+    void p.client
+      .call({ type: "session_evidence", session_key: trig.key })
+      .then((res) => {
+        if (reqId === evidenceReqSeq) {
+          batch(() => {
+            setEvidenceEntries(res.entries ?? []);
+            setEvidenceLoaded(true);
+          });
+        }
+      })
+      .catch(() => {
+        if (reqId === evidenceReqSeq) {
+          batch(() => {
+            setEvidenceEntries([]);
+            setEvidenceLoaded(true);
+          });
+        }
+      });
+  });
+
+  const turnSummary = createMemo(() =>
+    buildSessionTurnDiffSummary(
+      p.view.transcript,
+      evidenceEntries(),
+      p.client.summary(p.view.session_key)?.project_path ||
+        p.view.header.project_cwd ||
+        p.view.header.cwd ||
+        undefined,
+    ),
+  );
+
+  const activeTurnResolution = createMemo(() =>
+    resolveTurnScope(turnSummary(), turnScope()),
+  );
+
+  const turnScopeOptions = createMemo<SelectOption<TurnDiffScope>[]>(() => {
+    const summary = turnSummary();
+    if (summary.turns.length === 0) return [];
+    const totalCount = summary.allFiles.length;
+    const opts: SelectOption<TurnDiffScope>[] = [
+      { value: "all", label: "All workspace changes" },
+      {
+        value: "agent_all",
+        label: `All agent-edited files (${totalCount})`,
+      },
+      ...summary.turns.map((group, idx) => ({
+        value: group.scopeId,
+        label: turnScopeOptionLabel(group),
+        separatorBefore: idx === 0,
+      })),
+    ];
+    return opts;
+  });
+
+  createEffect(() => {
+    const scope = turnScope();
+    if (scope === "all" || !evidenceLoaded()) return;
+    const resolved = activeTurnResolution();
+    if (!resolved.valid) {
+      // Selected turn disappeared (e.g. after rewind); reset cleanly.
+      clearFilter();
+      return;
+    }
+    const curPaths = untrack(filterPaths);
+    const samePaths =
+      curPaths.length === resolved.paths.length &&
+      curPaths.every((v, i) => v === resolved.paths[i]);
+    if (!samePaths || untrack(filterBanner) !== resolved.banner) {
+      batch(() => {
+        setFilterPaths(resolved.paths);
+        setFilterBanner(resolved.banner);
+      });
+    }
+  });
+
+  function selectTurnScope(next: TurnDiffScope) {
+    if (next === "all") {
+      clearFilter();
+      return;
+    }
+    const resolved = resolveTurnScope(turnSummary(), next);
+    if (!resolved.valid) {
+      clearFilter();
+      return;
+    }
+    batch(() => {
+      setPendingJumpRef(null);
+      setTurnScope(next);
+      setTurnPreviewsOpen(null);
+      setFilterPaths(resolved.paths);
+      setFilterBanner(resolved.banner);
+      setPreset("working_copy");
+      edit("@");
+      setSelectedCommitId(null);
+      setRangeCommits([]);
+      setRangeBaseSpec(null);
+      apply({ kind: "working_copy" });
+      setWorkspace(resolved.workspace ?? "");
+      setRefreshSeq((n) => n + 1);
+    });
+    void refreshWorkspaces();
   }
 
   const diffQuery = createMemo(() => ({
@@ -4468,6 +4666,17 @@ export function DiffViewer(p: DocumentProps) {
               onChange={(val) => selectWorkspace(val)}
             />
           </Show>
+          <Show when={turnSummary().turns.length > 0}>
+            <Select<TurnDiffScope>
+              class="diff-turn-select"
+              size="sm"
+              ariaLabel="Agent turn edits filter"
+              attrs={{ "data-diff-turn-filter": "" }}
+              value={turnScope()}
+              options={turnScopeOptions()}
+              onChange={(val) => selectTurnScope(val)}
+            />
+          </Show>
           <div
             class="diff-custom-group"
             data-diff-custom-mode={
@@ -5221,6 +5430,99 @@ export function DiffViewer(p: DocumentProps) {
             onScroll={onScrollerScroll}
           >
           <div class="doc-inner diff-main-inner">
+            <Show
+              when={
+                turnScope() !== "all" &&
+                activeTurnResolution().previews.length > 0
+              }
+            >
+              {(() => {
+                const previews = () => activeTurnResolution().previews;
+                const expanded = () => {
+                  const explicit = turnPreviewsOpen();
+                  if (explicit !== null) return explicit;
+                  return !data.loading && files().length === 0;
+                };
+                return (
+                  <section
+                    class="diff-turn-previews"
+                    data-diff-turn-previews
+                    data-expanded={expanded() ? "true" : "false"}
+                  >
+                    <button
+                      type="button"
+                      class="diff-turn-previews-toggle"
+                      data-diff-turn-previews-toggle
+                      aria-expanded={expanded()}
+                      onClick={() => setTurnPreviewsOpen(!expanded())}
+                    >
+                      <Show
+                        when={expanded()}
+                        fallback={<ChevronRight class="disclosure" />}
+                      >
+                        <ChevronDown class="disclosure" />
+                      </Show>
+                      <span class="diff-turn-previews-title">
+                        Recorded tool previews ({previews().length})
+                      </span>
+                      <span class="diff-turn-previews-hint muted">
+                        Snapshot from built-in file tools; working copy below
+                        may differ
+                      </span>
+                    </button>
+                    <Show when={expanded()}>
+                      <div
+                        class="diff-turn-previews-list"
+                        data-diff-turn-previews-list
+                      >
+                        <For each={previews()}>
+                          {(item) => {
+                            const badge = editKindBadge(item.kind);
+                            return (
+                              <div
+                                class="diff-turn-preview-item"
+                                data-diff-turn-preview={item.relPath}
+                              >
+                                <div class="diff-turn-preview-meta">
+                                  <span
+                                    class={`diff-status ${badge.cls}`}
+                                    title={badge.label}
+                                    aria-label={badge.label}
+                                  >
+                                    {badge.code}
+                                  </span>
+                                  <span
+                                    class="mono truncate"
+                                    title={item.relPath}
+                                  >
+                                    {item.displayPath}
+                                  </span>
+                                  <Show when={item.workspace}>
+                                    {(ws) => (
+                                      <span class="file-ws-badge mono">
+                                        .workspaces/{ws()}
+                                      </span>
+                                    )}
+                                  </Show>
+                                  <Show when={turnScope() === "agent_all"}>
+                                    <span class="muted mono diff-turn-preview-turn">
+                                      Turn {item.turnNumber}
+                                    </span>
+                                  </Show>
+                                </div>
+                                <RetainedDiffPreviewView
+                                  preview={item.preview}
+                                />
+                              </div>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </Show>
+                  </section>
+                );
+              })()}
+            </Show>
             <Show
               when={!diffError()}
               fallback={

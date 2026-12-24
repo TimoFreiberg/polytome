@@ -1,0 +1,170 @@
+import { describe, expect, it } from "vitest";
+import type {
+  DiffPreviewSummary,
+  EvidenceEntry,
+  TranscriptItem,
+} from "./bridge-contract";
+import {
+  buildSessionTurnDiffSummary,
+  formatTurnPromptSnippet,
+  resolveTurnScope,
+  turnScopeOptionLabel,
+} from "./turnDiff";
+
+function makeTurn(
+  turnId: string,
+  promptId: string,
+  promptText: string,
+): TranscriptItem {
+  return {
+    kind: "turn",
+    turn_id: turnId,
+    prompt_id: promptId,
+    user_prompt: { text: promptText },
+    pre_answer_prose: [],
+    activity_groups: [],
+    final_answer_markdown: "Done.",
+    completion: { state: "completed_collapsed", duration_ms: 100 },
+  };
+}
+
+function makePreview(path: string, added = 1, removed = 0): DiffPreviewSummary {
+  return {
+    summary: `Edited ${path} (+${added} -${removed})`,
+    old_path: path,
+    new_path: path,
+    added_lines: added,
+    removed_lines: removed,
+    omitted_line_count: 0,
+    lines: [{ kind: "added", text: "new line" }],
+  };
+}
+
+describe("turnDiff (Z4)", () => {
+  it("groups multi-turn edits, ignores reads/cwd and stale prompt_ids, and preserves previews", () => {
+    const transcript: TranscriptItem[] = [
+      makeTurn("t1", "p1", "Update   Dashboard\nlayout"),
+      makeTurn("t2", "p2", "Apply scripted file-tool edits in workspace a"),
+    ];
+    const entries: EvidenceEntry[] = [
+      {
+        call_id: "r1",
+        prompt_id: "p1",
+        turn_index: 0,
+        kind: "read",
+        abs_path: "/repo/src/latency.ts",
+      },
+      {
+        call_id: "e1",
+        prompt_id: "p1",
+        turn_index: 0,
+        kind: "edit",
+        abs_path: "/repo/src/Dashboard.tsx",
+        diff_preview: makePreview("src/Dashboard.tsx", 2, 1),
+      },
+      // Duplicate call_id should be deduped in both file counts and previews
+      {
+        call_id: "e1",
+        prompt_id: "p1",
+        turn_index: 0,
+        kind: "edit",
+        abs_path: "/repo/src/Dashboard.tsx",
+        diff_preview: makePreview("src/Dashboard.tsx", 2, 1),
+      },
+      {
+        call_id: "e2",
+        prompt_id: "p2",
+        turn_index: 1,
+        kind: "write",
+        abs_path: "/repo/.workspaces/a/generated.md",
+        diff_preview: makePreview(".workspaces/a/generated.md", 3, 0),
+      },
+      {
+        call_id: "e3",
+        prompt_id: "p2",
+        turn_index: 1,
+        kind: "delete",
+        abs_path: "/repo/src/obsolete.ts",
+        diff_preview: makePreview("src/obsolete.ts", 0, 4),
+      },
+      // Stale evidence from a rewound prompt_id must not leak into surviving turns
+      {
+        call_id: "stale",
+        prompt_id: "p-rewound",
+        turn_index: 1,
+        kind: "edit",
+        abs_path: "/repo/src/ghost.ts",
+        diff_preview: makePreview("src/ghost.ts", 1, 0),
+      },
+    ];
+
+    const summary = buildSessionTurnDiffSummary(transcript, entries, "/repo");
+    expect(summary.turns).toHaveLength(2);
+
+    expect(summary.turns[0].scopeId).toBe("turn:t1");
+    expect(summary.turns[0].turnNumber).toBe(1);
+    expect(summary.turns[0].promptSnippet).toBe("Update Dashboard layout");
+    expect(summary.turns[0].files.map((f) => f.relPath)).toEqual([
+      "src/Dashboard.tsx",
+    ]);
+    expect(summary.turns[0].previews).toHaveLength(1);
+    expect(turnScopeOptionLabel(summary.turns[0])).toBe(
+      "Turn 1: Update Dashboard layout (1 file)",
+    );
+
+    expect(summary.turns[1].scopeId).toBe("turn:t2");
+    expect(summary.turns[1].turnNumber).toBe(2);
+    expect(summary.turns[1].files.map((f) => f.relPath)).toEqual([
+      ".workspaces/a/generated.md",
+      "src/obsolete.ts",
+    ]);
+    expect(summary.turns[1].previews).toHaveLength(2);
+    expect(summary.allFiles.map((f) => f.relPath)).toEqual([
+      "src/Dashboard.tsx",
+      ".workspaces/a/generated.md",
+      "src/obsolete.ts",
+    ]);
+    expect(summary.allPreviews).toHaveLength(3);
+  });
+
+  it("truncates long prompt snippets cleanly", () => {
+    expect(formatTurnPromptSnippet("   ", 20)).toBe("");
+    expect(
+      formatTurnPromptSnippet("Refactor the entire authentication pipeline", 20),
+    ).toBe("Refactor the entire…");
+  });
+
+  it("resolves scopes honestly and invalidates rewound turns", () => {
+    const transcript: TranscriptItem[] = [makeTurn("t1", "p1", "First turn")];
+    const entries: EvidenceEntry[] = [
+      {
+        call_id: "e1",
+        prompt_id: "p1",
+        turn_index: 0,
+        kind: "edit",
+        abs_path: "/repo/a.ts",
+        diff_preview: makePreview("a.ts", 1, 1),
+      },
+    ];
+    const summary = buildSessionTurnDiffSummary(transcript, entries, "/repo");
+
+    const allScope = resolveTurnScope(summary, "all");
+    expect(allScope.valid).toBe(true);
+    expect(allScope.paths).toEqual([]);
+
+    const agentAll = resolveTurnScope(summary, "agent_all");
+    expect(agentAll.valid).toBe(true);
+    expect(agentAll.paths).toEqual(["a.ts"]);
+    expect(agentAll.banner).toContain("Working copy · may include other edits");
+    expect(agentAll.previews).toHaveLength(1);
+
+    const turn1 = resolveTurnScope(summary, "turn:t1");
+    expect(turn1.valid).toBe(true);
+    expect(turn1.banner).toContain("Working copy · may include other edits");
+    expect(turn1.banner).toContain("Turn 1");
+
+    const missing = resolveTurnScope(summary, "turn:t2");
+    expect(missing.valid).toBe(false);
+    expect(missing.paths).toEqual([]);
+  });
+});

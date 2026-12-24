@@ -90,6 +90,8 @@ Treat a JJ diff as an explicitly scoped, read-only document. Provide a changed-f
 
 For completed turns, show an honest `"Edited N files (via tools)"` card built from Polytoken's built-in file tool results (`write_target` + bounded `DiffPreview`, explicitly excluding shell edits and truncated on rewind). Never label a dirty working copy as “Last turn”.
 
+When a session has persisted built-in tool edits, the Diff tab optionally exposes a quiet per-turn filter (`All workspace changes`, `All agent-edited files (N)`, and `Turn K: <prompt snippet> (M files)`) backed by `evidence.rs`. Selecting a turn filters the working-copy JJ diff while keeping the honest `"Working copy · may include other edits"` notice and exposes a collapsible drawer of each file's retained tool `DiffPreview` so overwritten or deleted earlier edits stay inspectable. Note that the operator is skeptical of per-turn diff filtering in general — for real workflows they prefer agents ending turns with clickable commit-range IDs, and only find per-turn diff useful for quick ad-hoc sessions — so the selector stays hidden whenever no tool-edit evidence exists and never clutters the default diff view.
+
 ## Composer and transcript follow-ups
 
 - `/clear` asks for confirmation with Cancel focused. `/feedback` opens an editable report to Polytoken and requires an explicit Send. Preserve the draft on cancellation or failure.

@@ -67,13 +67,14 @@ flowchart TD
 - **Boundaries:** `ui/src/SessionInfo.tsx` (new), `ui/src/RightSidebar.tsx`, `ui/src/Workbench.tsx`, `ui/src/CommandPalette.tsx`, `ui/src/style.css`.
 - **Verify:** `U` + `W` + `V` against `pt-sim` catalog/MCP/LSP fixtures (normal + narrow screenshots).
 
-### `Z4` · Agent Edits Across Earlier Turns
+### `Z4` · Agent Edits Across Earlier Turns *(Implemented)*
 - **Goal:** Let the operator filter changes in the Diff/Changes tab by any earlier turn in the session using the persisted `evidence.rs` index.
+- **Operator note:** The operator is skeptical of per-turn diff filtering — for real workflows they prefer agents ending turns with clickable commit-range IDs, and only find per-turn diff useful for quick ad-hoc sessions. The selector therefore stays hidden when no tool-edit evidence exists and defaults to unfiltered workspace changes.
 - **Behavior & acceptance:**
   - Add a turn-scope selector in `DiffViewer.tsx`: `All workspace changes`, `All agent-edited files (N)`, and per-turn entries `Turn K: <prompt snippet> (M files)` populated from `SessionEvidenceResponse`.
   - Selecting a turn filters the working-copy JJ diff (retaining the honest `"Working copy · may include other edits"` notice — never misattributing dirty working-copy edits) and exposes each file's retained `DiffPreview` from `EvidenceEntry` so overwritten/deleted earlier edits remain inspectable.
   - Reuses existing rewind truncation of `evidence.rs`.
-- **Boundaries:** `ui/src/DiffViewer.tsx`, `ui/src/Transcript.tsx`, `ui/src/style.css`.
+- **Boundaries:** `ui/src/turnDiff.ts`, `ui/src/DiffViewer.tsx`, `ui/src/Transcript.tsx`, `ui/src/Workbench.tsx`, `ui/src/Session.tsx`, `ui/src/style.css`.
 - **Verify:** `U` + `W` + `V` + `F` (multi-turn `pt-sim` fixture + rewind test).
 
 ### `Z2b` · Shortcut Search, Category Grouping & Conflict Naming
