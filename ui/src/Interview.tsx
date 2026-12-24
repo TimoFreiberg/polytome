@@ -11,6 +11,12 @@ import DOMPurify from "dompurify";
 import { marked } from "marked";
 import { Check, ChevronDown, ChevronUp } from "lucide-solid";
 import { local, persist } from "./model";
+import {
+  interviewDraftStoreKey,
+  restoreInterviewDraft,
+  type InterviewAnswer,
+  type InterviewDraft,
+} from "./drafts";
 import type { PendingInterrogative } from "./bridge-contract";
 import { openExternalUrl } from "./transport";
 import { Markdown } from "./Transcript";
@@ -92,11 +98,7 @@ type Question = {
   }[];
   allow_free_text?: boolean;
 };
-type Answer = {
-  question_id: string;
-  selected_option_ids: string[];
-  free_text: string | null;
-};
+type Answer = InterviewAnswer;
 type PlanHandoffLabels = {
   implement_new_context?: string;
   implement_current_context?: string;
@@ -200,6 +202,10 @@ export function Interview(p: Props) {
     permission_classifier_unsure_report?: ClassifierUnsureReport;
   };
   let mirror: number | undefined;
+  let pendingMirrorValue: { hasValue: boolean; value: unknown | null } = {
+    hasValue: false,
+    value: null,
+  };
   let rootEl: HTMLDivElement | undefined;
   let scopeWrapEl: HTMLDivElement | undefined;
   let scopeMenuEl: HTMLDivElement | undefined;
@@ -207,10 +213,39 @@ export function Interview(p: Props) {
   let answerTextarea: HTMLTextAreaElement | undefined;
   let feedbackTextarea: HTMLTextAreaElement | undefined;
 
-  function mirrorDraft(value: unknown | null) {
-    clearTimeout(mirror);
-    if (!p.saveDraft) return;
-    mirror = window.setTimeout(() => p.saveDraft?.(value), 180);
+  function flushMirrorDraft() {
+    if (mirror !== undefined) {
+      clearTimeout(mirror);
+      mirror = undefined;
+    }
+    if (!pendingMirrorValue.hasValue) return;
+    const value = pendingMirrorValue.value;
+    pendingMirrorValue = { hasValue: false, value: null };
+    p.saveDraft?.(value);
+  }
+
+  function mirrorDraft(value: unknown | null, immediate = false) {
+    if (mirror !== undefined) {
+      clearTimeout(mirror);
+      mirror = undefined;
+    }
+    if (!p.saveDraft) {
+      pendingMirrorValue = { hasValue: false, value: null };
+      return;
+    }
+    if (immediate) {
+      pendingMirrorValue = { hasValue: false, value: null };
+      p.saveDraft(value);
+      return;
+    }
+    pendingMirrorValue = { hasValue: true, value };
+    mirror = window.setTimeout(() => {
+      mirror = undefined;
+      if (!pendingMirrorValue.hasValue) return;
+      const latest = pendingMirrorValue.value;
+      pendingMirrorValue = { hasValue: false, value: null };
+      p.saveDraft?.(latest);
+    }, 180);
   }
   function promptText() {
     return (
@@ -246,16 +281,10 @@ export function Interview(p: Props) {
     return data.action_labels?.[decision] || decision.replaceAll("_", " ");
   }
   const list = data.questions ?? [],
-    key = "interview:" + JSON.stringify([p.session, p.request.id]);
-  const empty = {
-    index: 0,
-    answers: list.map<Answer>((q) => ({
-      question_id: q.id,
-      selected_option_ids: [],
-      free_text: null,
-    })),
-  };
-  const [draft, change] = createSignal(local(key, empty)),
+    key = "interview:" + interviewDraftStoreKey(p.session, p.request.id);
+  const [draft, change] = createSignal<InterviewDraft>(
+      restoreInterviewDraft(local(key, null), p.request),
+    ),
     [error, fail] = createSignal(""),
     [pending, wait] = createSignal(false),
     [scope, setScope] = createSignal(""),
@@ -265,8 +294,12 @@ export function Interview(p: Props) {
       left: 8,
       maxHeight: 320,
     }),
-    [feedback, edit] = createSignal(""),
     [collapsed, setCollapsed] = createSignal(false);
+
+  const feedback = () => draft().feedback;
+  function edit(value: string) {
+    save({ ...draft(), feedback: value });
+  }
 
   const i = () => draft().index,
     q = () => list[i()],
@@ -341,7 +374,7 @@ export function Interview(p: Props) {
     return `${data.title || p.request.kind.replaceAll("_", " ")} waiting`;
   }
 
-  function save(value: typeof empty) {
+  function save(value: InterviewDraft) {
     change(value);
     fail(persist(key, value) ? "" : "Draft storage unavailable");
     mirrorDraft(value);
@@ -373,8 +406,12 @@ export function Interview(p: Props) {
     wait(true);
     try {
       await p.submit(value);
-      localStorage.removeItem("pt:" + key);
-      mirrorDraft(null);
+      try {
+        localStorage.removeItem("pt:" + key);
+      } catch {
+        // Ignore storage removal errors.
+      }
+      mirrorDraft(null, true);
     } catch (e) {
       wait(false);
       fail(String(e));
@@ -604,7 +641,7 @@ export function Interview(p: Props) {
     onCleanup(() => {
       window.removeEventListener("keydown", keypress);
       chatEl?.removeEventListener("mousedown", onChatMouseDown);
-      clearTimeout(mirror);
+      flushMirrorDraft();
     });
   });
 

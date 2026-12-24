@@ -29,6 +29,10 @@ import { fsTarget } from "./FileTree";
 import { fileUriPath } from "./links";
 import { normalizeRepoPath } from "./MarkdownView";
 import { Interview } from "./Interview";
+import {
+  interviewDraftStoreKey,
+  interviewRequestFingerprint,
+} from "./drafts";
 import { Document } from "./Documents";
 import { OverviewPopover } from "./OverviewPopover";
 import { TodoBar } from "./TodoBar";
@@ -934,40 +938,44 @@ export function SessionPane(p: {
                   }}
                 />
               </Show>
-              <Show when={v().interrogatives[0]?.id} keyed>
-                {(_id) => {
-                  const q = v().interrogatives[0];
+              <Show
+                when={
+                  v().interrogatives[0]
+                    ? `${v().interrogatives[0].id}\0${interviewRequestFingerprint(v().interrogatives[0])}`
+                    : undefined
+                }
+                keyed
+              >
+                {(_key) => {
+                  const req = v().interrogatives[0];
+                  if (!req) return null;
                   return (
-                    <Show when={q} keyed>
-                      {(req) => (
-                        <Interview
-                          session={session_key}
-                          request={req}
-                          contextClearDisabled={
-                            v().catalog?.context_clear_disabled
-                          }
-                          saveDraft={(value) => {
-                            void c
-                              .putStore(
-                                "interview_drafts",
-                                session_key + ":" + req.id,
-                                value,
-                              )
-                              .catch(() => {});
-                          }}
-                          submit={async (response) => {
-                            const ack = await c.call({
-                              type: "respond_interrogative",
-                              session_key,
-                              interrogative_id: req.id,
-                              response,
-                            });
-                            if (!ack.applied)
-                              throw Error("Response not acknowledged");
-                          }}
-                        />
-                      )}
-                    </Show>
+                    <Interview
+                      session={session_key}
+                      request={req}
+                      contextClearDisabled={
+                        v().catalog?.context_clear_disabled
+                      }
+                      saveDraft={(value) => {
+                        void c
+                          .putStore(
+                            "interview_drafts",
+                            interviewDraftStoreKey(session_key, req.id),
+                            value,
+                          )
+                          .catch(() => {});
+                      }}
+                      submit={async (response) => {
+                        const ack = await c.call({
+                          type: "respond_interrogative",
+                          session_key,
+                          interrogative_id: req.id,
+                          response,
+                        });
+                        if (!ack.applied)
+                          throw Error("Response not acknowledged");
+                      }}
+                    />
                   );
                 }}
               </Show>

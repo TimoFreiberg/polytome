@@ -1,6 +1,7 @@
 import { createSignal } from "solid-js";
 import { local, persist } from "./model";
 import type { ReferenceItem } from "./references";
+import type { PendingInterrogative } from "./bridge-contract";
 
 export type DraftImage = { media_type: string; data_base64: string };
 export type PasteBlock = {
@@ -363,6 +364,53 @@ export function recordRejectedFirstPrompt(
   }
 }
 
+export function swapStashedRecallDraft(
+  current: DraftPayload,
+): DraftPayload | null {
+  if (!current.recall_stash) return null;
+  const target = cloneDraftBasePayload(current.recall_stash);
+  const nextStash = isBaseDraftPayloadNonEmpty(current)
+    ? cloneDraftBasePayload(current)
+    : null;
+  const failedPrompt = current.failed_prompt
+    ? {
+        payload: cloneDraftBasePayload(current.failed_prompt.payload),
+        error: current.failed_prompt.error,
+      }
+    : null;
+  return {
+    ...target,
+    recall_stash: nextStash,
+    failed_prompt: failedPrompt,
+  };
+}
+
+export function restoreRejectedFirstPromptPayload(
+  current: DraftPayload,
+): DraftPayload | null {
+  if (!current.failed_prompt) return null;
+  const target = cloneDraftBasePayload(current.failed_prompt.payload);
+  const currentStash = current.recall_stash
+    ? cloneDraftBasePayload(current.recall_stash)
+    : null;
+  const hasCurrent = isBaseDraftPayloadNonEmpty(current);
+  let nextStash: DraftBasePayload | null = currentStash;
+  let nextFailed: RejectedFirstPrompt | null = null;
+  if (hasCurrent && !currentStash) {
+    nextStash = cloneDraftBasePayload(current);
+  } else if (hasCurrent && currentStash) {
+    nextFailed = {
+      payload: cloneDraftBasePayload(current),
+      error: "Previous draft saved while restoring rejected prompt",
+    };
+  }
+  return {
+    ...target,
+    recall_stash: nextStash,
+    failed_prompt: nextFailed,
+  };
+}
+
 export function restoreRecoveredPrompt(
   sessionKey: string,
   restored: DraftBasePayload,
@@ -391,7 +439,14 @@ export function restoreRecoveredPrompt(
   const next: DraftPayload = {
     ...restoredCopy,
     recall_stash: nextStash,
-    ...(existing?.failed_prompt ? { failed_prompt: existing.failed_prompt } : {}),
+    ...(existing?.failed_prompt
+      ? {
+          failed_prompt: {
+            payload: cloneDraftBasePayload(existing.failed_prompt.payload),
+            error: existing.failed_prompt.error,
+          },
+        }
+      : {}),
   };
   recordDraftEdit(sessionKey, next, writeStore);
   const state = stateFor(sessionKey);
@@ -533,4 +588,170 @@ export function reconcileAcceptedDraft(
   }
   state.clearMounted?.();
   return true;
+}
+
+export type InterviewQuestionMeta = {
+  id: string;
+  mode: "single_select" | "multi_select" | "text";
+  options?: { id: string }[];
+  allow_free_text?: boolean;
+};
+
+export type InterviewAnswer = {
+  question_id: string;
+  selected_option_ids: string[];
+  free_text: string | null;
+};
+
+export type InterviewDraft = {
+  fingerprint: string;
+  index: number;
+  answers: InterviewAnswer[];
+  feedback: string;
+};
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+export function interviewDraftStoreKey(
+  sessionKey: string,
+  requestId: string,
+): string {
+  return JSON.stringify([sessionKey, requestId]);
+}
+
+export function interviewRequestFingerprint(
+  request: PendingInterrogative,
+): string {
+  const payload = (request.payload ?? {}) as {
+    questions?: InterviewQuestionMeta[];
+    clarification_options?: { label: string; key?: string; id?: string }[];
+    plan_text?: string;
+    title?: string;
+    question?: string;
+    proposed_summary?: string;
+    text?: string;
+  };
+  const questions = Array.isArray(payload.questions)
+    ? payload.questions.map((q) => ({
+        id: q.id,
+        mode: q.mode,
+        allow_free_text: Boolean(q.allow_free_text),
+        options: (q.options ?? []).map((o) => o.id),
+      }))
+    : [];
+  const clarificationOptions = Array.isArray(payload.clarification_options)
+    ? payload.clarification_options.map((o) => o.id ?? o.key ?? o.label)
+    : [];
+  const prompt =
+    questions.length > 0
+      ? ""
+      : payload.plan_text ||
+        payload.proposed_summary ||
+        payload.question ||
+        request.question ||
+        payload.text ||
+        "";
+  return JSON.stringify({
+    kind: request.kind,
+    questions,
+    clarification_options: clarificationOptions,
+    prompt,
+  });
+}
+
+export function createEmptyInterviewDraft(
+  request: PendingInterrogative,
+): InterviewDraft {
+  const payload = (request.payload ?? {}) as {
+    questions?: InterviewQuestionMeta[];
+  };
+  const list = Array.isArray(payload.questions) ? payload.questions : [];
+  return {
+    fingerprint: interviewRequestFingerprint(request),
+    index: 0,
+    answers: list.map<InterviewAnswer>((q) => ({
+      question_id: q.id,
+      selected_option_ids: [],
+      free_text: null,
+    })),
+    feedback: "",
+  };
+}
+
+export function restoreInterviewDraft(
+  raw: unknown,
+  request: PendingInterrogative,
+): InterviewDraft {
+  const empty = createEmptyInterviewDraft(request);
+  if (!isPlainObject(raw)) return empty;
+  const fingerprint = empty.fingerprint;
+  if (raw.fingerprint !== fingerprint) return empty;
+
+  const payload = (request.payload ?? {}) as {
+    questions?: InterviewQuestionMeta[];
+  };
+  const list = Array.isArray(payload.questions) ? payload.questions : [];
+
+  const rawIndex = raw.index;
+  const index =
+    typeof rawIndex === "number" &&
+    Number.isInteger(rawIndex) &&
+    rawIndex >= 0 &&
+    rawIndex <= list.length
+      ? rawIndex
+      : 0;
+
+  const rawAnswers = Array.isArray(raw.answers) ? raw.answers : [];
+  if (list.length > 0 && rawAnswers.length !== list.length) {
+    return empty;
+  }
+  const answers: InterviewAnswer[] = [];
+  for (let idx = 0; idx < list.length; idx += 1) {
+    const q = list[idx];
+    const candidate = rawAnswers[idx];
+    if (!isPlainObject(candidate) || candidate.question_id !== q.id) {
+      return empty;
+    }
+    const validOptionIds = new Set((q.options ?? []).map((o) => o.id));
+    const rawSelected = Array.isArray(candidate.selected_option_ids)
+      ? candidate.selected_option_ids
+      : [];
+    const filteredSelected: string[] = [];
+    for (const optId of rawSelected) {
+      if (
+        typeof optId === "string" &&
+        validOptionIds.has(optId) &&
+        !filteredSelected.includes(optId)
+      ) {
+        filteredSelected.push(optId);
+      }
+    }
+    const selected_option_ids =
+      q.mode === "text"
+        ? []
+        : q.mode === "single_select"
+          ? filteredSelected.slice(0, 1)
+          : filteredSelected;
+    const allowsFreeText = q.mode === "text" || Boolean(q.allow_free_text);
+    const free_text =
+      allowsFreeText && typeof candidate.free_text === "string"
+        ? candidate.free_text
+        : null;
+    answers.push({
+      question_id: q.id,
+      selected_option_ids,
+      free_text,
+    });
+  }
+
+  const feedback = typeof raw.feedback === "string" ? raw.feedback : "";
+
+  return {
+    fingerprint,
+    index,
+    answers,
+    feedback,
+  };
 }

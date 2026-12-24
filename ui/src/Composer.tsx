@@ -89,6 +89,8 @@ import {
   registerMountedDraftEditor,
   removeQueuedItemPayload,
   restoreRecoveredPrompt,
+  restoreRejectedFirstPromptPayload,
+  swapStashedRecallDraft,
   saveQueuedItemPayload,
   type DraftBasePayload,
   type DraftImage,
@@ -393,7 +395,10 @@ export function Composer(p: {
     [localSent, setLocalSent] = createSignal<string[]>(
       local<string[]>(histKey, []),
     ),
-    [sharedHistory, setSharedHistory] = createSignal<string[]>([]),
+    [sharedHistoryState, setSharedHistoryState] = createSignal<{
+      identity: string;
+      entries: string[];
+    }>({ identity: "", entries: [] }),
     [reverseSearchOpen, setReverseSearchOpen] = createSignal(false),
     [reverseSearchQuery, setReverseSearchQuery] = createSignal(""),
     [reverseSearchIdx, setReverseSearchIdx] = createSignal(0),
@@ -1484,6 +1489,14 @@ export function Composer(p: {
     }
     return out;
   }
+  function sharedHistoryIdentity(pm = projectMeta()): string {
+    return JSON.stringify([pm.hostId, pm.path]);
+  }
+  function sharedHistory(): string[] {
+    const state = sharedHistoryState();
+    return state.identity === sharedHistoryIdentity() ? state.entries : [];
+  }
+  let lastSharedHistoryIdentity = sharedHistoryIdentity();
   function reverseSearchEntries(): string[] {
     const ordered = [...sharedHistory(), ...promptHistory()];
     const seen = new Set<string>();
@@ -1516,8 +1529,10 @@ export function Composer(p: {
   function mergedPromptHistory(): string[] {
     return reverseSearchEntries().reverse();
   }
-  function loadSharedHistory() {
-    const pm = projectMeta();
+  function loadSharedHistory(
+    pm = projectMeta(),
+    identity = sharedHistoryIdentity(pm),
+  ) {
     const reqSeq = ++reverseSearchReqSeq;
     if (pm.path && pm.hostId === "local") {
       void call({
@@ -1526,20 +1541,43 @@ export function Composer(p: {
         host_id: pm.hostId,
       })
         .then((res) => {
-          if (!isMounted || reqSeq !== reverseSearchReqSeq) return;
-          setSharedHistory(res.entries ?? []);
+          if (
+            !isMounted ||
+            reqSeq !== reverseSearchReqSeq ||
+            sharedHistoryIdentity() !== identity
+          ) {
+            return;
+          }
+          setSharedHistoryState({ identity, entries: res.entries ?? [] });
           setHistoryNotice(res.notice ?? null);
         })
         .catch(() => {
-          // Fall back cleanly to local session history.
+          if (
+            !isMounted ||
+            reqSeq !== reverseSearchReqSeq ||
+            sharedHistoryIdentity() !== identity
+          ) {
+            return;
+          }
+          setSharedHistoryState({ identity, entries: [] });
+          setHistoryNotice(null);
         });
+    } else {
+      setSharedHistoryState({ identity, entries: [] });
+      setHistoryNotice(null);
     }
   }
   createEffect(() => {
     const pm = projectMeta();
-    void pm.path;
-    void pm.hostId;
-    loadSharedHistory();
+    const identity = sharedHistoryIdentity(pm);
+    if (identity !== lastSharedHistoryIdentity) {
+      lastSharedHistoryIdentity = identity;
+      setSharedHistoryState({ identity, entries: [] });
+      historyIdx = -1;
+      stashedDraft = null;
+      resetReverseSearchState();
+    }
+    loadSharedHistory(pm, identity);
   });
   createEffect(() => {
     if (!reverseSearchOpen()) return;
@@ -2559,66 +2597,75 @@ export function Composer(p: {
   ) {
     if (queueBusy()) return;
     if (action !== "delete" && isSubmissionBlocked()) return;
+    const itemId = item.id;
+    const queueRevision = item.queue_revision;
+    const targetAction: "edit" | "delete" | SendTarget =
+      typeof action === "object"
+        ? {
+            generation: action.generation,
+            prompt_id: action.prompt_id,
+          }
+        : action;
     const queue = p.view.queued_inputs;
     const newest = queue.at(-1);
-    if (
-      newest?.id !== item.id ||
-      newest.queue_revision !== item.queue_revision
-    ) {
+    if (newest?.id !== itemId || newest.queue_revision !== queueRevision) {
       info("Queue changed. Check the latest prompt.");
       return;
     }
-    if (typeof item.queue_revision !== "number") {
+    if (typeof queueRevision !== "number") {
       info("Queue revision unavailable. Refresh the session.");
       return;
     }
-    if (typeof action === "object") {
+    if (typeof targetAction === "object") {
       const current = cancellableTurn();
       if (
         queue.length !== 1 ||
-        current?.generation !== action.generation ||
-        current.prompt_id !== action.prompt_id
+        current?.generation !== targetAction.generation ||
+        current.prompt_id !== targetAction.prompt_id
       ) {
         info("The turn or queue changed. Check the session before sending.");
         return;
       }
     }
     if (
-      action !== "delete" &&
+      targetAction !== "delete" &&
       stashedForRecall() &&
       isBaseDraftPayloadNonEmpty(syncContent())
     ) {
       info("Send or restore your stashed draft first.");
       return;
     }
-    const cached =
-      action === "delete" ? null : getQueuedItemPayload(id, item.id);
+    const rawCached =
+      targetAction === "delete" ? null : getQueuedItemPayload(id, itemId);
+    const cached = rawCached ? cloneDraftBasePayload(rawCached) : null;
     setRecallingQueue(true);
     info("");
     try {
       const { dequeued_item: removed } = await call({
         type: "dequeue_newest_prompt",
         session_key: id,
-        expected_item_id: item.id,
-        expected_queue_revision: item.queue_revision,
+        expected_item_id: itemId,
+        expected_queue_revision: queueRevision,
       });
-      if (removed?.id !== item.id) {
+      if (removed?.id !== itemId) {
         throw Error("Withdrawal unconfirmed. Check the queue.");
       }
-      removeQueuedItemPayload(id, item.id, writeDraftStore);
-      if (action === "delete") return;
-      const payload = cached ?? {
-        parts: [removed.content],
-        images: removed.images,
-      };
-      if (action === "edit") {
+      removeQueuedItemPayload(id, itemId, writeDraftStore);
+      if (targetAction === "delete") return;
+      const payload = cached
+        ? cloneDraftBasePayload(cached)
+        : {
+            parts: [removed.content],
+            images: removed.images.map((img) => ({ ...img })),
+          };
+      if (targetAction === "edit") {
         restoreQueuedPrompt(payload);
         return;
       }
 
       // Never interrupt the running turn until withdrawal is confirmed.
       try {
-        await cancelTarget(action);
+        await cancelTarget(targetAction);
         const ack = await submitPrompt(
           crypto.randomUUID(),
           removed.content,
@@ -2642,10 +2689,12 @@ export function Composer(p: {
   }
   function restoreStashedRecallDraft() {
     if (isSubmissionBlocked()) return;
-    const stashed = stashedForRecall();
-    if (!stashed) return;
-    setStashedForRecall(null);
-    applyDraftToDom(stashed, false);
+    const next = swapStashedRecallDraft(syncContent());
+    if (!next) return;
+    setStashedForRecall(
+      next.recall_stash ? cloneDraftBasePayload(next.recall_stash) : null,
+    );
+    applyDraftToDom(next, false);
     save();
     el.focus();
   }
@@ -4126,7 +4175,7 @@ export function Composer(p: {
                     title="Withdraw and edit in the composer"
                     aria-label="Edit queued prompt"
                     disabled={queueBusy() || isSubmissionBlocked()}
-                    onClick={() => void changeQueue(item, "edit")}
+                    onClick={() => void changeQueue({ ...item }, "edit")}
                   >
                     <Pencil size={15} />
                   </button>
@@ -4136,7 +4185,7 @@ export function Composer(p: {
                     title="Delete queued prompt"
                     aria-label="Delete queued prompt"
                     disabled={queueBusy()}
-                    onClick={() => void changeQueue(item, "delete")}
+                    onClick={() => void changeQueue({ ...item }, "delete")}
                   >
                     <Trash2 size={15} />
                   </button>
@@ -4438,16 +4487,24 @@ export function Composer(p: {
               disabled={isSubmissionBlocked()}
               onClick={() => {
                 if (isSubmissionBlocked()) return;
-                const current = syncContent();
-                if (
-                  !stashedForRecall() &&
-                  isBaseDraftPayloadNonEmpty(current)
-                ) {
-                  setStashedForRecall(cloneDraftBasePayload(current));
-                }
-                const targetPayload = cloneDraftBasePayload(rej().payload);
-                setRejectedFirstPrompt(null);
-                applyDraftToDom(targetPayload, false);
+                const next = restoreRejectedFirstPromptPayload(syncContent());
+                if (!next) return;
+                setStashedForRecall(
+                  next.recall_stash
+                    ? cloneDraftBasePayload(next.recall_stash)
+                    : null,
+                );
+                setRejectedFirstPrompt(
+                  next.failed_prompt
+                    ? {
+                        payload: cloneDraftBasePayload(
+                          next.failed_prompt.payload,
+                        ),
+                        error: next.failed_prompt.error,
+                      }
+                    : null,
+                );
+                applyDraftToDom(next, false);
                 save();
                 el.focus();
               }}
