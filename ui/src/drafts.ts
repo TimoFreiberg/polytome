@@ -354,17 +354,13 @@ function mergePayloadIntoDraft(
 ): void {
   if (!isBaseDraftPayloadNonEmpty(candidate)) return;
   if (draftAlreadyContainsBase(merged, candidate)) return;
-  const cloned = cloneDraftBasePayload(candidate);
   if (!isBaseDraftPayloadNonEmpty(merged)) {
+    const cloned = cloneDraftBasePayload(candidate);
     merged.parts = cloned.parts;
     merged.images = cloned.images;
     return;
   }
-  if (!isBaseDraftPayloadNonEmpty(merged.recall_stash)) {
-    merged.recall_stash = cloned;
-    return;
-  }
-  appendIntoFailedPrompt(merged, cloned, error);
+  mergeRecoveryPayloadIntoDraft(merged, candidate, error);
 }
 
 function mergeDifferingLegacyDraft(
@@ -1413,26 +1409,21 @@ export function reconcileLaunchedRecallStash(
     recall_stash: null,
     failed_prompt: null,
   };
-  let next: DraftPayload = cloneDraftPayload(existing)!;
+  const next: DraftPayload = cloneDraftPayload(existing)!;
   if (clonedStash) {
-    if (!isBaseDraftPayloadNonEmpty(next.recall_stash)) {
-      next.recall_stash = clonedStash;
-    } else if (!basePayloadEquals(next.recall_stash!, clonedStash)) {
-      next = mergeDifferingLegacyDraft(next, {
-        parts: [],
-        images: [],
-        recall_stash: clonedStash,
-        failed_prompt: null,
-      });
-    }
+    mergeRecoveryPayloadIntoDraft(next, clonedStash);
   }
   if (clonedFailed) {
     if (!next.failed_prompt) {
-      next.failed_prompt = clonedFailed;
-    } else if (
-      !basePayloadEquals(next.failed_prompt.payload, clonedFailed.payload)
-    ) {
-      mergePayloadIntoDraft(next, clonedFailed.payload, clonedFailed.error);
+      if (!draftAlreadyContainsBase(next, clonedFailed.payload)) {
+        next.failed_prompt = clonedFailed;
+      }
+    } else {
+      mergeRecoveryPayloadIntoDraft(
+        next,
+        clonedFailed.payload,
+        clonedFailed.error,
+      );
     }
   }
   recordDraftEdit(sessionKey, next, writeStore, { immediate: true });

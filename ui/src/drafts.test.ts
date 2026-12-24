@@ -1291,4 +1291,106 @@ describe("R50 durable draft retry, legacy conflict merging, and deferred legacy 
     ]);
     expect(getQueuedItemPayload("local:q-mixed", "q2")).toBeNull();
   });
+
+  it("R59 Fix 3: reconcileLaunchedRecallStash never promotes conflicting recovery slots into an empty primary draft when preserveDom is true", () => {
+    const writer = vi.fn(async () => {});
+    const restoreBoth = vi.fn();
+    const keyBoth = "local:r59-both-conflict";
+    const unregisterBoth = registerMountedDraftEditor(
+      keyBoth,
+      () => {},
+      restoreBoth,
+    );
+    try {
+      // Simulate user edited and cleared primary editor during send, leaving both
+      // recall_stash and failed_prompt populated while primary parts/images are empty.
+      recordDraftEdit(
+        keyBoth,
+        {
+          parts: [],
+          images: [],
+          recall_stash: { parts: ["Existing stash"], images: [] },
+          failed_prompt: {
+            payload: { parts: ["Existing failed"], images: [] },
+            error: "Existing err",
+          },
+        },
+        writer,
+        { immediate: true },
+      );
+
+      reconcileLaunchedRecallStash(
+        keyBoth,
+        { parts: ["Launched stash"], images: [] },
+        true,
+        writer,
+        {
+          payload: { parts: ["Launched failed"], images: [] },
+          error: "Launched err",
+        },
+      );
+
+      const saved = getPromptDraft(keyBoth);
+      expect(saved).not.toBeNull();
+      // Primary draft MUST stay empty to match preserveDom: true!
+      expect(saved!.parts).toEqual([]);
+      expect(saved!.images).toEqual([]);
+      expect(saved!.recall_stash).toEqual({
+        parts: ["Existing stash"],
+        images: [],
+      });
+      expect(saved!.failed_prompt?.payload.parts).toContain("Existing failed");
+      expect(saved!.failed_prompt?.payload.parts).toContain("Launched stash");
+      expect(saved!.failed_prompt?.payload.parts).toContain("Launched failed");
+      expect(restoreBoth).toHaveBeenCalledWith(saved, { preserveDom: true });
+    } finally {
+      unregisterBoth();
+    }
+
+    const restoreFailed = vi.fn();
+    const keyFailed = "local:r59-failed-conflict";
+    const unregisterFailed = registerMountedDraftEditor(
+      keyFailed,
+      () => {},
+      restoreFailed,
+    );
+    try {
+      // Primary is empty, recall_stash is empty, and failed_prompt conflicts:
+      // conflicting failed_prompt must land in recall_stash, NOT primary.
+      recordDraftEdit(
+        keyFailed,
+        {
+          parts: [],
+          images: [],
+          recall_stash: null,
+          failed_prompt: {
+            payload: { parts: ["Existing failed only"], images: [] },
+            error: "Existing err",
+          },
+        },
+        writer,
+        { immediate: true },
+      );
+
+      reconcileLaunchedRecallStash(keyFailed, null, true, writer, {
+        payload: { parts: ["Launched failed only"], images: [] },
+        error: "Launched err",
+      });
+
+      const saved = getPromptDraft(keyFailed);
+      expect(saved).not.toBeNull();
+      expect(saved!.parts).toEqual([]);
+      expect(saved!.images).toEqual([]);
+      expect(saved!.recall_stash).toEqual({
+        parts: ["Launched failed only"],
+        images: [],
+      });
+      expect(saved!.failed_prompt?.payload.parts).toEqual([
+        "Existing failed only",
+      ]);
+      expect(restoreFailed).toHaveBeenCalledWith(saved, { preserveDom: true });
+    } finally {
+      unregisterFailed();
+    }
+  });
 });

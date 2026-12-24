@@ -2345,6 +2345,9 @@ export async function live(): Promise<Live> {
     migrationWriteSeq?: number,
   ) {
     if (!requiresDestPersistence) {
+      if (pendingMigrationSources.get(realKey)?.id === draftId) {
+        pendingMigrationSources.delete(realKey);
+      }
       removeDraftStorage(draftId);
       persistDraftSessions(drafts());
       return;
@@ -2799,6 +2802,10 @@ export async function live(): Promise<Live> {
       const preSendRealRev = getDraftRevision(realKey);
 
       // Remove the lazy draft row from live drafts() and notify Shell (only transitions active view if still viewing draftId!).
+      // Register the retained source BEFORE removing the visible row so any concurrent draft-session save
+      // while send_prompt or destination persistence is in flight cannot drop the source before crash.
+      const sourceEntry = drafts().find((d) => d.id === draftId) ?? cur;
+      pendingMigrationSources.set(realKey, { ...sourceEntry, launching: false });
       migrateSessionBuffers(draftId, realKey);
       setDrafts((prev) => prev.filter((d) => d.id !== draftId));
       disposeSessionTerminal(draftId, call);
@@ -2820,7 +2827,7 @@ export async function live(): Promise<Live> {
         await finalizeDraftMigrationSource(
           draftId,
           realKey,
-          cur,
+          sourceEntry,
           true,
           rejectedSeq,
         );
@@ -2861,7 +2868,7 @@ export async function live(): Promise<Live> {
         await finalizeDraftMigrationSource(
           draftId,
           realKey,
-          cur,
+          sourceEntry,
           true,
           rejectedSeq,
         );
@@ -2884,7 +2891,7 @@ export async function live(): Promise<Live> {
       await finalizeDraftMigrationSource(
         draftId,
         realKey,
-        cur,
+        sourceEntry,
         migratedPostEdit ||
           Boolean(preservedRecallStash) ||
           Boolean(preservedFailedPrompt),
@@ -3408,8 +3415,19 @@ export async function live(): Promise<Live> {
     resume: async (host_id, session_id) => {
       const res = await call({ type: "resume_session", host_id, session_id });
       const summary = res.session;
-      if (summary && !rows.sessions.some((x) => x.session_key === summary.session_key))
-        update("sessions", (xs) => [...xs, summary]);
+      if (summary) {
+        const idx = rows.sessions.findIndex(
+          (x) => x.session_key === summary.session_key,
+        );
+        if (idx === -1) {
+          update("sessions", (xs) => [...xs, summary]);
+        } else {
+          update("sessions", idx, summary);
+        }
+        if (currentSub?.id === summary.session_key) {
+          invalidateReadiness();
+        }
+      }
       return summary.session_key;
     },
     configure: async (hosts: SshHostInput[], opts?: { writeId?: number }) => {

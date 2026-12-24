@@ -2813,4 +2813,258 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       client.dispose();
     }
   });
+
+  it("R59 Fix 1: launchDraft retains source in pendingMigrationSources before removing visible row so concurrent draft-session saves do not drop it before finalization", async () => {
+    let resolveSendPrompt: (() => void) | undefined;
+    let lastPersistedSessions: Array<{ id: string }> = [];
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 10,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "create_session") {
+        return {
+          session: {
+            session_key: "local:real-r59-1",
+            host_id: "local",
+            remote_host_label: null,
+            session_id: "real-r59-1",
+            project_path: "/work/r59-1",
+            project_name: "r59-1",
+            title: "R59-1",
+            starred: false,
+            lifecycle: "live",
+            activity: {
+              turn_in_flight: false,
+              active_job_count: 0,
+              active_service_count: 0,
+              waiting_interrogative: null,
+              unread_completion: false,
+              discreet_error: null,
+            },
+            warm_cache: { state: "unknown_or_cold" },
+            archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+          },
+          config_error: null,
+        };
+      }
+      if (req.type === "send_prompt") {
+        await new Promise<void>((resolve) => {
+          resolveSendPrompt = resolve;
+        });
+        return {
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        };
+      }
+      if (
+        req.type === "put_client_store_entry" &&
+        req.namespace === "prompt_drafts" &&
+        req.key === "__draft_sessions__"
+      ) {
+        lastPersistedSessions = Array.isArray(req.value)
+          ? (req.value as Array<{ id: string }>)
+          : [];
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const draftA = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/r59-1",
+        projectName: "r59-1",
+      });
+      const draftB = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/r59-1b",
+        projectName: "r59-1b",
+      });
+      recordDraftEdit(
+        draftA,
+        { parts: ["First prompt A"], images: [] },
+        undefined,
+        { immediate: true },
+      );
+      recordDraftEdit(
+        draftB,
+        { parts: ["Draft B"], images: [] },
+        undefined,
+        { immediate: true },
+      );
+      await new Promise((r) => setTimeout(r, 10));
+
+      const launchPromise = client.launchDraft(draftA, {
+        text: "First prompt A",
+        images: [],
+        client_draft_id: "cid-r59-1",
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(resolveSendPrompt).toBeTypeOf("function");
+
+      // Visible row for draftA is already removed while send_prompt is in flight.
+      expect(client.sessions().some((s) => s.id === draftA)).toBe(false);
+
+      // Another draft-session save occurs during send_prompt: draftA must still be
+      // retained in persisted draft_sessions until finalization succeeds!
+      client.setDraftControl!(draftB, { title: "Updated B" });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(getStoredDraftSessions().some((d) => d.id === draftA)).toBe(true);
+      expect(lastPersistedSessions.some((d) => d.id === draftA)).toBe(true);
+
+      // Complete send_prompt -> finalization succeeds (no dest persistence required)
+      // and releases draftA from pendingMigrationSources and persisted draft_sessions.
+      resolveSendPrompt!();
+      await launchPromise;
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(getStoredDraftSessions().some((d) => d.id === draftA)).toBe(false);
+      expect(lastPersistedSessions.some((d) => d.id === draftA)).toBe(false);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("R59 Fix 2: post-resume refresh does not coalesce into an in-flight pre-resume subscribe_session and discards stale pre-resume snapshot", async () => {
+    const subResolvers: Array<(snap: unknown) => void> = [];
+    const subRequests: Array<Record<string, unknown>> = [];
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 11,
+          backend_incarnation_id: "inc-r59",
+          sessions: [
+            {
+              session_key: "local:s-resumed",
+              host_id: "local",
+              remote_host_label: null,
+              session_id: "s-resumed",
+              project_path: "/work/resumed",
+              project_name: "resumed",
+              title: "Resumed",
+              starred: false,
+              lifecycle: "stopped",
+              activity: {
+                turn_in_flight: false,
+                active_job_count: 0,
+                active_service_count: 0,
+                waiting_interrogative: null,
+                unread_completion: false,
+                discreet_error: null,
+              },
+              warm_cache: { state: "unknown_or_cold" },
+              archive_risk: {
+                requires_double_confirm: false,
+                at_risk_items: [],
+              },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "subscribe_session") {
+        subRequests.push(req);
+        return await new Promise((resolve) => {
+          subResolvers.push(resolve);
+        });
+      }
+      if (req.type === "resume_session") {
+        return {
+          session: {
+            session_key: "local:s-resumed",
+            host_id: "local",
+            remote_host_label: null,
+            session_id: "s-resumed",
+            project_path: "/work/resumed",
+            project_name: "resumed",
+            title: "Resumed",
+            starred: false,
+            lifecycle: "live",
+            activity: {
+              turn_in_flight: false,
+              active_job_count: 0,
+              active_service_count: 0,
+              waiting_interrogative: null,
+              unread_completion: false,
+              discreet_error: null,
+            },
+            warm_cache: { state: "unknown_or_cold" },
+            archive_risk: {
+              requires_double_confirm: false,
+              at_risk_items: [],
+            },
+          },
+        };
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const unsub = client.subscribe("local:s-resumed");
+      await new Promise((r) => setTimeout(r, 0));
+      expect(subRequests).toHaveLength(1);
+      expect(subResolvers).toHaveLength(1);
+
+      // Resume succeeds while the pre-resume subscribe_session is still in flight.
+      await client.resume!("local", "s-resumed");
+
+      // Post-resume refresh must NOT coalesce into the pre-resume subscribe_session.
+      const refreshPromise = client.refresh("local:s-resumed");
+      await new Promise((r) => setTimeout(r, 0));
+      expect(subRequests).toHaveLength(2);
+      expect(subResolvers).toHaveLength(2);
+
+      // Resolving the stale pre-resume subscribe_session must NOT apply its stopped
+      // snapshot or mark the subscription ready.
+      subResolvers[0]!({
+        ...makeSnapshot("local:s-resumed"),
+        cursor: "stopped-1",
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(client.isSubscriptionReady("local:s-resumed")).toBe(false);
+      expect(client.view("local:s-resumed")?.cursor).not.toBe("stopped-1");
+
+      // Resolving the post-resume subscribe_session applies the live snapshot and marks ready.
+      subResolvers[1]!({
+        ...makeSnapshot("local:s-resumed"),
+        cursor: "live-2",
+      });
+      await refreshPromise;
+      expect(client.isSubscriptionReady("local:s-resumed")).toBe(true);
+      expect(client.view("local:s-resumed")?.cursor).toBe("live-2");
+
+      unsub();
+    } finally {
+      client.dispose();
+    }
+  });
 });
