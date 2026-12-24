@@ -5,7 +5,9 @@ import {
   beginPromptRecall,
   buildPointCommentDraftKey,
   cancelDraftSubmission,
+  clearCommentDraft,
   clearInterviewDraft,
+  prepareQueueWithdrawal,
   clearRecallRecoveryPayload,
   combineDraftPayloads,
   deletePromptDraft,
@@ -72,6 +74,8 @@ import {
   clearSessionReferences,
   getSessionReferences,
   removeReference,
+  updateReference,
+  syncSessionReferencesFromDraft,
   type ReferenceItem,
 } from "./references";
 import type { ClientStoreSnapshot, PendingInterrogative } from "./bridge-contract";
@@ -246,6 +250,76 @@ describe("Canonical draft ownership, legacy import, serialization & retry (#2)",
   beforeEach(() => {
     resetDraftRegistryForTest();
     localStorage.clear();
+  });
+
+  it.each(["point", "diff"])("keeps the %s comment until the unmounted prompt is durable", async (source) => {
+    const session = sampleRef.sessionKey;
+    const key = source + ":" + JSON.stringify([session, "anchor"]);
+    const writer = vi.fn(async (namespace: DraftNamespace, id: string, _value: unknown) => {
+      if (namespace === "prompt_drafts" && id === session) throw Error("disk full");
+    });
+    setCanonicalDraftWriter(writer);
+    recordDraftEdit(session, { parts: ["before"], images: [], recall_stash: { parts: ["stash"], images: [] } });
+    recordCommentDraftEdit(key, "review");
+    if (source === "point") clearCommentDraft(key);
+    const ref = addReference(session, {
+      uid: sampleRef.uid,
+      source: "transcript",
+      title: sampleRef.title,
+      text: sampleRef.text,
+      pane: sampleRef.pane,
+      note: "review",
+    });
+    if (source === "diff") clearCommentDraft(key);
+    await Promise.resolve();
+    await Promise.all(getPendingDraftWritePromises());
+    expect(getCommentDraft(key)).toBe("review");
+    expect(writer).not.toHaveBeenCalledWith("comment_drafts", key, null);
+    expect(getPromptDraft(session)?.parts).toEqual(["before", ref]);
+    writer.mockImplementation(async () => {});
+    await retrySessionDraftWrite(session);
+    await Promise.all(getPendingDraftWritePromises());
+    expect(writer).toHaveBeenCalledWith("comment_drafts", key, null);
+    const edited = updateReference(session, ref.uid, { note: "edited" });
+    expect(getPromptDraft(session)?.parts).toEqual(["before", edited]);
+    removeReference(session, ref.uid);
+    await Promise.all(getPendingDraftWritePromises());
+    expect(writer).toHaveBeenLastCalledWith("prompt_drafts", session, expect.objectContaining({
+      parts: ["before"], recall_stash: { parts: ["stash"], images: [] },
+    }));
+  });
+
+  it("replaces references without clearing a stashed tray edit", () => {
+    const session = sampleRef.sessionKey;
+    const key = trayCommentDraftKey(session, sampleRef.uid);
+    recordCommentDraftEdit(key, "editing");
+    syncSessionReferencesFromDraft(session, [sampleRef]);
+    syncSessionReferencesFromDraft(session, []);
+    expect(getSessionReferences(session)).toEqual([]);
+    expect(getCommentDraft(key)).toBe("editing");
+    syncSessionReferencesFromDraft(session, [{ ...sampleRef, note: "new" }]);
+    expect(getSessionReferences(session)[0].note).toBe("new");
+  });
+
+  it("recovers only the in-flight queue item and keeps its journal if restoration fails", async () => {
+    const session = sampleRef.sessionKey;
+    const store = emptyStoreSnapshot();
+    const original = { parts: ["original", sampleRef], images: [] };
+    const rich = { parts: [samplePaste], images: [{ media_type: "image/png", data_base64: "ABC" }] };
+    recordDraftEdit(session, original);
+    saveQueuedItemPayload(session, "b", rich);
+    await prepareQueueWithdrawal(session, "b", [
+      { id: "a", preview: "untouched" }, { id: "b", preview: "short" },
+    ], async (key, value) => { store.prompt_drafts[key] = value; });
+    const writer = vi.fn(async () => { throw Error("disk full"); });
+    await Promise.all(hydrateDraftRegistry(store, writer));
+    expect(getPromptDraft(session)).toMatchObject({ ...original, failed_prompt: {
+      payload: rich, error: expect.stringContaining("unconfirmed"),
+    } });
+    expect(writer).toHaveBeenCalledTimes(1);
+    const retry = vi.fn(async () => {});
+    await Promise.all(hydrateDraftRegistry(store, retry));
+    expect(retry).toHaveBeenLastCalledWith("prompt_drafts", Object.keys(store.prompt_drafts)[0], null);
   });
 
   it("hydrates from bootstrap snapshot with zero ongoing localStorage dual-writes", async () => {

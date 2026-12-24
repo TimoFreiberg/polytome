@@ -28,7 +28,7 @@ import {
   Terminal,
   X,
 } from "lucide-solid";
-import type { Live } from "./live";
+import { requestDaemonReload, type Live } from "./live";
 import type {
   BridgeRequest,
   SessionViewSnapshot,
@@ -85,6 +85,8 @@ import {
   beginPromptRecall,
   cancelDraftSubmission,
   clearRecallRecoveryPayload,
+  clearQueueWithdrawal,
+  prepareQueueWithdrawal,
   cloneDraftBasePayload,
   combineDraftPayloads,
   finishPromptRecallPastNewest,
@@ -1753,9 +1755,7 @@ export function Composer(p: {
     setSuppressSuggest(suppressAutocomplete);
     try {
       const draftRefs = extractDraftRefs(payload.parts ?? []);
-      if (draftRefs.length > 0) {
-        syncSessionReferencesFromDraft(id, draftRefs);
-      }
+      syncSessionReferencesFromDraft(id, draftRefs);
       el.replaceChildren();
       pastes.clear();
       setImages(payload.images);
@@ -2064,8 +2064,7 @@ export function Composer(p: {
       !isMounted ||
       !el ||
       !el.isConnected ||
-      applyingHistory ||
-      historyIdx >= 0
+      applyingHistory
     )
       return;
     syncingFromStore = true;
@@ -2178,9 +2177,7 @@ export function Composer(p: {
         : null,
     );
     const initialDraftRefs = extractDraftRefs(current.parts ?? []);
-    if (initialDraftRefs.length > 0) {
-      syncSessionReferencesFromDraft(id, initialDraftRefs);
-    }
+    syncSessionReferencesFromDraft(id, initialDraftRefs);
     appendDraftPartsToDom(current.parts ?? []);
     syncContent();
     // Reconcile persisted references once after draft restoration without saving during init.
@@ -2736,6 +2733,8 @@ export function Composer(p: {
     if (mode === "edit" && isSubmissionBlocked()) return;
     const items = p.view.queued_inputs.map((item) => ({
       id: item.id,
+      preview: item.preview,
+      image_count: item.image_count,
       queue_revision: item.queue_revision,
     }));
     const newest = items.at(-1);
@@ -2773,6 +2772,7 @@ export function Composer(p: {
       if (unpersistedWithdrawnIds.size === 0) return;
       const released = Array.from(unpersistedWithdrawnIds);
       for (const wid of released) {
+        clearQueueWithdrawal(id, wid, writeDraftStore);
         removeQueuedItemPayload(id, wid, writeDraftStore);
         remainingProtectedIds.delete(wid);
       }
@@ -2788,6 +2788,9 @@ export function Composer(p: {
         const rawCached =
           mode === "edit" ? getQueuedItemPayload(id, target.id) : null;
         const cached = rawCached ? cloneDraftBasePayload(rawCached) : null;
+        if (mode === "edit") {
+          await prepareQueueWithdrawal(id, target.id, items, writeDraftStore);
+        }
         let removed:
           | { id: string; content: string; images: DraftImage[] }
           | null
@@ -2807,6 +2810,8 @@ export function Composer(p: {
             );
             if (!stillInQueue || isAmbiguousDequeueError(err)) {
               ambiguousQueueIds.add(target.id);
+            } else {
+              clearQueueWithdrawal(id, target.id, writeDraftStore);
             }
           }
           throw err;
@@ -3963,11 +3968,7 @@ export function Composer(p: {
         await call({ type: "reset_shell", session_key });
         break;
       case "/daemon-reload":
-        try {
-          await call({ type: "reload_daemon", session_key });
-        } catch {
-          // pt-core surfaces reload failures through header.reload_status.
-        }
+        await requestDaemonReload(call, session_key);
         break;
       case "/star-session":
         await call({ type: "toggle_star", session_key });

@@ -219,7 +219,12 @@ async function setupStopHarness(
         respondOk({
           sessions,
           archived_recent: [],
-          slash_commands: [],
+          slash_commands: [{
+            canonical: "/daemon-reload",
+            aliases: ["/reload"],
+            category: "immediate",
+            description: "Reload daemon configuration.",
+          }],
           hosts: [],
           client_store: {
             prompt_drafts: { ...promptDraftsStore },
@@ -1815,4 +1820,89 @@ test("buffered and unsolicited stale session_snapshot_replaced events do not pre
         c.key === "__queued__:local:stop-1",
     ),
   ).toHaveLength(0);
+});
+
+for (const mode of ["history", "queue"] as const) {
+  test(`${mode} recall keeps referenced text exclusively in the stash`, async ({ page }) => {
+    const session = "local:stop-1";
+    const ref = {
+      uid: "stash-ref", sessionKey: session, source: "transcript", title: "Turn",
+      text: "quoted", note: "review", pane: "chat", createdAt: 1, updatedAt: 1,
+    };
+    const h = await setupStopHarness(page, {
+      queue: mode === "queue" ? [queued] : [],
+      holdTypes: ["dequeue_newest_prompt"],
+      clientStore: { prompt_drafts: { [session]: { parts: ["original ", ref], images: [] } } },
+    });
+    const editor = page.locator("[data-composer]");
+    const chip = editor.locator(".chip[data-uid=stash-ref]");
+    await expect(chip).toHaveCount(1);
+    await editor.focus();
+    await page.keyboard.press("Home");
+    await page.keyboard.press("ArrowUp");
+    if (mode === "queue") {
+      await expect.poll(() => h.heldRpcs.length).toBe(1);
+      h.heldRpcs[0].resolve({ applied: true, dequeued_item: removed });
+    }
+    await expect(editor).toHaveText(mode === "queue" ? removed.content : "Run task");
+    await page.keyboard.type("!");
+    await expect(chip).toHaveCount(0);
+    await expect.poll(() => h.promptDraftsStore[session]).toMatchObject({
+      recall_stash: { parts: ["original ", expect.objectContaining({ uid: ref.uid })] },
+    });
+    await page.locator("[data-restore-stashed-draft]").click();
+    await expect(chip).toHaveCount(1);
+  });
+}
+
+test("journals the first withdrawal before dispatch and offers explicit recovery after restart", async ({ page }) => {
+  const session = "local:stop-1";
+  const journal = '__queue_withdrawal__:["local:stop-1","q2"]';
+  const payload = { parts: ["complete queued text"], images: [] };
+  const h = await setupStopHarness(page, {
+    queue: [queued],
+    holdStoreKeys: [journal],
+    holdTypes: ["dequeue_newest_prompt"],
+    clientStore: { prompt_drafts: {
+      ["__queued__:" + session]: { q2: { payload, seen_in_queue: true, saved_at_ms: 1 } },
+    } },
+  });
+  await setComposerText(page, "original");
+  await page.getByLabel("Edit queued prompt").click();
+  await expect.poll(() => h.heldRpcs.length).toBe(1);
+  expect(h.heldRpcs[0].req).toMatchObject({
+    key: journal, value: { original: { parts: ["original"] }, items: [{ id: "q2", payload }] },
+  });
+  expect(h.callsOf("dequeue_newest_prompt")).toHaveLength(0);
+  h.heldRpcs[0].resolve();
+  await expect.poll(() => h.callsOf("dequeue_newest_prompt").length).toBe(1);
+  await page.reload();
+  await expect(page.locator("[data-composer]")).toHaveText("original");
+  await expect(page.locator("[data-rejected-first-prompt]")).toContainText("Withdrawal unconfirmed");
+  await page.locator("[data-restore-rejected-prompt]").click();
+  await expect(page.locator("[data-composer]")).toHaveText("complete queued text");
+  expect(h.callsOf("send_prompt")).toHaveLength(0);
+  expect(h.callsOf("dequeue_newest_prompt")).toHaveLength(1);
+});
+
+test("reload retains the command on transport failure and missing confirmation", async ({ page }) => {
+  const h = await setupStopHarness(page, {
+    initialTurnState: "completed_collapsed", holdTypes: ["reload_daemon"],
+  });
+  await setComposerText(page, "/reload");
+  const editor = page.locator("[data-composer]");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => h.heldRpcs.length).toBe(1);
+  h.heldRpcs[0].reject("connection lost", { code: "transport_error" });
+  await expect(page.locator(".compose .notice")).toContainText("connection lost");
+  await expect(editor).toHaveText("/reload");
+  await editor.press("Enter");
+  await expect.poll(() => h.heldRpcs.length).toBe(2);
+  h.heldRpcs[1].resolve({ applied: true });
+  await expect(page.locator(".compose .notice")).toContainText("Reload unconfirmed");
+  await expect(editor).toHaveText("/reload");
+  await editor.press("Enter");
+  await expect.poll(() => h.heldRpcs.length).toBe(3);
+  h.heldRpcs[2].resolve({ queued: false, failed: ["hooks"] });
+  await expect(editor).toBeEmpty();
 });

@@ -1,7 +1,8 @@
-import { createSignal } from "solid-js";
+import { createSignal, untrack } from "solid-js";
 import {
   clearSessionReferences,
   onReferencesRemoved,
+  onReferenceEdit,
   resetAllReferences,
   syncSessionReferencesFromDraft,
   type NewReferenceInput,
@@ -464,7 +465,7 @@ const ambiguousRecallProtectionTokens = new Map<
   Map<symbol, AmbiguousRecallClaim>
 >();
 let recallAmbiguityTick = 0;
-const activeQueueRecallSessions = new Map<string, symbol>();
+const activeQueueRecallSessions = new Map<string, Promise<void>>();
 const [recallingQueueSessions, setRecallingQueueSessions] = createSignal<
   Record<string, boolean>
 >({});
@@ -818,11 +819,11 @@ export async function retryAllFailedDraftWrites(): Promise<void> {
 }
 
 export function getPendingDraftWritePromises(): Promise<void>[] {
-  return Array.from(writeTails.values());
+  return [...writeTails.values(), ...activeQueueRecallSessions.values()];
 }
 
 export function hasPendingDraftWrites(): boolean {
-  if (writeTails.size > 0) return true;
+  if (writeTails.size || activeQueueRecallSessions.size) return true;
   if (interviewPending.size > 0 || commentPending.size > 0) return true;
   for (const state of registry.values()) {
     if (state.mirrorTimer !== undefined || state.pendingMirrorFlush) {
@@ -1026,6 +1027,40 @@ export function removeQueuedItemPayload(
   writeQueuedMap(sessionKey, map, writeStore);
 }
 
+const WITHDRAWAL_PREFIX = "__queue_withdrawal__:";
+
+function withdrawalKey(session: string, target: string) {
+  return WITHDRAWAL_PREFIX + JSON.stringify([session, target]);
+}
+
+export async function prepareQueueWithdrawal(
+  session: string,
+  target: string,
+  items: ReadonlyArray<{ id: string; preview: string; image_count?: number }>,
+  writeStore: DraftStoreWriter,
+) {
+  const transaction = {
+    session,
+    target,
+    original: cloneDraftPayload(readCurrentDraft(session)),
+    items: items.map((item) => ({
+      ...item,
+      payload: getQueuedItemPayload(session, item.id),
+    })),
+  };
+  try {
+    await enqueueDurableWrite("prompt_drafts", withdrawalKey(session, target), transaction, writeStore);
+  } catch (error) {
+    // No RPC was dispatched. Supersede the failed intent so retry cannot revive it.
+    clearQueueWithdrawal(session, target, writeStore);
+    throw error;
+  }
+}
+
+export function clearQueueWithdrawal(session: string, target: string, writer?: DraftStoreWriter) {
+  void enqueueDurableWrite("prompt_drafts", withdrawalKey(session, target), null, writer).catch(() => {});
+}
+
 export function saveRecallRecoveryPayload(
   sessionKey: string,
   payload: DraftBasePayload,
@@ -1103,7 +1138,8 @@ export function acquireSessionQueueRecall(
   if (activeQueueRecallSessions.has(sessionKey)) {
     return null;
   }
-  const token = Symbol("queue-recall");
+  let resolve!: () => void;
+  const token = new Promise<void>((done) => { resolve = done; });
   activeQueueRecallSessions.set(sessionKey, token);
   setRecallingQueueSessions((cur) =>
     cur[sessionKey] ? cur : { ...cur, [sessionKey]: true },
@@ -1112,6 +1148,7 @@ export function acquireSessionQueueRecall(
   return () => {
     if (released) return;
     released = true;
+    resolve();
     if (activeQueueRecallSessions.get(sessionKey) !== token) return;
     activeQueueRecallSessions.delete(sessionKey);
     setRecallingQueueSessions((cur) => {
@@ -1274,6 +1311,7 @@ function cleanupPendingRecallQueuedPayloads(entry: PendingRecallCleanup): void {
   if (entry.queuedCleanupDone) return;
   entry.queuedCleanupDone = true;
   for (const qid of entry.queueItemIds) {
+    clearQueueWithdrawal(entry.sessionKey, qid, entry.writeStore);
     removeQueuedItemPayload(entry.sessionKey, qid, entry.writeStore);
   }
   if (entry.ownerToken && entry.queueItemIds.length > 0) {
@@ -2387,6 +2425,7 @@ export function recordCommentDraftEdit(
     clearCommentDraft(key);
     return;
   }
+  pendingCommentClears.delete(key);
   commentDrafts.set(key, value);
   clearFailureForQueueKey(writeQueueKey("comment_drafts", key));
   const sessionKey = extractCommentDraftSessionKey(key);
@@ -2418,7 +2457,53 @@ export function recordCommentDraftEdit(
   }
 }
 
+// Point and tray clear before committing a reference, diff clears after.
+// Pair both orders within the synchronous UI action, including during interviews.
+const referenceWrites = new Map<string, number>();
+onReferenceEdit((session, uid, item) => untrack(() => {
+  const draft = readCurrentDraft(session) ?? { parts: [], images: [] };
+  const index = draft.parts.findIndex(
+    (part) => typeof part !== "string" && !isPasteBlock(part) && part.uid === uid,
+  );
+  if (index >= 0) draft.parts.splice(index, 1, ...(item ? [item] : []));
+  else if (item) draft.parts.push(item);
+  recordDraftEdit(session, draft, undefined, { immediate: true });
+  const seq = getLatestDraftWriteSeq("prompt_drafts", session);
+  referenceWrites.set(session, seq);
+  queueMicrotask(() => {
+    if (referenceWrites.get(session) === seq) referenceWrites.delete(session);
+  });
+}));
+
+const pendingCommentClears = new Map<string, symbol>();
 export function clearCommentDraft(key: string): void {
+  const session = extractCommentDraftSessionKey(key);
+  if (!session || !canonicalWriter || !commentDrafts.has(key)) {
+    deleteCommentDraft(key);
+    return;
+  }
+  const token = Symbol();
+  pendingCommentClears.set(key, token);
+  const prior = referenceWrites.get(session);
+  queueMicrotask(() => {
+    if (pendingCommentClears.get(key) !== token) return;
+    const seq = referenceWrites.get(session) ?? prior;
+    const finish = () => {
+      if (pendingCommentClears.get(key) === token) deleteCommentDraft(key);
+    };
+    if (!seq || getConfirmedDraftWriteSeq("prompt_drafts", session) >= seq) {
+      finish();
+      return;
+    }
+    const pending = commentPending.get(key);
+    if (pending?.timer !== undefined) clearTimeout(pending.timer);
+    pending?.flush?.();
+    onNextDraftWriteSuccess("prompt_drafts", session, finish, seq);
+  });
+}
+
+function deleteCommentDraft(key: string): void {
+  pendingCommentClears.delete(key);
   if (!key) return;
   const pending = commentPending.get(key);
   if (pending?.timer !== undefined) {
@@ -2489,7 +2574,7 @@ function clearSessionTrayCommentDrafts(sessionKey: string): void {
     if (key.startsWith(prefix)) keysToClear.add(key);
   }
   for (const key of keysToClear) {
-    clearCommentDraft(key);
+    deleteCommentDraft(key);
   }
 }
 
@@ -2499,12 +2584,13 @@ onReferencesRemoved((sessionKey, uids) => {
     return;
   }
   for (const uid of uids) {
-    clearCommentDraft(trayCommentDraftKey(sessionKey, uid));
+    deleteCommentDraft(trayCommentDraftKey(sessionKey, uid));
   }
 });
 
 export function flushPendingDraftWrites(): number {
-  let flushed = 0;
+  // Recalls dispatch immediately. Their completion promises also cover gaps between writes.
+  let flushed = activeQueueRecallSessions.size;
   for (const state of registry.values()) {
     if (state.mirrorTimer !== undefined) {
       clearTimeout(state.mirrorTimer);
@@ -2750,6 +2836,8 @@ export function hydrateDraftRegistry(
   queuedPayloads.clear();
   recallRecoveryPayloads.clear();
   interviewDrafts.clear();
+  pendingCommentClears.clear();
+  referenceWrites.clear();
   commentDrafts.clear();
   storedDraftSessions = [];
   confirmedWriteSeq.clear();
@@ -2758,6 +2846,7 @@ export function hydrateDraftRegistry(
   setDraftWriteFailureMap({});
   canonicalWriter = writer;
 
+  const withdrawals = new Map<string, Record<string, unknown>>();
   const pendingRecallRecoveries = new Map<string, DraftBasePayload>();
 
   // 1. Hydrate from authoritative Rust ClientStoreSnapshot.
@@ -2776,6 +2865,10 @@ export function hydrateDraftRegistry(
         if (isPlainObject(value)) {
           queuedPayloads.set(sessionKey, { ...(value as StoredQueuedMap) });
         }
+        continue;
+      }
+      if (key.startsWith(WITHDRAWAL_PREFIX)) {
+        if (isPlainObject(value)) withdrawals.set(key, value);
         continue;
       }
       if (key.startsWith(RECALL_RECOVERY_STORE_PREFIX)) {
@@ -2872,6 +2965,32 @@ export function hydrateDraftRegistry(
         .catch(() => {});
       importPromises.push(p);
     }
+  }
+
+  // Only the target could have left the queue. Keep uncertain content behind
+  // an explicit restore action, separate from confirmed incremental recovery.
+  for (const [key, transaction] of withdrawals) {
+    const { session, target, items } = transaction;
+    if (typeof session !== "string" || typeof target !== "string" || !Array.isArray(items)) continue;
+    const item = items.find((entry) => entry?.id === target);
+    if (!item) continue;
+    const original = normalizeDraftPayload(transaction.original);
+    const current = promptDrafts.get(session);
+    const draft = current && original
+      ? mergeDifferingLegacyDraft(current, original)
+      : cloneDraftPayload(current ?? original) ?? { parts: [], images: [] };
+    const cached = normalizeDraftBasePayload(item.payload);
+    const uncertain = cached ?? { parts: [item.preview || "Queued attachment unavailable"], images: [] };
+    if (!draftAlreadyContainsBase(draft, uncertain)) {
+      appendIntoFailedPrompt(draft, uncertain, cached
+        ? "Withdrawal unconfirmed. Check the queue before sending."
+        : "Withdrawal unconfirmed. Only a preview was saved. Check the queue.");
+    }
+    promptDrafts.set(session, draft);
+    syncSessionReferencesFromDraft(session, extractDraftReferenceItems(draft));
+    importPromises.push(enqueueDurableWrite("prompt_drafts", session, draft)
+      .then(() => enqueueDurableWrite("prompt_drafts", key, null))
+      .catch(() => {}));
   }
 
   // 2. One-time import of any legacy browser-only localStorage drafts.
@@ -3136,7 +3255,7 @@ export function hydrateDraftRegistry(
         const nextDraft = cloneDraftPayload(existingDraft)!;
         nextDraft.parts.push(...missingRefs);
         promptDrafts.set(sessionKey, nextDraft);
-        syncSessionReferencesFromDraft(sessionKey, missingRefs);
+        syncSessionReferencesFromDraft(sessionKey, extractDraftReferenceItems(nextDraft));
         const p = enqueueDurableWrite(
           "prompt_drafts",
           sessionKey,
@@ -3176,6 +3295,8 @@ export function resetDraftRegistryForTest(): void {
   queuedPayloads.clear();
   recallRecoveryPayloads.clear();
   interviewDrafts.clear();
+  pendingCommentClears.clear();
+  referenceWrites.clear();
   commentDrafts.clear();
   storedDraftSessions = [];
   latestWriteSeq.clear();

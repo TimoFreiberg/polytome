@@ -66,6 +66,7 @@ vi.mock("./TerminalPane", () => ({
 vi.mock("./transport", () => ({
   connect: connectMock,
   isTransportDisconnectError: () => false,
+  isRpcError: (e: object) => "retryable" in e,
   reconnectBridgeNow: vi.fn(),
   setExternalOpener: vi.fn(),
 }));
@@ -73,6 +74,7 @@ vi.mock("./transport", () => ({
 import { createSessionViewsStore, live } from "./live";
 import { local, persist } from "./model";
 import {
+  acquireSessionQueueRecall,
   buildPointCommentDraftKey,
   getCommentDraft,
   getPendingDraftWritePromises,
@@ -348,6 +350,68 @@ describe("live() local draft archive/restore (H1) and retarget (M6)", () => {
     disposeSessionTerminalMock.mockClear();
     rpcCallMock.mockClear();
     connectMock.mockClear();
+  });
+
+  it.each([[undefined, 7, false], [8, 7, false], [8, 8, false], [8, 9, true]] as const)(
+    "guards completed turn sidecars for snapshot %s and replay %s", (current, incoming, newer) => {
+      const store = createSessionViewsStore();
+      const id = "local:replay";
+      const snap = makeSnapshot(id);
+      const turn = { kind: "turn", turn_id: "t", completion: { state: "completed_collapsed" } } as const;
+      snap.transcript = [turn as unknown as SessionViewSnapshot["transcript"][number]];
+      const queue = current ? [{ id: "current", preview: "new", queue_revision: current }] : [];
+      snap.queued_inputs = queue;
+      store.replace(id, snap);
+      const replay = [{ id: "incoming", preview: "old", queue_revision: incoming }];
+      store.applyEvent(id, {
+        type: "session_turn_delta", session_key: id,
+        turn: { ...turn, completion: { state: "in_progress" } } as unknown as Extract<BridgeEvent, { type: "session_turn_delta" }>["turn"],
+        queued_inputs: replay, fyi_updates: ["obsolete"],
+      }, true);
+      expect(store.views[id].queued_inputs).toEqual(newer ? replay : queue);
+      expect(store.views[id].fyi_updates).toEqual(["initial fyi"]);
+      expect(store.views[id].transcript[0]).toEqual(turn);
+    },
+  );
+
+  it.each(["retry", "switch", "permanent"])("handles initial subscription failure (%s)", async (mode) => {
+    vi.useFakeTimers();
+    const client = await live();
+    try {
+      rpcCallMock.mockClear();
+      rpcCallMock.mockRejectedValueOnce(Object.assign(Error("unavailable"), { retryable: mode !== "permanent" }));
+      const unsub = client.subscribe("local:s1");
+      await vi.advanceTimersByTimeAsync(199);
+      expect(client.isSubscriptionReady("local:s1")).toBe(false);
+      if (mode === "switch") {
+        unsub();
+        client.subscribe("local:s2");
+      }
+      await vi.advanceTimersByTimeAsync(1000);
+      const ids = rpcCallMock.mock.calls.filter(([r]) => r.type === "subscribe_session").map(([r]) => r.session_key);
+      expect(ids).toEqual(mode === "switch" ? ["local:s1", "local:s2"] :
+        mode === "retry" ? ["local:s1", "local:s1"] : ["local:s1"]);
+      expect(client.isSubscriptionReady("local:s1")).toBe(mode === "retry");
+    } finally {
+      client.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("blocks quit between the withdrawal write and its response", async () => {
+    const client = await live();
+    const release = acquireSessionQueueRecall("local:s1")!;
+    try {
+      await expect(client.confirmQuit!({ flushTimeoutMs: 10 })).rejects.toMatchObject({ name: "PersistenceQuitError" });
+      expect(rpcCallMock.mock.calls.some(([r]) => r.type === "confirm_quit")).toBe(false);
+      const quit = client.confirmQuit!();
+      release();
+      await quit;
+      expect(rpcCallMock.mock.calls.some(([r]) => r.type === "confirm_quit")).toBe(true);
+    } finally {
+      release();
+      client.dispose();
+    }
   });
 
   it("H1: archives a local new: draft and restores its exact payload, attachments, settings, and workbench state on Undo", async () => {

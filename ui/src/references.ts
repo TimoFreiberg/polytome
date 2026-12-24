@@ -89,6 +89,14 @@ const [storeMap, setStoreMap] = createSignal<Record<string, ReferenceItem[]>>(
   {},
 );
 
+type ReferenceEditListener = (session: string, uid: string, item?: ReferenceItem) => void;
+const editListeners = new Set<ReferenceEditListener>();
+
+export function onReferenceEdit(listener: ReferenceEditListener) {
+  editListeners.add(listener);
+  return () => editListeners.delete(listener);
+}
+
 type ReferencesRemovedListener = (
   sessionKey: string,
   uids: string[] | null,
@@ -240,6 +248,7 @@ export function addReference(
   };
   const next = [...existing.filter((r) => r.uid !== uid), item];
   setStoreMap((prev) => ({ ...prev, [sessionKey]: next }));
+  for (const listener of editListeners) listener(sessionKey, uid, item);
   return item;
 }
 
@@ -273,6 +282,7 @@ export function updateReference(
   });
   if (!updated) return undefined;
   setStoreMap((prev) => ({ ...prev, [sessionKey]: next }));
+  for (const listener of editListeners) listener(sessionKey, uid, updated);
   return updated;
 }
 
@@ -282,6 +292,7 @@ export function removeReference(sessionKey: string, uid: string): void {
   if (next.length !== existing.length) {
     setStoreMap((prev) => ({ ...prev, [sessionKey]: next }));
   }
+  for (const listener of editListeners) listener(sessionKey, uid);
   notifyReferencesRemoved(sessionKey, [uid]);
 }
 
@@ -302,21 +313,11 @@ export function syncSessionReferencesFromDraft(
   draftRefs: Array<Partial<ReferenceItem>>,
 ): void {
   if (!sessionKey) return;
-  const existing = ensureHydrated(sessionKey);
   const byUid = new Map<string, ReferenceItem>();
-  for (const item of existing) {
-    byUid.set(item.uid, item);
-  }
-  let changed = false;
   for (const raw of draftRefs) {
     const normalized = normalizeLegacyOrStoredItem(sessionKey, raw);
-    if (!normalized) continue;
-    if (!byUid.has(normalized.uid)) {
-      byUid.set(normalized.uid, normalized);
-      changed = true;
-    }
+    if (normalized) byUid.set(normalized.uid, normalized);
   }
-  if (!changed) return;
   const next = Array.from(byUid.values());
   setStoreMap((prev) => ({ ...prev, [sessionKey]: next }));
 }

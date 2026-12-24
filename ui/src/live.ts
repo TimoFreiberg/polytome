@@ -18,6 +18,7 @@ import type { ArchiveSessionResponse } from "./responses";
 import {
   connect,
   isTransportDisconnectError,
+  isRpcError,
   reconnectBridgeNow,
   setExternalOpener,
   type BridgeConnectionState,
@@ -464,18 +465,17 @@ export function createSessionViewsStore(opts?: {
             isTerminalTurnState(curItem.completion.state) &&
             !isTerminalTurnState(e.turn.completion.state)
           ) {
-            batch(() => {
-              set(
-                id,
-                "fyi_updates",
-                reconcile(e.fyi_updates, { key: null, merge: true }),
-              );
+            // The rejected turn's FYIs have no independent ordering. An
+            // empty snapshot queue also has no revision to compare against.
+            const current = maxQueueRevision(views[id].queued_inputs);
+            const incoming = maxQueueRevision(e.queued_inputs);
+            if (current !== undefined && incoming !== undefined && incoming > current) {
               set(
                 id,
                 "queued_inputs",
                 reconcile(e.queued_inputs, { key: "id", merge: true }),
               );
-            });
+            }
             break;
           }
         }
@@ -665,6 +665,14 @@ function revalidateDraftSettings(
     explicitEffort: nextEffort,
     explicitFacet: nextFacet,
   };
+}
+
+export async function requestDaemonReload(call: Rpc, id: string) {
+  const response = await call({ type: "reload_daemon", session_key: id });
+  // Confirmed partial failures are reported through header.reload_status.
+  if (typeof response?.queued !== "boolean") {
+    throw Error("Reload unconfirmed. Check the session before retrying.");
+  }
 }
 
 export async function live(): Promise<Live> {
@@ -1762,6 +1770,7 @@ export async function live(): Promise<Live> {
   function scheduleRecoveryRetry(
     message: string,
     scheduledEpoch = recoveryEpoch,
+    scheduledGeneration?: number,
   ) {
     if (disposed || scheduledEpoch !== recoveryEpoch) return;
     setRecoveryFailure(message);
@@ -1771,6 +1780,11 @@ export async function live(): Promise<Live> {
     lagRetryTimer = window.setTimeout(() => {
       lagRetryTimer = undefined;
       if (disposed || scheduledEpoch !== recoveryEpoch) {
+        return;
+      }
+      if (scheduledGeneration !== undefined && scheduledGeneration !== generation) {
+        lagRetryDelayMs = 200;
+        if (readySubscription()) setRecoveryFailure("");
         return;
       }
       triggerSessionRecovery();
@@ -3679,7 +3693,11 @@ export async function live(): Promise<Live> {
           rev === generation &&
           (pendingBootstrap || subEpoch === recoveryEpoch)
         ) {
-          setRecoveryFailure(String(e));
+          if (!isRpcError(e) || e.retryable || isTransportDisconnectError(e)) {
+            scheduleRecoveryRetry("Session sync failed. Retrying… " + String(e), recoveryEpoch, rev);
+          } else {
+            setRecoveryFailure(String(e));
+          }
         }
       });
       return () => {
@@ -3713,9 +3731,9 @@ export async function live(): Promise<Live> {
     reloadDaemon: async (id) => {
       if (!id || id.startsWith("new:")) return;
       try {
-        await call({ type: "reload_daemon", session_key: id });
-      } catch {
-        // pt-core surfaces reload failures through header.reload_status.
+        await requestDaemonReload(call, id);
+      } catch (error) {
+        setRecoveryFailure("Reload unconfirmed. " + String(error));
       }
     },
     archived: () => [
