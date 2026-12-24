@@ -151,7 +151,10 @@ export interface Client {
   isSubscriptionReady?: (id: string) => boolean;
   loadOlder?: (id: string) => Promise<void>;
   configWatcherStatus?: () => ConfigWatcherStatus | null;
-  configure?: (hosts: SshHostInput[]) => Promise<void>;
+  configure?: (
+    hosts: SshHostInput[],
+    opts?: { writeId?: number },
+  ) => Promise<void>;
   themes?: () => ThemeCatalogEntry[];
   configuredTheme?: () => {
     id: string;
@@ -165,12 +168,9 @@ export interface Client {
   savePrefs?: (
     preferences: Partial<ClientStoreSnapshot["preferences"]>,
   ) => Promise<void>;
-  failedPrefWriteVersion?: (
+  cancelPrefWrite?: (
     field: keyof ClientStoreSnapshot["preferences"],
-  ) => number | undefined;
-  clearFailedPrefWrite?: (
-    field: keyof ClientStoreSnapshot["preferences"],
-    maxVersion?: number,
+    writeId: number,
   ) => void;
   preferences?: () => ClientStoreSnapshot["preferences"];
 }

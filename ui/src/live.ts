@@ -161,12 +161,9 @@ export interface Live extends Client {
   savePrefs: (
     preferences: Partial<ClientStoreSnapshot["preferences"]>,
   ) => Promise<void>;
-  failedPrefWriteVersion: (
+  cancelPrefWrite: (
     field: keyof ClientStoreSnapshot["preferences"],
-  ) => number | undefined;
-  clearFailedPrefWrite: (
-    field: keyof ClientStoreSnapshot["preferences"],
-    maxVersion?: number,
+    writeId: number,
   ) => void;
 }
 function attachments(v?: SessionViewSnapshot): Pane[] {
@@ -1343,10 +1340,12 @@ export async function live(): Promise<Live> {
         hosts: SshHostInput[];
         error: string;
         version: number;
+        writeId?: number;
       };
   const committedPrefs = new Map<PrefKey, CommittedPrefEntry>();
   const pendingPrefWrites = new Map<PrefKey, PendingPrefWrite[]>();
   const prefWriteFailures = new Map<PrefKey, FailedPrefWrite>();
+  const cancelledPrefWriteIds = new Map<PrefKey, Set<number>>();
   let nextPrefVersion = 0;
   let prefWriteTail: Promise<void> = Promise.resolve();
   function enqueuePrefWrite<T>(task: () => Promise<T>): Promise<T> {
@@ -1405,7 +1404,11 @@ export async function live(): Promise<Live> {
       return changed ? (next as Prefs) : cur;
     });
   }
-  async function configureSshHosts(hosts: SshHostInput[]) {
+  async function configureSshHosts(
+    hosts: SshHostInput[],
+    opts?: { writeId?: number },
+  ) {
+    const writeId = opts?.writeId;
     const v = ++nextPrefVersion;
     if (!committedPrefs.has("ssh_hosts")) {
       const cur = preferences();
@@ -1452,12 +1455,23 @@ export async function live(): Promise<Live> {
         err instanceof Error
           ? err.message
           : String(err ?? "Preference write failed");
-      prefWriteFailures.set("ssh_hosts", {
-        kind: "ssh_hosts",
-        hosts,
-        error: detail,
-        version: v,
-      });
+      const isCancelled =
+        writeId !== undefined &&
+        Boolean(cancelledPrefWriteIds.get("ssh_hosts")?.has(writeId));
+      if (isCancelled) {
+        const existing = prefWriteFailures.get("ssh_hosts");
+        if (existing?.kind === "ssh_hosts" && existing.writeId === writeId) {
+          prefWriteFailures.delete("ssh_hosts");
+        }
+      } else {
+        prefWriteFailures.set("ssh_hosts", {
+          kind: "ssh_hosts",
+          hosts,
+          error: detail,
+          version: v,
+          writeId,
+        });
+      }
       removePending();
       syncPrefFields(["ssh_hosts"]);
       throw err;
@@ -2275,11 +2289,12 @@ export async function live(): Promise<Live> {
         if (opts?.retryFailedWrites) {
           const prefPatch: Record<string, unknown> = {};
           let hasPrefPatch = false;
-          let sshHostsRetry: SshHostInput[] | null = null;
+          let sshHostsRetry: { hosts: SshHostInput[]; writeId?: number } | null =
+            null;
           for (const [k, failed] of prefWriteFailures) {
             if (pendingPrefWrites.has(k)) continue;
             if (failed.kind === "ssh_hosts") {
-              sshHostsRetry = failed.hosts;
+              sshHostsRetry = { hosts: failed.hosts, writeId: failed.writeId };
             } else {
               prefPatch[k] = failed.value;
               hasPrefPatch = true;
@@ -2291,7 +2306,9 @@ export async function live(): Promise<Live> {
             ).catch(() => {});
           }
           if (sshHostsRetry !== null) {
-            void configureSshHosts(sshHostsRetry).catch(() => {});
+            void configureSshHosts(sshHostsRetry.hosts, {
+              writeId: sshHostsRetry.writeId,
+            }).catch(() => {});
           }
           for (const [queueKey, failed] of storeWriteFailures) {
             if (latestStoreWriteSeq.get(queueKey) !== failed.seq) continue;
@@ -2575,14 +2592,18 @@ export async function live(): Promise<Live> {
         update("sessions", (xs) => [...xs, summary]);
       return summary.session_key;
     },
-    configure: async (hosts: SshHostInput[]) => {
-      await configureSshHosts(hosts);
+    configure: async (hosts: SshHostInput[], opts?: { writeId?: number }) => {
+      await configureSshHosts(hosts, opts);
     },
-    failedPrefWriteVersion: (field) => prefWriteFailures.get(field)?.version,
-    clearFailedPrefWrite: (field, maxVersion) => {
+    cancelPrefWrite: (field, writeId) => {
+      let cancelled = cancelledPrefWriteIds.get(field);
+      if (!cancelled) {
+        cancelled = new Set<number>();
+        cancelledPrefWriteIds.set(field, cancelled);
+      }
+      cancelled.add(writeId);
       const failed = prefWriteFailures.get(field);
-      if (!failed) return;
-      if (maxVersion === undefined || failed.version <= maxVersion) {
+      if (failed?.kind === "ssh_hosts" && failed.writeId === writeId) {
         prefWriteFailures.delete(field);
       }
     },
