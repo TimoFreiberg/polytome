@@ -124,7 +124,7 @@ test("I2: notification & prevent-sleep prefs persist across reload and suppressi
     ]) {
       await page.setViewportSize(vp);
       await page.locator('button[title="Settings"]').click();
-      const modal = page.locator(".modal.appearance");
+      const modal = page.locator(".modal.settings-modal");
       await expect(modal).toBeVisible();
 
       const preventSleep = modal.locator("[data-prevent-sleep]");
@@ -132,7 +132,7 @@ test("I2: notification & prevent-sleep prefs persist across reload and suppressi
       await expect(preventSleep).toBeVisible();
 
       const geometry = await page.evaluate(() => {
-        const modalEl = document.querySelector(".modal.appearance")!;
+        const modalEl = document.querySelector(".modal.settings-modal")!;
         const modalRect = modalEl.getBoundingClientRect();
         const rows = [
           {
@@ -644,7 +644,7 @@ test("I2: notification & prevent-sleep prefs persist across reload and suppressi
 
     // 5. Native notification_activated BridgeEvent routes focus to the target session_key.
     await page.keyboard.press("Escape");
-    await expect(page.locator(".modal.appearance")).toHaveCount(0);
+    await expect(page.locator(".modal.settings-modal")).toHaveCount(0);
     activeWs!.send(
       JSON.stringify({
         event: {

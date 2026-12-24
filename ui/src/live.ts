@@ -210,6 +210,8 @@ function attachments(v?: SessionViewSnapshot): Pane[] {
   return out;
 }
 function row(x: SessionSummary, v?: SessionViewSnapshot): Session {
+  const working =
+    !!x.activity?.turn_in_flight || (x.activity?.active_job_count ?? 0) > 0;
   return {
     id: x.session_key,
     sessionId: x.session_id,
@@ -223,11 +225,9 @@ function row(x: SessionSummary, v?: SessionViewSnapshot): Session {
     starred: !!x.starred,
     waiting: !!x.activity?.waiting_interrogative,
     risk: x.archive_risk?.at_risk_items,
-    busy:
-      !!x.activity?.turn_in_flight ||
-      !!x.archive_risk?.requires_double_confirm,
-    turnInFlight:
-      !!x.activity?.turn_in_flight || (x.activity?.active_job_count ?? 0) > 0,
+    requiresArchiveConfirm: !!x.archive_risk?.requires_double_confirm,
+    busy: working,
+    turnInFlight: working,
     unread: !!x.activity?.unread_completion,
     unreadError: !!x.activity?.unread_error,
     error:
@@ -1872,6 +1872,7 @@ export async function live(): Promise<Live> {
       launching: !!d.launching,
       running: !!d.launching,
       busy: !!d.launching,
+      turnInFlight: !!d.launching,
       attachments: [
         { id: "files", kind: "file", title: "Files" },
         ...(d.projectPath

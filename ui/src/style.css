@@ -3047,36 +3047,15 @@ article img {
 .sidebar-filter-item.active {
   font-weight: 550;
 }
-.sidebar-filter-check {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 14px;
-  height: 14px;
-  color: var(--gold, var(--accent));
-  flex: none;
-}
-.sidebar-filter-check svg.lucide {
-  width: 13px;
-  height: 13px;
-}
 .sidebar-filter-count {
   font-size: calc(11px * var(--pt-font-scale, 1));
   color: var(--mut);
   font-variant-numeric: tabular-nums;
   flex: none;
 }
-.sidebar-filter-sep {
-  height: 1px;
-  margin: 4px 6px;
-  background: var(--divider);
-}
 .sidebar-filter-action {
   font-size: calc(12.5px * var(--pt-font-scale, 1));
   color: var(--mut);
-}
-.sidebar-filter-action .sidebar-filter-check {
-  color: currentColor;
 }
 .sidebar-filter-action:hover {
   color: var(--fg);
@@ -4416,7 +4395,6 @@ input.jj-rev-input,
   width: 100%;
   font-size: calc(12px * var(--pt-font-scale, 1));
   color: var(--fg);
-  cursor: pointer;
 }
 .settings-select-row > small,
 .settings-select-row > span {
@@ -5668,16 +5646,14 @@ input.jj-rev-input,
   background: transparent;
 }
 .agent-embed-loading {
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 14px 12px;
   font-size: calc(12px * var(--pt-font-scale, 1));
   color: var(--mut);
-}
-.agent-embed-loading svg {
-  width: 14px;
-  height: 14px;
+  background: linear-gradient(110deg, transparent, var(--hover), transparent);
 }
 .agent-embed-error {
   display: flex;
@@ -7759,11 +7735,6 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   border: 1px solid var(--line);
   background: var(--bg);
   color: var(--mut);
-}
-
-.agent-embed-loading {
-  box-sizing: border-box;
-  background: linear-gradient(110deg, transparent, var(--hover), transparent);
 }
 
 /* Shared compact pane header for Job, Plan, and Todos panes */

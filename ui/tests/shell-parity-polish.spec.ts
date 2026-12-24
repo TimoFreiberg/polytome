@@ -279,7 +279,7 @@ test.describe("Shell & CSS parity polish regressions", () => {
     await expect(page.locator("aside.sidebar")).toBeVisible();
   });
 
-  test("snoozed rows include working Archive button and snoozed sessions are excluded from filter counts", async ({
+  test("snoozed rows include working Archive button and filter counts match rendered snoozed sessions", async ({
     page,
   }) => {
     page.on("pageerror", (err) => {
@@ -314,10 +314,10 @@ test.describe("Shell & CSS parity polish regressions", () => {
     );
     await expect(snoozedRow).toBeVisible();
 
-    // Filter counts now exclude the snoozed session: all=2, unread=1.
+    // Filter counts include the snoozed session because the filtered list renders matching snoozed rows: all=3, unread=2.
     await filterTrigger.click();
-    await expect(page.locator('[data-filter-count="all"]')).toHaveText("2");
-    await expect(page.locator('[data-filter-count="unread"]')).toHaveText("1");
+    await expect(page.locator('[data-filter-count="all"]')).toHaveText("3");
+    await expect(page.locator('[data-filter-count="unread"]')).toHaveText("2");
     await page.keyboard.press("Escape");
 
     // Snoozed row has both Unsnooze and Archive buttons positioned without overlap.

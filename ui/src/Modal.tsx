@@ -221,11 +221,11 @@ function handleGlobalModalKeyDown(e: KeyboardEvent) {
   }
 
   if (isPlainTab) {
-    e.preventDefault();
-    e.stopPropagation();
-    e.stopImmediatePropagation();
     const tabbables = getTabbableElements(root);
     if (tabbables.length === 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
       root.focus({ preventScroll: true });
       return;
     }
@@ -234,17 +234,29 @@ function handleGlobalModalKeyDown(e: KeyboardEvent) {
     if (currentIdx < 0 && closedPopoverAnchor) {
       currentIdx = tabbables.indexOf(closedPopoverAnchor);
     }
-    if (currentIdx < 0) {
-      const target = e.shiftKey
-        ? tabbables[tabbables.length - 1]
-        : tabbables[0];
-      target.focus({ preventScroll: true });
+    const isBoundaryWrap =
+      (e.shiftKey && currentIdx === 0) ||
+      (!e.shiftKey && currentIdx === tabbables.length - 1);
+    if (!hadOwnedPopover && currentIdx >= 0 && !isBoundaryWrap) {
+      // Let the browser handle interior Tab so scrollable modal bodies keep
+      // newly focused controls scrolled into view.
       return;
     }
-    const nextIdx = e.shiftKey
-      ? (currentIdx - 1 + tabbables.length) % tabbables.length
-      : (currentIdx + 1) % tabbables.length;
-    tabbables[nextIdx].focus({ preventScroll: true });
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+    const target =
+      currentIdx < 0
+        ? e.shiftKey
+          ? tabbables[tabbables.length - 1]
+          : tabbables[0]
+        : tabbables[
+            e.shiftKey
+              ? (currentIdx - 1 + tabbables.length) % tabbables.length
+              : (currentIdx + 1) % tabbables.length
+          ];
+    target.focus({ preventScroll: true });
+    target.scrollIntoView?.({ block: "nearest" });
     return;
   }
 

@@ -42,6 +42,7 @@ import {
 import {
   formatExactTime,
   formatRelativeTime,
+  isSessionWorking,
   parseTimestampMs,
   type Session,
 } from "./model";
@@ -368,11 +369,13 @@ function sessionBadges(
   if (session.id === currentSessionId) {
     badges.push({ label: "Current", tone: "active" });
   }
-  if (session.error) {
+  if (session.disconnected) {
+    badges.push({ label: "Disconnected", tone: "err" });
+  } else if (session.error) {
     badges.push({ label: "Failed", tone: "err" });
   } else if (session.waiting) {
     badges.push({ label: "Waiting", tone: "gold" });
-  } else if (session.running || session.busy) {
+  } else if (isSessionWorking(session)) {
     badges.push({ label: "Running", tone: "neutral" });
   } else if (session.unread) {
     badges.push({ label: "Unread", tone: "gold" });
@@ -552,6 +555,7 @@ export function CommandPalette(props: CommandPaletteProps) {
   let listEl: HTMLDivElement | undefined;
   let diagnosticsEl: HTMLDivElement | undefined;
   let warningWrapEl: HTMLDivElement | undefined;
+  let warningsToggleEl: HTMLButtonElement | undefined;
   let warningsListEl: HTMLDivElement | undefined;
   let historySeq = 0;
   let filesSeq = 0;
@@ -1176,20 +1180,57 @@ export function CommandPalette(props: CommandPaletteProps) {
         }
       }
     }
+    if (inDiagnostics && e.key === "Tab" && !e.shiftKey) {
+      const lastDiagEl =
+        warningsExpanded() && warningsListEl?.isConnected
+          ? warningsListEl
+          : warningsToggleEl;
+      if (lastDiagEl && targetEl === lastDiagEl) {
+        const first = selectableSections()[0]?.items[0];
+        if (first) {
+          setActiveItemId(first.id);
+          const idx = indexById().get(first.id);
+          if (idx !== undefined) scrollActiveIntoView(idx);
+        }
+      }
+    }
     if (!inDiagnostics && e.key === "Tab") {
       e.preventDefault();
       e.stopPropagation();
       keyboardNavigating = true;
-      inputEl?.focus();
       const secs = selectableSections();
+      const cur = activeItem();
+      const curSecIdx = cur ? secs.findIndex((s) => s.id === cur.section) : 0;
+      const resolvedSecIdx = curSecIdx < 0 ? 0 : curSecIdx;
+      const hasWarningsToggle = Boolean(
+        warningsToggleEl && warningsToggleEl.isConnected,
+      );
+      if (
+        !e.shiftKey &&
+        hasWarningsToggle &&
+        (secs.length <= 1 || resolvedSecIdx >= secs.length - 1)
+      ) {
+        warningsToggleEl!.focus();
+        warningsToggleEl!.scrollIntoView?.({ block: "nearest" });
+        return;
+      }
+      if (
+        e.shiftKey &&
+        hasWarningsToggle &&
+        (secs.length <= 1 || resolvedSecIdx <= 0)
+      ) {
+        const diagTarget =
+          warningsExpanded() && warningsListEl?.isConnected
+            ? warningsListEl
+            : warningsToggleEl!;
+        diagTarget.focus();
+        diagTarget.scrollIntoView?.({ block: "nearest" });
+        return;
+      }
+      inputEl?.focus();
       if (secs.length > 1) {
-        const cur = activeItem();
-        const curSecIdx = cur
-          ? secs.findIndex((s) => s.id === cur.section)
-          : 0;
         const nextSecIdx =
-          ((curSecIdx < 0 ? 0 : curSecIdx) + (e.shiftKey ? -1 : 1) + secs.length) %
-          secs.length;
+          (resolvedSecIdx + (e.shiftKey ? -1 : 1) + secs.length) % secs.length;
         const nextFirst = secs[nextSecIdx]?.items[0];
         if (nextFirst) {
           setActiveItemId(nextFirst.id);
@@ -1380,6 +1421,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                         : `${textWarnings().length} search indexing warnings`}
                     </span>
                     <button
+                      ref={warningsToggleEl}
                       type="button"
                       class="palette-warning-toggle"
                       data-palette-warnings-toggle

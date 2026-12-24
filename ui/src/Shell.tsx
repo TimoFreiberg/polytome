@@ -103,6 +103,7 @@ import {
   type Session,
   type Pane,
   type SshHostInput,
+  isSessionWorking,
   needsArchiveConfirm,
   isScratchProject,
   persist,
@@ -280,11 +281,7 @@ const ACTIVITY_FILTERS: ReadonlyArray<{ id: ActivityFilter; label: string }> = [
 function matchesActivityFilter(x: Session, filter: ActivityFilter): boolean {
   if (filter === "all") return true;
   if (filter === "waiting") return !!x.waiting;
-  if (filter === "running") {
-    return x.turnInFlight !== undefined
-      ? x.turnInFlight && !x.waiting
-      : !!x.busy && !x.waiting && !x.error;
-  }
+  if (filter === "running") return isSessionWorking(x);
   if (filter === "unread") return !!x.unread;
   return !!x.error;
 }
@@ -309,6 +306,9 @@ const fallbackThemes: ThemeOption[] = [
 ];
 
 type SettingsTabId = "Appearance" | "Notifications" | "Shortcuts" | "SSH Hosts";
+function settingsTabDomId(tabId: string): string {
+  return `settings-tab-${tabId.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+}
 const SETTINGS_TABS: ReadonlyArray<{
   id: SettingsTabId;
   label: string;
@@ -453,7 +453,7 @@ function sessionStatusBadge(x: Session): { label: string; tone: string } {
   if (x.disconnected) return { label: "Disconnected", tone: "error" };
   if (x.error) return { label: "Error", tone: "error" };
   if (x.waiting) return { label: "Waiting", tone: "waiting" };
-  if (x.busy) return { label: "Working", tone: "busy" };
+  if (isSessionWorking(x)) return { label: "Working", tone: "busy" };
   if (x.unread) return { label: "Unread", tone: "unread" };
   if (x.running) return { label: "Live", tone: "live" };
   return { label: "Stopped", tone: "stopped" };
@@ -1091,7 +1091,36 @@ export function Shell(p: {
   });
   let shellEl: HTMLDivElement | undefined;
   let sidebarEl: HTMLElement | undefined;
+  const [sidebarNode, setSidebarNode] = createSignal<HTMLElement | undefined>(
+    undefined,
+  );
+  const [measuredLeftSidebarWidth, setMeasuredLeftSidebarWidth] = createSignal<
+    number | null
+  >(null);
+  const [dragLeftSidebarWidth, setDragLeftSidebarWidth] = createSignal<
+    number | null
+  >(null);
   let stopLeftResizeDrag: (() => void) | undefined;
+
+  createEffect(() => {
+    const el = sidebarNode();
+    if (!side() || !el) return;
+    const syncWidth = () => {
+      const w = Math.round(el.getBoundingClientRect().width);
+      if (w > 0) setMeasuredLeftSidebarWidth(w);
+    };
+    syncWidth();
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        syncWidth();
+      });
+      ro.observe(el);
+    }
+    onCleanup(() => {
+      ro?.disconnect();
+    });
+  });
 
   const isSplitOpen = createMemo(
     () => !!current() && workbenchLayout() === "split",
@@ -1124,6 +1153,15 @@ export function Shell(p: {
     // Track side() so divider measurement stays reactive when sidebar toggles.
     side();
     return clampRenderedLeftSidebarWidth(lw, viewportWidth());
+  });
+  const liveLeftSidebarAriaValueNow = createMemo(() => {
+    const dragW = dragLeftSidebarWidth();
+    if (dragW !== null) return Math.round(dragW);
+    const eff = effectiveLeftSidebarWidth();
+    if (eff !== null) return Math.round(eff);
+    const measured = measuredLeftSidebarWidth();
+    if (measured !== null && measured > 0) return measured;
+    return clampRenderedLeftSidebarWidth(239, viewportWidth());
   });
   const shellStyle = createMemo(() => {
     const base = { ...themeStyle() };
@@ -1293,11 +1331,13 @@ export function Shell(p: {
 
     shellEl.dataset.resizing = "true";
     shellEl.style.setProperty("--left-sidebar-width", `${committedWidth}px`);
+    setDragLeftSidebarWidth(committedWidth);
     setDraggingLeftResize(true);
 
     const applyWidth = (width: number) => {
       shellEl?.style.setProperty("--left-sidebar-width", `${width}px`);
       committedWidth = width;
+      setDragLeftSidebarWidth(width);
     };
 
     const onMove = (ev: PointerEvent) => {
@@ -1348,6 +1388,7 @@ export function Shell(p: {
         delete shellEl.dataset.resizing;
       }
       stopLeftResizeDrag = undefined;
+      setDragLeftSidebarWidth(null);
       if (draggingLeftResize()) {
         setDraggingLeftResize(false);
         if (hasDragged) {
@@ -1374,13 +1415,79 @@ export function Shell(p: {
     e.preventDefault();
   }
 
+  function sessionHostOffline(x: Session): { offline: boolean; detail: string } {
+    const hId = hostIdOfSession(x);
+    if (hId === "local") return { offline: false, detail: "" };
+    const host = c.hosts?.().find((h) => h.host_id === hId);
+    const state = host?.connection_state ?? "disconnected";
+    if (state === "connected") return { offline: false, detail: "" };
+    return {
+      offline: true,
+      detail: `SSH · ${hostLabelOf(hId, x.host)} · ${hostState(host)}`,
+    };
+  }
+  function renderSessionStatus(x: Session, snoozed = false) {
+    const hostStatus = () => sessionHostOffline(x);
+    return (
+      <span
+        class="state"
+        role="img"
+        aria-label={
+          hostStatus().offline
+            ? hostStatus().detail
+            : snoozed &&
+                !x.disconnected &&
+                !x.error &&
+                !x.waiting &&
+                !isSessionWorking(x) &&
+                !x.unread
+              ? "Snoozed"
+              : sessionStatusBadge(x).label
+        }
+      >
+        {hostStatus().offline || x.disconnected ? (
+          <WifiOff />
+        ) : x.error ? (
+          <CircleAlert class="error" />
+        ) : x.waiting ? (
+          <CircleHelp class="gold" />
+        ) : isSessionWorking(x) ? (
+          <LoaderCircle class="spin" />
+        ) : x.unread ? (
+          <i />
+        ) : snoozed ? (
+          <Clock />
+        ) : null}
+      </span>
+    );
+  }
+  function renderSessionDraftBadge(x: Session) {
+    return (
+      <Show when={x.isDraft || hasUnsentDraft(x.id)}>
+        <span
+          class="draft-badge"
+          data-draft-indicator
+          role="img"
+          title="Unsent draft"
+          aria-label="Unsent draft"
+        >
+          <Pencil />
+        </span>
+      </Show>
+    );
+  }
   function resetLeftSidebarWidth() {
     setLeftSidebarWidth(null);
+    setDragLeftSidebarWidth(null);
     shellEl?.style.removeProperty("--left-sidebar-width");
     try {
       localStorage.removeItem("pt:" + LEFT_SIDEBAR_STORAGE_KEY);
     } catch {
       // Storage may be unavailable.
+    }
+    if (sidebarEl) {
+      const w = Math.round(sidebarEl.getBoundingClientRect().width);
+      if (w > 0) setMeasuredLeftSidebarWidth(w);
     }
     window.dispatchEvent(new CustomEvent("pt-resize-end"));
   }
@@ -3982,7 +4089,13 @@ export function Shell(p: {
           aria-hidden="true"
           onClick={() => toggle(false)}
         />
-        <aside ref={sidebarEl} class="sidebar">
+        <aside
+          ref={(el) => {
+            sidebarEl = el;
+            setSidebarNode(el);
+          }}
+          class="sidebar"
+        >
           <div class="sidebar-drag" data-tauri-drag-region />
           <button onClick={() => act("newSession")}>
             <SquarePen />
@@ -4074,14 +4187,12 @@ export function Shell(p: {
               <Show when={filterMenuOpen()}>
                 {(() => {
                   const filterItems = (): ContextMenuItem[] => {
-                    const unsnoozed = c
-                      .sessions()
-                      .filter((s) => !isSessionSnoozed(s));
+                    const allSessions = c.sessions();
                     const list: ContextMenuItem[] = ACTIVITY_FILTERS.map((f) => {
                       const count =
                         f.id === "all"
-                          ? unsnoozed.length
-                          : unsnoozed.filter((s) =>
+                          ? allSessions.length
+                          : allSessions.filter((s) =>
                               matchesActivityFilter(s, f.id),
                             ).length;
                       const selected =
@@ -4403,41 +4514,15 @@ export function Shell(p: {
                                         beginRenameSession(x);
                                       }}
                                     >
-                                      <span class="state" role="img"
-                                        aria-label={offline() ? detail() : sessionStatusBadge(x).label}>
-                                        {offline() || x.disconnected ? (
-                                          <WifiOff />
-                                        ) : x.error ? (
-                                          <CircleAlert class="error" />
-                                        ) : x.waiting ? (
-                                          <CircleHelp class="gold" />
-                                        ) : x.busy ? (
-                                          <LoaderCircle class="spin" />
-                                        ) : x.unread ? (
-                                          <i />
-                                        ) : null}
-                                      </span>
+                                      {renderSessionStatus(x)}
                                       <span class="fill truncate session-title">
                                         {x.title}
                                       </span>
-                                      <Show
-                                        when={x.isDraft || hasUnsentDraft(x.id)}
-                                      >
-                                        <span
-                                          class="draft-badge"
-                                          data-draft-indicator
-                                          role="img"
-                                          title="Unsent draft"
-                                          aria-label="Unsent draft"
-                                        >
-                                          <Pencil />
-                                        </span>
-                                      </Show>
+                                      {renderSessionDraftBadge(x)}
                                       <Show
                                         when={
                                           !x.isDraft &&
-                                          !x.busy &&
-                                          !x.turnInFlight &&
+                                          !isSessionWorking(x) &&
                                           !x.waiting &&
                                           !x.error &&
                                           !x.disconnected &&
@@ -4591,12 +4676,11 @@ export function Shell(p: {
                                   beginRenameSession(x);
                                 }}
                               >
-                                <span class="state" aria-hidden="true">
-                                  <Clock />
-                                </span>
+                                {renderSessionStatus(x, true)}
                                 <span class="fill truncate session-title">
                                   {x.title}
                                 </span>
+                                {renderSessionDraftBadge(x)}
                                 <Show when={entry()}>
                                   {(en) => (
                                     <span
@@ -4711,7 +4795,7 @@ export function Shell(p: {
             LEFT_SIDEBAR_MAX,
             viewportWidth(),
           )}
-          aria-valuenow={Math.round(effectiveLeftSidebarWidth() ?? 235)}
+          aria-valuenow={liveLeftSidebarAriaValueNow()}
           data-left-sidebar-resizer
           classList={{ dragging: draggingLeftResize() }}
           onPointerDown={startLeftResize}
@@ -4885,9 +4969,7 @@ export function Shell(p: {
           backdropClass="overlay"
           dialogClass={
             settings()
-              ? modal() === "Appearance"
-                ? "modal settings-modal appearance"
-                : "modal settings-modal"
+              ? "modal settings-modal"
               : modal() === "Archive"
                 ? "modal archive-modal"
                 : modal() === "Open project"
@@ -4920,6 +5002,7 @@ export function Shell(p: {
                     {(tab) => (
                       <button
                         type="button"
+                        id={settingsTabDomId(tab.id)}
                         role="tab"
                         aria-selected={modal() === tab.id}
                         tabIndex={modal() === tab.id ? 0 : -1}
@@ -4934,7 +5017,11 @@ export function Shell(p: {
                     )}
                   </For>
                 </div>
-                <div class="settings-pane scroll" role="tabpanel">
+                <div
+                  class="settings-pane scroll"
+                  role="tabpanel"
+                  aria-labelledby={settingsTabDomId(modal())}
+                >
                   <Show when={modal() === "Appearance"}>
                     <div class="settings-panel-group">
                       <h3 class="settings-group-head">Display</h3>

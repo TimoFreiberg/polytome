@@ -61,6 +61,7 @@ export type Session = {
   waiting?: boolean;
   busy?: boolean;
   turnInFlight?: boolean;
+  requiresArchiveConfirm?: boolean;
   risk?: string[];
   unread?: boolean;
   unreadError?: boolean;
@@ -295,8 +296,12 @@ export function persist(key: string, value: unknown) {
     return false;
   }
 }
+export function isSessionWorking(x: Session): boolean {
+  if (x.disconnected || x.error || x.waiting) return false;
+  return x.turnInFlight !== undefined ? x.turnInFlight : !!x.busy;
+}
 export function busy(x: Session) {
-  return !!(x.busy || x.waiting);
+  return isSessionWorking(x) || !!x.waiting;
 }
 /**
  * Archiving a running daemon (even an idle one) stops it, so it needs a second press.
@@ -305,7 +310,7 @@ export function busy(x: Session) {
  */
 export function needsArchiveConfirm(x: Session) {
   if (x.isDraft) return !!x.launching;
-  return x.running || busy(x);
+  return x.running || !!x.requiresArchiveConfirm || busy(x);
 }
 export function parseTimestampMs(iso?: string | null): number | undefined {
   if (!iso) return undefined;

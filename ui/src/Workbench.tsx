@@ -189,6 +189,10 @@ export function Workbench(p: {
   });
   const isSidebarOpen = () => effectiveLayout() !== "hidden";
   const isFull = () => effectiveLayout() === "full";
+  const [measuredSplitWidth, setMeasuredSplitWidth] = createSignal<
+    number | null
+  >(null);
+  const [dragSplitWidth, setDragSplitWidth] = createSignal<number | null>(null);
   const effectiveSplitWidth = createMemo<number | undefined>(() => {
     if (effectiveLayout() !== "split") return undefined;
     const preferred = splitWidth();
@@ -201,6 +205,50 @@ export function Workbench(p: {
     );
     const minRight = Math.min(MIN_SIDEBAR_WIDTH, maxRight);
     return Math.round(Math.max(minRight, Math.min(maxRight, preferred)));
+  });
+  const liveSplitAriaValueNow = createMemo<number>(() => {
+    const dragW = dragSplitWidth();
+    if (dragW !== null) return Math.round(dragW);
+    const eff = effectiveSplitWidth();
+    if (eff !== undefined) return eff;
+    const measured = measuredSplitWidth();
+    if (measured !== null && measured > 0) return measured;
+    const cw = containerWidth();
+    if (cw > 0) {
+      const maxRight = Math.min(
+        cw,
+        Math.max(MIN_SIDEBAR_WIDTH, cw - MIN_MAIN_WIDTH),
+      );
+      const minRight = Math.min(MIN_SIDEBAR_WIDTH, maxRight);
+      return Math.round(Math.max(minRight, Math.min(maxRight, cw * 0.46)));
+    }
+    return MIN_SIDEBAR_WIDTH;
+  });
+  createEffect(() => {
+    if (effectiveLayout() !== "split") {
+      setMeasuredSplitWidth(null);
+      return;
+    }
+    // Re-sync when container width or explicit split width changes.
+    containerWidth();
+    splitWidth();
+    const rs = workbenchEl?.querySelector<HTMLElement>("[data-right-sidebar]");
+    if (!rs) return;
+    const syncWidth = () => {
+      const w = Math.round(rs.getBoundingClientRect().width);
+      if (w > 0) setMeasuredSplitWidth(w);
+    };
+    syncWidth();
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        syncWidth();
+      });
+      ro.observe(rs);
+    }
+    onCleanup(() => {
+      ro?.disconnect();
+    });
   });
 
   const [reloadOpen, setReloadOpen] = createSignal(false);
@@ -921,11 +969,13 @@ export function Workbench(p: {
       "--right-sidebar-width",
       `${committedWidth}px`,
     );
+    setDragSplitWidth(committedWidth);
     setDraggingResize(true);
 
     const applyWidth = (width: number) => {
       workbenchEl.style.setProperty("--right-sidebar-width", `${width}px`);
       committedWidth = width;
+      setDragSplitWidth(width);
     };
 
     const onMove = (ev: PointerEvent) => {
@@ -973,6 +1023,7 @@ export function Workbench(p: {
       }
       delete workbenchEl.dataset.resizing;
       stopResizeDrag = undefined;
+      setDragSplitWidth(null);
       if (draggingResize()) {
         setSplitWidth(committedWidth);
         setDraggingResize(false);
@@ -1485,7 +1536,7 @@ export function Workbench(p: {
             MIN_SIDEBAR_WIDTH,
             containerWidth() - MIN_MAIN_WIDTH,
           )}
-          aria-valuenow={effectiveSplitWidth()}
+          aria-valuenow={liveSplitAriaValueNow()}
           data-workbench-resizer
           classList={{ dragging: draggingResize() }}
           onPointerDown={startResize}
@@ -1494,9 +1545,17 @@ export function Workbench(p: {
             e.preventDefault();
             e.stopPropagation();
             setSplitWidth(undefined);
+            setDragSplitWidth(null);
             if (workbenchEl) {
               workbenchEl.style.removeProperty("--right-sidebar-width");
               delete workbenchEl.dataset.hasSplitWidth;
+              const rs = workbenchEl.querySelector<HTMLElement>(
+                "[data-right-sidebar]",
+              );
+              if (rs) {
+                const w = Math.round(rs.getBoundingClientRect().width);
+                if (w > 0) setMeasuredSplitWidth(w);
+              }
             }
             flushPersistNow();
             window.dispatchEvent(new CustomEvent("pt-resize-end"));
