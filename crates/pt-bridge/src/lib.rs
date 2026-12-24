@@ -1695,8 +1695,10 @@ pub enum BridgeRequest {
         session_key: SessionKey,
         todo_id: String,
     },
-    ExportSessionHtml {
+    ExportSession {
         session_key: SessionKey,
+        #[serde(default)]
+        format: ExportSessionFormat,
     },
     GetJobDetail {
         session_key: SessionKey,
@@ -2341,9 +2343,18 @@ pub struct McpControlResponse {
     pub catalog: Option<SessionCatalogState>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportSessionFormat {
+    #[default]
+    Html,
+    Tar,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExportSessionHtmlResponse {
+pub struct ExportSessionResponse {
     pub saved_path: String,
+    pub format: ExportSessionFormat,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3375,5 +3386,41 @@ mod tests {
             serde_json::to_value(&term_root_req).expect("encodes"),
             term_root_json
         );
+    }
+
+    #[test]
+    fn export_session_roundtrip() {
+        let html_json = json!({
+            "type": "export_session",
+            "session_key": "local:sess-1",
+            "format": "html"
+        });
+        let html_req: BridgeRequest =
+            serde_json::from_value(html_json.clone()).expect("decodes html export_session");
+        assert_eq!(serde_json::to_value(&html_req).expect("encodes"), html_json);
+
+        let tar_json = json!({
+            "type": "export_session",
+            "session_key": "local:sess-1",
+            "format": "tar"
+        });
+        let tar_req: BridgeRequest =
+            serde_json::from_value(tar_json.clone()).expect("decodes tar export_session");
+        assert_eq!(serde_json::to_value(&tar_req).expect("encodes"), tar_json);
+
+        let default_req: BridgeRequest = serde_json::from_value(json!({
+            "type": "export_session",
+            "session_key": "local:sess-1"
+        }))
+        .expect("decodes default format export_session");
+        assert_eq!(default_req, html_req);
+
+        let resp_json = json!({
+            "saved_path": "/tmp/exports/sess-1.tar.gz",
+            "format": "tar"
+        });
+        let resp: ExportSessionResponse =
+            serde_json::from_value(resp_json.clone()).expect("decodes ExportSessionResponse");
+        assert_eq!(serde_json::to_value(&resp).expect("encodes"), resp_json);
     }
 }

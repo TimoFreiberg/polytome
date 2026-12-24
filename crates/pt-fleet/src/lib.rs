@@ -43,8 +43,8 @@ pub use vcs::{
     MAX_VCS_FILE_LINES_PER_REQUEST,
 };
 pub use local::{
-    parse_credential_json, read_credential_token, DiscoveredSession, LocalHostProvider,
-    ParsedSessionFile, SessionRecord, DEFAULT_POLYTOKEN_BIN,
+    parse_credential_json, read_credential_token, DiscoveredSession, ExportSessionFormat,
+    LocalHostProvider, ParsedSessionFile, SessionRecord, DEFAULT_POLYTOKEN_BIN,
 };
 pub use shell_env::{
     build_shell_probe_args, classify_shell, discover_config_env_requirements_from_file,

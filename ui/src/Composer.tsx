@@ -295,7 +295,7 @@ function SuggestionIcon(props: { item: SuggestionItem }) {
     }
     return <File size={14} aria-hidden="true" />;
   }
-  if (props.item.value.startsWith("/")) {
+  if (props.item.value.startsWith("/") || props.item.category === "choice") {
     return <Terminal size={14} aria-hidden="true" />;
   }
   return <File size={14} aria-hidden="true" />;
@@ -318,6 +318,25 @@ type SuggestionItem = {
   aliases?: string[];
   category?: string;
   badge?: AtCategory;
+};
+
+const SLASH_ARG_CHOICES: Record<
+  string,
+  Array<{ value: string; label: string; description: string }>
+> = {
+  "/export-session": [
+    {
+      value: "html",
+      label: "html",
+      description: "Standalone HTML transcript",
+    },
+    {
+      value: "tar",
+      label: "tar",
+      description:
+        "Gzip tar archive of the session directory (restorable with polytoken import-session)",
+    },
+  ],
 };
 
 type ComposerDialogState = {
@@ -2986,7 +3005,7 @@ export function Composer(p: {
     end: number;
   };
   let activeCompletionCtx: (TokenOccurrence & {
-    mode: "slash" | "typed" | "file_only" | "mixed";
+    mode: "slash" | "slash_arg" | "typed" | "file_only" | "mixed";
     fileEntries: Array<{ path: string }> | null;
   }) | null = null;
   let dismissedCompletion: TokenOccurrence | null = null;
@@ -3196,7 +3215,7 @@ export function Composer(p: {
       return;
     }
     const tok = findCaretTextToken(true);
-    if (!tok || !tok.token) {
+    if (!tok) {
       dismissSuggestions();
       return;
     }
@@ -3205,6 +3224,72 @@ export function Composer(p: {
         return;
       }
       dismissedCompletion = null;
+    }
+    if (!/\n/.test(text) && !el?.querySelector(".chip")) {
+      const argMatch = text.match(/^\s*(\/\S+)\s+(\S*)$/);
+      if (argMatch) {
+        const [, rawCmd, argQuery] = argMatch;
+        const canonical =
+          p.client.boot.slash_commands.find(
+            (s) => s.canonical === rawCmd || s.aliases.includes(rawCmd),
+          )?.canonical || rawCmd;
+        const choices = SLASH_ARG_CHOICES[canonical];
+        if (
+          choices &&
+          tok.token === argQuery &&
+          tok.start > 0 &&
+          /\s/.test(tok.node.data[tok.start - 1])
+        ) {
+          const sameContext =
+            matchesOccurrence(activeCompletionCtx, sessionKey, tok) &&
+            activeCompletionCtx?.mode === "slash_arg";
+          invalidatePendingSearch();
+          setIncludeIgnored(false);
+          setAtFileMode(false);
+          setAtFileOnlyMode(false);
+          setSugQuery(argQuery);
+          activeCompletionCtx = {
+            sessionKey,
+            mode: "slash_arg",
+            token: tok.token,
+            node: tok.node,
+            start: tok.start,
+            end: tok.end,
+            fileEntries: null,
+          };
+          const rankedChoices: Array<{ item: SuggestionItem; score: number }> =
+            [];
+          for (const choice of choices) {
+            const score = fuzzyScore(argQuery, choice.label);
+            if (score === null) continue;
+            rankedChoices.push({
+              score,
+              item: {
+                id: `slash-arg:${canonical}:${choice.value}`,
+                value: choice.value,
+                label: choice.label,
+                description: choice.description,
+                category: "choice",
+              },
+            });
+          }
+          rankedChoices.sort(
+            (a, b) =>
+              b.score - a.score ||
+              a.item.label.localeCompare(b.item.label) ||
+              a.item.id.localeCompare(b.item.id),
+          );
+          updateSuggestions(
+            rankedChoices.map((r) => r.item),
+            { preserveSelection: sameContext },
+          );
+          return;
+        }
+      }
+    }
+    if (!tok.token) {
+      dismissSuggestions();
+      return;
     }
     if (
       /^\s*\/\S*$/.test(text) &&
@@ -3362,20 +3447,21 @@ export function Composer(p: {
     const tok = findCaretTextToken(true);
     const matchesPrefix =
       !!tok &&
-      ((name.startsWith("@") && tok.token.startsWith("@")) ||
+      (ctx?.mode === "slash_arg" ||
+        (name.startsWith("@") && tok.token.startsWith("@")) ||
         (name.startsWith("/") && tok.token.startsWith("/")));
     const matchesContext =
       !!ctx &&
       !!tok &&
       matchesOccurrence(ctx, p.view.session_key, tok) &&
-      (ctx.mode === "slash"
+      (ctx.mode === "slash" || ctx.mode === "slash_arg"
         ? !el?.querySelector(".chip")
         : parseAtToken(tok.token)?.mode === ctx.mode);
     if (!tok || !matchesPrefix || !matchesContext) {
       dismissSuggestions();
       return;
     }
-    const replacement = name + " ";
+    const replacement = ctx.mode === "slash_arg" ? name : name + " ";
     tok.node.replaceData(tok.start, tok.end - tok.start, replacement);
     const nextOffset = tok.start + replacement.length;
     const r = document.createRange();
@@ -3387,6 +3473,7 @@ export function Composer(p: {
     const sel = getSelection();
     sel?.removeAllRanges();
     sel?.addRange(r);
+    bumpCaret((n) => n + 1);
     const isFileInsert =
       badge === "file" ||
       (!badge &&
@@ -3395,7 +3482,9 @@ export function Composer(p: {
     if (isFileInsert && isLikelySecretFilePath(name)) {
       showSecretNoticeForToken(name, tok.node, tok.start);
     }
-    dismissSuggestions();
+    dismissSuggestions(
+      ctx.mode === "slash_arg" ? { rememberToken: true } : undefined,
+    );
   }
   async function command(rawText: string) {
     const trimmed = rawText.trim(),
@@ -3464,11 +3553,43 @@ export function Composer(p: {
       case "/bg-shell":
         await call({ type: "background_current_tool", session_key });
         break;
-      case "/export-session":
+      case "/export-session": {
+        const format = arg.trim().toLowerCase();
+        if (!format) {
+          el.textContent = "/export-session ";
+          const node = el.firstChild;
+          if (node && node.nodeType === Node.TEXT_NODE) {
+            const r = document.createRange();
+            r.setStart(node, (node as Text).data.length);
+            r.collapse(true);
+            range = r.cloneRange();
+            const sel = getSelection();
+            sel?.removeAllRanges();
+            sel?.addRange(r);
+          }
+          dismissedCompletion = null;
+          setSuppressSuggest(false);
+          save();
+          bumpCaret((n) => n + 1);
+          el.focus();
+          return false;
+        }
+        if (format !== "html" && format !== "tar") {
+          info("Choose a format: /export-session html or /export-session tar");
+          return false;
+        }
+        const exported = await call({
+          type: "export_session",
+          session_key,
+          format,
+        });
         info(
-          (await call({ type: "export_session_html", session_key })).saved_path,
+          exported.format === "tar"
+            ? `Exported session archive to ${exported.saved_path}`
+            : `Exported HTML transcript to ${exported.saved_path}`,
         );
         break;
+      }
       case "/version":
         info(p.client.boot.polytoken_binary_version);
         break;
@@ -4870,7 +4991,12 @@ export function Composer(p: {
                   (s) =>
                     s.canonical === trimmed || s.aliases.includes(trimmed),
                 );
-              if (!isExactSlash) {
+              const isExactSlashArg =
+                activeCompletionCtx?.mode === "slash_arg" &&
+                !sugMoved() &&
+                activeCompletionCtx.token.toLowerCase() ===
+                  picked.toLowerCase();
+              if (!isExactSlash && !isExactSlashArg) {
                 e.preventDefault();
                 if (!e.repeat) complete(picked, chosen.badge);
                 return;

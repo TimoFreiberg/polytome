@@ -779,6 +779,8 @@ export interface ToolMeta {
 // 4. TAGGED BRIDGE REQUESTS & SERVER-PUSH EVENTS
 // ============================================================================
 
+export type ExportSessionFormat = "html" | "tar";
+
 export type BridgeRequest =
   | { type: "get_bootstrap" }
   | {
@@ -933,7 +935,11 @@ export type BridgeRequest =
       callback_url?: string;
     }
   | { type: "delete_todo"; session_key: SessionKey; todo_id: string }
-  | { type: "export_session_html"; session_key: SessionKey }
+  | {
+      type: "export_session";
+      session_key: SessionKey;
+      format: ExportSessionFormat;
+    }
   | { type: "get_job_detail"; session_key: SessionKey; handle: string }
   | {
       type: "get_job_output";

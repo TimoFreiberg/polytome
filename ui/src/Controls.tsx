@@ -24,6 +24,7 @@ import type {
   SessionViewSnapshot,
   WarmCacheStatus,
 } from "./bridge-contract";
+import type { ExportSessionResponse } from "./responses";
 import { binding, pretty } from "./keys";
 import { SwitchRow } from "./SwitchRow";
 
@@ -756,6 +757,13 @@ export function SessionFooter(p: {
       if (popupInstanceSeq !== seqAtStart) return;
       if (closeOnSuccess) {
         openPopup("", true);
+      } else if (req.type === "export_session") {
+        const exported = res as ExportSessionResponse;
+        setOut(
+          exported.format === "tar"
+            ? `Exported session archive to ${exported.saved_path}`
+            : `Exported HTML transcript to ${exported.saved_path}`,
+        );
       } else {
         setOut(`${id}: ${res === undefined ? "ok" : JSON.stringify(res)}`);
       }
@@ -1758,14 +1766,31 @@ export function SessionFooter(p: {
                 </button>
                 <button
                   type="button"
+                  data-export-session="html"
+                  disabled={off()}
                   onClick={() =>
-                    void run("export", {
-                      type: "export_session_html",
+                    void run("export-html", {
+                      type: "export_session",
                       session_key: key(),
+                      format: "html",
                     })
                   }
                 >
-                  Export session
+                  Export HTML
+                </button>
+                <button
+                  type="button"
+                  data-export-session="tar"
+                  disabled={off()}
+                  onClick={() =>
+                    void run("export-tar", {
+                      type: "export_session",
+                      session_key: key(),
+                      format: "tar",
+                    })
+                  }
+                >
+                  Export tar
                 </button>
               </div>
               <pre class="muted">{JSON.stringify(c().plugins, null, 2)}</pre>

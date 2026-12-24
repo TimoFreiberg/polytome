@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use pt_fleet::{
-    AmbientConfigEnv, FleetError, LocalHostProvider, ShellEnvOptions,
+    AmbientConfigEnv, ExportSessionFormat, FleetError, LocalHostProvider, ShellEnvOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -139,7 +139,7 @@ DATA_DIR="${{POLYTOKEN_DATA_PATH:?missing POLYTOKEN_DATA_PATH}}"
 # Parse subcommand:
 #   --working-dir <dir> new --no-attach
 #   continue <session_id> --no-attach
-#   export-session <session_id> --output-file <path> --force
+#   export-session <session_id> --format <html|tar> --output-file <path> --force
 if [ "${{1:-}}" = "--working-dir" ]; then
     WORKDIR="$2"
     shift 2
@@ -303,11 +303,11 @@ exec /bin/sh -c "$4" "$5" "$6" "$7" "$8" "$9" "${{10:-}}"
         .expect("resume_session should succeed");
     assert_eq!(resumed.session_id(), "sess-resume-2");
 
-    // 3. Spawn path: `export-session` (`export_session_html`)
+    // 3. Spawn path: `export-session` (`export_session`)
     let exported = provider
-        .export_session_html("sess-export-3", &export_dir)
+        .export_session("sess-export-3", &export_dir, ExportSessionFormat::Html)
         .await
-        .expect("export_session_html should succeed");
+        .expect("export_session should succeed");
     assert!(exported.is_file());
 
     // Verify zsh was invoked with `-l -i -c` and fixed command without interpolated config.
@@ -574,9 +574,9 @@ exec /bin/sh -c "$4" "$5" "$6" "$7" "$8" "$9"
         .await
         .expect_err("resume_session must fail on missing required env");
     let err_export = provider
-        .export_session_html("sess-1", &export_dir)
+        .export_session("sess-1", &export_dir, ExportSessionFormat::Html)
         .await
-        .expect_err("export_session_html must fail on missing required env");
+        .expect_err("export_session must fail on missing required env");
 
     assert!(
         !record_file.exists(),
@@ -858,7 +858,7 @@ async fn data_only_isolation_strips_inherited_config_path_from_spawned_child() {
         });
 
     let exported = provider
-        .export_session_html("sess-iso-1", &export_dir)
+        .export_session("sess-iso-1", &export_dir, ExportSessionFormat::Html)
         .await
         .expect("isolated export-session should succeed");
     assert!(exported.is_file());

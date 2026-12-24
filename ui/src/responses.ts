@@ -6,6 +6,7 @@ import type {
   ArchiveRiskSummary,
   ArtifactSandboxTicket,
   BootstrapSnapshot,
+  ExportSessionFormat,
   HistoricalSessionEntry,
   HostSummary,
   VcsDiffDocument,
@@ -150,8 +151,9 @@ export interface McpControlResponse {
   catalog?: SessionCatalogState;
 }
 
-export interface ExportSessionHtmlResponse {
+export interface ExportSessionResponse {
   saved_path: string;
+  format: ExportSessionFormat;
 }
 
 export interface JobDetailResponse {
@@ -389,7 +391,7 @@ export interface BridgeResponseMap {
   run_local_shell: LocalShellResponse;
   mcp_control: McpControlResponse;
   delete_todo: AckResponse;
-  export_session_html: ExportSessionHtmlResponse;
+  export_session: ExportSessionResponse;
   get_job_detail: JobDetailResponse;
   get_job_output: JobOutputResponse;
   get_job_result: JobResultResponse;

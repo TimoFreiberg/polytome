@@ -16,7 +16,7 @@ use pt_bridge::{
     BridgeRequest, CheckLocalPathResponse, ClearSessionNotificationsResponse,
     ConfigureSshHostsResponse,
     CreateOrResumeSessionResponse, DequeueNewestPromptResponse, DequeuedInputPayload,
-    ExportSessionHtmlResponse, FsTarget, GoalControlAction, HideWindowResponse,
+    ExportSessionFormat, ExportSessionResponse, FsTarget, GoalControlAction, HideWindowResponse,
     HistoricalSessionEntry, HostConnectionState, HostSummary, InterrogativeKindTag,
     ListHistoricalSessionsResponse, ListProjectsResponse, LoadOlderHistoryResponse,
     McpControlAction, PartialClientPreferences, PickProjectFolderResponse,
@@ -4998,22 +4998,30 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .map_err(client_error_to_rpc)?;
             encode(AckResponse::default())
         }
-        BridgeRequest::ExportSessionHtml { session_key } => {
+        BridgeRequest::ExportSession {
+            session_key,
+            format,
+        } => {
             let runtime = current_runtime(inner, &session_key).await?;
             if runtime.ssh_alias.is_some() {
                 return Err(rpc_error(
                     "unsupported_host",
-                    "HTML export is only available for local sessions",
+                    "Session export is only available for local sessions",
                 ));
             }
+            let fleet_format = match format {
+                ExportSessionFormat::Html => pt_fleet::ExportSessionFormat::Html,
+                ExportSessionFormat::Tar => pt_fleet::ExportSessionFormat::Tar,
+            };
             let out_dir = inner.state_dir.join("exports");
             let path = inner
                 .local
-                .export_session_html(&runtime.summary.session_id, &out_dir)
+                .export_session(&runtime.summary.session_id, &out_dir, fleet_format)
                 .await
                 .map_err(fleet_error_to_rpc)?;
-            encode(ExportSessionHtmlResponse {
+            encode(ExportSessionResponse {
                 saved_path: path.to_string_lossy().into_owned(),
+                format,
             })
         }
         BridgeRequest::GetJobDetail {

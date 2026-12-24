@@ -289,6 +289,29 @@ pub struct LocalHostProvider {
     shell_env_options: ShellEnvOptions,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportSessionFormat {
+    #[default]
+    Html,
+    Tar,
+}
+
+impl ExportSessionFormat {
+    pub fn as_cli_arg(self) -> &'static str {
+        match self {
+            Self::Html => "html",
+            Self::Tar => "tar",
+        }
+    }
+
+    pub fn file_extension(self) -> &'static str {
+        match self {
+            Self::Html => "html",
+            Self::Tar => "tar.gz",
+        }
+    }
+}
+
 impl LocalHostProvider {
     pub fn new(
         polytoken_data_dir: impl Into<PathBuf>,
@@ -722,20 +745,23 @@ impl LocalHostProvider {
             .await
     }
 
-    pub async fn export_session_html(
+    pub async fn export_session(
         &self,
         session_id: &str,
         out_dir: &Path,
+        format: ExportSessionFormat,
     ) -> Result<PathBuf, FleetError> {
         let extra_env = self.resolve_missing_child_env().await?;
         std::fs::create_dir_all(out_dir)?;
-        let output_path = out_dir.join(format!("{session_id}.html"));
+        let output_path = out_dir.join(format!("{session_id}.{}", format.file_extension()));
         let bin = self.resolved_polytoken_bin();
         let mut command = tokio::process::Command::new(&bin);
         self.apply_env(&mut command, &extra_env);
         command
             .arg("export-session")
             .arg(session_id)
+            .arg("--format")
+            .arg(format.as_cli_arg())
             .arg("--output-file")
             .arg(&output_path)
             .arg("--force");
@@ -748,8 +774,9 @@ impl LocalHostProvider {
         if !output.status.success() {
             return Err(FleetError::CommandFailed {
                 command: format!(
-                    "{} export-session {session_id} --output-file {}",
+                    "{} export-session {session_id} --format {} --output-file {}",
                     bin.display(),
+                    format.as_cli_arg(),
                     output_path.display()
                 ),
                 status: output.status.code(),
@@ -1039,5 +1066,83 @@ mod tests {
         }
 
         health_handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn export_session_passes_format_and_extension_for_html_and_tar() {
+        use std::os::unix::fs::PermissionsExt;
+        use uuid::Uuid;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = TempDir(std::env::temp_dir().join(format!(
+            "pt-fleet-local-export-{}",
+            Uuid::new_v4().simple()
+        )));
+        let data_dir = root.0.join("data");
+        let export_dir = root.0.join("exports");
+        let args_log = root.0.join("args.log");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let fake_bin = root.0.join("polytoken-export");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "{log}"
+OUT=""
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--output-file" ]; then
+        OUT="$2"
+        shift 2
+    else
+        shift
+    fi
+done
+printf 'exported\n' > "$OUT"
+"#,
+            log = args_log.display(),
+        );
+        std::fs::write(&fake_bin, script).expect("write fake bin");
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake bin");
+
+        let provider =
+            LocalHostProvider::new(&data_dir, &fake_bin).with_data_dir_override(true);
+
+        let html_path = provider
+            .export_session("sess-exp-1", &export_dir, ExportSessionFormat::Html)
+            .await
+            .expect("html export should succeed");
+        assert_eq!(html_path, export_dir.join("sess-exp-1.html"));
+        assert!(html_path.is_file());
+
+        let tar_path = provider
+            .export_session("sess-exp-1", &export_dir, ExportSessionFormat::Tar)
+            .await
+            .expect("tar export should succeed");
+        assert_eq!(tar_path, export_dir.join("sess-exp-1.tar.gz"));
+        assert!(tar_path.is_file());
+
+        let logged = std::fs::read_to_string(&args_log).expect("read args log");
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                format!(
+                    "export-session sess-exp-1 --format html --output-file {} --force",
+                    html_path.display()
+                ),
+                format!(
+                    "export-session sess-exp-1 --format tar --output-file {} --force",
+                    tar_path.display()
+                ),
+            ]
+        );
     }
 }
