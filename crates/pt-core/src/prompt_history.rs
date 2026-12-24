@@ -13,7 +13,7 @@
 //!   unknown fields, both `read` and `append` refuse to overwrite it and return `read_only: true`
 //!   with an inspectable `notice`, leaving the on-disk bytes untouched.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -28,15 +28,38 @@ use serde_json::json;
 use uuid::Uuid;
 
 const PROMPT_HISTORY_LOCK_NAME: &str = ".prompt_prompt.txt.lock";
+const MAX_PENDING_PROMPTS_PER_PROJECT: usize = 256;
+const MAX_CONCURRENT_HISTORY_WORKERS: usize = 8;
 
 /// Default maximum persisted prompt history entries per kind (matches upstream `tui.history.max_entries`).
 pub const DEFAULT_MAX_PROMPT_HISTORY_ENTRIES: usize = 1_000;
+
+#[derive(Debug, Default)]
+struct ProjectWriteQueue {
+    entries: VecDeque<(PathBuf, String)>,
+    in_flight: bool,
+    queued_ready: bool,
+}
+
+#[derive(Debug, Default)]
+struct HistoryWriteScheduler {
+    projects: HashMap<String, ProjectWriteQueue>,
+    ready: VecDeque<String>,
+    active_workers: usize,
+}
+
+impl HistoryWriteScheduler {
+    #[cfg(test)]
+    fn has_pending_work(&self) -> bool {
+        !self.projects.is_empty() || self.active_workers > 0
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PromptHistoryStore {
     base_dir: Option<PathBuf>,
     max_entries: usize,
-    pending: Arc<Mutex<Option<VecDeque<(PathBuf, String)>>>>,
+    pending: Arc<Mutex<HistoryWriteScheduler>>,
 }
 
 impl PromptHistoryStore {
@@ -137,37 +160,147 @@ impl PromptHistoryStore {
         }
     }
 
-    /// One blocking worker drains accepted prompts in order. Never hold the
-    /// queue mutex across filesystem access or wait for space in the queue.
+    /// Serialize accepted prompt writes per project across a bounded pool of
+    /// blocking workers so a stalled lock in one project cannot block or drop
+    /// prompts for other projects. Never hold the scheduler mutex across
+    /// filesystem access or wait for space in a queue.
     pub(crate) fn record_accepted(&self, project: PathBuf, text: String) {
-        let mut pending = self.pending.lock().expect("history queue");
-        if let Some(queue) = pending.as_mut() {
-            if queue.len() >= 256 {
-                eprintln!("warning: prompt history queue full, skipping accepted prompt");
-            } else {
-                queue.push_back((project, text));
-            }
-            return;
-        }
-        *pending = Some(VecDeque::from([(project, text)]));
-        let store = self.clone();
-        tokio::task::spawn_blocking(move || loop {
-            let (project, text) = {
-                let mut pending = store.pending.lock().expect("history queue");
-                let Some(item) = pending.as_mut().and_then(VecDeque::pop_front) else {
-                    *pending = None;
+        let key = project_history_key(&project);
+        let should_spawn = {
+            let mut scheduler = self.pending.lock().expect("history queue");
+            let mut become_ready = false;
+            {
+                let queue = scheduler.projects.entry(key.clone()).or_default();
+                if queue.entries.len() >= MAX_PENDING_PROMPTS_PER_PROJECT {
+                    eprintln!(
+                        "warning: prompt history queue full for project {key}, skipping accepted prompt"
+                    );
                     return;
-                };
-                item
+                }
+                queue.entries.push_back((project, text));
+                if !queue.in_flight && !queue.queued_ready {
+                    queue.queued_ready = true;
+                    become_ready = true;
+                }
+            }
+            if become_ready {
+                scheduler.ready.push_back(key);
+            }
+            if scheduler.active_workers < MAX_CONCURRENT_HISTORY_WORKERS
+                && !scheduler.ready.is_empty()
+            {
+                scheduler.active_workers += 1;
+                true
+            } else {
+                false
+            }
+        };
+
+        if should_spawn {
+            let store = self.clone();
+            tokio::task::spawn_blocking(move || store.run_history_worker());
+        }
+    }
+
+    fn run_history_worker(&self) {
+        struct WorkerGuard<'a> {
+            pending: &'a Mutex<HistoryWriteScheduler>,
+            in_flight_key: Option<String>,
+        }
+        impl Drop for WorkerGuard<'_> {
+            fn drop(&mut self) {
+                let mut scheduler = self.pending.lock().expect("history queue");
+                if let Some(key) = self.in_flight_key.take() {
+                    let requeue = if let Some(queue) = scheduler.projects.get_mut(&key) {
+                        queue.in_flight = false;
+                        if queue.entries.is_empty() {
+                            scheduler.projects.remove(&key);
+                            false
+                        } else if !queue.queued_ready {
+                            queue.queued_ready = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if requeue {
+                        scheduler.ready.push_back(key);
+                    }
+                }
+                scheduler.active_workers = scheduler.active_workers.saturating_sub(1);
+            }
+        }
+
+        let mut guard = WorkerGuard {
+            pending: &self.pending,
+            in_flight_key: None,
+        };
+
+        loop {
+            let next = {
+                let mut scheduler = self.pending.lock().expect("history queue");
+                let mut picked = None;
+                while let Some(key) = scheduler.ready.pop_front() {
+                    let mut remove_empty = false;
+                    if let Some(queue) = scheduler.projects.get_mut(&key) {
+                        queue.queued_ready = false;
+                        if !queue.in_flight {
+                            if let Some((project, text)) = queue.entries.pop_front() {
+                                queue.in_flight = true;
+                                picked = Some((key, project, text));
+                                break;
+                            } else {
+                                remove_empty = true;
+                            }
+                        }
+                    }
+                    if remove_empty {
+                        scheduler.projects.remove(&key);
+                    }
+                }
+                picked
             };
-            let warning = match store.append(&project, &text) {
+
+            let Some((key, project, text)) = next else {
+                return;
+            };
+            guard.in_flight_key = Some(key.clone());
+
+            let warning = match self.append(&project, &text) {
                 Ok(response) => response.notice,
                 Err(error) => Some(error.message),
             };
             if let Some(message) = warning {
-                eprintln!("warning: could not record accepted prompt in history: {message}");
+                eprintln!(
+                    "warning: could not record accepted prompt in history for {}: {message}",
+                    project.display()
+                );
             }
-        });
+
+            {
+                let mut scheduler = self.pending.lock().expect("history queue");
+                guard.in_flight_key = None;
+                let requeue = if let Some(queue) = scheduler.projects.get_mut(&key) {
+                    queue.in_flight = false;
+                    if queue.entries.is_empty() {
+                        scheduler.projects.remove(&key);
+                        false
+                    } else if !queue.queued_ready {
+                        queue.queued_ready = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if requeue {
+                    scheduler.ready.push_back(key);
+                }
+            }
+        }
     }
 
     /// Append a prompt entry using lock + re-read + merge + atomic sibling temp-file rename.
@@ -496,12 +629,75 @@ mod tests {
         assert!(!path.exists());
         drop(lock);
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while store.pending.lock().unwrap().is_some() {
+            while store.pending.lock().unwrap().has_pending_work() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         }).await.unwrap();
         assert_eq!(store.read(&root).entries, ["first", "second"]);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn locked_project_does_not_block_or_drop_other_projects() {
+        let root = temp_dir("per-project-isolation");
+        let project_a = root.join("project-a");
+        let project_b = root.join("project-b");
+        fs::create_dir_all(&project_a).unwrap();
+        fs::create_dir_all(&project_b).unwrap();
+
+        let store = PromptHistoryStore::new(Some(root.join("prompt_history")));
+        let path_a = store.history_file_path(&project_a).unwrap();
+        let parent_a = path_a.parent().unwrap();
+        fs::create_dir_all(parent_a).unwrap();
+        let lock_a = File::create(parent_a.join(PROMPT_HISTORY_LOCK_NAME)).unwrap();
+        lock_a.lock().unwrap();
+
+        // Fill project A well past its per-project queue cap while its lock is held.
+        for i in 0..(MAX_PENDING_PROMPTS_PER_PROJECT + 16) {
+            store.record_accepted(project_a.clone(), format!("a-{i}"));
+        }
+
+        // Concurrently enqueue prompts for project B; they must persist promptly
+        // without blocking on project A or being dropped by project A's full queue.
+        let expected_b: Vec<String> = (0..10).map(|i| format!("b-{i}")).collect();
+        for prompt in &expected_b {
+            store.record_accepted(project_b.clone(), prompt.clone());
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while store.read(&project_b).entries != expected_b {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("project B writes must complete while project A is locked");
+
+        // Project A is still blocked behind its advisory lock.
+        assert!(!path_a.exists());
+
+        // Releasing project A's lock lets its queued entries drain and cleans up idle state.
+        drop(lock_a);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while store.pending.lock().unwrap().has_pending_work() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("project A drains after lock release");
+
+        let a_entries = store.read(&project_a).entries;
+        assert_eq!(a_entries.first().map(String::as_str), Some("a-0"));
+        assert!(
+            a_entries.len() <= MAX_PENDING_PROMPTS_PER_PROJECT + 1,
+            "project A should bound queued entries while blocked, got {}",
+            a_entries.len()
+        );
+        let scheduler = store.pending.lock().unwrap();
+        assert!(scheduler.projects.is_empty());
+        assert_eq!(scheduler.active_workers, 0);
+        drop(scheduler);
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

@@ -4,7 +4,8 @@
 //! non-recursively inside `project_root`, rejecting path escapes and coalescing
 //! bursts onto `fs_watch:<watch_id>`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
@@ -23,6 +24,7 @@ use crate::stream_hub::StreamHub;
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(120);
 pub const MAX_PENDING_WATCH_PATHS: usize = 256;
 pub const RAW_EVENT_CHANNEL_CAPACITY: usize = 512;
+pub const MAX_SYMLINK_HOPS: usize = 32;
 
 #[derive(Debug, Error)]
 pub enum WatcherError {
@@ -312,6 +314,27 @@ fn is_vcs_internal(rel: &str) -> bool {
     rel == ".git" || rel.starts_with(".git/") || rel == ".jj" || rel.starts_with(".jj/")
 }
 
+enum PathStep {
+    Parent,
+    Normal(OsString),
+}
+
+fn push_front_components(queue: &mut VecDeque<PathStep>, path: &Path) -> Result<(), ()> {
+    let mut steps = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => steps.push(PathStep::Parent),
+            Component::Normal(part) => steps.push(PathStep::Normal(part.to_os_string())),
+            Component::RootDir | Component::Prefix(_) => return Err(()),
+        }
+    }
+    for step in steps.into_iter().rev() {
+        queue.push_front(step);
+    }
+    Ok(())
+}
+
 fn resolve_scope(canon_root: &Path, paths: &[String], refreshing: bool) -> Result<ResolvedScope, WatcherError> {
     let (mut watched_dirs, mut watched_files, mut os_dirs) = (HashSet::new(), HashSet::new(), HashSet::new());
     let mut aliases = HashMap::<PathBuf, HashSet<String>>::new();
@@ -320,14 +343,36 @@ fn resolve_scope(canon_root: &Path, paths: &[String], refreshing: bool) -> Resul
         let clean = parse_rel_path(raw)?;
         let rel_str = rel_to_slash(&clean);
         let mut prefix = canon_root.to_path_buf();
-        for comp in clean.components() {
-            prefix.push(comp);
+        let mut queue = VecDeque::new();
+        let _ = push_front_components(&mut queue, &clean);
+        let mut hops = 0usize;
+
+        while let Some(step) = queue.pop_front() {
+            match step {
+                PathStep::Parent => {
+                    if prefix == canon_root {
+                        if refreshing {
+                            watched_files.insert(rel_str);
+                            continue 'paths;
+                        }
+                        return Err(WatcherError::PathOutsideRoot(rel_str));
+                    }
+                    prefix.pop();
+                    continue;
+                }
+                PathStep::Normal(part) => {
+                    prefix.push(part);
+                }
+            }
+
             let meta = match std::fs::symlink_metadata(&prefix) {
                 Ok(meta) => meta,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && !refreshing => continue 'paths,
                 Err(_) if refreshing => {
                     // Keep watching for recreation between unlink and symlink.
-                    os_dirs.insert(prefix.parent().unwrap().to_owned());
+                    if let Some(parent) = prefix.parent().filter(|p| p.starts_with(canon_root)) {
+                        os_dirs.insert(parent.to_owned());
+                    }
                     links.insert(prefix.clone());
                     aliases.entry(prefix).or_default().insert(rel_str.clone());
                     watched_files.insert(rel_str);
@@ -335,17 +380,73 @@ fn resolve_scope(canon_root: &Path, paths: &[String], refreshing: bool) -> Resul
                 }
                 Err(e) => return Err(WatcherError::Io(e)),
             };
+
             if meta.file_type().is_symlink() {
-                os_dirs.insert(prefix.parent().unwrap().to_owned());
-                links.insert(prefix.clone());
-                aliases.entry(prefix.clone()).or_default().insert(rel_str.clone());
-                match std::fs::canonicalize(&prefix) {
-                    Ok(target) if target.starts_with(canon_root) => prefix = target,
-                    _ if refreshing => {
+                let Some(parent) = prefix.parent().filter(|p| p.starts_with(canon_root)) else {
+                    if refreshing {
                         watched_files.insert(rel_str);
                         continue 'paths;
                     }
-                    _ => return Err(WatcherError::PathOutsideRoot(rel_str)),
+                    return Err(WatcherError::PathOutsideRoot(rel_str));
+                };
+                os_dirs.insert(parent.to_owned());
+                links.insert(prefix.clone());
+                aliases.entry(prefix.clone()).or_default().insert(rel_str.clone());
+
+                if hops >= MAX_SYMLINK_HOPS {
+                    if refreshing {
+                        watched_files.insert(rel_str);
+                        continue 'paths;
+                    }
+                    return Err(WatcherError::InvalidPath(format!(
+                        "too many symlink levels: {rel_str}"
+                    )));
+                }
+                hops += 1;
+
+                let target = match std::fs::read_link(&prefix) {
+                    Ok(target) => target,
+                    Err(_) if refreshing => {
+                        watched_files.insert(rel_str);
+                        continue 'paths;
+                    }
+                    Err(e) => return Err(WatcherError::Io(e)),
+                };
+
+                if target.is_absolute() {
+                    if let Ok(tail) = target.strip_prefix(canon_root) {
+                        prefix = canon_root.to_path_buf();
+                        if push_front_components(&mut queue, tail).is_err() {
+                            if refreshing {
+                                watched_files.insert(rel_str);
+                                continue 'paths;
+                            }
+                            return Err(WatcherError::PathOutsideRoot(rel_str));
+                        }
+                    } else if let Some(canon_parent) = target
+                        .parent()
+                        .and_then(|p| std::fs::canonicalize(p).ok())
+                        .filter(|p| p.starts_with(canon_root))
+                    {
+                        prefix = canon_parent;
+                        if let Some(name) = target.file_name() {
+                            queue.push_front(PathStep::Normal(name.to_os_string()));
+                        }
+                    } else if refreshing {
+                        watched_files.insert(rel_str);
+                        continue 'paths;
+                    } else {
+                        return Err(WatcherError::PathOutsideRoot(rel_str));
+                    }
+                } else {
+                    prefix = parent.to_path_buf();
+                    if push_front_components(&mut queue, &target).is_err() {
+                        if refreshing {
+                            watched_files.insert(rel_str);
+                            continue 'paths;
+                        }
+                        return Err(WatcherError::PathOutsideRoot(rel_str));
+                    }
                 }
             }
         }
@@ -678,6 +779,91 @@ mod tests {
         assert_eq!(recv_event(&mut sub, timeout).await.unwrap().paths, ["dir/child"]);
         mgr.stop_all();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watches_chained_symlinks_and_refreshes_on_intermediate_replacement() {
+        use std::os::unix::fs::symlink;
+        let root = temp_dir("chained-links").canonicalize().unwrap();
+        for dir in ["one", "two", "links"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("one/file"), "initial-one").unwrap();
+        std::fs::write(root.join("two/file"), "initial-two").unwrap();
+
+        // alias -> links/intermediate -> ../one/file
+        symlink("../one/file", root.join("links/intermediate")).unwrap();
+        symlink("links/intermediate", root.join("alias")).unwrap();
+
+        let hub = StreamHub::new();
+        let mgr = FsWatcherManager::with_debounce(hub.clone(), Duration::from_millis(80));
+        let watch = mgr.start("local", &root, &["alias".into()]).unwrap();
+        let mut sub = hub.subscribe(&watch.stream_name);
+        let timeout = Duration::from_secs(3);
+
+        // Initial target write is visible under "alias".
+        std::fs::write(root.join("one/file"), "update-one").unwrap();
+        assert_eq!(recv_event(&mut sub, timeout).await.unwrap().paths, ["alias"]);
+
+        // Atomically replace the intermediate symlink to point at ../two/file.
+        symlink("../two/file", root.join("links/intermediate.new")).unwrap();
+        std::fs::rename(
+            root.join("links/intermediate.new"),
+            root.join("links/intermediate"),
+        )
+        .unwrap();
+        assert_eq!(recv_event(&mut sub, timeout).await.unwrap().paths, ["alias"]);
+
+        // Subsequent writes to two/file emit for "alias" (scope was refreshed).
+        std::fs::write(root.join("two/file"), "update-two").unwrap();
+        assert_eq!(recv_event(&mut sub, timeout).await.unwrap().paths, ["alias"]);
+
+        // Writes to the old target one/file no longer emit for "alias".
+        std::fs::write(root.join("one/file"), "stale-one").unwrap();
+        assert!(recv_event(&mut sub, Duration::from_millis(220)).await.is_none());
+
+        mgr.stop_all();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_loops_and_intermediate_link_escapes() {
+        use std::os::unix::fs::symlink;
+        let root = temp_dir("link-guards").canonicalize().unwrap();
+        let outside = temp_dir("link-guards-out").canonicalize().unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+
+        // Direct loop: loop_a -> loop_b -> loop_a
+        symlink("loop_b", root.join("loop_a")).unwrap();
+        symlink("loop_a", root.join("loop_b")).unwrap();
+
+        // Intermediate escape: alias -> mid -> outside/secret.txt
+        symlink(outside.join("secret.txt"), root.join("mid_escape")).unwrap();
+        symlink("mid_escape", root.join("alias_escape")).unwrap();
+
+        // Relative intermediate escape: sub/rel_mid -> ../../<outside>
+        std::fs::create_dir(root.join("sub")).unwrap();
+        symlink("../../outside", root.join("sub/rel_mid")).unwrap();
+        symlink("sub/rel_mid", root.join("alias_rel_escape")).unwrap();
+
+        let mgr = FsWatcherManager::new(StreamHub::new());
+        assert!(matches!(
+            mgr.start("local", &root, &["loop_a".into()]),
+            Err(WatcherError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            mgr.start("local", &root, &["alias_escape".into()]),
+            Err(WatcherError::PathOutsideRoot(_))
+        ));
+        assert!(matches!(
+            mgr.start("local", &root, &["alias_rel_escape".into()]),
+            Err(WatcherError::PathOutsideRoot(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(outside);
     }
 
     #[test]

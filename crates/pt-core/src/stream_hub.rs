@@ -260,8 +260,11 @@ impl StreamHub {
         })
     }
 
-    fn push_frame<F: Fn(u64) -> StreamFrame>(&self, stream: &str, make_frame: F) -> PushStats {
-        let mut state = self.inner.state.lock().expect("stream hub lock");
+    fn push_frame_locked<F: Fn(u64) -> StreamFrame>(
+        state: &mut HubState,
+        stream: &str,
+        make_frame: F,
+    ) -> PushStats {
         let entry = state.streams.entry(stream.to_string()).or_default();
         entry.next_seq += 1;
         let seq = entry.next_seq;
@@ -278,6 +281,36 @@ impl StreamHub {
             delivered,
             overflowed,
         }
+    }
+
+    fn push_frame<F: Fn(u64) -> StreamFrame>(&self, stream: &str, make_frame: F) -> PushStats {
+        let mut state = self.inner.state.lock().expect("stream hub lock");
+        Self::push_frame_locked(&mut state, stream, make_frame)
+    }
+
+    /// Push terminal bytes unless the terminal owner has begun disposal.
+    /// Checking `disposing` under the hub lock prevents a buffered flush racing
+    /// with `close` from recreating and leaking the removed stream entry.
+    pub(crate) fn push_terminal_bytes(
+        &self,
+        stream: &str,
+        bytes: &[u8],
+        disposing: &std::sync::atomic::AtomicBool,
+    ) -> Option<PushStats> {
+        if disposing.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        let data_base64 = BASE64.encode(bytes);
+        let mut state = self.inner.state.lock().expect("stream hub lock");
+        if disposing.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        Some(Self::push_frame_locked(&mut state, stream, |seq| {
+            StreamFrame::Bytes {
+                seq,
+                data_base64: data_base64.clone(),
+            }
+        }))
     }
 
     /// Keep the final sequence and reason until the terminal owner calls close.
@@ -314,6 +347,11 @@ impl StreamHub {
     pub fn subscriber_count(&self, stream: &str) -> usize {
         let state = self.inner.state.lock().expect("stream hub lock");
         state.streams.get(stream).map_or(0, |e| e.subscribers.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stream_count(&self) -> usize {
+        self.inner.state.lock().expect("stream hub lock").streams.len()
     }
 }
 
@@ -374,6 +412,33 @@ mod tests {
         disposing.store(true, std::sync::atomic::Ordering::SeqCst);
         hub.close("term", None);
         hub.terminal_eof("term", "eof".into(), &disposing);
+        assert!(hub.inner.state.lock().unwrap().streams.is_empty());
+    }
+
+    #[tokio::test]
+    async fn push_terminal_bytes_after_close_does_not_resurrect_or_leak_stream() {
+        let hub = StreamHub::new();
+        let disposing = std::sync::atomic::AtomicBool::new(false);
+        let mut sub = hub.subscribe("terminal:test");
+
+        let stats = hub
+            .push_terminal_bytes("terminal:test", b"live", &disposing)
+            .expect("push while active");
+        assert_eq!((stats.seq, stats.delivered), (1, 1));
+        assert!(matches!(sub.recv().await, Some(StreamFrame::Bytes { seq: 1, .. })));
+
+        // Simulate PtySession::terminate: mark disposing, close stream, then
+        // a buffered coalescer/reader flush and EOF arrive afterwards.
+        disposing.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(hub.close("terminal:test", Some("closed".into())), 2);
+        assert!(matches!(
+            sub.recv().await,
+            Some(StreamFrame::Closed { seq: 2, reason: Some(r) }) if r == "closed"
+        ));
+
+        assert!(hub.push_terminal_bytes("terminal:test", b"late-flush", &disposing).is_none());
+        hub.terminal_eof("terminal:test", "eof".into(), &disposing);
+        assert_eq!(hub.stream_count(), 0);
         assert!(hub.inner.state.lock().unwrap().streams.is_empty());
     }
 

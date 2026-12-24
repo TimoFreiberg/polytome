@@ -639,15 +639,22 @@ impl PtyManager {
         );
         let short_id = &terminal_id[..terminal_id.len().min(13)];
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(COALESCE_CHANNEL_CAPACITY);
-        let (streams_c, stream_c, scrollback_c) =
-            (streams_r.clone(), stream_r.clone(), Arc::clone(&scrollback_r));
+        let (streams_c, stream_c, scrollback_c, terminating_c) = (
+            streams_r.clone(),
+            stream_r.clone(),
+            Arc::clone(&scrollback_r),
+            Arc::clone(&terminating_r),
+        );
         let coalescer_join = std::thread::Builder::new()
             .name(format!("pty-coal-{short_id}"))
             .spawn(move || {
                 run_output_coalescer(rx, COALESCE_MAX_BYTES, COALESCE_FLUSH_INTERVAL, |chunk| {
                     let mut ring = scrollback_c.lock().expect("pty scrollback lock");
-                    let stats = streams_c.push_bytes(&stream_c, chunk);
-                    ring.push(chunk, stats.seq);
+                    if let Some(stats) =
+                        streams_c.push_terminal_bytes(&stream_c, chunk, &terminating_c)
+                    {
+                        ring.push(chunk, stats.seq);
+                    }
                 });
             })
             .map_err(|err| PtyError::Io(format!("spawn pty coalescer failed: {err}")))?;
@@ -664,13 +671,19 @@ impl PtyManager {
                     if sender.send(buf[..n].to_vec()).is_err() {
                         tx = None;
                         let mut ring = scrollback_r.lock().expect("pty scrollback lock");
-                        let stats = streams_r.push_bytes(&stream_r, &buf[..n]);
-                        ring.push(&buf[..n], stats.seq);
+                        if let Some(stats) =
+                            streams_r.push_terminal_bytes(&stream_r, &buf[..n], &terminating_r)
+                        {
+                            ring.push(&buf[..n], stats.seq);
+                        }
                     }
                 } else {
                     let mut ring = scrollback_r.lock().expect("pty scrollback lock");
-                    let stats = streams_r.push_bytes(&stream_r, &buf[..n]);
-                    ring.push(&buf[..n], stats.seq);
+                    if let Some(stats) =
+                        streams_r.push_terminal_bytes(&stream_r, &buf[..n], &terminating_r)
+                    {
+                        ring.push(&buf[..n], stats.seq);
+                    }
                 }
             }
             drop(tx);
@@ -1529,5 +1542,42 @@ mod tests {
 
         assert!(child_arc.lock().expect("child lock").reaped, "guard must reap child on drop");
         wait_for_pid_esrch(pid, "startup-guarded child").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_noisy_pty_does_not_resurrect_or_leak_stream_entry() {
+        let (root, home) = (temp_dir("noisy-close"), temp_dir("noisy-close-home"));
+        let hub = StreamHub::new();
+        let mgr = PtyManager::new(hub.clone());
+        mgr.set_env_overrides(isolated_env(&home));
+
+        let info = mgr
+            .create("local:noisy", &root, None, Some(80), Some(24))
+            .expect("create pty");
+        let mut sub = hub.subscribe(info.stream_name.clone());
+
+        // Continuously emit output so the reader/coalescer threads are actively
+        // flushing bytes when `close()` disposes the stream.
+        mgr.write(
+            &info.terminal_id,
+            b"printf '%s%s\\n' '__NOISY_' 'START__'; while true; do printf '0123456789abcdef\\n'; done\r",
+        )
+        .expect("write noisy loop");
+        read_until(&mut sub, "__NOISY_START__").await;
+
+        mgr.close(&info.terminal_id).expect("close noisy pty");
+        drop(sub);
+
+        // Wait briefly for reader/coalescer threads to finish any in-flight flush.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            hub.stream_count(),
+            0,
+            "disposed PTY stream must not be resurrected or leaked in StreamHub"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
