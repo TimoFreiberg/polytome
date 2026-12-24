@@ -35,7 +35,7 @@ import {
 import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { defaultKeymap, history, historyKeymap, invertedEffects } from "@codemirror/commands";
 import { tags } from "@lezer/highlight";
-import { PANE_FIND_EVENT, matchesPaneFindEvent } from "./paneFind";
+import { PANE_FIND_EVENT, matchesPaneFindEvent, nodeMatchesPane } from "./paneFind";
 import {
   getCachedSyntaxLanguage,
   languageKeyForPath,
@@ -684,25 +684,27 @@ export function CodeEditor(props: CodeEditorProps) {
       },
     });
 
-    const paneEl = hostEl.closest("[data-pane]");
     const onPaneFind = (ev: Event) => {
-      if (!view || props.hidden || props.visible === false) return;
+      if (disposed || !view || props.hidden || props.visible === false) return;
+      if (!hostEl.isConnected || hostEl.offsetParent === null) return;
+      const paneEl = hostEl.closest("[data-pane]");
       if (paneEl?.hasAttribute("hidden")) return;
       if (
         !matchesPaneFindEvent(ev, {
           paneEl,
           rootEl: hostEl,
-          paneIds: [props.paneId],
+          paneIds: [props.paneId, "editor"],
           sessionKey: props.sessionKey,
-          matchesFallback: () => true,
+          matchesFallback: (event) =>
+            nodeMatchesPane(event.target, paneEl, hostEl),
         })
       ) {
         return;
       }
-      ev.preventDefault();
+      if (ev.cancelable) ev.preventDefault();
       openSearchPanel(view);
     };
-    paneEl?.addEventListener(PANE_FIND_EVENT, onPaneFind);
+    window.addEventListener(PANE_FIND_EVENT, onPaneFind);
 
     onCleanup(() => {
       disposed = true;
@@ -710,7 +712,7 @@ export function CodeEditor(props: CodeEditorProps) {
         cancelAnimationFrame(parseRaf);
         parseRaf = undefined;
       }
-      paneEl?.removeEventListener(PANE_FIND_EVENT, onPaneFind);
+      window.removeEventListener(PANE_FIND_EVENT, onPaneFind);
       props.onCleanupView?.();
       view?.destroy();
       view = undefined;

@@ -21,11 +21,12 @@ export interface PaneFindMatcherOptions {
   ) => boolean;
 }
 
-function nodeMatchesPane(
-  node: Node,
+export function nodeMatchesPane(
+  node: EventTarget | null | undefined,
   paneEl: Element | null | undefined,
   rootEl: Element | null | undefined,
 ): boolean {
+  if (!(node instanceof Node)) return false;
   if (paneEl && (node === paneEl || paneEl.contains(node))) return true;
   if (rootEl && (node === rootEl || rootEl.contains(node))) return true;
   return false;

@@ -3383,7 +3383,9 @@ export function DiffViewer(p: DocumentProps) {
       let effectiveLineNum: number | null;
       if (splitCol) {
         const wantSide = splitCol === "left" ? "old" : "new";
-        if (sel.side !== wantSide) return false;
+        const selSplitSide = sel.side === "ctx" ? "new" : sel.side;
+        if (selSplitSide !== wantSide) return false;
+        if (!lineBelongsToSide(line, sel.side)) return false;
         effectiveLineNum = lineNum;
       } else {
         if (!lineBelongsToSide(line, sel.side)) return false;
