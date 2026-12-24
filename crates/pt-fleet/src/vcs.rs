@@ -390,10 +390,9 @@ impl<'a> Repo<'a> {
                 command.push(' ');
                 command.push_str(&shell_quote(arg));
             }
-            let out = runner.run_command(alias, &command).await?;
-            if out.status == Some(0) {
-                slicer.push(out.stdout.as_bytes())?;
-            }
+            let out = runner
+                .run_command_stream(alias, &command, &mut |chunk| slicer.push(chunk))
+                .await?;
             (out.status, out.stderr)
         } else {
             let mut cmd = tokio::process::Command::new(bin);
@@ -987,5 +986,115 @@ mod tests {
             .push(&vec![b'b'; 32])
             .expect_err("in-range line exceeding max_slice_bytes must fail");
         assert!(matches!(slice_err, FleetError::InvalidArgument(_)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_shell_lines_streams_and_kills_ssh_early_on_oversized_stdout() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        struct FakeSshBinRunner {
+            ssh_bin: PathBuf,
+        }
+
+        impl SshRunner for FakeSshBinRunner {
+            fn run_command<'a>(
+                &'a self,
+                _alias: &'a str,
+                _command: &'a str,
+            ) -> crate::ssh::BoxFuture<'a, Result<crate::ssh::SshOutput, FleetError>> {
+                Box::pin(async {
+                    panic!("shell_lines must use run_command_stream, not buffered run_command")
+                })
+            }
+
+            fn run_command_stream<'a>(
+                &'a self,
+                alias: &'a str,
+                command: &'a str,
+                on_stdout: &'a mut (dyn FnMut(&[u8]) -> Result<(), FleetError> + Send),
+            ) -> crate::ssh::BoxFuture<'a, Result<crate::ssh::SshStreamStatus, FleetError>>
+            {
+                Box::pin(async move {
+                    crate::ssh::run_ssh_command_stream(
+                        self.ssh_bin.as_os_str(),
+                        alias,
+                        command,
+                        on_stdout,
+                    )
+                    .await
+                })
+            }
+
+            fn open_tunnel<'a>(
+                &'a self,
+                _alias: &'a str,
+                _remote_port: u16,
+            ) -> crate::ssh::BoxFuture<'a, Result<Box<dyn crate::ssh::TunnelStream>, FleetError>>
+            {
+                Box::pin(async { Err(FleetError::Ssh("not implemented".to_string())) })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "pt-fleet-vcs-stream-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let pidfile = dir.join("ssh.pid");
+        let pidtmp = dir.join("ssh.pid.tmp");
+        let fake_ssh = dir.join("ssh");
+        // Emit an unbounded stdout stream so a buffering implementation would hang or OOM.
+        let script = format!(
+            "#!/bin/sh\necho $$ > '{tmp}'\nmv '{tmp}' '{pid}'\nexec yes 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n",
+            tmp = pidtmp.display(),
+            pid = pidfile.display(),
+        );
+        std::fs::write(&fake_ssh, script).expect("write fake ssh");
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake ssh");
+
+        let runner = FakeSshBinRunner { ssh_bin: fake_ssh };
+        let repo = Repo::remote(&runner, "stream-host", "/srv/repo");
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            repo.shell_lines("ignored", &[], "huge.txt".to_string(), 1, 5),
+        )
+        .await
+        .expect("shell_lines must terminate early instead of buffering infinite stdout")
+        .expect_err("oversized remote file must return a size-limit error");
+
+        match err {
+            FleetError::InvalidArgument(msg) => {
+                assert!(
+                    msg.contains(&format!("maximum size of {MAX_VCS_FILE_BYTES} bytes")),
+                    "unexpected size-limit error message: {msg}"
+                );
+            }
+            other => panic!("expected FleetError::InvalidArgument, got: {other:?}"),
+        }
+
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .expect("fake ssh should have recorded its pid before streaming")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            if rc == -1 && errno == Some(libc::ESRCH) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "streamed ssh child pid {pid} still alive after early termination"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

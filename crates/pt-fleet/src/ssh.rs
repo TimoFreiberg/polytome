@@ -36,11 +36,21 @@ use crate::local::{
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Maximum stderr bytes retained from a streamed SSH command for diagnostics.
+pub const MAX_SSH_STREAM_STDERR_BYTES: usize = 64 * 1024;
+
 /// Result of one remote SSH command execution.
 #[derive(Debug, Clone, Default)]
 pub struct SshOutput {
     pub status: Option<i32>,
     pub stdout: String,
+    pub stderr: String,
+}
+
+/// Exit status and bounded stderr from a streamed remote SSH command execution.
+#[derive(Debug, Clone, Default)]
+pub struct SshStreamStatus {
+    pub status: Option<i32>,
     pub stderr: String,
 }
 
@@ -56,6 +66,24 @@ pub trait SshRunner: Send + Sync {
         alias: &'a str,
         command: &'a str,
     ) -> BoxFuture<'a, Result<SshOutput, FleetError>>;
+
+    fn run_command_stream<'a>(
+        &'a self,
+        alias: &'a str,
+        command: &'a str,
+        on_stdout: &'a mut (dyn FnMut(&[u8]) -> Result<(), FleetError> + Send),
+    ) -> BoxFuture<'a, Result<SshStreamStatus, FleetError>> {
+        Box::pin(async move {
+            let out = self.run_command(alias, command).await?;
+            if out.status == Some(0) {
+                on_stdout(out.stdout.as_bytes())?;
+            }
+            Ok(SshStreamStatus {
+                status: out.status,
+                stderr: out.stderr,
+            })
+        })
+    }
 
     fn run_diff<'a>(&'a self, alias:&'a str, command:&'a str) -> BoxFuture<'a,Result<SshOutput,FleetError>> {
         self.run_command(alias,command)
@@ -171,6 +199,81 @@ async fn run_ssh_command(
     })
 }
 
+pub(crate) async fn run_ssh_command_stream(
+    ssh_bin: &std::ffi::OsStr,
+    alias: &str,
+    command: &str,
+    on_stdout: &mut (dyn FnMut(&[u8]) -> Result<(), FleetError> + Send),
+) -> Result<SshStreamStatus, FleetError> {
+    use tokio::io::AsyncReadExt;
+
+    validate_ssh_alias(alias)?;
+    let mut cmd = tokio::process::Command::new(ssh_bin);
+    apply_augmented_path(&mut cmd);
+    cmd.args(["-o", "BatchMode=yes", alias, command])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| FleetError::Spawn(format!("ssh: {error}")))?;
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| FleetError::Spawn("ssh: stdout pipe unavailable".to_string()))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| FleetError::Spawn("ssh: stderr pipe unavailable".to_string()))?;
+
+    let stderr_task = tokio::spawn(async move {
+        let mut stderr = Vec::new();
+        let mut chunk = vec![0u8; 8192];
+        loop {
+            match stderr_pipe.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if stderr.len() < MAX_SSH_STREAM_STDERR_BYTES {
+                        let remaining = MAX_SSH_STREAM_STDERR_BYTES - stderr.len();
+                        stderr.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        stderr
+    });
+
+    let mut chunk = vec![0u8; 32768];
+    loop {
+        let n = match stdout_pipe.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) => {
+                drop(stdout_pipe);
+                let _ = child.kill().await;
+                stderr_task.abort();
+                return Err(err.into());
+            }
+        };
+        if let Err(err) = on_stdout(&chunk[..n]) {
+            drop(stdout_pipe);
+            let _ = child.kill().await;
+            stderr_task.abort();
+            return Err(err);
+        }
+    }
+
+    let status = child.wait().await?;
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    Ok(SshStreamStatus {
+        status: status.code(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    })
+}
+
 /// Default runner that spawns the system `ssh` client in `BatchMode=yes`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemSshRunner;
@@ -182,6 +285,17 @@ impl SshRunner for SystemSshRunner {
         command: &'a str,
     ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
         Box::pin(async move { run_ssh_command(std::ffi::OsStr::new("ssh"), alias, command).await })
+    }
+
+    fn run_command_stream<'a>(
+        &'a self,
+        alias: &'a str,
+        command: &'a str,
+        on_stdout: &'a mut (dyn FnMut(&[u8]) -> Result<(), FleetError> + Send),
+    ) -> BoxFuture<'a, Result<SshStreamStatus, FleetError>> {
+        Box::pin(async move {
+            run_ssh_command_stream(std::ffi::OsStr::new("ssh"), alias, command, on_stdout).await
+        })
     }
 
     fn run_diff<'a>(&'a self, alias:&'a str, command:&'a str) -> BoxFuture<'a,Result<SshOutput,FleetError>> {
@@ -1463,6 +1577,48 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_ssh_command_stream_bounds_stderr_without_deadlocking() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pt-fleet-ssh-stderr-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let fake_ssh = dir.join("ssh");
+        // Write 256 KiB to stderr (4x the 64 KiB cap) and a small payload to stdout.
+        let script = "#!/bin/sh\ndd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\\0' 'e' >&2\nprintf 'hello\\n'\nexit 1\n";
+        std::fs::write(&fake_ssh, script).expect("write fake ssh");
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake ssh");
+
+        let mut received_stdout = Vec::new();
+        let status = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_ssh_command_stream(
+                fake_ssh.as_os_str(),
+                "stderr-host",
+                "ignored",
+                &mut |chunk| {
+                    received_stdout.extend_from_slice(chunk);
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        .expect("streamed ssh command must drain excess stderr without deadlocking")
+        .expect("run_ssh_command_stream should succeed");
+
+        assert_eq!(status.status, Some(1));
+        assert_eq!(received_stdout, b"hello\n");
+        assert_eq!(status.stderr.len(), MAX_SSH_STREAM_STDERR_BYTES);
+        assert!(status.stderr.bytes().all(|b| b == b'e'));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
