@@ -265,6 +265,24 @@ function basePayloadEquals(a: DraftBasePayload, b: DraftBasePayload): boolean {
   );
 }
 
+function storedDraftSessionEquals(
+  a: StoredDraftSession,
+  b: StoredDraftSession,
+): boolean {
+  return (
+    a.id === b.id &&
+    a.hostId === b.hostId &&
+    a.hostLabel === b.hostLabel &&
+    a.projectPath === b.projectPath &&
+    a.projectName === b.projectName &&
+    a.title === b.title &&
+    (a.explicitTitle ?? null) === (b.explicitTitle ?? null) &&
+    (a.explicitModel ?? undefined) === (b.explicitModel ?? undefined) &&
+    (a.explicitEffort ?? undefined) === (b.explicitEffort ?? undefined) &&
+    (a.explicitFacet ?? undefined) === (b.explicitFacet ?? undefined)
+  );
+}
+
 function appendIntoFailedPrompt(
   merged: DraftPayload,
   extra: DraftBasePayload,
@@ -391,12 +409,17 @@ const [draftWriteFailureMap, setDraftWriteFailureMap] = createSignal<
   Record<string, DraftWriteFailure>
 >({});
 
+type PendingLegacyCleanup = {
+  storageKey: string;
+  minWriteSeq: number;
+};
+
 let canonicalWriter: DraftNamespaceWriter | null = null;
 let nextWriteSeq = 0;
 const latestWriteSeq = new Map<string, number>();
 const writeTails = new Map<string, Promise<void>>();
 const inDurableDispatch = new Set<string>();
-const pendingLegacyCleanupKeys = new Map<string, Set<string>>();
+const pendingLegacyCleanupKeys = new Map<string, PendingLegacyCleanup[]>();
 const postWriteSuccessCallbacks = new Map<string, Set<() => void>>();
 
 function writeQueueKey(namespace: DraftNamespace, key: string): string {
@@ -416,22 +439,40 @@ function registerPendingLegacyCleanup(
   namespace: DraftNamespace,
   key: string,
   legacyStorageKey: string,
+  minWriteSeq: number,
 ): void {
   const queueKey = writeQueueKey(namespace, key);
-  let set = pendingLegacyCleanupKeys.get(queueKey);
-  if (!set) {
-    set = new Set();
-    pendingLegacyCleanupKeys.set(queueKey, set);
+  let list = pendingLegacyCleanupKeys.get(queueKey);
+  if (!list) {
+    list = [];
+    pendingLegacyCleanupKeys.set(queueKey, list);
   }
-  set.add(legacyStorageKey);
+  const existing = list.find((entry) => entry.storageKey === legacyStorageKey);
+  if (existing) {
+    existing.minWriteSeq = Math.max(existing.minWriteSeq, minWriteSeq);
+  } else {
+    list.push({ storageKey: legacyStorageKey, minWriteSeq });
+  }
 }
 
-function flushPendingLegacyCleanup(queueKey: string): void {
-  const set = pendingLegacyCleanupKeys.get(queueKey);
-  if (!set) return;
-  pendingLegacyCleanupKeys.delete(queueKey);
-  for (const legacyKey of set) {
-    safeRemoveLocalStorageKey(legacyKey);
+function flushPendingLegacyCleanup(
+  queueKey: string,
+  completedSeq: number,
+): void {
+  const list = pendingLegacyCleanupKeys.get(queueKey);
+  if (!list) return;
+  const remaining: PendingLegacyCleanup[] = [];
+  for (const entry of list) {
+    if (completedSeq >= entry.minWriteSeq) {
+      safeRemoveLocalStorageKey(entry.storageKey);
+    } else {
+      remaining.push(entry);
+    }
+  }
+  if (remaining.length === 0) {
+    pendingLegacyCleanupKeys.delete(queueKey);
+  } else {
+    pendingLegacyCleanupKeys.set(queueKey, remaining);
   }
 }
 
@@ -473,6 +514,7 @@ function enqueueDurableWrite(
   key: string,
   value: unknown | null,
   writerOverride?: DraftStoreWriter,
+  legacyCleanupKey?: string,
 ): Promise<void> {
   const writerFn: (() => Promise<void>) | null =
     namespace === "prompt_drafts" && writerOverride
@@ -485,6 +527,9 @@ function enqueueDurableWrite(
   const queueKey = writeQueueKey(namespace, key);
   const seq = ++nextWriteSeq;
   latestWriteSeq.set(queueKey, seq);
+  if (legacyCleanupKey) {
+    registerPendingLegacyCleanup(namespace, key, legacyCleanupKey, seq);
+  }
   // Immediately invalidate any superseded failure for this key so a retry can never queue stale data after a newer write.
   clearFailureForQueueKey(queueKey);
   const prev = writeTails.get(queueKey);
@@ -501,7 +546,7 @@ function enqueueDurableWrite(
     }
     return p.then(
       () => {
-        flushPendingLegacyCleanup(queueKey);
+        flushPendingLegacyCleanup(queueKey, seq);
         if (latestWriteSeq.get(queueKey) === seq) {
           clearFailureForQueueKey(queueKey);
         }
@@ -935,6 +980,7 @@ export function recordRejectedFirstPrompt(
   errorMsg: string,
   writeStore?: DraftStoreWriter,
   preservedRecallStash?: DraftBasePayload | null,
+  preservedFailedPrompt?: RejectedFirstPrompt | null,
 ): void {
   const existing = readCurrentDraft(sessionKey);
   const hasExisting =
@@ -945,12 +991,20 @@ export function recordRejectedFirstPrompt(
     preservedRecallStash && isBaseDraftPayloadNonEmpty(preservedRecallStash)
       ? cloneDraftBasePayload(preservedRecallStash)
       : null;
+  const fallbackFailed: RejectedFirstPrompt | null =
+    preservedFailedPrompt &&
+    isBaseDraftPayloadNonEmpty(preservedFailedPrompt.payload)
+      ? {
+          payload: cloneDraftBasePayload(preservedFailedPrompt.payload),
+          error: preservedFailedPrompt.error,
+        }
+      : null;
 
   if (!hasExisting) {
     const next: DraftPayload = {
       ...clonedFallback,
       recall_stash: fallbackStash,
-      failed_prompt: null,
+      failed_prompt: fallbackFailed,
     };
     recordDraftEdit(sessionKey, next, writeStore, { immediate: true });
     if (state.restoreMounted) {
@@ -972,6 +1026,10 @@ export function recordRejectedFirstPrompt(
       error: errorMsg,
     },
   };
+  const priorFailed = existing?.failed_prompt ?? fallbackFailed;
+  if (priorFailed && isBaseDraftPayloadNonEmpty(priorFailed.payload)) {
+    mergePayloadIntoDraft(next, priorFailed.payload, priorFailed.error);
+  }
   recordDraftEdit(sessionKey, next, writeStore, { immediate: true });
   if (state.restoreMounted) {
     state.restoreMounted(next, {
@@ -1193,22 +1251,44 @@ export function recordDraftEdit(
 
 export function reconcileLaunchedRecallStash(
   sessionKey: string,
-  stash: DraftBasePayload,
+  stash: DraftBasePayload | null,
   editedDuringSend: boolean,
   writeStore?: DraftStoreWriter,
+  failedPrompt?: RejectedFirstPrompt | null,
 ): void {
   const state = stateFor(sessionKey);
-  const clonedStash = cloneDraftBasePayload(stash);
-  if (!isBaseDraftPayloadNonEmpty(clonedStash)) return;
+  const clonedStash =
+    stash && isBaseDraftPayloadNonEmpty(stash)
+      ? cloneDraftBasePayload(stash)
+      : null;
+  const clonedFailed: RejectedFirstPrompt | null =
+    failedPrompt && isBaseDraftPayloadNonEmpty(failedPrompt.payload)
+      ? {
+          payload: cloneDraftBasePayload(failedPrompt.payload),
+          error: failedPrompt.error,
+        }
+      : null;
+  if (!clonedStash && !clonedFailed) return;
 
   if (!editedDuringSend) {
-    const promoted: DraftPayload = {
-      ...clonedStash,
+    if (clonedStash) {
+      const promoted: DraftPayload = {
+        ...clonedStash,
+        recall_stash: null,
+        failed_prompt: clonedFailed,
+      };
+      recordDraftEdit(sessionKey, promoted, writeStore, { immediate: true });
+      state.restoreMounted?.(promoted);
+      return;
+    }
+    const kept: DraftPayload = {
+      parts: [],
+      images: [],
       recall_stash: null,
-      failed_prompt: null,
+      failed_prompt: clonedFailed,
     };
-    recordDraftEdit(sessionKey, promoted, writeStore, { immediate: true });
-    state.restoreMounted?.(promoted);
+    recordDraftEdit(sessionKey, kept, writeStore, { immediate: true });
+    state.restoreMounted?.(kept, { preserveDom: true });
     return;
   }
 
@@ -1218,27 +1298,27 @@ export function reconcileLaunchedRecallStash(
     recall_stash: null,
     failed_prompt: null,
   };
-  let next: DraftPayload;
-  if (!isBaseDraftPayloadNonEmpty(existing.recall_stash)) {
-    next = {
-      ...cloneDraftBasePayload(existing),
-      recall_stash: clonedStash,
-      failed_prompt: existing.failed_prompt
-        ? {
-            payload: cloneDraftBasePayload(existing.failed_prompt.payload),
-            error: existing.failed_prompt.error,
-          }
-        : null,
-    };
-  } else if (basePayloadEquals(existing.recall_stash!, clonedStash)) {
-    next = cloneDraftPayload(existing)!;
-  } else {
-    next = mergeDifferingLegacyDraft(existing, {
-      parts: [],
-      images: [],
-      recall_stash: clonedStash,
-      failed_prompt: null,
-    });
+  let next: DraftPayload = cloneDraftPayload(existing)!;
+  if (clonedStash) {
+    if (!isBaseDraftPayloadNonEmpty(next.recall_stash)) {
+      next.recall_stash = clonedStash;
+    } else if (!basePayloadEquals(next.recall_stash!, clonedStash)) {
+      next = mergeDifferingLegacyDraft(next, {
+        parts: [],
+        images: [],
+        recall_stash: clonedStash,
+        failed_prompt: null,
+      });
+    }
+  }
+  if (clonedFailed) {
+    if (!next.failed_prompt) {
+      next.failed_prompt = clonedFailed;
+    } else if (
+      !basePayloadEquals(next.failed_prompt.payload, clonedFailed.payload)
+    ) {
+      mergePayloadIntoDraft(next, clonedFailed.payload, clonedFailed.error);
+    }
   }
   recordDraftEdit(sessionKey, next, writeStore, { immediate: true });
   state.restoreMounted?.(next, { preserveDom: true });
@@ -1879,11 +1959,12 @@ export function hydrateDraftRegistry(
         if (refs.length > 0) {
           syncSessionReferencesFromDraft(sessionKey, refs);
         }
-        registerPendingLegacyCleanup("prompt_drafts", sessionKey, rawKey);
         const p = enqueueDurableWrite(
           "prompt_drafts",
           sessionKey,
           legacyDraft,
+          undefined,
+          rawKey,
         ).catch(() => {
           // Keep legacy localStorage key intact until a retry or superseding save succeeds.
         });
@@ -1897,12 +1978,15 @@ export function hydrateDraftRegistry(
         if (refs.length > 0) {
           syncSessionReferencesFromDraft(sessionKey, refs);
         }
-        registerPendingLegacyCleanup("prompt_drafts", sessionKey, rawKey);
-        const p = enqueueDurableWrite("prompt_drafts", sessionKey, merged).catch(
-          () => {
-            // Keep legacy localStorage key intact until a retry or superseding save succeeds.
-          },
-        );
+        const p = enqueueDurableWrite(
+          "prompt_drafts",
+          sessionKey,
+          merged,
+          undefined,
+          rawKey,
+        ).catch(() => {
+          // Keep legacy localStorage key intact until a retry or superseding save succeeds.
+        });
         importPromises.push(p);
       }
       continue;
@@ -1919,28 +2003,32 @@ export function hydrateDraftRegistry(
         safeRemoveLocalStorageKey(rawKey);
         continue;
       }
-      const seen = new Set(storedDraftSessions.map((d) => d.id));
+      const byId = new Map(storedDraftSessions.map((d) => [d.id, d]));
       let added = false;
+      let hasConflict = false;
       for (const item of legacyList) {
-        if (!seen.has(item.id)) {
-          storedDraftSessions.push({ ...item });
-          seen.add(item.id);
+        const existing = byId.get(item.id);
+        if (!existing) {
+          const copy = { ...item };
+          storedDraftSessions.push(copy);
+          byId.set(item.id, copy);
           added = true;
+        } else if (!storedDraftSessionEquals(existing, item)) {
+          hasConflict = true;
         }
       }
       if (!added) {
-        safeRemoveLocalStorageKey(rawKey);
+        if (!hasConflict) {
+          safeRemoveLocalStorageKey(rawKey);
+        }
       } else {
         const snapshot = storedDraftSessions.map((d) => ({ ...d }));
-        registerPendingLegacyCleanup(
-          "prompt_drafts",
-          DRAFT_SESSIONS_STORE_KEY,
-          rawKey,
-        );
         const p = enqueueDurableWrite(
           "prompt_drafts",
           DRAFT_SESSIONS_STORE_KEY,
           snapshot,
+          undefined,
+          hasConflict ? undefined : rawKey,
         ).catch(() => {});
         importPromises.push(p);
       }
@@ -1956,34 +2044,41 @@ export function hydrateDraftRegistry(
       }
       const existing = readQueuedMap(sessionKey);
       let added = false;
+      let hasConflict = false;
       for (const [itemId, entry] of Object.entries(
         parsed as StoredQueuedMap,
       )) {
-        if (!(itemId in existing) && entry && isPlainObject(entry)) {
-          const normPayload = normalizeDraftBasePayload(entry.payload);
-          if (normPayload) {
-            existing[itemId] = {
-              payload: normPayload,
-              seen_in_queue: Boolean(entry.seen_in_queue),
-              saved_at_ms:
-                typeof entry.saved_at_ms === "number"
-                  ? entry.saved_at_ms
-                  : Date.now(),
-            };
-            added = true;
-          }
+        if (!entry || !isPlainObject(entry)) continue;
+        const normPayload = normalizeDraftBasePayload(entry.payload);
+        if (!normPayload) continue;
+        const existingEntry = existing[itemId];
+        if (!existingEntry) {
+          existing[itemId] = {
+            payload: normPayload,
+            seen_in_queue: Boolean(entry.seen_in_queue),
+            saved_at_ms:
+              typeof entry.saved_at_ms === "number"
+                ? entry.saved_at_ms
+                : Date.now(),
+          };
+          added = true;
+        } else if (!basePayloadEquals(existingEntry.payload, normPayload)) {
+          hasConflict = true;
         }
       }
       if (!added) {
-        safeRemoveLocalStorageKey(rawKey);
+        if (!hasConflict) {
+          safeRemoveLocalStorageKey(rawKey);
+        }
       } else {
         queuedPayloads.set(sessionKey, existing);
         const queuedStoreKey = QUEUED_PAYLOADS_STORE_PREFIX + sessionKey;
-        registerPendingLegacyCleanup("prompt_drafts", queuedStoreKey, rawKey);
         const p = enqueueDurableWrite(
           "prompt_drafts",
           queuedStoreKey,
           existing,
+          undefined,
+          hasConflict ? undefined : rawKey,
         ).catch(() => {});
         importPromises.push(p);
       }
@@ -2001,11 +2096,12 @@ export function hydrateDraftRegistry(
       const existing = interviewDrafts.get(normalizedKey);
       if (!existing) {
         interviewDrafts.set(normalizedKey, parsed);
-        registerPendingLegacyCleanup("interview_drafts", normalizedKey, rawKey);
         const p = enqueueDurableWrite(
           "interview_drafts",
           normalizedKey,
           parsed,
+          undefined,
+          rawKey,
         ).catch(() => {});
         importPromises.push(p);
       } else if (JSON.stringify(existing) === JSON.stringify(parsed)) {
@@ -2019,15 +2115,12 @@ export function hydrateDraftRegistry(
         if (lossless) {
           if (changed) {
             interviewDrafts.set(normalizedKey, merged);
-            registerPendingLegacyCleanup(
-              "interview_drafts",
-              normalizedKey,
-              rawKey,
-            );
             const p = enqueueDurableWrite(
               "interview_drafts",
               normalizedKey,
               merged,
+              undefined,
+              rawKey,
             ).catch(() => {});
             importPromises.push(p);
           } else {
@@ -2078,11 +2171,12 @@ export function hydrateDraftRegistry(
         nextDraft.parts.push(...missingRefs);
         promptDrafts.set(sessionKey, nextDraft);
         syncSessionReferencesFromDraft(sessionKey, missingRefs);
-        registerPendingLegacyCleanup("prompt_drafts", sessionKey, rawKey);
         const p = enqueueDurableWrite(
           "prompt_drafts",
           sessionKey,
           nextDraft,
+          undefined,
+          rawKey,
         ).catch(() => {});
         importPromises.push(p);
       }

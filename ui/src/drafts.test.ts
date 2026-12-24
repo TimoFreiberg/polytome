@@ -17,9 +17,11 @@ import {
   hydrateDraftRegistry,
   interviewDraftStoreKey,
   reconcileAcceptedDraft,
+  reconcileLaunchedRecallStash,
   recordDraftEdit,
   recordDraftSubmission,
   recordInterviewDraftEdit,
+  registerMountedDraftEditor,
   resetDraftRegistryForTest,
   restoreRejectedFirstPromptPayload,
   retryAllFailedDraftWrites,
@@ -829,5 +831,227 @@ describe("R50 durable draft retry, legacy conflict merging, and deferred legacy 
     );
     await Promise.all(getPendingDraftWritePromises());
     expect(localStorage.getItem("pt:draft:local:supersede-clean")).toBeNull();
+  });
+
+  it("R53 Fix 3: legacy cleanup tracks minWriteSeq so succeeding pt:draft write does not delete failing pt:references key", async () => {
+    let writeCount = 0;
+    const writer = vi.fn(async () => {
+      writeCount += 1;
+      // First write (pt:draft) succeeds; second write (pt:references) fails; third write (retry) succeeds.
+      if (writeCount === 2) {
+        throw new Error("references import write failed");
+      }
+    });
+
+    localStorage.setItem(
+      "pt:draft:local:seq-test",
+      JSON.stringify({ parts: ["Draft text"], images: [] }),
+    );
+    localStorage.setItem(
+      "pt:references:local:seq-test",
+      JSON.stringify([sampleRef]),
+    );
+
+    await Promise.all(hydrateDraftRegistry(emptyStoreSnapshot(), writer));
+
+    // Write 1 succeeded -> pt:draft key deleted.
+    expect(localStorage.getItem("pt:draft:local:seq-test")).toBeNull();
+    // Write 2 failed -> pt:references key MUST remain intact!
+    expect(localStorage.getItem("pt:references:local:seq-test")).not.toBeNull();
+    expect(getSessionDraftWriteFailure("local:seq-test")?.error).toBe(
+      "references import write failed",
+    );
+
+    // Retrying succeeds with seq 3 >= minWriteSeq 2 -> pt:references key is now deleted!
+    expect(await retrySessionDraftWrite("local:seq-test")).toBe(true);
+    expect(localStorage.getItem("pt:references:local:seq-test")).toBeNull();
+  });
+
+  it("R53 Fix 5: legacy draft-sessions and queued-payloads imports retain legacy keys when matching IDs have differing content", async () => {
+    const writer = vi.fn(async () => {});
+
+    // Legacy draft-sessions has one matching ID with differing projectPath/model AND one new non-conflicting draft.
+    localStorage.setItem(
+      "pt:draft-sessions",
+      JSON.stringify([
+        {
+          id: "new:conflict-1",
+          hostId: "local",
+          hostLabel: "local",
+          projectPath: "/legacy/path",
+          projectName: "legacy",
+          title: "Legacy draft",
+          explicitModel: "legacy-model",
+        },
+        {
+          id: "new:fresh-2",
+          hostId: "local",
+          hostLabel: "local",
+          projectPath: "/fresh/path",
+          projectName: "fresh",
+          title: "Fresh draft",
+        },
+      ]),
+    );
+
+    // Legacy queued-payloads for local:q-conflict has matching itemId with differing payload AND one new itemId.
+    localStorage.setItem(
+      "pt:queued-payloads:local:q-conflict",
+      JSON.stringify({
+        q1: {
+          payload: { parts: ["Legacy queued text"], images: [] },
+          seen_in_queue: false,
+          saved_at_ms: 100,
+        },
+        q2: {
+          payload: { parts: ["New legacy queued item"], images: [] },
+          seen_in_queue: false,
+          saved_at_ms: 200,
+        },
+      }),
+    );
+
+    // Legacy queued-payloads for local:q-same has identical content -> should be deleted.
+    localStorage.setItem(
+      "pt:queued-payloads:local:q-same",
+      JSON.stringify({
+        q1: {
+          payload: { parts: ["Identical queued text"], images: [] },
+          seen_in_queue: true,
+          saved_at_ms: 100,
+        },
+      }),
+    );
+
+    const store = emptyStoreSnapshot({
+      prompt_drafts: {
+        __draft_sessions__: [
+          {
+            id: "new:conflict-1",
+            hostId: "local",
+            hostLabel: "local",
+            projectPath: "/rust/path",
+            projectName: "rust",
+            title: "Rust draft",
+            explicitModel: "rust-model",
+          },
+        ],
+        "__queued__:local:q-conflict": {
+          q1: {
+            payload: { parts: ["Rust queued text"], images: [] },
+            seen_in_queue: false,
+            saved_at_ms: 100,
+          },
+        },
+        "__queued__:local:q-same": {
+          q1: {
+            payload: { parts: ["Identical queued text"], images: [] },
+            seen_in_queue: true,
+            saved_at_ms: 100,
+          },
+        },
+      },
+    });
+
+    await Promise.all(hydrateDraftRegistry(store, writer));
+
+    // Non-conflicting new items were imported, while conflicting legacy keys are retained intact!
+    expect(getStoredDraftSessions().map((d) => d.id)).toEqual([
+      "new:conflict-1",
+      "new:fresh-2",
+    ]);
+    expect(localStorage.getItem("pt:draft-sessions")).not.toBeNull();
+
+    expect(getQueuedItemPayload("local:q-conflict", "q1")?.parts).toEqual([
+      "Rust queued text",
+    ]);
+    expect(getQueuedItemPayload("local:q-conflict", "q2")?.parts).toEqual([
+      "New legacy queued item",
+    ]);
+    expect(
+      localStorage.getItem("pt:queued-payloads:local:q-conflict"),
+    ).not.toBeNull();
+
+    // Identical legacy queued key was safely cleaned up.
+    expect(
+      localStorage.getItem("pt:queued-payloads:local:q-same"),
+    ).toBeNull();
+  });
+
+  it("R53 Fix 2: reconcileLaunchedRecallStash with preserveDom synchronizes recall_stash and failed_prompt metadata", () => {
+    let mountedStash: DraftPayload["recall_stash"] = null;
+    let mountedFailed: DraftPayload["failed_prompt"] = null;
+    let domReplaced = false;
+
+    const unreg = registerMountedDraftEditor(
+      "local:r53-2",
+      () => {},
+      (next, opts) => {
+        // Mirrors Composer.tsx restoreMounted: recovery metadata updates even when preserveDom is true.
+        mountedFailed = next.failed_prompt ?? null;
+        mountedStash = next.recall_stash ?? null;
+        if (!opts?.preserveDom) {
+          domReplaced = true;
+        }
+      },
+      () => ({
+        parts: ["Edited during send"],
+        images: [],
+        recall_stash: mountedStash,
+        failed_prompt: mountedFailed,
+      }),
+    );
+
+    try {
+      recordDraftEdit(
+        "local:r53-2",
+        { parts: ["Edited during send"], images: [] },
+        undefined,
+        { immediate: true },
+      );
+
+      reconcileLaunchedRecallStash(
+        "local:r53-2",
+        { parts: ["Recovered stash"], images: [] },
+        true,
+        undefined,
+        {
+          payload: { parts: ["Recovered failed"], images: [] },
+          error: "Earlier failure",
+        },
+      );
+
+      expect(domReplaced).toBe(false);
+      expect(mountedStash).toEqual({ parts: ["Recovered stash"], images: [] });
+      expect(mountedFailed).toEqual({
+        payload: { parts: ["Recovered failed"], images: [] },
+        error: "Earlier failure",
+      });
+
+      // Next edit reads synced recovery metadata and does NOT clobber recall_stash or failed_prompt.
+      recordDraftEdit(
+        "local:r53-2",
+        {
+          parts: ["Edited during send + more"],
+          images: [],
+          recall_stash: mountedStash,
+          failed_prompt: mountedFailed,
+        },
+        undefined,
+        { immediate: true },
+      );
+
+      const finalDraft = getPromptDraft("local:r53-2");
+      expect(finalDraft?.recall_stash).toEqual({
+        parts: ["Recovered stash"],
+        images: [],
+      });
+      expect(finalDraft?.failed_prompt).toEqual({
+        payload: { parts: ["Recovered failed"], images: [] },
+        error: "Earlier failure",
+      });
+    } finally {
+      unreg();
+    }
   });
 });

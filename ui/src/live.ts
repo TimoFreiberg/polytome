@@ -628,7 +628,7 @@ export async function live(): Promise<Live> {
   type ActiveSubscriptionHandle = {
     id: string;
     rev: number;
-    owner: SubscriptionOwner;
+    owner: SubscriptionOwner | null;
     incarnationId: string | null;
     connectionSeq: number;
   };
@@ -667,7 +667,7 @@ export async function live(): Promise<Live> {
   function ownerForReplay(
     targetId: string,
     targetGen: number,
-    explicitOwner?: SubscriptionOwner,
+    explicitOwner?: SubscriptionOwner | null,
   ): SubscriptionOwner | null {
     if (
       !currentSub ||
@@ -676,10 +676,17 @@ export async function live(): Promise<Live> {
     ) {
       return null;
     }
-    if (explicitOwner) {
+    if (
+      explicitOwner &&
+      currentSub.owner === explicitOwner &&
+      currentSub.owner.client_epoch === subClientEpoch &&
+      currentSub.incarnationId === backendIncarnationId &&
+      currentSub.connectionSeq === connectionSeq
+    ) {
       return explicitOwner;
     }
     if (
+      !currentSub.owner ||
       currentSub.owner.client_epoch !== subClientEpoch ||
       currentSub.incarnationId !== backendIncarnationId ||
       currentSub.connectionSeq !== connectionSeq
@@ -1349,9 +1356,13 @@ export async function live(): Promise<Live> {
     targetId: string,
     shouldApply: () => boolean,
     targetGen: number,
-    explicitOwner?: SubscriptionOwner,
+    explicitOwner?: SubscriptionOwner | null,
   ): Promise<void> {
     if (disposed || !rpcRef || !targetId || targetId.startsWith("new:")) return;
+    if (isReconnectBootstrapPending()) {
+      const ready = await awaitFreshReconnectBootstrap();
+      if (!ready || disposed || !shouldApply()) return;
+    }
     const owner = ownerForReplay(targetId, targetGen, explicitOwner);
     if (!owner) return;
     const startEpoch = recoveryEpoch;
@@ -1413,6 +1424,20 @@ export async function live(): Promise<Live> {
   let bootstrapRetryTimer: number | undefined;
   let bootstrapRetryDelayMs = 200;
   let pendingBootstrapBeforeRecoveryEpoch = 0;
+
+  function isReconnectBootstrapPending(): boolean {
+    return bootstrapSyncedEpoch < pendingBootstrapBeforeRecoveryEpoch;
+  }
+
+  async function awaitFreshReconnectBootstrap(): Promise<boolean> {
+    if (!isReconnectBootstrapPending()) return true;
+    if (bootstrapRefreshPromise) {
+      await bootstrapRefreshPromise;
+    } else if (bootstrapSyncedEpoch < bootstrapNeededEpoch) {
+      await startBootstrapRefreshLoop();
+    }
+    return !disposed && !isReconnectBootstrapPending();
+  }
 
   function scheduleBootstrapRetry(message: string) {
     if (disposed) return;
@@ -2606,6 +2631,16 @@ export async function live(): Promise<Live> {
         isBaseDraftPayloadNonEmpty(storedFirstDraft.recall_stash)
           ? cloneDraftBasePayload(storedFirstDraft.recall_stash)
           : null;
+      const preservedFailedPrompt =
+        storedFirstDraft?.failed_prompt &&
+        isBaseDraftPayloadNonEmpty(storedFirstDraft.failed_prompt.payload)
+          ? {
+              payload: cloneDraftBasePayload(
+                storedFirstDraft.failed_prompt.payload,
+              ),
+              error: storedFirstDraft.failed_prompt.error,
+            }
+          : null;
       const intactFirstPayload: DraftBasePayload = isBaseDraftPayloadNonEmpty(
         storedFirstDraft,
       )
@@ -2670,6 +2705,7 @@ export async function live(): Promise<Live> {
           msg,
           writeDraftStore,
           preservedRecallStash,
+          preservedFailedPrompt,
         );
         await finalizeDraftMigrationSource(draftId, realKey, cur, true);
         throw Error(msg);
@@ -2703,27 +2739,31 @@ export async function live(): Promise<Live> {
           msg,
           writeDraftStore,
           preservedRecallStash,
+          preservedFailedPrompt,
         );
         await finalizeDraftMigrationSource(draftId, realKey, cur, true);
         throw e;
       }
 
-      // Prompt is authoritatively accepted/queued — reconcile recall_stash onto realKey
+      // Prompt is authoritatively accepted/queued — reconcile recovery slots onto realKey
       // without overwriting edits made on realKey while send_prompt awaited ack.
       const editedDuringSend = getDraftRevision(realKey) !== preSendRealRev;
-      if (!migratedPostEdit && preservedRecallStash) {
+      if (!migratedPostEdit && (preservedRecallStash || preservedFailedPrompt)) {
         reconcileLaunchedRecallStash(
           realKey,
           preservedRecallStash,
           editedDuringSend,
           writeDraftStore,
+          preservedFailedPrompt,
         );
       }
       await finalizeDraftMigrationSource(
         draftId,
         realKey,
         cur,
-        migratedPostEdit || Boolean(preservedRecallStash),
+        migratedPostEdit ||
+          Boolean(preservedRecallStash) ||
+          Boolean(preservedFailedPrompt),
       );
       if (active() === realKey) {
         const curGen = generation;
@@ -3007,11 +3047,12 @@ export async function live(): Promise<Live> {
     async refresh(id) {
       if (id.startsWith("new:")) return;
       if (!currentSub || currentSub.id !== id) return;
-      const curGen = currentSub.rev;
+      const targetSub = currentSub;
+      const curGen = targetSub.rev;
       await subscribeWithEventReplay(
         id,
         () =>
-          currentSub !== null &&
+          currentSub === targetSub &&
           currentSub.id === id &&
           currentSub.rev === curGen &&
           id === active() &&
@@ -3061,25 +3102,38 @@ export async function live(): Promise<Live> {
     },
     subscribe(id) {
       if (id.startsWith("new:")) {
-        ++generation;
-        currentSub = null;
+        const rev = ++generation;
+        const subHandle: ActiveSubscriptionHandle = {
+          id,
+          rev,
+          owner: null,
+          incarnationId: null,
+          connectionSeq,
+        };
+        currentSub = subHandle;
         setReadySubscription(null);
         select(id);
         return () => {
-          if (active() === id) {
+          const isCurrent = currentSub === subHandle;
+          if (isCurrent) {
+            ++generation;
+            currentSub = null;
             select("");
             setReadySubscription(null);
+            pruneEmptyDraft(id);
+          } else if (active() !== id) {
+            pruneEmptyDraft(id);
           }
-          pruneEmptyDraft(id);
         };
       }
       const rev = ++generation;
       const subEpoch = recoveryEpoch;
+      const pendingBootstrap = isReconnectBootstrapPending();
       const subHandle: ActiveSubscriptionHandle = {
         id,
         rev,
-        owner: nextSubscriptionOwner(),
-        incarnationId: backendIncarnationId,
+        owner: pendingBootstrap ? null : nextSubscriptionOwner(),
+        incarnationId: pendingBootstrap ? null : backendIncarnationId,
         connectionSeq,
       };
       currentSub = subHandle;
@@ -3089,11 +3143,15 @@ export async function live(): Promise<Live> {
       viewStore.enforceLru();
       void subscribeWithEventReplay(
         id,
-        () => rev === generation && active() === id,
+        () => currentSub === subHandle && rev === generation && active() === id,
         rev,
         subHandle.owner,
       ).catch((e) => {
-        if (rev === generation && subEpoch === recoveryEpoch) {
+        if (
+          currentSub === subHandle &&
+          rev === generation &&
+          (pendingBootstrap || subEpoch === recoveryEpoch)
+        ) {
           setRecoveryFailure(String(e));
         }
       });
@@ -3106,11 +3164,21 @@ export async function live(): Promise<Live> {
           setReadySubscription(null);
           select("");
         }
+        const ownerToRelease = subHandle.owner;
+        if (
+          !ownerToRelease ||
+          isReconnectBootstrapPending() ||
+          subHandle.connectionSeq !== connectionSeq ||
+          subHandle.incarnationId !== backendIncarnationId ||
+          ownerToRelease.client_epoch !== subClientEpoch
+        ) {
+          return;
+        }
         void call({
           type: "unsubscribe_session",
           session_key: id,
-          client_epoch: subHandle.owner.client_epoch,
-          generation: subHandle.owner.generation,
+          client_epoch: ownerToRelease.client_epoch,
+          generation: ownerToRelease.generation,
         }).catch((e) => {
           if (isCurrent && cleanupGen === generation && active() === "") {
             setRecoveryFailure(String(e));

@@ -1846,4 +1846,288 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       client.dispose();
     }
   });
+
+  it("R53 Fix 1: gates subscribe, refresh, and obsolete unsubscribe_session during and after reconnect bootstrap", async () => {
+    let hooksRef: { onReconnected?: () => void } | undefined;
+    connectMock.mockImplementationOnce((_ev, _fail, hooks) => {
+      hooksRef = hooks as { onReconnected?: () => void };
+      return rpcCallMock;
+    });
+
+    const sent: Array<Record<string, unknown>> = [];
+    let bootstrapCount = 0;
+    let releaseReconnectBootstrap!: () => void;
+    const reconnectBootstrapGate = new Promise<void>((resolve) => {
+      releaseReconnectBootstrap = resolve;
+    });
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      sent.push(req);
+      if (req.type === "get_bootstrap") {
+        bootstrapCount += 1;
+        if (bootstrapCount === 1) {
+          return {
+            backend_incarnation_id: "inc-old",
+            client_epoch: 9,
+            sessions: [],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+            themes: [],
+            client_store: {
+              preferences: {},
+              prompt_drafts: {},
+              interview_drafts: {},
+              view_strips: {},
+              workbench_tabs: {},
+            },
+          };
+        }
+        await reconnectBootstrapGate;
+        return {
+          backend_incarnation_id: "inc-new",
+          client_epoch: 1,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "subscribe_session") {
+        return makeSnapshot(String(req.session_key));
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const cleanupOld = client.subscribe("local:s1");
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(client.isSubscriptionReady("local:s1")).toBe(true);
+
+      sent.length = 0;
+
+      // Trigger reconnect: get_bootstrap for inc-new is now pending.
+      hooksRef?.onReconnected?.();
+      await Promise.resolve();
+
+      // While reconnect bootstrap is pending:
+      // 1. refresh() must wait for fresh bootstrap and NOT send old (9, *)
+      const refreshPromise = client.refresh("local:s1");
+      // 2. direct subscribe() must wait for fresh bootstrap and NOT send old (9, *)
+      const cleanupNew = client.subscribe("local:s2");
+      // 3. obsolete cleanup from previous connection/incarnation must be suppressed
+      cleanupOld();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const sentWhilePending = sent.filter(
+        (r) =>
+          r.type === "subscribe_session" || r.type === "unsubscribe_session",
+      );
+      expect(sentWhilePending).toEqual([]);
+
+      // Release reconnect bootstrap with new incarnation (client_epoch: 1).
+      releaseReconnectBootstrap();
+      await refreshPromise;
+      await new Promise((r) => setTimeout(r, 15));
+
+      const afterBootstrap = sent.filter(
+        (r) =>
+          r.type === "subscribe_session" || r.type === "unsubscribe_session",
+      );
+      expect(afterBootstrap.length).toBeGreaterThan(0);
+      for (const req of afterBootstrap) {
+        expect(req.client_epoch).toBe(1);
+      }
+      expect(
+        afterBootstrap.some(
+          (r) => r.type === "subscribe_session" && r.session_key === "local:s2",
+        ),
+      ).toBe(true);
+      expect(
+        afterBootstrap.some(
+          (r) =>
+            r.type === "unsubscribe_session" && r.session_key === "local:s1",
+        ),
+      ).toBe(false);
+
+      // Cleaning up the new subscription on the current incarnation sends unsubscribe with client_epoch: 1.
+      cleanupNew();
+      await Promise.resolve();
+      expect(
+        sent.some(
+          (r) =>
+            r.type === "unsubscribe_session" &&
+            r.session_key === "local:s2" &&
+            r.client_epoch === 1,
+        ),
+      ).toBe(true);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("R53 Fix 4: launchDraft migrates failed_prompt alongside recall_stash and awaits destination persistence before deleting source", async () => {
+    resetDraftRegistryForTest();
+    let failRealKeyWrite = true;
+    const persistedPromptDrafts = new Map<string, unknown>();
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          backend_incarnation_id: "inc-r53-4",
+          client_epoch: 1,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "create_session") {
+        return {
+          session: {
+            session_key: "local:real-r53-4",
+            host_id: "local",
+            remote_host_label: null,
+            session_id: "real-r53-4",
+            project_path: "/work/r53-4",
+            project_name: "r53-4",
+            title: "R53-4",
+            starred: false,
+            lifecycle: "live",
+            activity: {
+              turn_in_flight: false,
+              active_job_count: 0,
+              active_service_count: 0,
+              waiting_interrogative: null,
+              unread_completion: false,
+              discreet_error: null,
+            },
+            warm_cache: { state: "unknown_or_cold" },
+            archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+          },
+          config_error: null,
+        };
+      }
+      if (req.type === "send_prompt") {
+        return {
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        };
+      }
+      if (
+        req.type === "put_client_store_entry" &&
+        req.namespace === "prompt_drafts"
+      ) {
+        const key = String(req.key);
+        if (key === "local:real-r53-4" && failRealKeyWrite) {
+          throw new Error("dest write failed");
+        }
+        if (req.value === null) {
+          persistedPromptDrafts.delete(key);
+        } else {
+          persistedPromptDrafts.set(key, req.value);
+        }
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const draftId = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/r53-4",
+        projectName: "r53-4",
+      });
+      recordDraftEdit(
+        draftId,
+        {
+          parts: ["Prompt to send"],
+          images: [],
+          recall_stash: null,
+          failed_prompt: {
+            payload: { parts: ["Earlier failed prompt"], images: [] },
+            error: "Earlier failure",
+          },
+        },
+        undefined,
+        { immediate: true },
+      );
+      await new Promise((r) => setTimeout(r, 10));
+      expect(persistedPromptDrafts.has(draftId)).toBe(true);
+
+      await client.launchDraft(draftId, {
+        text: "Prompt to send",
+        images: [],
+        client_draft_id: "cid-r53-4",
+      });
+
+      // failed_prompt MUST be migrated onto local:real-r53-4!
+      const destDraft = getPromptDraft("local:real-r53-4");
+      expect(destDraft?.failed_prompt).toEqual({
+        payload: { parts: ["Earlier failed prompt"], images: [] },
+        error: "Earlier failure",
+      });
+
+      // Because destination write failed, source draft MUST remain intact until retry succeeds!
+      expect(persistedPromptDrafts.has(draftId)).toBe(true);
+      expect(getStoredDraftSessions().some((d) => d.id === draftId)).toBe(true);
+
+      // Once destination write recovers and retries, source draft is cleaned up.
+      failRealKeyWrite = false;
+      expect(await retrySessionDraftWrite("local:real-r53-4")).toBe(true);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(persistedPromptDrafts.has("local:real-r53-4")).toBe(true);
+      expect(persistedPromptDrafts.has(draftId)).toBe(false);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("R53 Fix 6: stale lazy-draft subscription cleanup does not deselect or prune a newer subscription for the same draft", async () => {
+    resetDraftRegistryForTest();
+    const client = await live();
+    try {
+      const draftId = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/r53-6",
+        projectName: "r53-6",
+      });
+
+      const unsub1 = client.subscribe(draftId);
+      const unsub2 = client.subscribe(draftId);
+
+      // Stale cleanup for the first subscription MUST NOT prune or deselect the newer subscription.
+      unsub1();
+      expect(client.view(draftId)).toBeDefined();
+      expect(client.summary(draftId)?.session_key).toBe(draftId);
+
+      // Current subscription cleanup DOES prune the empty draft.
+      unsub2();
+      expect(client.view(draftId)).toBeUndefined();
+      expect(client.summary(draftId)).toBeUndefined();
+    } finally {
+      client.dispose();
+    }
+  });
 });

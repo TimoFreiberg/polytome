@@ -2088,6 +2088,12 @@ export function Composer(p: {
             }
           : null,
       );
+      setStashedForRecall(
+        next.recall_stash ? cloneDraftBasePayload(next.recall_stash) : null,
+      );
+      if (next.recall_stash) {
+        createdRecallStashThisWalk = false;
+      }
       if (opts?.notice) {
         info(opts.notice);
       }
@@ -2098,9 +2104,6 @@ export function Composer(p: {
         resetReverseSearchState();
         pasteUndoStack = [];
         setSuppressSuggest(false);
-        setStashedForRecall(
-          next.recall_stash ? cloneDraftBasePayload(next.recall_stash) : null,
-        );
         applyDraftToDom(next, false);
         syncContent();
       }
