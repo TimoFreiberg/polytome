@@ -114,13 +114,6 @@ test("H2: restoring stashed recall draft swaps payloads losslessly and restoring
     },
   };
 
-  await page.addInitScript(
-    ({ key, draft }) => {
-      window.localStorage.setItem("pt:draft:" + key, JSON.stringify(draft));
-    },
-    { key: sessionKey, draft: initialDraft },
-  );
-
   await page.routeWebSocket("**/api/bridge*", (ws) => {
     ws.onMessage((raw) => {
       const { id, req } = JSON.parse(String(raw));
@@ -133,7 +126,7 @@ test("H2: restoring stashed recall draft swaps payloads losslessly and restoring
           hosts: [],
           themes: [],
           client_store: {
-            prompt_drafts: {},
+            prompt_drafts: { [sessionKey]: initialDraft },
             interview_drafts: {},
             view_strips: {},
             workbench_tabs: {},

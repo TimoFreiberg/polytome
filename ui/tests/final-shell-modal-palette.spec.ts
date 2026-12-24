@@ -52,6 +52,7 @@ async function setupMockBridge(
   sessions: MockSession[],
   options?: {
     searchWarnings?: string[];
+    promptDrafts?: Record<string, unknown>;
   },
 ) {
   await page.routeWebSocket("**/api/bridge*", (ws) => {
@@ -67,6 +68,9 @@ async function setupMockBridge(
           archived_recent: [],
           slash_commands: [],
           hosts: [],
+          client_store: {
+            prompt_drafts: options?.promptDrafts ?? {},
+          },
         });
       }
       if (req.type === "subscribe_session") {
@@ -233,24 +237,24 @@ test.describe("Final shell / modal / palette council fixes", () => {
     page.on("pageerror", (err) => {
       throw err;
     });
-    await setupMockBridge(page, [
-      makeSession("run", "Snoozed Running", {
-        activity: { turn_in_flight: true },
-      }),
-      makeSession("err", "Snoozed Failed", {
-        activity: { discreet_error: "Build crashed" },
-      }),
-      makeSession("draft", "Snoozed Draft"),
-      makeSession("idle", "Snoozed Idle"),
-    ]);
-
-    // Seed an unsent draft for local:draft before navigating.
-    await page.addInitScript(() => {
-      localStorage.setItem(
-        "pt:draft:local:draft",
-        JSON.stringify({ parts: ["hello draft"], images: [] }),
-      );
-    });
+    await setupMockBridge(
+      page,
+      [
+        makeSession("run", "Snoozed Running", {
+          activity: { turn_in_flight: true },
+        }),
+        makeSession("err", "Snoozed Failed", {
+          activity: { discreet_error: "Build crashed" },
+        }),
+        makeSession("draft", "Snoozed Draft"),
+        makeSession("idle", "Snoozed Idle"),
+      ],
+      {
+        promptDrafts: {
+          "local:draft": { parts: ["hello draft"], images: [] },
+        },
+      },
+    );
 
     await page.goto("/?pt_token=test");
     await expect(page.locator('[data-session-id="local:run"]')).toBeVisible();

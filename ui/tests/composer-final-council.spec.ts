@@ -104,6 +104,7 @@ async function setupHarness(
       queue_revision: number;
       image_count?: number;
     }>;
+    promptDrafts?: Record<string, unknown>;
   },
 ) {
   const rpcCalls: Array<Record<string, unknown>> = [];
@@ -145,7 +146,7 @@ async function setupHarness(
           hosts: [],
           themes: [],
           client_store: {
-            prompt_drafts: {},
+            prompt_drafts: opts?.promptDrafts ?? {},
             interview_drafts: {},
             view_strips: {},
             workbench_tabs: {},
@@ -370,25 +371,28 @@ test("disposed composer with in-flight attach does not overwrite a newer draft",
 test("comment chip remove button has descriptive aria-label", async ({
   page,
 }) => {
-  await page.addInitScript((key) => {
-    localStorage.setItem(
-      "pt:draft:" + key,
-      JSON.stringify({
+  await setupHarness(page, {
+    inProgress: false,
+    promptDrafts: {
+      [SESSION_KEY]: {
         parts: [
           {
             uid: "ref-1",
-            pane: "session:" + key,
+            sessionKey: SESSION_KEY,
+            source: "file",
+            pane: "session:" + SESSION_KEY,
             title: "src/app.ts:42",
             text: "const value = 42;",
+            note: "",
+            createdAt: 1700000000000,
+            updatedAt: 1700000000000,
           },
           " please check this",
         ],
         images: [],
-      }),
-    );
-  }, SESSION_KEY);
-
-  await setupHarness(page, { inProgress: false });
+      },
+    },
+  });
   await page.goto("/?live=1");
 
   const removeBtn = page.getByRole("button", {

@@ -3707,6 +3707,9 @@ export function Shell(p: {
     if (st === "disabled" || st === "downloading" || st === "installing") {
       return;
     }
+    if (updateState()?.status === "ready_to_install") {
+      return;
+    }
     setLocalUpdateError(null);
     setLocalUpdateChecking(true);
     try {

@@ -853,4 +853,72 @@ test.describe("In-app updater UI", () => {
     await expect.poll(() => bridge.commitCalls).toBe(1);
     await expect(page.locator("[data-updating-overlay]")).toBeVisible();
   });
+
+  test("clicking Check for Updates after a failed abort at ready_to_install keeps UI unlocked and interactive", async ({
+    page,
+  }) => {
+    const bridge = await setupUpdaterMockBridge(page, {
+      initialState: {
+        state_revision: 1,
+        current_version: "0.1.0",
+        commit_sha: "abc1234",
+        status: "available",
+        target_version: "0.1.10",
+      },
+      failAbortRpc: true,
+    });
+
+    const updateBtn = page.locator("[data-sidebar-update-btn]");
+    await updateBtn.click();
+    await expect.poll(() => bridge.installCalls).toBe(1);
+
+    // Fail persistence writes while download is in flight
+    bridge.setFailDirtyBufferStoreWrite(true);
+    const composer = page.getByRole("combobox", { name: "Message session" });
+    await composer.click();
+    await page.keyboard.type("draft that fails drain before check for updates");
+
+    // Backend enters ready_to_install (rev 5); drain fails AND abort fails, leaving backend ready_to_install
+    bridge.setUpdateState({
+      state_revision: 5,
+      current_version: "0.1.0",
+      commit_sha: "abc1234",
+      status: "ready_to_install",
+      target_version: "0.1.10",
+      progress_percent: 100,
+    });
+
+    await expect.poll(() => bridge.abortCalls).toBe(1);
+    const modal = page.locator("[data-quit-confirm-modal]");
+    await expect(modal).toBeVisible();
+    await modal.locator("[data-quit-cancel]").click();
+    await expect(modal).toHaveCount(0);
+
+    // Trigger macOS menu action checkForUpdates -> opens Settings -> Updates, must NOT lock the shell
+    bridge.pushEvent({ type: "menu_action", action: "checkForUpdates" });
+    const panel = page.locator("[data-updates-panel]");
+    await expect(panel).toBeVisible();
+    await expect(page.locator("[data-updating-overlay]")).toHaveCount(0);
+    await expect(page.locator(".shell")).not.toHaveAttribute("inert", "");
+    expect(bridge.checkCalls).toBe(0);
+
+    // Clicking "Check for updates" directly in Settings must also keep the UI unlocked and error visible
+    const checkBtn = panel.locator("[data-update-check-btn]");
+    await expect(checkBtn).toBeEnabled();
+    await checkBtn.click();
+    await page.waitForTimeout(150);
+
+    await expect(page.locator("[data-updating-overlay]")).toHaveCount(0);
+    await expect(page.locator(".shell")).not.toHaveAttribute("inert", "");
+    await expect(panel.locator("[data-update-status-text]")).toContainText(
+      "Simulated disk full on recovery write",
+    );
+    expect(bridge.checkCalls).toBe(0);
+
+    // Retry button remains interactive and works once persistence recovers
+    bridge.setFailDirtyBufferStoreWrite(false);
+    await panel.locator("[data-update-install-btn]").click();
+    await expect.poll(() => bridge.commitCalls).toBe(1);
+    await expect(page.locator("[data-updating-overlay]")).toBeVisible();
+  });
 });

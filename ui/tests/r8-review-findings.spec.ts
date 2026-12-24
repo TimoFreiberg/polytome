@@ -186,13 +186,6 @@ test.describe("R8 review findings", () => {
       updatedAt: 1700000000000,
     };
 
-    await page.addInitScript(
-      ({ item }) => {
-        localStorage.setItem("pt:references:local:r8", JSON.stringify([item]));
-      },
-      { item: refItem },
-    );
-
     await page.routeWebSocket("**/api/bridge*", (ws) => {
       ws.onMessage((raw) => {
         const { id, req } = JSON.parse(String(raw));
@@ -205,7 +198,9 @@ test.describe("R8 review findings", () => {
             hosts: [],
             themes: [],
             client_store: {
-              prompt_drafts: {},
+              prompt_drafts: {
+                "local:r8": { parts: [refItem], images: [] },
+              },
               interview_drafts: {},
               view_strips: {},
               workbench_tabs: {},
@@ -342,13 +337,6 @@ test.describe("R8 review findings", () => {
       updatedAt: 1700000000000,
     };
 
-    await page.addInitScript(
-      ({ item }) => {
-        localStorage.setItem("pt:references:local:s1", JSON.stringify([item]));
-      },
-      { item: refWsA },
-    );
-
     const pendingWsAResponders: Array<() => void> = [];
 
     await page.routeWebSocket("**/api/bridge*", (ws) => {
@@ -377,7 +365,9 @@ test.describe("R8 review findings", () => {
             hosts: [],
             themes: [],
             client_store: {
-              prompt_drafts: {},
+              prompt_drafts: {
+                "local:s1": { parts: [refWsA], images: [] },
+              },
               interview_drafts: {},
               view_strips: {},
               workbench_tabs: {},

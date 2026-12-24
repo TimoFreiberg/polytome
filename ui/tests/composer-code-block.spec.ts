@@ -79,6 +79,7 @@ function makeSnapshot() {
 
 async function setupMock(page: Page) {
   const sentPrompts: string[] = [];
+  const promptDrafts: Record<string, unknown> = {};
 
   await page.routeWebSocket("**/api/bridge*", (ws) => {
     ws.onMessage((raw) => {
@@ -107,13 +108,29 @@ async function setupMock(page: Page) {
           tui_actions: [],
           tools: [],
           client_store: {
-            prompt_drafts: {},
+            prompt_drafts: { ...promptDrafts },
             interview_drafts: {},
             view_strips: {},
             workbench_tabs: {},
             preferences: { keymap_overrides: {}, ssh_hosts: [] },
           },
         });
+        return;
+      }
+
+      if (req.type === "put_client_store_entry") {
+        if (req.namespace === "prompt_drafts" && typeof req.key === "string") {
+          promptDrafts[req.key] = req.value;
+        }
+        reply({ saved: true });
+        return;
+      }
+
+      if (req.type === "delete_client_store_entry") {
+        if (req.namespace === "prompt_drafts" && typeof req.key === "string") {
+          delete promptDrafts[req.key];
+        }
+        reply({ deleted: true });
         return;
       }
 
@@ -143,7 +160,10 @@ async function setupMock(page: Page) {
   await page.goto("/?pt_token=test");
   const composer = page.locator("[data-composer]");
   await expect(composer).toBeVisible();
-  return { composer, sentPrompts };
+  const seedPromptDraft = (draft: unknown, sessionKey = "local:code-1") => {
+    promptDrafts[sessionKey] = draft;
+  };
+  return { composer, sentPrompts, seedPromptDraft };
 }
 
 test("FR #17: ```ts + Enter opens code box, Enter inserts newline, ArrowDown + Enter sends exact fenced Markdown", async ({
@@ -304,15 +324,10 @@ test("FR #17 repair: plain prose preserves two consecutive line breaks (a\\n\\nb
 test("FR #17 repair: exact round-trip of blank lines around and between restored code blocks", async ({
   page,
 }) => {
-  const { sentPrompts } = await setupMock(page);
+  const { sentPrompts, seedPromptDraft } = await setupMock(page);
 
   const aroundDraft = "before\n\n```ts\nx\n```\n\nafter";
-  await page.evaluate((text) => {
-    localStorage.setItem(
-      "pt:draft:local:code-1",
-      JSON.stringify({ parts: [text], images: [] }),
-    );
-  }, aroundDraft);
+  seedPromptDraft({ parts: [aroundDraft], images: [] });
 
   await page.reload();
   const composer1 = page.locator("[data-composer]");
@@ -326,12 +341,7 @@ test("FR #17 repair: exact round-trip of blank lines around and between restored
   expect(sentPrompts[0]).toBe(aroundDraft);
 
   const betweenDraft = "```ts\na\n```\n\n```py\nb\n```";
-  await page.evaluate((text) => {
-    localStorage.setItem(
-      "pt:draft:local:code-1",
-      JSON.stringify({ parts: [text], images: [] }),
-    );
-  }, betweenDraft);
+  seedPromptDraft({ parts: [betweenDraft], images: [] });
 
   await page.reload();
   const composer2 = page.locator("[data-composer]");
@@ -351,24 +361,23 @@ test("FR #17 repair: exact round-trip of blank lines around and between restored
 test("FR #17 repair: fence before .chip in non-root paragraph keeps .chip after code block", async ({
   page,
 }) => {
-  const { sentPrompts } = await setupMock(page);
-  await page.evaluate(() => {
-    localStorage.setItem(
-      "pt:draft:local:code-1",
-      JSON.stringify({
-        parts: [
-          "line1",
-          {
-            uid: "ref-1",
-            title: "src/app.ts",
-            text: "export const a = 1;",
-            note: "",
-            pane: "file",
-          },
-        ],
-        images: [],
-      }),
-    );
+  const { sentPrompts, seedPromptDraft } = await setupMock(page);
+  seedPromptDraft({
+    parts: [
+      "line1",
+      {
+        uid: "ref-1",
+        sessionKey: "local:code-1",
+        source: "file",
+        title: "src/app.ts",
+        text: "export const a = 1;",
+        note: "",
+        pane: "file",
+        createdAt: 1700000000000,
+        updatedAt: 1700000000000,
+      },
+    ],
+    images: [],
   });
 
   await page.reload();
@@ -470,13 +479,8 @@ test("FR #17 repair: exiting code block next to non-editable sibling keeps caret
 test("FR #17 repair: clicking prose below last code block preserves native caret placement", async ({
   page,
 }) => {
-  const { sentPrompts } = await setupMock(page);
-  await page.evaluate(() => {
-    localStorage.setItem(
-      "pt:draft:local:code-1",
-      JSON.stringify({ parts: ["```ts\nx\n```\nhello world"], images: [] }),
-    );
-  });
+  const { sentPrompts, seedPromptDraft } = await setupMock(page);
+  seedPromptDraft({ parts: ["```ts\nx\n```\nhello world"], images: [] });
 
   await page.reload();
   const composer = page.locator("[data-composer]");
