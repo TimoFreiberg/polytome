@@ -26,7 +26,11 @@ import {
   pruneSessionTerminals,
   reconcileTerminalsOnReconnect,
 } from "./TerminalPane";
-import { clearSessionFileBuffers } from "./documentBuffers";
+import {
+  clearSessionFileBuffers,
+  hasSessionDirtyOrSavingBuffers,
+  migrateSessionBuffers,
+} from "./documentBuffers";
 import { applyKeyOverrides, keyOverrides, setKeySync } from "./keys";
 import {
   cloneDraftBasePayload,
@@ -302,6 +306,208 @@ function hydrateClientStore(store: ClientStoreSnapshot | undefined) {
     }
   }
 }
+export const MAX_INACTIVE_SESSION_VIEWS = 20;
+
+function isTerminalTurnState(state: string): boolean {
+  return state !== "in_progress";
+}
+
+function transcriptItemIdentity(item: TranscriptItem): string {
+  if (item.kind === "turn") return "turn:" + item.turn_id;
+  if (item.kind === "lifecycle_marker") return "marker:" + item.id;
+  return "unknown:" + item.diagnostic.id;
+}
+
+export function createSessionViewsStore(opts?: {
+  maxInactiveViews?: number;
+  getActiveId?: () => string;
+}) {
+  const maxInactive = opts?.maxInactiveViews ?? MAX_INACTIVE_SESSION_VIEWS;
+  const getActiveId = opts?.getActiveId ?? (() => "");
+  const [views, set] = createStore<Record<string, SessionViewSnapshot>>({});
+  const lru = new Set<string>();
+
+  function touch(id: string) {
+    if (!id || views[id] === undefined) return;
+    lru.delete(id);
+    lru.add(id);
+  }
+
+  function evict(id: string) {
+    lru.delete(id);
+    if (views[id] !== undefined) {
+      set(id, undefined!);
+    }
+  }
+
+  function enforceLru() {
+    const activeId = getActiveId();
+    let inactiveCount = 0;
+    for (const k of lru) {
+      if (k !== activeId && views[k] !== undefined) inactiveCount += 1;
+    }
+    if (inactiveCount <= maxInactive) return;
+    for (const k of Array.from(lru)) {
+      if (inactiveCount <= maxInactive) break;
+      if (k === activeId) continue;
+      evict(k);
+      inactiveCount -= 1;
+    }
+  }
+
+  function prune(retained: ReadonlySet<string>) {
+    const activeId = getActiveId();
+    for (const k of Object.keys(views)) {
+      if (k === activeId || retained.has(k)) continue;
+      evict(k);
+    }
+    for (const k of Array.from(lru)) {
+      if (views[k] === undefined) lru.delete(k);
+    }
+    enforceLru();
+  }
+
+  function replace(id: string, snapshot: SessionViewSnapshot) {
+    set(id, reconcile(snapshot, { key: null, merge: true }));
+    touch(id);
+    enforceLru();
+  }
+
+  function applyEvent(
+    id: string,
+    e: Extract<BridgeEvent, { session_key: string }>,
+    isReplayAfterSnapshot = false,
+  ) {
+    if (e.type === "session_snapshot_replaced") {
+      replace(id, e.snapshot);
+      return;
+    }
+    if (!views[id]) return;
+    touch(id);
+    switch (e.type) {
+      case "session_header_updated":
+        set(id, "header", reconcile(e.header, { key: null, merge: true }));
+        break;
+      case "session_catalog_updated":
+        set(id, "catalog", reconcile(e.catalog, { key: null, merge: true }));
+        break;
+      case "session_turn_delta": {
+        const idx = views[id].transcript.findIndex(
+          (t) => t.kind === "turn" && t.turn_id === e.turn.turn_id,
+        );
+        if (isReplayAfterSnapshot && idx >= 0) {
+          const curItem = views[id].transcript[idx];
+          if (
+            curItem?.kind === "turn" &&
+            isTerminalTurnState(curItem.completion.state) &&
+            !isTerminalTurnState(e.turn.completion.state)
+          ) {
+            batch(() => {
+              set(
+                id,
+                "fyi_updates",
+                reconcile(e.fyi_updates, { key: null, merge: true }),
+              );
+              set(
+                id,
+                "queued_inputs",
+                reconcile(e.queued_inputs, { key: null, merge: true }),
+              );
+            });
+            break;
+          }
+        }
+        batch(() => {
+          set(
+            id,
+            "transcript",
+            idx < 0 ? views[id].transcript.length : idx,
+            reconcile(e.turn as TranscriptItem, { key: null, merge: true }),
+          );
+          set(
+            id,
+            "fyi_updates",
+            reconcile(e.fyi_updates, { key: null, merge: true }),
+          );
+          set(
+            id,
+            "queued_inputs",
+            reconcile(e.queued_inputs, { key: null, merge: true }),
+          );
+        });
+        break;
+      }
+      case "session_queue_updated":
+        set(
+          id,
+          "queued_inputs",
+          reconcile(e.queued_inputs, { key: null, merge: true }),
+        );
+        break;
+      case "session_transcript_appended": {
+        set(id, "transcript", (t) => {
+          if (!isReplayAfterSnapshot) return [...t, ...e.items];
+          const seen = new Set(t.map(transcriptItemIdentity));
+          const fresh = e.items.filter(
+            (item) => !seen.has(transcriptItemIdentity(item)),
+          );
+          return fresh.length ? [...t, ...fresh] : t;
+        });
+        break;
+      }
+      case "session_interrogatives_updated": {
+        const prev = views[id].interrogatives;
+        set(
+          id,
+          "interrogatives",
+          e.interrogatives.map((item) => {
+            const existing = prev.find((x) => x.id === item.id);
+            if (
+              existing &&
+              existing.kind === item.kind &&
+              JSON.stringify(existing.payload) === JSON.stringify(item.payload)
+            ) {
+              return existing;
+            }
+            return {
+              ...item,
+              payload:
+                item.payload && typeof item.payload === "object"
+                  ? { ...(item.payload as Record<string, unknown>) }
+                  : item.payload,
+            };
+          }),
+        );
+        break;
+      }
+      case "session_attached_updated":
+        set(id, "attached", reconcile(e.attached, { key: null, merge: true }));
+        break;
+      case "session_unknown_wire":
+        set(id, "transcript", (t) => {
+          const nextItem: TranscriptItem = {
+            kind: "unknown_wire",
+            diagnostic: e.diagnostic,
+          };
+          if (
+            isReplayAfterSnapshot &&
+            t.some(
+              (x) =>
+                x.kind === "unknown_wire" &&
+                x.diagnostic.id === e.diagnostic.id,
+            )
+          ) {
+            return t;
+          }
+          return [...t, nextItem];
+        });
+        break;
+    }
+  }
+
+  return { views, set, replace, applyEvent, touch, evict, enforceLru, prune };
+}
+
 export async function live(): Promise<Live> {
   const [transportFailure, setTransportFailure] = createSignal("");
   const [recoveryFailure, setRecoveryFailure] = createSignal("");
@@ -324,7 +530,12 @@ export async function live(): Promise<Live> {
     bootstrapFailure() ||
     historyFailure() ||
     transportFailure();
-  const [views, set] = createStore<Record<string, SessionViewSnapshot>>({});
+  const [active, select] = createSignal("");
+  const viewStore = createSessionViewsStore({
+    maxInactiveViews: MAX_INACTIVE_SESSION_VIEWS,
+    getActiveId: active,
+  });
+  const { views, set, replace, applyEvent: applySessionEvent } = viewStore;
   const [rows, update] = createStore<{
     sessions: SessionSummary[];
     archive: ArchivedSessionEntry[];
@@ -499,23 +710,34 @@ export async function live(): Promise<Live> {
   };
   const notifyArchiveSettled = (settled: ArchiveSettledEvent[]) => {
     for (const event of settled) {
-      if (event.status === "stopped") clearSessionFileBuffers(event.id);
+      if (event.status === "stopped") {
+        clearSessionFileBuffers(event.id);
+        viewStore.evict(event.id);
+      }
       archiveSettledCb?.(event);
     }
   };
-  const [active, select] = createSignal("");
-  const replace = (id: string, v: SessionViewSnapshot) =>
-    set(id, reconcile(v, { key: null, merge: true }));
   let rpcRef: Rpc | undefined;
   let readDraftIds = (): string[] => [];
   const pruneStaleSessionTerminals = () => {
     const retained = new Set<string>();
-    for (const s of rows.sessions) retained.add(s.session_key);
+    const retainedViews = new Set<string>();
+    for (const s of rows.sessions) {
+      retained.add(s.session_key);
+      retainedViews.add(s.session_key);
+    }
     for (const a of rows.archive) retained.add(a.session_key);
     for (const id of readDraftIds()) retained.add(id);
-    for (const id of pendingArchives.keys()) retained.add(id);
-    for (const id of stoppingArchives.keys()) retained.add(id);
+    for (const id of pendingArchives.keys()) {
+      retained.add(id);
+      retainedViews.add(id);
+    }
+    for (const id of stoppingArchives.keys()) {
+      retained.add(id);
+      retainedViews.add(id);
+    }
     pruneSessionTerminals(retained, rpcRef);
+    viewStore.prune(retainedViews);
   };
   const [preferences, setPreferencesSignal] = createSignal<
     ClientStoreSnapshot["preferences"]
@@ -843,125 +1065,6 @@ export async function live(): Promise<Live> {
     string,
     Set<BridgeEvent[]>
   >();
-
-  function isTerminalTurnState(state: string): boolean {
-    return state !== "in_progress";
-  }
-
-  function transcriptItemIdentity(item: TranscriptItem): string {
-    if (item.kind === "turn") return "turn:" + item.turn_id;
-    if (item.kind === "lifecycle_marker") return "marker:" + item.id;
-    return "unknown:" + item.diagnostic.id;
-  }
-
-  function applySessionEvent(
-    id: string,
-    e: Extract<BridgeEvent, { session_key: string }>,
-    isReplayAfterSnapshot = false,
-  ) {
-    if (e.type === "session_snapshot_replaced") {
-      replace(id, e.snapshot);
-      return;
-    }
-    if (!views[id]) return;
-    switch (e.type) {
-      case "session_header_updated":
-        set(id, "header", e.header);
-        break;
-      case "session_catalog_updated":
-        set(id, "catalog", e.catalog);
-        break;
-      case "session_turn_delta": {
-        const idx = views[id].transcript.findIndex(
-          (t) => t.kind === "turn" && t.turn_id === e.turn.turn_id,
-        );
-        if (isReplayAfterSnapshot && idx >= 0) {
-          const curItem = views[id].transcript[idx];
-          if (
-            curItem?.kind === "turn" &&
-            isTerminalTurnState(curItem.completion.state) &&
-            !isTerminalTurnState(e.turn.completion.state)
-          ) {
-            set(id, "fyi_updates", e.fyi_updates);
-            set(id, "queued_inputs", e.queued_inputs);
-            break;
-          }
-        }
-        batch(() => {
-          set(
-            id,
-            "transcript",
-            idx < 0 ? views[id].transcript.length : idx,
-            reconcile(e.turn as TranscriptItem, { key: null, merge: true }),
-          );
-          set(id, "fyi_updates", e.fyi_updates);
-          set(id, "queued_inputs", e.queued_inputs);
-        });
-        break;
-      }
-      case "session_queue_updated":
-        set(id, "queued_inputs", e.queued_inputs);
-        break;
-      case "session_transcript_appended": {
-        set(id, "transcript", (t) => {
-          if (!isReplayAfterSnapshot) return [...t, ...e.items];
-          const seen = new Set(t.map(transcriptItemIdentity));
-          const fresh = e.items.filter(
-            (item) => !seen.has(transcriptItemIdentity(item)),
-          );
-          return fresh.length ? [...t, ...fresh] : t;
-        });
-        break;
-      }
-      case "session_interrogatives_updated": {
-        const prev = views[id].interrogatives;
-        set(
-          id,
-          "interrogatives",
-          e.interrogatives.map((item) => {
-            const existing = prev.find((x) => x.id === item.id);
-            if (
-              existing &&
-              existing.kind === item.kind &&
-              JSON.stringify(existing.payload) === JSON.stringify(item.payload)
-            ) {
-              return existing;
-            }
-            return {
-              ...item,
-              payload:
-                item.payload && typeof item.payload === "object"
-                  ? { ...(item.payload as Record<string, unknown>) }
-                  : item.payload,
-            };
-          }),
-        );
-        break;
-      }
-      case "session_attached_updated":
-        set(id, "attached", reconcile(e.attached, { key: null, merge: true }));
-        break;
-      case "session_unknown_wire":
-        set(id, "transcript", (t) => {
-          const nextItem: TranscriptItem = {
-            kind: "unknown_wire",
-            diagnostic: e.diagnostic,
-          };
-          if (
-            isReplayAfterSnapshot &&
-            t.some(
-              (x) =>
-                x.kind === "unknown_wire" &&
-                x.diagnostic.id === e.diagnostic.id,
-            )
-          ) {
-            return t;
-          }
-          return [...t, nextItem];
-        });
-        break;
-    }
-  }
 
   async function subscribeWithEventReplay(
     targetId: string,
@@ -1927,13 +2030,15 @@ export async function live(): Promise<Live> {
     const cur = drafts().find((d) => d.id === draftId);
     if (!cur || cur.launching) return;
     const info = draftPayloadHasContent(draftId);
-    if (!info.nonEmpty) {
+    const hasDocBuffers = hasSessionDirtyOrSavingBuffers(draftId);
+    if (!info.nonEmpty && !cur.explicitTitle && !hasDocBuffers) {
       const next = drafts().filter((d) => d.id !== draftId);
       setDrafts(next);
       disposeSessionTerminal(draftId, call);
+      clearSessionFileBuffers(draftId);
       removeDraftStorage(draftId);
       persistDraftSessions(next);
-    } else {
+    } else if (info.nonEmpty) {
       const next = drafts().map((d) =>
         d.id === draftId ? { ...d, title: info.snippet } : d,
       );
@@ -2027,6 +2132,14 @@ export async function live(): Promise<Live> {
     retargetDraft(draftId, dest) {
       const cur = drafts().find((d) => d.id === draftId);
       if (!cur || cur.launching) return false;
+      const sameDest =
+        cur.hostId === dest.hostId &&
+        cur.projectPath.replace(/\/+$/, "") ===
+          dest.projectPath.replace(/\/+$/, "");
+      if (sameDest) return true;
+      if (hasSessionDirtyOrSavingBuffers(draftId)) return false;
+      clearSessionFileBuffers(draftId);
+      disposeSessionTerminal(draftId, call);
       const next = drafts().map((d) =>
         d.id === draftId
           ? {
@@ -2143,6 +2256,7 @@ export async function live(): Promise<Live> {
       }
 
       // Remove the lazy draft row from live drafts() and notify Shell (only transitions active view if still viewing draftId!).
+      migrateSessionBuffers(draftId, realKey);
       setDrafts((prev) => prev.filter((d) => d.id !== draftId));
       disposeSessionTerminal(draftId, call);
       promotedCb?.(draftId, realKey);
@@ -2531,6 +2645,8 @@ export async function live(): Promise<Live> {
       const subEpoch = recoveryEpoch;
       setReadySubscription(null);
       select(id);
+      viewStore.touch(id);
+      viewStore.enforceLru();
       void subscribeWithEventReplay(
         id,
         () => rev === generation && active() === id,
@@ -2776,6 +2892,7 @@ export async function live(): Promise<Live> {
           );
           pruneStaleSessionTerminals();
           clearSessionFileBuffers(id);
+          viewStore.evict(id);
           return "stopped";
         }
         // obs.state === "stopping": fall through to register this exact token in stoppingArchives.
@@ -2812,6 +2929,7 @@ export async function live(): Promise<Live> {
       }
       if (entry.archived.stop_outcome === "stopped") {
         clearSessionFileBuffers(id);
+        viewStore.evict(id);
         return "stopped";
       }
       throw Error(entry.archived.stop_detail || entry.archived.stop_outcome);

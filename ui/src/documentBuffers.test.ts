@@ -449,4 +449,176 @@ describe("DocumentBuffers service", () => {
     svc.clearSessionFileBuffers("local:s1");
     expect(svc.getEditRev(key)).toBe(0);
   });
+
+  it("migrates dirty buffers, saved snapshots, editRevs, and in-flight saves on migrateSessionBuffers", async () => {
+    const svc = createDocumentBuffers();
+    const draftId = "new:draft-1";
+    const realId = "local:sess-1";
+    const draftDirtyKey = fileStateKey(draftId, "fs:src/a.ts");
+    const realDirtyKey = fileStateKey(realId, "fs:src/a.ts");
+    const draftSavingKey = fileStateKey(draftId, "fs:src/b.ts");
+    const realSavingKey = fileStateKey(realId, "fs:src/b.ts");
+    const draftFlagKey = fileStateKey(draftId, "fs:src/c.ts");
+    const realFlagKey = fileStateKey(realId, "fs:src/c.ts");
+
+    const inFlightWrite = deferred<{ rel_path: string; sha256: string; size: number }>();
+
+    svc.setFileBuffer(draftDirtyKey, {
+      content: "dirty-a",
+      baseSha256: "sha-a0",
+      diskContent: "orig-a",
+      dirty: true,
+      relPath: "src/a.ts",
+      targetKey: "draft:local\0/tmp/repo",
+      save: async () => ({ rel_path: "src/a.ts", sha256: "sha-a1", size: 7 }),
+    });
+    svc.bumpEditRev(draftDirtyKey);
+    svc.bumpEditRev(draftDirtyKey);
+
+    svc.setFileBuffer(draftSavingKey, {
+      content: "saving-b",
+      baseSha256: "sha-b0",
+      diskContent: "orig-b",
+      dirty: true,
+      relPath: "src/b.ts",
+      targetKey: "draft:local\0/tmp/repo",
+      save: () => inFlightWrite.promise,
+    });
+    svc.setFileDirty(draftFlagKey, true);
+
+    expect(svc.hasSessionDirtyOrSavingBuffers(draftId)).toBe(true);
+    expect(svc.hasSessionDirtyOrSavingBuffers(realId)).toBe(false);
+
+    // Start saving b.ts under draftId before promotion.
+    const savePromise = svc.saveFileBuffer(draftId, "fs:src/b.ts");
+    expect(svc.isFileSaving(draftSavingKey)).toBe(true);
+    expect(svc.hasPendingWriteContent(draftSavingKey, "saving-b")).toBe(true);
+
+    // Promote draft -> real session while save is in flight.
+    svc.migrateSessionBuffers(draftId, realId);
+
+    // Old draft has no remaining dirty, saving, or revision state.
+    expect(svc.hasSessionDirtyOrSavingBuffers(draftId)).toBe(false);
+    expect(svc.getFileBuffer(draftDirtyKey)).toBeUndefined();
+    expect(svc.getFileBuffer(draftSavingKey)).toBeUndefined();
+    expect(svc.isFileDirty(draftFlagKey)).toBe(false);
+    expect(svc.isFileSaving(draftSavingKey)).toBe(false);
+    expect(svc.hasActiveSave(draftSavingKey)).toBe(false);
+    expect(svc.getEditRev(draftDirtyKey)).toBe(0);
+
+    // New real session owns everything (with draft targetKey cleared so real session adopts cleanly).
+    expect(svc.hasSessionDirtyOrSavingBuffers(realId)).toBe(true);
+    expect(svc.getFileBuffer(realDirtyKey)?.content).toBe("dirty-a");
+    expect(svc.getFileBuffer(realDirtyKey)?.targetKey).toBeUndefined();
+    expect(svc.getEditRev(realDirtyKey)).toBe(2);
+    expect(svc.isFileDirty(realFlagKey)).toBe(true);
+    expect(svc.isFileSaving(realSavingKey)).toBe(true);
+    expect(svc.hasActiveSave(realSavingKey)).toBe(true);
+    expect(svc.hasPendingWriteContent(realSavingKey, "saving-b")).toBe(true);
+
+    // Complete the in-flight save -> publishes snapshot and clears buffer under realId!
+    inFlightWrite.resolve({ rel_path: "src/b.ts", sha256: "sha-b1", size: 8 });
+    expect(await savePromise).toBe("saved");
+
+    expect(svc.isFileSaving(realSavingKey)).toBe(false);
+    expect(svc.hasActiveSave(realSavingKey)).toBe(false);
+    expect(svc.hasPendingWriteContent(realSavingKey, "saving-b")).toBe(false);
+    expect(svc.getFileBuffer(realSavingKey)).toBeUndefined();
+    expect(svc.getSavedSnapshot(realSavingKey)).toMatchObject({
+      rel_path: "src/b.ts",
+      content: "saving-b",
+      sha256: "sha-b1",
+      size: 8,
+    });
+    expect(svc.getSavedSnapshot(draftSavingKey)).toBeUndefined();
+
+    // Saving the migrated dirty buffer works under realId.
+    expect(await svc.saveFileBuffer(realId, "fs:src/a.ts")).toBe("saved");
+    expect(svc.getSavedSnapshot(realDirtyKey)).toMatchObject({
+      rel_path: "src/a.ts",
+      content: "dirty-a",
+      sha256: "sha-a1",
+    });
+  });
+
+  it("refuses to save when buffer targetKey mismatches expectedTargetKey", async () => {
+    const svc = createDocumentBuffers();
+    const key = fileStateKey("new:d1", "fs:src/main.ts");
+    const saveA = vi.fn(async () => ({
+      rel_path: "src/main.ts",
+      sha256: "sha-a1",
+      size: 6,
+    }));
+    const onError = vi.fn();
+
+    svc.setFileBuffer(key, {
+      content: "edit-a",
+      baseSha256: "sha-a0",
+      diskContent: "orig-a",
+      dirty: true,
+      relPath: "src/main.ts",
+      targetKey: "draft:local\0/tmp/rootA",
+      save: saveA,
+    });
+
+    const outcome = await svc.runQueuedSave("new:d1", "fs:src/main.ts", {
+      expectedTargetKey: "draft:local\0/tmp/rootB",
+      onError,
+    });
+
+    expect(outcome).toBe("error");
+    expect(saveA).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases savedSnapshots and editRevs on tab close only once viewer, read, save, and dirty state finish", async () => {
+    const svc = createDocumentBuffers();
+    const key = fileStateKey("local:s1", "fs:src/doc.ts");
+    const write = deferred<{ rel_path: string; sha256: string; size: number }>();
+
+    const releaseViewer = svc.retainFileViewer(key);
+    const endRead = svc.beginFileRead(key);
+    svc.bumpEditRev(key);
+    svc.setFileBuffer(key, {
+      content: "v1",
+      baseSha256: "sha-0",
+      diskContent: "v0",
+      dirty: true,
+      relPath: "src/doc.ts",
+      save: () => write.promise,
+    });
+
+    const savePromise = svc.saveFileBuffer("local:s1", "fs:src/doc.ts");
+
+    // Tab closes while viewer, read, and save are still active -> deferred.
+    expect(svc.releaseFileMetadataIfUnused("local:s1", "fs:src/doc.ts")).toBe(false);
+    expect(svc.getEditRev(key)).toBe(1);
+
+    // Viewer unmounts -> read & save still active.
+    releaseViewer();
+    expect(svc.getEditRev(key)).toBe(1);
+
+    // Save finishes -> snapshot created, but pending read is still active.
+    write.resolve({ rel_path: "src/doc.ts", sha256: "sha-1", size: 2 });
+    await savePromise;
+    expect(svc.getSavedSnapshot(key)?.sha256).toBe("sha-1");
+    expect(svc.getEditRev(key)).toBe(1);
+
+    // Pending read finishes -> all retainers gone, metadata automatically released!
+    endRead();
+    expect(svc.getSavedSnapshot(key)).toBeUndefined();
+    expect(svc.getEditRev(key)).toBe(0);
+
+    // Reopening a viewer cancels a pending deferred release.
+    svc.bumpEditRev(key);
+    const r1 = svc.retainFileViewer(key);
+    expect(svc.releaseFileMetadataIfUnused("local:s1", "fs:src/doc.ts")).toBe(false);
+    const r2 = svc.retainFileViewer(key); // cancels pending release
+    r1();
+    r2();
+    expect(svc.getEditRev(key)).toBe(1);
+    // Explicit release with no retainers releases immediately.
+    expect(svc.releaseFileMetadataIfUnused("local:s1", "fs:src/doc.ts")).toBe(true);
+    expect(svc.getEditRev(key)).toBe(0);
+  });
 });

@@ -39,6 +39,7 @@ import {
   clearFileBuffer,
   isHtmlRelPath,
   isTabDirty,
+  releaseFileMetadataIfUnused,
   saveFileBuffer,
   seedPaneScroll,
   setFileJumpLine,
@@ -505,7 +506,11 @@ export function Workbench(p: {
           return t;
         });
         if (previewIdx >= 0) {
+          const replacedId = promoted[previewIdx]?.id;
           setTabs(promoted.map((t, i) => (i === previewIdx ? nextTab : t)));
+          if (replacedId && replacedId.startsWith("fs:")) {
+            releaseFileMetadataIfUnused(sessionId, replacedId);
+          }
         } else {
           setTabs([...promoted, nextTab]);
         }
@@ -654,6 +659,11 @@ export function Workbench(p: {
     setTabs(next.tabs);
     setActiveTabId(next.activeTabId);
     setLayout(next.layout);
+    for (const closedId of next.closedIds) {
+      if (closedId.startsWith("fs:")) {
+        releaseFileMetadataIfUnused(sessionId, closedId);
+      }
+    }
     if (next.tabs.length === 0) {
       setFloatingComposer(false);
     }

@@ -7,6 +7,7 @@ export type SavedDiskSnapshot = {
   sha256: string;
   size: number;
   seq: number;
+  targetKey?: string;
 };
 
 export type SaveConflictState = {
@@ -21,6 +22,7 @@ export type FileBufferEntry = {
   diskContent: string;
   dirty: boolean;
   relPath: string;
+  targetKey?: string;
   editRev?: number;
   conflict?: SaveConflictState;
   saveError?: string;
@@ -59,6 +61,7 @@ export interface SaveAllResult {
 export type QueuedSaveOpts = {
   expectedSha256?: string | null;
   hasExpectedSha256?: boolean;
+  expectedTargetKey?: string;
   fallbackContent?: string;
   fallbackBaseSha256?: string | null;
   fallbackRelPath?: string;
@@ -71,6 +74,9 @@ export type QueuedSaveOpts = {
 };
 
 type BufferSaveQueue = {
+  sessionKey: string;
+  paneId: string;
+  key: string;
   promise: Promise<SaveOutcome>;
   saveAgain: boolean;
   hasNextExpectedSha256: boolean;
@@ -102,6 +108,7 @@ export interface DocumentBuffersService {
   setFileDirty: (key: string, dirty: boolean) => void;
   isTabDirty: (sessionKey: string, paneId: string) => boolean;
   getDirtyFilesForSession: (sessionKey: string) => string[];
+  hasSessionDirtyOrSavingBuffers: (sessionKey: string) => boolean;
   getAllDirtyBuffers: () => DirtyBufferSummary[];
   getDirtyBufferCount: () => number;
   hasAnyDirtyBuffers: () => boolean;
@@ -110,6 +117,10 @@ export interface DocumentBuffersService {
   discardAllDirtyBuffers: () => void;
   clearFileBuffer: (sessionKey: string, paneId: string) => void;
   clearSessionFileBuffers: (sessionKey: string) => void;
+  migrateSessionBuffers: (fromSessionId: string, toSessionId: string) => void;
+  retainFileViewer: (key: string) => () => void;
+  beginFileRead: (key: string) => () => void;
+  releaseFileMetadataIfUnused: (sessionKey: string, paneId: string) => boolean;
   runQueuedSave: (
     sessionKey: string,
     paneId: string,
@@ -136,9 +147,77 @@ export function createDocumentBuffers(): DocumentBuffersService {
   const activeSaves = new Map<string, BufferSaveQueue>();
   const pendingWrites = new Map<string, Set<PendingWriteRecord>>();
   const editRevs = new Map<string, number>();
+  const viewerCounts = new Map<string, number>();
+  const pendingReadCounts = new Map<string, number>();
+  const releasePending = new Set<string>();
   const dirtyCountListeners = new Set<(count: number) => void>();
   let lastNotifiedDirtyCount = 0;
   let nextSnapshotSeq = 0;
+
+  function canReleaseFileMetadata(key: string): boolean {
+    if ((viewerCounts.get(key) ?? 0) > 0) return false;
+    if ((pendingReadCounts.get(key) ?? 0) > 0) return false;
+    if (activeSaves.has(key)) return false;
+    if (pendingWrites.has(key)) return false;
+    if (untrack(() => !!savingFiles()[key])) return false;
+    if (untrack(() => !!fileBuffers()[key] || !!dirtyFiles()[key])) return false;
+    return true;
+  }
+
+  function tryReleaseFileMetadata(key: string): boolean {
+    if (!canReleaseFileMetadata(key)) return false;
+    releasePending.delete(key);
+    clearSavedSnapshot(key);
+    editRevs.delete(key);
+    return true;
+  }
+
+  function retainFileViewer(key: string): () => void {
+    releasePending.delete(key);
+    viewerCounts.set(key, (viewerCounts.get(key) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = (viewerCounts.get(key) ?? 1) - 1;
+      if (next <= 0) {
+        viewerCounts.delete(key);
+        if (releasePending.has(key)) {
+          tryReleaseFileMetadata(key);
+        }
+      } else {
+        viewerCounts.set(key, next);
+      }
+    };
+  }
+
+  function beginFileRead(key: string): () => void {
+    pendingReadCounts.set(key, (pendingReadCounts.get(key) ?? 0) + 1);
+    let finished = false;
+    return () => {
+      if (finished) return;
+      finished = true;
+      const next = (pendingReadCounts.get(key) ?? 1) - 1;
+      if (next <= 0) {
+        pendingReadCounts.delete(key);
+        if (releasePending.has(key)) {
+          tryReleaseFileMetadata(key);
+        }
+      } else {
+        pendingReadCounts.set(key, next);
+      }
+    };
+  }
+
+  function releaseFileMetadataIfUnused(
+    sessionKey: string,
+    paneId: string,
+  ): boolean {
+    const key = fileStateKey(sessionKey, paneId);
+    if (tryReleaseFileMetadata(key)) return true;
+    releasePending.add(key);
+    return false;
+  }
 
   function getSavedSnapshot(key: string): SavedDiskSnapshot | undefined {
     return savedSnapshots()[key];
@@ -169,6 +248,7 @@ export function createDocumentBuffers(): DocumentBuffersService {
   }
 
   function bumpEditRev(key: string): number {
+    releasePending.delete(key);
     const next = (editRevs.get(key) ?? 0) + 1;
     editRevs.set(key, next);
     return next;
@@ -261,6 +341,7 @@ export function createDocumentBuffers(): DocumentBuffersService {
   }
 
   function setFileBuffer(key: string, entry: FileBufferEntry): void {
+    releasePending.delete(key);
     setFileBuffers((prev) => ({ ...prev, [key]: entry }));
   }
 
@@ -321,6 +402,25 @@ export function createDocumentBuffers(): DocumentBuffersService {
       }
     }
     return [...names];
+  }
+
+  function hasSessionDirtyOrSavingBuffers(sessionKey: string): boolean {
+    const prefix = `${sessionKey}\0`;
+    for (const [key, entry] of Object.entries(fileBuffers())) {
+      if (key.startsWith(prefix) && (entry.dirty || !!entry.conflict)) {
+        return true;
+      }
+    }
+    for (const [key, dirty] of Object.entries(dirtyFiles())) {
+      if (dirty && key.startsWith(prefix)) return true;
+    }
+    for (const [key, saving] of Object.entries(savingFiles())) {
+      if (saving && key.startsWith(prefix)) return true;
+    }
+    for (const key of activeSaves.keys()) {
+      if (key.startsWith(prefix)) return true;
+    }
+    return false;
   }
 
   function getAllDirtyBuffers(): DirtyBufferSummary[] {
@@ -440,13 +540,130 @@ export function createDocumentBuffers(): DocumentBuffersService {
     for (const k of editRevs.keys()) {
       if (k.startsWith(prefix)) editRevs.delete(k);
     }
+    for (const k of releasePending) {
+      if (k.startsWith(prefix)) releasePending.delete(k);
+    }
     clearPendingWritesForPrefix(prefix);
+  }
+
+  function migrateSessionBuffers(
+    fromSessionId: string,
+    toSessionId: string,
+  ): void {
+    if (!fromSessionId || !toSessionId || fromSessionId === toSessionId) return;
+    const fromPrefix = `${fromSessionId}\0`;
+    const toPrefix = `${toSessionId}\0`;
+    const remap = (k: string) => toPrefix + k.slice(fromPrefix.length);
+
+    batch(() => {
+      setFileBuffers((prev) => {
+        let changed = false;
+        const next: Record<string, FileBufferEntry> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (k.startsWith(fromPrefix)) {
+            changed = true;
+            const { targetKey: _oldTarget, ...rest } = v;
+            next[remap(k)] = rest;
+          } else {
+            next[k] = v;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setDirtyFiles((prev) => {
+        let changed = false;
+        const next: Record<string, boolean> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (k.startsWith(fromPrefix)) {
+            changed = true;
+            next[remap(k)] = v;
+          } else {
+            next[k] = v;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setSavingFiles((prev) => {
+        let changed = false;
+        const next: Record<string, boolean> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (k.startsWith(fromPrefix)) {
+            changed = true;
+            next[remap(k)] = v;
+          } else {
+            next[k] = v;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setSavedSnapshots((prev) => {
+        let changed = false;
+        const next: Record<string, SavedDiskSnapshot> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (k.startsWith(fromPrefix)) {
+            changed = true;
+            const { targetKey: _oldTarget, ...rest } = v;
+            next[remap(k)] = rest;
+          } else {
+            next[k] = v;
+          }
+        }
+        return changed ? next : prev;
+      });
+    });
+
+    for (const [k, queue] of [...activeSaves.entries()]) {
+      if (!k.startsWith(fromPrefix)) continue;
+      const nextKey = remap(k);
+      activeSaves.delete(k);
+      queue.sessionKey = toSessionId;
+      queue.key = nextKey;
+      activeSaves.set(nextKey, queue);
+    }
+    for (const [k, set] of [...pendingWrites.entries()]) {
+      if (!k.startsWith(fromPrefix)) continue;
+      const nextKey = remap(k);
+      pendingWrites.delete(k);
+      const existing = pendingWrites.get(nextKey);
+      if (existing) {
+        for (const rec of set) existing.add(rec);
+      } else {
+        pendingWrites.set(nextKey, set);
+      }
+    }
+    for (const [k, rev] of [...editRevs.entries()]) {
+      if (!k.startsWith(fromPrefix)) continue;
+      const nextKey = remap(k);
+      editRevs.delete(k);
+      editRevs.set(nextKey, Math.max(editRevs.get(nextKey) ?? 0, rev));
+    }
+    for (const [k, count] of [...viewerCounts.entries()]) {
+      if (!k.startsWith(fromPrefix)) continue;
+      const nextKey = remap(k);
+      viewerCounts.delete(k);
+      viewerCounts.set(nextKey, (viewerCounts.get(nextKey) ?? 0) + count);
+    }
+    for (const [k, count] of [...pendingReadCounts.entries()]) {
+      if (!k.startsWith(fromPrefix)) continue;
+      const nextKey = remap(k);
+      pendingReadCounts.delete(k);
+      pendingReadCounts.set(
+        nextKey,
+        (pendingReadCounts.get(nextKey) ?? 0) + count,
+      );
+    }
+    for (const k of [...releasePending]) {
+      if (!k.startsWith(fromPrefix)) continue;
+      releasePending.delete(k);
+      releasePending.add(remap(k));
+    }
   }
 
   function discardAllDirtyBuffers(): void {
     activeSaves.clear();
     pendingWrites.clear();
     editRevs.clear();
+    releasePending.clear();
     setSavingFiles({});
     setSavedSnapshots({});
     setFileBuffers({});
@@ -486,8 +703,8 @@ export function createDocumentBuffers(): DocumentBuffersService {
     paneId: string,
     opts?: QueuedSaveOpts,
   ): Promise<SaveOutcome> {
-    const key = fileStateKey(sessionKey, paneId);
-    const existing = activeSaves.get(key);
+    const initialKey = fileStateKey(sessionKey, paneId);
+    const existing = activeSaves.get(initialKey);
     if (existing) {
       existing.saveAgain = true;
       if (opts?.hasExpectedSha256) {
@@ -498,6 +715,9 @@ export function createDocumentBuffers(): DocumentBuffersService {
     }
 
     const queue: BufferSaveQueue = {
+      sessionKey,
+      paneId,
+      key: initialKey,
       promise: Promise.resolve("saved"),
       saveAgain: false,
       hasNextExpectedSha256: false,
@@ -505,7 +725,7 @@ export function createDocumentBuffers(): DocumentBuffersService {
     };
 
     const run = async (): Promise<SaveOutcome> => {
-      setFileSaving(key, true);
+      setFileSaving(queue.key, true);
       let lastOutcome: SaveOutcome = "saved";
       let firstPass = true;
       let useExplicitExpected = !!opts?.hasExpectedSha256;
@@ -513,16 +733,31 @@ export function createDocumentBuffers(): DocumentBuffersService {
 
       try {
         while (true) {
-          const entry = untrack(() => fileBuffers()[key]);
+          const curKey = queue.key;
+          const curSessionKey = queue.sessionKey;
+          const curPaneId = queue.paneId;
+          const entry = untrack(() => fileBuffers()[curKey]);
           let writtenContent: string;
           let expectedSha256: string | null;
           let saveFn: FileBufferEntry["save"];
           let readLatestFn: FileBufferEntry["readLatest"];
           let relPath: string;
+          let targetKey: string | undefined;
 
           if (entry) {
+            if (
+              opts?.expectedTargetKey &&
+              entry.targetKey &&
+              entry.targetKey !== opts.expectedTargetKey
+            ) {
+              const message =
+                "Save aborted: file buffer belongs to a different project target.";
+              opts?.onError?.(message);
+              lastOutcome = "error";
+              break;
+            }
             if (!entry.dirty && !entry.conflict && !useExplicitExpected) {
-              clearFileBuffer(sessionKey, paneId);
+              clearFileBuffer(curSessionKey, curPaneId);
               lastOutcome = "saved";
               break;
             }
@@ -533,6 +768,7 @@ export function createDocumentBuffers(): DocumentBuffersService {
             saveFn = entry.save ?? opts?.fallbackHelpers?.save;
             readLatestFn = entry.readLatest ?? opts?.fallbackHelpers?.readLatest;
             relPath = entry.relPath;
+            targetKey = entry.targetKey ?? opts?.expectedTargetKey;
           } else if (firstPass && opts?.fallbackHelpers) {
             writtenContent = opts.fallbackContent ?? "";
             expectedSha256 = useExplicitExpected
@@ -541,8 +777,9 @@ export function createDocumentBuffers(): DocumentBuffersService {
             saveFn = opts.fallbackHelpers.save;
             readLatestFn = opts.fallbackHelpers.readLatest;
             relPath = opts.fallbackRelPath ?? "";
+            targetKey = opts.expectedTargetKey;
           } else {
-            if (firstPass) clearFileBuffer(sessionKey, paneId);
+            if (firstPass) clearFileBuffer(curSessionKey, curPaneId);
             lastOutcome = "saved";
             break;
           }
@@ -552,44 +789,52 @@ export function createDocumentBuffers(): DocumentBuffersService {
           explicitExpected = null;
 
           if (!saveFn) {
-            clearFileBuffer(sessionKey, paneId);
+            clearFileBuffer(curSessionKey, curPaneId);
             lastOutcome = "saved";
             break;
           }
 
           if (entry?.saveError) {
             setFileBuffers((prev) => {
-              const cur = prev[key];
+              const cur = prev[curKey];
               if (!cur || !cur.saveError) return prev;
               const { saveError: _, ...rest } = cur;
-              return { ...prev, [key]: rest };
+              return { ...prev, [curKey]: rest };
             });
             opts?.onError?.("");
           }
 
-          const pendingRec = addPendingWrite(key, writtenContent);
+          const pendingRec = addPendingWrite(curKey, writtenContent);
           try {
             const res = await saveFn(writtenContent, expectedSha256);
-            if (activeSaves.get(key) !== queue) return lastOutcome;
+            const liveKey = queue.key;
+            const liveSessionKey = queue.sessionKey;
+            const livePaneId = queue.paneId;
+            if (activeSaves.get(liveKey) !== queue) return lastOutcome;
             batch(() => {
-              recordSavedSnapshot(key, {
+              recordSavedSnapshot(liveKey, {
                 rel_path: res.rel_path,
                 content: writtenContent,
                 sha256: res.sha256,
                 size: res.size,
+                ...(targetKey && liveKey === curKey ? { targetKey } : {}),
               });
               applySavedToBuffer(
-                sessionKey,
-                paneId,
-                key,
+                liveSessionKey,
+                livePaneId,
+                liveKey,
                 writtenContent,
                 res.sha256,
               );
             });
             lastOutcome = "saved";
           } catch (err) {
-            removePendingWrite(key, pendingRec);
-            if (activeSaves.get(key) !== queue) return lastOutcome;
+            removePendingWrite(queue.key, pendingRec);
+            if (queue.key !== curKey) removePendingWrite(curKey, pendingRec);
+            const liveKey = queue.key;
+            const liveSessionKey = queue.sessionKey;
+            const livePaneId = queue.paneId;
+            if (activeSaves.get(liveKey) !== queue) return lastOutcome;
             if (isConflictRpcError(err)) {
               let latest: {
                 rel_path?: string;
@@ -613,22 +858,26 @@ export function createDocumentBuffers(): DocumentBuffersService {
                   }
                 }
               }
-              if (activeSaves.get(key) !== queue) return lastOutcome;
+              const postReadKey = queue.key;
+              const postReadSessionKey = queue.sessionKey;
+              const postReadPaneId = queue.paneId;
+              if (activeSaves.get(postReadKey) !== queue) return lastOutcome;
               if (latest && latest.content === writtenContent) {
                 const adoptedSize =
                   latest.size ??
                   new TextEncoder().encode(latest.content).byteLength;
                 batch(() => {
-                  recordSavedSnapshot(key, {
+                  recordSavedSnapshot(postReadKey, {
                     rel_path: latest.rel_path ?? relPath,
                     content: latest.content,
                     sha256: latest.sha256,
                     size: adoptedSize,
+                    ...(targetKey && postReadKey === curKey ? { targetKey } : {}),
                   });
                   applySavedToBuffer(
-                    sessionKey,
-                    paneId,
-                    key,
+                    postReadSessionKey,
+                    postReadPaneId,
+                    postReadKey,
                     writtenContent,
                     latest.sha256,
                   );
@@ -643,22 +892,23 @@ export function createDocumentBuffers(): DocumentBuffersService {
                     }
                   : { diskContent: "", currentHash: null, deleted: true };
                 setFileBuffers((prev) => {
-                  const cur = prev[key];
+                  const cur = prev[postReadKey];
                   if (cur) {
                     const { saveError: _, ...rest } = cur;
                     return {
                       ...prev,
-                      [key]: { ...rest, dirty: true, conflict },
+                      [postReadKey]: { ...rest, dirty: true, conflict },
                     };
                   }
                   return {
                     ...prev,
-                    [key]: {
+                    [postReadKey]: {
                       content: writtenContent,
                       baseSha256: expectedSha256 ?? "",
                       diskContent: opts?.fallbackContent ?? writtenContent,
                       dirty: true,
                       relPath,
+                      ...(targetKey && postReadKey === curKey ? { targetKey } : {}),
                       conflict,
                       ...(opts?.fallbackHelpers ?? {}),
                     },
@@ -677,22 +927,23 @@ export function createDocumentBuffers(): DocumentBuffersService {
                       : "Latest disk state is unavailable";
                 const message = `File changed on disk, but could not read latest version: ${detail}`;
                 setFileBuffers((prev) => {
-                  const cur = prev[key];
+                  const cur = prev[postReadKey];
                   if (cur) {
                     const { conflict: _, ...rest } = cur;
                     return {
                       ...prev,
-                      [key]: { ...rest, dirty: true, saveError: message },
+                      [postReadKey]: { ...rest, dirty: true, saveError: message },
                     };
                   }
                   return {
                     ...prev,
-                    [key]: {
+                    [postReadKey]: {
                       content: writtenContent,
                       baseSha256: expectedSha256 ?? "",
                       diskContent: opts?.fallbackContent ?? writtenContent,
                       dirty: true,
                       relPath,
+                      ...(targetKey && postReadKey === curKey ? { targetKey } : {}),
                       saveError: message,
                       ...(opts?.fallbackHelpers ?? {}),
                     },
@@ -706,15 +957,16 @@ export function createDocumentBuffers(): DocumentBuffersService {
             } else {
               const message = String(err ?? "Save failed");
               setFileBuffers((prev) => {
-                const cur = prev[key];
+                const cur = prev[liveKey];
                 if (!cur) return prev;
-                return { ...prev, [key]: { ...cur, saveError: message } };
+                return { ...prev, [liveKey]: { ...cur, saveError: message } };
               });
               opts?.onError?.(message);
               lastOutcome = "error";
             }
           } finally {
-            removePendingWrite(key, pendingRec);
+            removePendingWrite(queue.key, pendingRec);
+            if (queue.key !== curKey) removePendingWrite(curKey, pendingRec);
           }
 
           if (!queue.saveAgain) break;
@@ -726,14 +978,18 @@ export function createDocumentBuffers(): DocumentBuffersService {
         }
         return lastOutcome;
       } finally {
-        if (activeSaves.get(key) === queue) {
-          activeSaves.delete(key);
-          setFileSaving(key, false);
+        const finalKey = queue.key;
+        if (activeSaves.get(finalKey) === queue) {
+          activeSaves.delete(finalKey);
+          setFileSaving(finalKey, false);
+          if (releasePending.has(finalKey)) {
+            tryReleaseFileMetadata(finalKey);
+          }
         }
       }
     };
 
-    activeSaves.set(key, queue);
+    activeSaves.set(initialKey, queue);
     queue.promise = run();
     return queue.promise;
   }
@@ -772,6 +1028,8 @@ export function createDocumentBuffers(): DocumentBuffersService {
 
   function reset(): void {
     discardAllDirtyBuffers();
+    viewerCounts.clear();
+    pendingReadCounts.clear();
     dirtyCountListeners.clear();
     lastNotifiedDirtyCount = 0;
     nextSnapshotSeq = 0;
@@ -792,6 +1050,7 @@ export function createDocumentBuffers(): DocumentBuffersService {
     setFileDirty,
     isTabDirty,
     getDirtyFilesForSession,
+    hasSessionDirtyOrSavingBuffers,
     getAllDirtyBuffers,
     getDirtyBufferCount,
     hasAnyDirtyBuffers,
@@ -800,6 +1059,10 @@ export function createDocumentBuffers(): DocumentBuffersService {
     discardAllDirtyBuffers,
     clearFileBuffer,
     clearSessionFileBuffers,
+    migrateSessionBuffers,
+    retainFileViewer,
+    beginFileRead,
+    releaseFileMetadataIfUnused,
     runQueuedSave,
     saveFileBuffer,
     reset,
@@ -822,6 +1085,8 @@ export const isFileDirty = documentBuffers.isFileDirty;
 export const setFileDirty = documentBuffers.setFileDirty;
 export const isTabDirty = documentBuffers.isTabDirty;
 export const getDirtyFilesForSession = documentBuffers.getDirtyFilesForSession;
+export const hasSessionDirtyOrSavingBuffers =
+  documentBuffers.hasSessionDirtyOrSavingBuffers;
 export const getAllDirtyBuffers = documentBuffers.getAllDirtyBuffers;
 export const getDirtyBufferCount = documentBuffers.getDirtyBufferCount;
 export const hasAnyDirtyBuffers = documentBuffers.hasAnyDirtyBuffers;
@@ -830,6 +1095,11 @@ export const saveAllDirtyBuffers = documentBuffers.saveAllDirtyBuffers;
 export const discardAllDirtyBuffers = documentBuffers.discardAllDirtyBuffers;
 export const clearFileBuffer = documentBuffers.clearFileBuffer;
 export const clearSessionFileBuffers = documentBuffers.clearSessionFileBuffers;
+export const migrateSessionBuffers = documentBuffers.migrateSessionBuffers;
+export const retainFileViewer = documentBuffers.retainFileViewer;
+export const beginFileRead = documentBuffers.beginFileRead;
+export const releaseFileMetadataIfUnused =
+  documentBuffers.releaseFileMetadataIfUnused;
 export const runQueuedSave = documentBuffers.runQueuedSave;
 export const saveFileBuffer = documentBuffers.saveFileBuffer;
 export const resetDocumentBuffersForTests = documentBuffers.reset;

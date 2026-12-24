@@ -127,6 +127,8 @@ import {
   documentBuffers,
   getAllDirtyBuffers,
   getDirtyFilesForSession,
+  hasSessionDirtyOrSavingBuffers,
+  migrateSessionBuffers,
 } from "./documentBuffers";
 import { createQuitCoordinator } from "./quitCoordinator";
 import { Workbench, type StripActions } from "./Workbench";
@@ -687,6 +689,9 @@ export function Shell(p: {
     [snoozedMap, setSnoozedMap] = createSignal<Record<string, SnoozeEntry>>(
       local<Record<string, SnoozeEntry>>(SNOOZED_STORAGE_KEY, {}),
     ),
+    [pendingArchiveIds, setPendingArchiveIds] = createSignal<ReadonlySet<string>>(
+      new Set(),
+    ),
     [snoozedCollapsed, setSnoozedCollapsed] = createSignal(false),
     [reconnectingBanner, setReconnectingBanner] = createSignal(false),
     [filterMenuOpen, setFilterMenuOpen] = createSignal(false),
@@ -852,6 +857,29 @@ export function Shell(p: {
     setSnoozedCollapsed(false);
     note(`Snoozed “${x.title}” ${labelText}`);
   }
+  function markArchivePending(ids: Iterable<string>) {
+    setPendingArchiveIds((prev) => {
+      const next = new Set(prev);
+      let changed = false;
+      for (const sid of ids) {
+        if (!next.has(sid)) {
+          next.add(sid);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }
+  function clearArchivePending(ids: Iterable<string>) {
+    setPendingArchiveIds((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const sid of ids) {
+        if (next.delete(sid)) changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }
   function unsnoozeSession(sessionId: string) {
     const cur = snoozedMap();
     if (!(sessionId in cur)) return;
@@ -862,6 +890,7 @@ export function Shell(p: {
   }
   createEffect(() => {
     const sessions = c.sessions();
+    const pendingSet = pendingArchiveIds();
     const now = relativeTimeNow();
     const cur = snoozedMap();
     const keys = Object.keys(cur);
@@ -873,6 +902,7 @@ export function Shell(p: {
       const entry = cur[sid]!;
       const sess = byId.get(sid);
       if (!sess) {
+        if (pendingSet.has(sid)) continue;
         delete next[sid];
         changed = true;
         continue;
@@ -1892,6 +1922,7 @@ export function Shell(p: {
     targets.forEach((toolTarget) => {
       asyncArchiveFailures.delete(toolTarget.id);
     });
+    markArchivePending(orderedIds);
     // Each call drops its own row before its first await, so the sidebar empties right away
     // even when a daemon is slow to shut down.
     const archival = targets.map((target) =>
@@ -1906,19 +1937,24 @@ export function Shell(p: {
     try {
       const results = await Promise.allSettled(archival);
       results.forEach((result, index) => {
+        const targetId = targets[index].id;
         if (result.status === "fulfilled") {
           if (result.value === "restored") {
+            clearArchivePending([targetId]);
             restoredCount += 1;
           } else {
-            lastArchivedId = targets[index].id;
+            lastArchivedId = targetId;
             if (result.value === "stopping") stoppingCount += 1;
             else {
               stoppedCount += 1;
-              clearSessionFileBuffers(targets[index].id);
+              clearArchivePending([targetId]);
+              unsnoozeSession(targetId);
+              clearSessionFileBuffers(targetId);
             }
           }
-        } else if (!firstError) {
-          firstError = String(result.reason);
+        } else {
+          clearArchivePending([targetId]);
+          if (!firstError) firstError = String(result.reason);
         }
       });
       setSelected((prev) =>
@@ -2112,23 +2148,28 @@ export function Shell(p: {
       (idx >= 0 ? rows[idx + 1]?.id ?? rows[idx - 1]?.id : undefined);
     // The archive call drops the row locally before its first await, so switch panes now
     // instead of waiting for the daemon to finish shutting down.
+    markArchivePending([x.id]);
     const archival = c.archive(x.id, confirmed);
     if (was) go(next ?? "");
     try {
       const outcome = await archival;
       if (outcome === "restored") {
+        clearArchivePending([x.id]);
         clear();
       } else if (outcome === "stopping") {
         note("Stopping and archiving “" + x.title + "”…");
         toastOwnerId = x.id;
         allow(x.id);
       } else {
+        clearArchivePending([x.id]);
+        unsnoozeSession(x.id);
         clearSessionFileBuffers(x.id);
         note("Archived “" + x.title + "”");
         toastOwnerId = x.id;
         allow(x.id);
       }
     } catch (e) {
+      clearArchivePending([x.id]);
       note("Could not archive “" + x.title + "”. " + String(e), 10000);
     } finally {
       stop("");
@@ -2185,6 +2226,7 @@ export function Shell(p: {
     };
   }
   function draftIsCompletelyEmpty(draftId: string): boolean {
+    if (hasSessionDirtyOrSavingBuffers(draftId)) return false;
     const payload = local<DraftPayload>("draft:" + draftId, {
       parts: [],
       images: [],
@@ -2240,11 +2282,13 @@ export function Shell(p: {
   }
   function pickProjectFromModal(dest: DraftDestination) {
     const cur = current();
-    if (cur?.isDraft && !cur.launching && c.retargetDraft?.(cur.id, dest)) {
-      ensureGroupUnfolded(dest);
-      dialog("", false);
-      focusActiveComposer();
-      return;
+    if (cur?.isDraft && !cur.launching) {
+      if (c.retargetDraft?.(cur.id, dest)) {
+        ensureGroupUnfolded(dest);
+        dialog("", false);
+        focusActiveComposer();
+        return;
+      }
     }
     startConversationInProject(dest);
   }
@@ -3422,6 +3466,27 @@ export function Shell(p: {
       }
     };
     c.onDraftPromoted?.((draftId, realId) => {
+      migrateSessionBuffers(draftId, realId);
+      const draftWb = local<SessionWorkbenchState | null>(
+        "workbench:" + draftId,
+        null,
+      );
+      if (draftWb) {
+        const existingRealWb = local<SessionWorkbenchState | null>(
+          "workbench:" + realId,
+          null,
+        );
+        if (!existingRealWb) {
+          persist("workbench:" + realId, draftWb);
+          void c.putStore?.("workbench_tabs", realId, draftWb).catch(() => {});
+        }
+        try {
+          localStorage.removeItem("pt:workbench:" + draftId);
+        } catch {
+          // Storage may be unavailable.
+        }
+        void c.putStore?.("workbench_tabs", draftId, null).catch(() => {});
+      }
       const rewritten: string[] = [];
       const origNavIdx = navIndex();
       let newNavIdx = origNavIdx;
@@ -3475,8 +3540,10 @@ export function Shell(p: {
       executeCommand(action, commandContext());
     });
     c.onArchiveSettled?.((event) => {
+      clearArchivePending([event.id]);
       if (event.status === "stopped") {
         asyncArchiveFailures.delete(event.id);
+        unsnoozeSession(event.id);
         clearSessionFileBuffers(event.id);
         if (toastOwnerId === event.id || undo() === event.id) {
           const title =
