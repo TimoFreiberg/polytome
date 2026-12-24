@@ -1147,4 +1147,149 @@ test.describe("R27 quit generation threading, timeout escape path, and separate 
     expect(configureCalls).toHaveLength(0);
     expect(pageErrors).toEqual([]);
   });
+
+  test("closing Settings or switching tabs preserves queued SSH host additions and confirmed removals", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    let releaseSlowPrefWrite: (() => void) | null = null;
+    const configureCalls: Array<{ hosts: Array<{ alias: string }> }> = [];
+
+    await page.routeWebSocket("**/api/bridge*", (ws) => {
+      ws.onMessage((raw) => {
+        const { id, req } = JSON.parse(String(raw));
+        if (!req || typeof req.type !== "string") return;
+        const reply = (data: unknown = { applied: true }) =>
+          ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+        if (req.type === "get_bootstrap") {
+          return reply({
+            sessions: [makeSessionSummary("s1", "SSH Preserve Queued On Close")],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [
+              {
+                host_id: "ssh:prod-box",
+                label: "prod-box",
+                is_local: false,
+                connection_state: "connected",
+                last_error: null,
+              },
+            ],
+            client_store: {
+              preferences: {
+                theme_id: "polytome-dark",
+                ssh_hosts: [{ alias: "prod-box" }],
+              },
+              prompt_drafts: {},
+            },
+          });
+        }
+        if (req.type === "subscribe_session") {
+          return reply(
+            makeView(req.session_key, "SSH Preserve Queued On Close"),
+          );
+        }
+        if (req.type === "save_preferences") {
+          releaseSlowPrefWrite = () => {
+            releaseSlowPrefWrite = null;
+            reply({ applied: true });
+          };
+          return;
+        }
+        if (req.type === "configure_ssh_hosts") {
+          configureCalls.push({ hosts: req.hosts });
+          return reply({
+            hosts: (req.hosts as Array<{ alias: string }>).map((h) => ({
+              host_id: `ssh:${h.alias}`,
+              label: h.alias,
+              is_local: false,
+              connection_state: "connected",
+              last_error: null,
+            })),
+          });
+        }
+        return reply();
+      });
+    });
+
+    await page.goto("/?pt_token=test");
+    await expect(
+      page.getByText("Transcript answer for SSH Preserve Queued On Close."),
+    ).toBeVisible();
+
+    // 1. Block prefWriteTail with a slow save_preferences write.
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new CustomEvent("pt-ui-command", {
+          detail: { cmd: "theme", arg: "light" },
+        }),
+      );
+    });
+    await expect.poll(() => releaseSlowPrefWrite !== null).toBe(true);
+
+    // 2. Open Settings -> SSH Hosts, submit a new host addition, then close Settings while queued.
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const settingsModal = page.getByRole("dialog", { name: "Settings" });
+    await settingsModal.getByRole("tab", { name: "SSH Hosts" }).click();
+    const aliasInput = settingsModal.locator("[data-host-select-form] input");
+    await aliasInput.fill("staging-box");
+    const submitBtn = settingsModal.locator(
+      '[data-host-select-form] button[type="submit"]',
+    );
+    await submitBtn.click();
+    await expect(submitBtn).toHaveText("Connecting…");
+    expect(configureCalls).toHaveLength(0);
+
+    await settingsModal.getByRole("button", { name: "Close" }).click();
+    await expect(settingsModal).toHaveCount(0);
+
+    // 3. Release the preceding preference write -> queued addition still dispatches and persists.
+    releaseSlowPrefWrite!();
+    await expect.poll(() => configureCalls.length).toBe(1);
+    expect(configureCalls[0]!.hosts).toEqual([
+      { alias: "prod-box" },
+      { alias: "staging-box" },
+    ]);
+
+    // 4. Block prefWriteTail again, confirm removal of staging-box, then switch Settings tab while queued.
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new CustomEvent("pt-ui-command", {
+          detail: { cmd: "theme", arg: "dark" },
+        }),
+      );
+    });
+    await expect.poll(() => releaseSlowPrefWrite !== null).toBe(true);
+
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await settingsModal.getByRole("tab", { name: "SSH Hosts" }).click();
+    await expect(
+      settingsModal.locator('[data-host-row="ssh:staging-box"]'),
+    ).toBeVisible();
+    await settingsModal.locator('[data-host-remove="staging-box"]').click();
+    await settingsModal
+      .locator('[data-host-confirm-remove="staging-box"]')
+      .click();
+    expect(configureCalls).toHaveLength(1);
+
+    await settingsModal.getByRole("tab", { name: "Appearance" }).click();
+    await expect(settingsModal.locator("[data-ssh-hosts-pane]")).toHaveCount(0);
+
+    // 5. Release the preceding preference write -> queued removal still dispatches and persists.
+    releaseSlowPrefWrite!();
+    await expect.poll(() => configureCalls.length).toBe(2);
+    expect(configureCalls[1]!.hosts).toEqual([{ alias: "prod-box" }]);
+
+    await settingsModal.getByRole("tab", { name: "SSH Hosts" }).click();
+    await expect(
+      settingsModal.locator('[data-host-row="ssh:staging-box"]'),
+    ).toHaveCount(0);
+    await expect(
+      settingsModal.locator('[data-host-row="ssh:prod-box"]'),
+    ).toBeVisible();
+    expect(pageErrors).toEqual([]);
+  });
 });

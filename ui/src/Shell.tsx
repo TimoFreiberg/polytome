@@ -1413,19 +1413,30 @@ export function Shell(p: {
   }
   let nextSshWriteId = 0;
   let activeSshWriteId: number | undefined;
-  function discardSshHostSave() {
-    if (activeSshWriteId === undefined) return;
-    c.cancelPrefWrite?.("ssh_hosts", activeSshWriteId);
+  let failedSshWriteId: number | undefined;
+  function cancelSshHostSave() {
+    const writeId = activeSshWriteId ?? failedSshWriteId;
     activeSshWriteId = undefined;
+    failedSshWriteId = undefined;
+    if (writeId === undefined) return;
+    c.cancelPrefWrite?.("ssh_hosts", writeId);
+  }
+  function clearSshHostForm() {
+    if (failedSshWriteId !== undefined) {
+      c.cancelPrefWrite?.("ssh_hosts", failedSshWriteId);
+      failedSshWriteId = undefined;
+    }
+    setHostNote("");
+    setArmedRemoveHost(null);
+    setEditingHost("");
+    setHostAlias("");
   }
   function manageHosts(alias = "", fromPicker = false) {
-    discardSshHostSave();
     if (fromPicker) {
+      clearSshHostForm();
       setReturnToPicker(true);
       setModal("SSH Hosts");
     } else dialog("SSH Hosts");
-    setHostNote("");
-    setArmedRemoveHost(null);
     setEditingHost(alias);
     setHostAlias(alias);
     queueMicrotask(() =>
@@ -1433,10 +1444,8 @@ export function Shell(p: {
     );
   }
   function resumePicker(host = pickerHost()) {
-    discardSshHostSave();
+    clearSshHostForm();
     setReturnToPicker(false);
-    setHostNote("");
-    setArmedRemoveHost(null);
     setModal("Open project");
     selectPickerHost(sshHosts().some(h => "ssh:" + h.alias === host) ? host : "local");
   }
@@ -1479,7 +1488,10 @@ export function Shell(p: {
       return;
     }
     if (savingHosts()) return;
-    discardSshHostSave();
+    if (failedSshWriteId !== undefined) {
+      c.cancelPrefWrite?.("ssh_hosts", failedSshWriteId);
+      failedSshWriteId = undefined;
+    }
     const writeId = ++nextSshWriteId;
     activeSshWriteId = writeId;
     setSavingHosts(true);
@@ -1488,12 +1500,18 @@ export function Shell(p: {
       await c.configure(hosts, { writeId });
       if (activeSshWriteId !== writeId) return false;
       activeSshWriteId = undefined;
-      setHostAlias("");
-      setHostNote("Saved");
+      if (modal() === "SSH Hosts") {
+        setHostAlias("");
+        setHostNote("Saved");
+      }
       return true;
     } catch (e) {
       if (activeSshWriteId === writeId) {
-        setHostNote(String(e));
+        activeSshWriteId = undefined;
+        if (modal() === "SSH Hosts") {
+          failedSshWriteId = writeId;
+          setHostNote(String(e));
+        }
       }
     } finally {
       setSavingHosts(false);
@@ -1544,7 +1562,7 @@ export function Shell(p: {
               type="button"
               data-host-cancel-edit
               onClick={() => {
-                discardSshHostSave();
+                cancelSshHostSave();
                 setEditingHost("");
                 setHostAlias("");
                 setHostNote("");
@@ -1669,7 +1687,7 @@ export function Shell(p: {
     modal() === "Shortcuts" ||
     modal() === "SSH Hosts";
   function dialog(t = "", restoreFocus = true) {
-    discardSshHostSave();
+    clearSshHostForm();
     skipRestore = !restoreFocus;
     setModal(t);
     if (t !== "Search sessions") setPaletteInitialQuery("");
@@ -1677,13 +1695,9 @@ export function Shell(p: {
     setRecordError("");
     setRecordConflict(null);
     setShortcutQuery("");
-    setArmedRemoveHost(null);
     search("");
     setModalKbdIdx(0);
-    setHostNote("");
-    setEditingHost("");
     setReturnToPicker(false);
-    setHostAlias("");
     setRootsOpen(false);
     setRootsSaved(false);
     clear();
