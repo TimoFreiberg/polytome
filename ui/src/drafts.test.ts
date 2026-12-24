@@ -3,13 +3,17 @@ import {
   acquireSessionQueueRecall,
   awaitDraftPersistence,
   beginPromptRecall,
+  buildPointCommentDraftKey,
   cancelDraftSubmission,
   clearInterviewDraft,
   clearRecallRecoveryPayload,
   combineDraftPayloads,
+  deletePromptDraft,
+  extractCommentDraftSessionKey,
   finishPromptRecallPastNewest,
   flushPendingDraftWrites,
   getAllDraftWriteFailures,
+  getCommentDraft,
   getConfirmedDraftWriteSeq,
   getInterviewDraft,
   getInterviewDraftWriteFailure,
@@ -23,17 +27,22 @@ import {
   getRecallRecoveryPayload,
   getSessionDraftWriteFailure,
   getStoredDraftSessions,
+  hasDraftWriteFailures,
+  hasPendingDraftWrites,
+  hasSessionCommentDrafts,
   hasUnsentDraft,
   hydrateDraftRegistry,
   interviewDraftStoreKey,
   isSessionRecallingQueue,
   markRecallProtectionAmbiguous,
+  onCommentDraftSessionChange,
   protectRecallQueueItems,
   pruneQueuedItemPayloads,
   RECALL_RECOVERY_STORE_PREFIX,
   reconcileAcceptedDraft,
   reconcileAmbiguousRecallQueueItems,
   reconcileLaunchedRecallStash,
+  recordCommentDraftEdit,
   recordDraftEdit,
   recordDraftSubmission,
   recordInterviewDraftEdit,
@@ -51,12 +60,19 @@ import {
   saveStoredDraftSessions,
   setCanonicalDraftWriter,
   swapStashedRecallDraft,
+  trayCommentDraftKey,
   unprotectRecallQueueItems,
   type DraftNamespace,
   type DraftPayload,
   type PasteBlock,
 } from "./drafts";
-import { getSessionReferences, type ReferenceItem } from "./references";
+import {
+  addReference,
+  clearSessionReferences,
+  getSessionReferences,
+  removeReference,
+  type ReferenceItem,
+} from "./references";
 import type { ClientStoreSnapshot, PendingInterrogative } from "./bridge-contract";
 
 const sampleRef: ReferenceItem = {
@@ -2039,5 +2055,212 @@ describe("R50 durable draft retry, legacy conflict merging, and deferred legacy 
       queueRevision: 5,
     });
     expect(getRecallProtectedQueueIds("local:s1").has("q1")).toBe(false);
+  });
+
+  it("buildPointCommentDraftKey distinguishes unrelated selections in the same origin, terminal, or diff line", () => {
+    const t1 = buildPointCommentDraftKey("local:s1", {
+      source: "transcript",
+      pane: "chat",
+      anchor: "Assistant",
+      title: "Assistant",
+      text: "first selected phrase",
+      turn: "t-1",
+      subpath: [0, 1],
+      note: "",
+    });
+    const t2 = buildPointCommentDraftKey("local:s1", {
+      source: "transcript",
+      pane: "chat",
+      anchor: "Assistant",
+      title: "Assistant",
+      text: "second selected phrase",
+      turn: "t-1",
+      subpath: [0, 1],
+      note: "",
+    });
+    const t3 = buildPointCommentDraftKey("local:s1", {
+      source: "transcript",
+      pane: "chat",
+      anchor: "Assistant",
+      title: "Assistant",
+      text: "first selected phrase",
+      turn: "t-2",
+      subpath: [0, 1],
+      note: "",
+    });
+    const t4 = buildPointCommentDraftKey("local:s1", {
+      source: "transcript",
+      pane: "chat",
+      anchor: "Assistant",
+      title: "Assistant",
+      text: "first selected phrase",
+      turn: "t-1",
+      subpath: [0, 2],
+      note: "",
+    });
+    const t1Again = buildPointCommentDraftKey("local:s1", {
+      source: "transcript",
+      pane: "chat",
+      anchor: "Assistant",
+      title: "Assistant",
+      text: "first selected phrase",
+      turn: "t-1",
+      subpath: [0, 1],
+      note: "",
+    });
+
+    expect(t1).toBe(t1Again);
+    expect(new Set([t1, t2, t3, t4]).size).toBe(4);
+    expect(extractCommentDraftSessionKey(t1)).toBe("local:s1");
+
+    const term1 = buildPointCommentDraftKey("local:s1", {
+      source: "terminal",
+      pane: "terminal",
+      anchor: "/repo",
+      title: "Terminal · zsh",
+      text: "error line A",
+      terminal: {
+        sessionKey: "local:s1",
+        terminalId: "term-1",
+        cwd: "/repo",
+        label: "zsh",
+      },
+      note: "",
+    });
+    const term2 = buildPointCommentDraftKey("local:s1", {
+      source: "terminal",
+      pane: "terminal",
+      anchor: "/repo",
+      title: "Terminal · zsh",
+      text: "error line B",
+      terminal: {
+        sessionKey: "local:s1",
+        terminalId: "term-1",
+        cwd: "/repo",
+        label: "zsh",
+      },
+      note: "",
+    });
+    const term3 = buildPointCommentDraftKey("local:s1", {
+      source: "terminal",
+      pane: "terminal",
+      anchor: "/repo",
+      title: "Terminal · zsh",
+      text: "error line A",
+      terminal: {
+        sessionKey: "local:s1",
+        terminalId: "term-2",
+        cwd: "/repo",
+        label: "zsh",
+      },
+      note: "",
+    });
+    expect(new Set([term1, term2, term3]).size).toBe(3);
+  });
+
+  it("cleans up tray comment drafts and cancels pending writes when references are removed outside the tray", async () => {
+    vi.useFakeTimers();
+    try {
+      const writes: Array<{ ns: DraftNamespace; key: string; value: unknown }> = [];
+      setCanonicalDraftWriter(async (ns, key, value) => {
+        writes.push({ ns, key, value });
+      });
+
+      const sessionKey = "local:s-tray";
+      const refA = addReference(sessionKey, {
+        uid: "uid-a",
+        source: "transcript",
+        title: "Assistant",
+        text: "alpha",
+        pane: "chat",
+        note: "orig a",
+      });
+      const refB = addReference(sessionKey, {
+        uid: "uid-b",
+        source: "transcript",
+        title: "Assistant",
+        text: "beta",
+        pane: "chat",
+        note: "orig b",
+      });
+
+      const keyA = trayCommentDraftKey(sessionKey, refA.uid);
+      const keyB = trayCommentDraftKey(sessionKey, refB.uid);
+
+      // 1. Debounced tray draft for refA: removing refA via removeReference cancels pending write and clears draft.
+      recordCommentDraftEdit(keyA, "unsaved tray edit A");
+      expect(getCommentDraft(keyA)).toBe("unsaved tray edit A");
+      expect(hasPendingDraftWrites()).toBe(true);
+
+      removeReference(sessionKey, refA.uid);
+      expect(getCommentDraft(keyA)).toBe("");
+      await vi.advanceTimersByTimeAsync(250);
+      await Promise.all(getPendingDraftWritePromises());
+      // Only a null delete write should have been sent for keyA, never the stale text!
+      expect(
+        writes.filter((w) => w.ns === "comment_drafts" && w.key === keyA),
+      ).toEqual([{ ns: "comment_drafts", key: keyA, value: null }]);
+
+      // 2. Persisted tray draft for refB: clearing session references (or deletePromptDraft) deletes keyB.
+      recordCommentDraftEdit(keyB, "persisted tray edit B", { immediate: true });
+      await Promise.all(getPendingDraftWritePromises());
+      expect(getCommentDraft(keyB)).toBe("persisted tray edit B");
+
+      clearSessionReferences(sessionKey);
+      await Promise.all(getPendingDraftWritePromises());
+      expect(getCommentDraft(keyB)).toBe("");
+      expect(
+        writes.filter((w) => w.ns === "comment_drafts" && w.key === keyB).at(-1),
+      ).toEqual({ ns: "comment_drafts", key: keyB, value: null });
+
+      // 3. deletePromptDraft also clears tray drafts for that session.
+      const refC = addReference(sessionKey, {
+        uid: "uid-c",
+        source: "transcript",
+        title: "Assistant",
+        text: "gamma",
+        pane: "chat",
+        note: "orig c",
+      });
+      const keyC = trayCommentDraftKey(sessionKey, refC.uid);
+      recordCommentDraftEdit(keyC, "edit C", { immediate: true });
+      await Promise.all(getPendingDraftWritePromises());
+      deletePromptDraft(sessionKey);
+      await Promise.all(getPendingDraftWritePromises());
+      expect(getCommentDraft(keyC)).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("tracks session comment drafts, notifies session listeners, and reports pending/failed draft writes", async () => {
+    let shouldFail = false;
+    setCanonicalDraftWriter(async () => {
+      if (shouldFail) throw new Error("write boom");
+    });
+
+    const notified: string[] = [];
+    const unsub = onCommentDraftSessionChange((s) => notified.push(s));
+
+    const draftId = "new:comment-draft-1";
+    const diffKey = `diff:${JSON.stringify([draftId, "", "a.ts", "@", "new", 1, 1])}`;
+    expect(hasSessionCommentDrafts(draftId)).toBe(false);
+
+    recordCommentDraftEdit(diffKey, "comment in untitled draft");
+    expect(hasSessionCommentDrafts(draftId)).toBe(true);
+    expect(notified).toEqual([draftId]);
+    expect(hasPendingDraftWrites()).toBe(true);
+
+    flushPendingDraftWrites();
+    await Promise.all(getPendingDraftWritePromises());
+    expect(hasPendingDraftWrites()).toBe(false);
+    expect(hasDraftWriteFailures()).toBe(false);
+
+    shouldFail = true;
+    recordCommentDraftEdit(diffKey, "failing comment", { immediate: true });
+    await Promise.all(getPendingDraftWritePromises());
+    expect(hasDraftWriteFailures()).toBe(true);
+
+    unsub();
   });
 });

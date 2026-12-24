@@ -121,6 +121,8 @@ import {
 import {
   flushPendingDraftWrites,
   getPromptDraft,
+  hasDraftWriteFailures,
+  hasPendingDraftWrites,
   hasUnsentDraft,
 } from "./drafts";
 import {
@@ -3428,6 +3430,8 @@ export function Shell(p: {
   const quitCoordinator = createQuitCoordinator({
     buffers: documentBuffers,
     flushPendingDraftWrites,
+    hasPendingDraftWrites,
+    hasDraftWriteFailures,
     setDirtyBufferCount: c.setDirtyBufferCount,
     ackQuitProbe: c.ackQuitProbe,
     confirmQuit: c.confirmQuit,

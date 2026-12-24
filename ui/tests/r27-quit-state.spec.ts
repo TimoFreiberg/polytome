@@ -352,7 +352,8 @@ test.describe("R27 quit generation threading, timeout escape path, and separate 
       "true",
     );
 
-    // 3. Request quit -> file-only dirty modal opens first (unseen persistence failure).
+    // 3. Request quit -> hot-exit drain surfaces persistence failure ("Disk full")
+    //    together with the dirty file warning in the fallback quit modal.
     bridgeWs!.send(
       JSON.stringify({
         event: { type: "menu_action", action: "requestQuit", probe_gen: 21 },
@@ -361,22 +362,16 @@ test.describe("R27 quit generation threading, timeout escape path, and separate 
     const modal = page.locator("[data-quit-confirm-modal]");
     await expect(modal).toBeVisible();
     await expect(modal).toContainText("notes.txt");
-    await expect(modal).not.toContainText("Disk full");
-
-    // 4. Clicking "Discard & quit" discards dirty files ONLY and MUST transition to the
-    // persistence-failure modal instead of silently calling confirm_quit!
-    await page.locator("[data-quit-discard]").click();
-    await expect(modal).toBeVisible();
     await expect(modal).toContainText("Disk full");
     expect(confirmedProbeGens).toEqual([]);
 
-    // 5. Explicitly clicking "Discard & quit" on the persistence modal attempts confirm_quit,
-    // which fails once ("Transient quit error") -> failures MUST be retained!
+    // 4. Explicitly clicking "Discard & quit" on the persistence modal discards dirty files
+    //    and attempts confirm_quit, which fails once ("Transient quit error") -> failures MUST be retained!
     await page.locator("[data-quit-discard]").click();
     await expect.poll(() => confirmedProbeGens.length).toBe(1);
     expect(confirmedProbeGens).toEqual([21]);
 
-    // 6. Next requestQuit MUST still surface "Disk full" because the prior confirm_quit failed!
+    // 5. Next requestQuit MUST still surface "Disk full" because the prior confirm_quit failed!
     bridgeWs!.send(
       JSON.stringify({
         event: { type: "menu_action", action: "requestQuit", probe_gen: 22 },
@@ -386,7 +381,7 @@ test.describe("R27 quit generation threading, timeout escape path, and separate 
     await expect(modal).toContainText("Disk full");
     expect(confirmedProbeGens).toEqual([21]);
 
-    // 7. Explicitly clicking "Discard & quit" again now succeeds with probe_gen: 22.
+    // 6. Explicitly clicking "Discard & quit" again now succeeds with probe_gen: 22.
     await page.locator("[data-quit-discard]").click();
     await expect.poll(() => confirmedProbeGens.length).toBe(2);
     expect(confirmedProbeGens).toEqual([21, 22]);

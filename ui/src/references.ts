@@ -89,6 +89,32 @@ const [storeMap, setStoreMap] = createSignal<Record<string, ReferenceItem[]>>(
   {},
 );
 
+type ReferencesRemovedListener = (
+  sessionKey: string,
+  uids: string[] | null,
+) => void;
+const referencesRemovedListeners = new Set<ReferencesRemovedListener>();
+
+export function onReferencesRemoved(
+  listener: ReferencesRemovedListener,
+): () => void {
+  referencesRemovedListeners.add(listener);
+  return () => {
+    referencesRemovedListeners.delete(listener);
+  };
+}
+
+function notifyReferencesRemoved(
+  sessionKey: string,
+  uids: string[] | null,
+): void {
+  if (!sessionKey) return;
+  if (uids !== null && uids.length === 0) return;
+  for (const listener of referencesRemovedListeners) {
+    listener(sessionKey, uids);
+  }
+}
+
 function normalizeLegacyOrStoredItem(
   sessionKey: string,
   raw: unknown,
@@ -253,18 +279,22 @@ export function updateReference(
 export function removeReference(sessionKey: string, uid: string): void {
   const existing = ensureHydrated(sessionKey);
   const next = existing.filter((item) => item.uid !== uid);
-  if (next.length === existing.length) return;
-  setStoreMap((prev) => ({ ...prev, [sessionKey]: next }));
+  if (next.length !== existing.length) {
+    setStoreMap((prev) => ({ ...prev, [sessionKey]: next }));
+  }
+  notifyReferencesRemoved(sessionKey, [uid]);
 }
 
 export function clearSessionReferences(sessionKey: string): void {
   const existing = ensureHydrated(sessionKey);
-  if (existing.length === 0) return;
-  setStoreMap((prev) => {
-    if (!(sessionKey in prev)) return prev;
-    const { [sessionKey]: _, ...rest } = prev;
-    return rest;
-  });
+  if (existing.length > 0) {
+    setStoreMap((prev) => {
+      if (!(sessionKey in prev)) return prev;
+      const { [sessionKey]: _, ...rest } = prev;
+      return rest;
+    });
+  }
+  notifyReferencesRemoved(sessionKey, null);
 }
 
 export function syncSessionReferencesFromDraft(

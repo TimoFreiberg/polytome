@@ -1,8 +1,10 @@
 import { createSignal } from "solid-js";
 import {
   clearSessionReferences,
+  onReferencesRemoved,
   resetAllReferences,
   syncSessionReferencesFromDraft,
+  type NewReferenceInput,
   type ReferenceItem,
 } from "./references";
 import type {
@@ -817,6 +819,21 @@ export async function retryAllFailedDraftWrites(): Promise<void> {
 
 export function getPendingDraftWritePromises(): Promise<void>[] {
   return Array.from(writeTails.values());
+}
+
+export function hasPendingDraftWrites(): boolean {
+  if (writeTails.size > 0) return true;
+  if (interviewPending.size > 0 || commentPending.size > 0) return true;
+  for (const state of registry.values()) {
+    if (state.mirrorTimer !== undefined || state.pendingMirrorFlush) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasDraftWriteFailures(): boolean {
+  return Object.keys(draftWriteFailureMap()).length > 0;
 }
 
 export function getLatestDraftWriteSeq(
@@ -2262,6 +2279,102 @@ export function clearInterviewDraft(
 // Point-and-Refer / Diff Comment Drafts (Canonical In-Memory + Rust Durable)
 // ============================================================================
 
+const commentDraftSessionListeners = new Set<(sessionKey: string) => void>();
+
+export function onCommentDraftSessionChange(
+  listener: (sessionKey: string) => void,
+): () => void {
+  commentDraftSessionListeners.add(listener);
+  return () => {
+    commentDraftSessionListeners.delete(listener);
+  };
+}
+
+export function trayCommentDraftKey(sessionKey: string, uid: string): string {
+  return `tray:${sessionKey}:${uid}`;
+}
+
+function fingerprintSelectionText(text: string | undefined): string {
+  const normalized = text ?? "";
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < normalized.length; i += 1) {
+    hash ^= normalized.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `${normalized.length}:${(hash >>> 0).toString(16)}`;
+}
+
+export function buildPointCommentDraftKey(
+  sessionKey: string,
+  r: NewReferenceInput,
+): string {
+  const base: Array<string | number | null> = [
+    sessionKey,
+    r.source,
+    r.pane,
+    r.anchor ?? "",
+    r.title,
+    fingerprintSelectionText(r.text),
+  ];
+  if (r.source === "terminal") {
+    base.push(
+      r.terminal.terminalId ?? "",
+      r.terminal.cwd ?? "",
+      r.terminal.label ?? "",
+    );
+  } else if (r.source === "diff") {
+    base.push(
+      r.diff.workspace ?? "",
+      r.diff.revLabel ?? "",
+      r.diff.filePath ?? "",
+      r.diff.side,
+      r.diff.startLine ?? null,
+      r.diff.endLine ?? null,
+    );
+  } else {
+    base.push(
+      r.turn ?? "",
+      r.subpath ? r.subpath.join(".") : "",
+      r.selector ?? "",
+      r.inActivity ? 1 : 0,
+    );
+  }
+  return "point:" + JSON.stringify(base);
+}
+
+export function extractCommentDraftSessionKey(key: string): string | null {
+  if (key.startsWith("diff:") || key.startsWith("point:")) {
+    const jsonPart = key.slice(key.indexOf(":") + 1);
+    try {
+      const parsed = JSON.parse(jsonPart);
+      if (Array.isArray(parsed) && typeof parsed[0] === "string" && parsed[0]) {
+        return parsed[0];
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+  if (key.startsWith("tray:")) {
+    const rest = key.slice("tray:".length);
+    const lastColon = rest.lastIndexOf(":");
+    if (lastColon > 0) {
+      return rest.slice(0, lastColon);
+    }
+  }
+  return null;
+}
+
+export function hasSessionCommentDrafts(sessionKey: string): boolean {
+  if (!sessionKey) return false;
+  for (const [key, val] of commentDrafts.entries()) {
+    if (val && extractCommentDraftSessionKey(key) === sessionKey) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function getCommentDraft(key: string): string {
   return commentDrafts.get(key) ?? "";
 }
@@ -2278,6 +2391,12 @@ export function recordCommentDraftEdit(
   }
   commentDrafts.set(key, value);
   clearFailureForQueueKey(writeQueueKey("comment_drafts", key));
+  const sessionKey = extractCommentDraftSessionKey(key);
+  if (sessionKey) {
+    for (const listener of commentDraftSessionListeners) {
+      listener(sessionKey);
+    }
+  }
 
   const pending = commentPending.get(key) ?? {};
   if (pending.timer !== undefined) {
@@ -2308,11 +2427,37 @@ export function clearCommentDraft(key: string): void {
     clearTimeout(pending.timer);
   }
   commentPending.delete(key);
+  clearFailureForQueueKey(writeQueueKey("comment_drafts", key));
   const hadDraft = commentDrafts.delete(key);
   if (hadDraft || pending) {
     void enqueueDurableWrite("comment_drafts", key, null).catch(() => {});
   }
 }
+
+function clearSessionTrayCommentDrafts(sessionKey: string): void {
+  if (!sessionKey) return;
+  const prefix = `tray:${sessionKey}:`;
+  const keysToClear = new Set<string>();
+  for (const key of commentDrafts.keys()) {
+    if (key.startsWith(prefix)) keysToClear.add(key);
+  }
+  for (const key of commentPending.keys()) {
+    if (key.startsWith(prefix)) keysToClear.add(key);
+  }
+  for (const key of keysToClear) {
+    clearCommentDraft(key);
+  }
+}
+
+onReferencesRemoved((sessionKey, uids) => {
+  if (uids === null) {
+    clearSessionTrayCommentDrafts(sessionKey);
+    return;
+  }
+  for (const uid of uids) {
+    clearCommentDraft(trayCommentDraftKey(sessionKey, uid));
+  }
+});
 
 export function flushPendingDraftWrites(): number {
   let flushed = 0;

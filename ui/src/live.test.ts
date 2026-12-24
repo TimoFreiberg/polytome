@@ -81,6 +81,7 @@ import {
   markRecallProtectionAmbiguous,
   protectRecallQueueItems,
   pruneQueuedItemPayloads,
+  recordCommentDraftEdit,
   recordDraftEdit,
   registerMountedDraftEditor,
   resetDraftRegistryForTest,
@@ -88,6 +89,15 @@ import {
   saveQueuedItemPayload,
   type DraftPayload,
 } from "./drafts";
+import {
+  discardAllDirtyBuffers,
+  fileStateKey,
+  flushPendingRecoveryWrites,
+  getPendingRecoveryWritePromises,
+  resetDocumentBuffersForTests,
+  retryFailedRecoveryWrites,
+  setFileBuffer,
+} from "./documentBuffers";
 
 function makeSnapshot(
   sessionKey: string,
@@ -3921,6 +3931,304 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       unsub();
     } finally {
       client.dispose();
+    }
+  });
+
+  it("persists and restores untitled draft sessions that hold only dirty buffers or comment drafts", async () => {
+    resetDocumentBuffersForTests();
+    const persistedStore: {
+      prompt_drafts: Record<string, unknown>;
+      dirty_buffers: Record<string, unknown>;
+      comment_drafts: Record<string, unknown>;
+    } = {
+      prompt_drafts: {},
+      dirty_buffers: {},
+      comment_drafts: {},
+    };
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: { ...persistedStore.prompt_drafts },
+            interview_drafts: {},
+            comment_drafts: { ...persistedStore.comment_drafts },
+            dirty_buffers: { ...persistedStore.dirty_buffers },
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "put_client_store_entry") {
+        const ns = String(req.namespace);
+        const key = String(req.key);
+        const target =
+          ns === "prompt_drafts"
+            ? persistedStore.prompt_drafts
+            : ns === "dirty_buffers"
+              ? persistedStore.dirty_buffers
+              : ns === "comment_drafts"
+                ? persistedStore.comment_drafts
+                : null;
+        if (target) {
+          if (req.value === null || req.value === undefined) delete target[key];
+          else target[key] = req.value;
+        }
+        return { ok: true };
+      }
+      return { ok: true };
+    });
+
+    const client1 = await live();
+    let draftWithFile = "";
+    let draftWithComment = "";
+    try {
+      draftWithFile = client1.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/tmp/proj",
+        projectName: "proj",
+      });
+      draftWithComment = client1.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/tmp/proj",
+        projectName: "proj",
+      });
+
+      // Neither is persisted while completely empty.
+      expect(getStoredDraftSessions()).toHaveLength(0);
+
+      // First recoverable edit (dirty file buffer) immediately persists the draft session descriptor.
+      setFileBuffer(fileStateKey(draftWithFile, "fs:notes.md"), {
+        content: "edited in untitled draft",
+        baseSha256: "sha-0",
+        diskContent: "orig",
+        dirty: true,
+        relPath: "notes.md",
+      });
+      expect(getStoredDraftSessions().some((d) => d.id === draftWithFile)).toBe(
+        true,
+      );
+
+      // First recoverable comment draft immediately persists the second draft session descriptor.
+      const commentKey = `diff:${JSON.stringify([draftWithComment, "", "a.ts", "@", "new", 1, 1])}`;
+      recordCommentDraftEdit(commentKey, "inline review note", {
+        immediate: true,
+      });
+      expect(
+        getStoredDraftSessions().some((d) => d.id === draftWithComment),
+      ).toBe(true);
+
+      // Pruning empty drafts retains both because they have dirty buffers / comment drafts.
+      client1.pruneEmptyDraft!(draftWithFile);
+      client1.pruneEmptyDraft!(draftWithComment);
+      expect(client1.summary(draftWithFile)).toBeDefined();
+      expect(client1.summary(draftWithComment)).toBeDefined();
+
+      flushPendingRecoveryWrites();
+      await Promise.all(getPendingRecoveryWritePromises());
+      await new Promise((r) => setTimeout(r, 0));
+    } finally {
+      client1.dispose();
+    }
+
+    // Simulate full restart: reset in-memory state and re-bootstrap from persistedStore.
+    resetDocumentBuffersForTests();
+    resetDraftRegistryForTest();
+    const client2 = await live();
+    try {
+      expect(client2.summary(draftWithFile)?.session_key).toBe(draftWithFile);
+      expect(client2.summary(draftWithComment)?.session_key).toBe(
+        draftWithComment,
+      );
+      expect(client2.sessions().some((s) => s.id === draftWithFile)).toBe(true);
+      expect(client2.sessions().some((s) => s.id === draftWithComment)).toBe(
+        true,
+      );
+    } finally {
+      client2.dispose();
+      resetDocumentBuffersForTests();
+    }
+  });
+
+  it("retains draft session descriptor during launchDraft until migrated dirty-buffer recovery write succeeds", async () => {
+    resetDocumentBuffersForTests();
+    let failDestRecovery = true;
+    const realKey = "local:promoted-buf-1";
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            comment_drafts: {},
+            dirty_buffers: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "create_session") {
+        return {
+          session: {
+            session_key: realKey,
+            host_id: "local",
+            session_id: "promoted-buf-1",
+            project_path: "/tmp/proj",
+            project_name: "proj",
+            title: "Promoted",
+            starred: false,
+            lifecycle: "live",
+            activity: {
+              turn_in_flight: false,
+              active_job_count: 0,
+              active_service_count: 0,
+              unread_completion: false,
+              unread_error: false,
+            },
+            warm_cache: { state: "unknown_or_cold" },
+            archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+          },
+        };
+      }
+      if (req.type === "send_prompt") {
+        return {
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        };
+      }
+      if (
+        req.type === "put_client_store_entry" &&
+        req.namespace === "dirty_buffers" &&
+        String(req.key).startsWith(`${realKey}\0`) &&
+        req.value !== null &&
+        failDestRecovery
+      ) {
+        throw new Error("dest recovery disk full");
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const draftId = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/tmp/proj",
+        projectName: "proj",
+      });
+      setFileBuffer(fileStateKey(draftId, "fs:main.ts"), {
+        content: "unsaved edit",
+        baseSha256: "sha-0",
+        diskContent: "orig",
+        dirty: true,
+        relPath: "main.ts",
+      });
+      flushPendingRecoveryWrites();
+      await Promise.all(getPendingRecoveryWritePromises());
+
+      await client.launchDraft(draftId, {
+        client_draft_id: "cd-1",
+        text: "hello",
+        images: [],
+      });
+      await Promise.all(getPendingRecoveryWritePromises());
+
+      // Destination recovery write failed: draftId must remain in storedDraftSessions!
+      expect(getStoredDraftSessions().some((d) => d.id === draftId)).toBe(true);
+
+      // Once destination recovery write succeeds on retry, draftId is dropped cleanly.
+      failDestRecovery = false;
+      await Promise.all(retryFailedRecoveryWrites());
+      await Promise.all(getPendingRecoveryWritePromises());
+      expect(getStoredDraftSessions().some((d) => d.id === draftId)).toBe(false);
+    } finally {
+      client.dispose();
+      resetDocumentBuffersForTests();
+    }
+  });
+
+  it("confirmQuit drains recovery deletions even with ignorePersistenceFailures and throws on deletion failure", async () => {
+    resetDocumentBuffersForTests();
+    let failDelete = true;
+    let confirmQuitCalls = 0;
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            comment_drafts: {},
+            dirty_buffers: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (
+        req.type === "put_client_store_entry" &&
+        req.namespace === "dirty_buffers" &&
+        (req.value === null || req.value === undefined)
+      ) {
+        if (failDelete) throw new Error("delete denied");
+        return { ok: true };
+      }
+      if (req.type === "confirm_quit") {
+        confirmQuitCalls += 1;
+        return { applied: true };
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      setFileBuffer(fileStateKey("local:s1", "fs:x.txt"), {
+        content: "edited",
+        baseSha256: "sha-0",
+        diskContent: "orig",
+        dirty: true,
+        relPath: "x.txt",
+      });
+      flushPendingRecoveryWrites();
+      await Promise.all(getPendingRecoveryWritePromises());
+
+      discardAllDirtyBuffers();
+      await expect(
+        client.confirmQuit!({ ignorePersistenceFailures: true }),
+      ).rejects.toThrow("delete denied");
+      expect(confirmQuitCalls).toBe(0);
+
+      failDelete = false;
+      discardAllDirtyBuffers();
+      await client.confirmQuit!({ ignorePersistenceFailures: true });
+      expect(confirmQuitCalls).toBe(1);
+    } finally {
+      client.dispose();
+      resetDocumentBuffersForTests();
     }
   });
 });

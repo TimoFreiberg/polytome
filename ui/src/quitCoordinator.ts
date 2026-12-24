@@ -32,11 +32,15 @@ export interface QuitCoordinatorDeps {
       Pick<
         DocumentBuffersService,
         | "flushPendingRecoveryWrites"
+        | "getPendingRecoveryDeletionPromises"
+        | "getRecoveryDeletionFailures"
         | "hasRecoveryWriteFailures"
         | "hasUnpersistedDirtyBuffers"
       >
     >;
   flushPendingDraftWrites?: () => void;
+  hasPendingDraftWrites?: () => boolean;
+  hasDraftWriteFailures?: () => boolean;
   setDirtyBufferCount?: (count: number) => Promise<void>;
   ackQuitProbe?: (
     probeGen?: number,
@@ -217,12 +221,20 @@ export function createQuitCoordinator(
 
     const seq = ++confirmQuitSeq;
     allowUnloadWithoutPrompt = false;
+    const hasPendingDeletions =
+      (deps.buffers.getPendingRecoveryDeletionPromises?.().length ?? 0) > 0;
     setPhase(
-      opts?.ignorePersistenceFailures ? "confirming" : "draining_persistence",
+      opts?.ignorePersistenceFailures && !hasPendingDeletions
+        ? "confirming"
+        : "draining_persistence",
     );
     deps.blurActiveElement?.();
 
     try {
+      if (opts?.ignorePersistenceFailures) {
+        await drainRecoveryDeletions();
+        if (disposed) return;
+      }
       await deps.confirmQuit({
         probeGen: opts?.probeGen ?? activeQuitProbeGen,
         ignorePersistenceFailures: opts?.ignorePersistenceFailures,
@@ -365,6 +377,61 @@ export function createQuitCoordinator(
     await requestConfirmQuit({ retryFailedWrites: true });
   }
 
+  async function drainRecoveryDeletions(timeoutMs = 5000): Promise<void> {
+    if (!deps.buffers.getPendingRecoveryDeletionPromises) return;
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      const pending = deps.buffers.getPendingRecoveryDeletionPromises();
+      if (pending.length === 0) break;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        const err = new Error(
+          "Timed out waiting for discarded editor recovery snapshots to be deleted before quitting.",
+        );
+        err.name = "PersistenceQuitError";
+        throw err;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise = new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), remaining);
+      });
+      const settled = await Promise.race([
+        Promise.all(pending).then(() => "drained" as const),
+        timeoutPromise,
+      ]);
+      if (timer !== undefined) clearTimeout(timer);
+      if (settled === "timeout") {
+        const err = new Error(
+          "Timed out waiting for discarded editor recovery snapshots to be deleted before quitting.",
+        );
+        err.name = "PersistenceQuitError";
+        throw err;
+      }
+      const nextPending = deps.buffers.getPendingRecoveryDeletionPromises();
+      if (
+        nextPending.length === 0 ||
+        (nextPending.length === pending.length &&
+          nextPending.every((p, idx) => p === pending[idx]))
+      ) {
+        break;
+      }
+    }
+    const deletionFailures = deps.buffers.getRecoveryDeletionFailures?.() ?? [];
+    if (deletionFailures.length > 0) {
+      const first =
+        deletionFailures[0]?.error ?? "Failed to delete recovery snapshot";
+      const extra =
+        deletionFailures.length > 1
+          ? ` (+${deletionFailures.length - 1} more)`
+          : "";
+      const err = new Error(
+        `Failed to clear discarded editor recovery state before quitting: ${first}${extra}`,
+      );
+      err.name = "PersistenceQuitError";
+      throw err;
+    }
+  }
+
   async function discardAndQuit(): Promise<void> {
     if (disposed || busy()) return;
     const consentedToDiscardPersistence = persistenceFailure();
@@ -388,10 +455,13 @@ export function createQuitCoordinator(
   }
 
   function shouldPreventUnload(): boolean {
+    if (allowUnloadWithoutPrompt) return false;
     return (
-      !allowUnloadWithoutPrompt &&
-      (persistenceFailure() ||
-        Boolean(deps.buffers.hasRecoveryWriteFailures?.()))
+      persistenceFailure() ||
+      Boolean(deps.buffers.hasRecoveryWriteFailures?.()) ||
+      Boolean(deps.buffers.hasUnpersistedDirtyBuffers?.()) ||
+      Boolean(deps.hasPendingDraftWrites?.()) ||
+      Boolean(deps.hasDraftWriteFailures?.())
     );
   }
 

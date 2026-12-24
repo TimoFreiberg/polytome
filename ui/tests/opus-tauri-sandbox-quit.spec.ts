@@ -487,26 +487,23 @@ test.describe("Opus Tauri / Sandbox / RightSidebar / Select / Keys parity", () =
     await expect(dirtyDialog).toBeHidden();
     await expect(cmContent).toBeFocused();
 
-    // 5. Quit guard: beforeunload prevents unload, and requestQuit opens confirmation modal.
-    const unloadPrevented = await page.evaluate(() => {
-      const ev = new Event("beforeunload", { cancelable: true });
-      window.dispatchEvent(ev);
-      return ev.defaultPrevented;
-    });
-    expect(unloadPrevented).toBe(true);
+    // 5. Hot exit: once recovery persistence settles, beforeunload allows exit
+    //    and requestQuit confirms modal-free without opening a dirty-buffer dialog.
+    await expect
+      .poll(async () => {
+        return await page.evaluate(() => {
+          const ev = new Event("beforeunload", { cancelable: true });
+          window.dispatchEvent(ev);
+          return ev.defaultPrevented;
+        });
+      })
+      .toBe(false);
 
     expect(bridgeWs).not.toBeNull();
     bridgeWs!.send(
       JSON.stringify({ event: { type: "menu_action", action: "requestQuit" } }),
     );
-    const quitModal = page.locator("[data-quit-confirm-modal]");
-    await expect(quitModal).toBeVisible();
-    await expect(quitModal).toContainText("notes.txt");
-    await expect(page.locator("[data-quit-save]")).toBeFocused();
-
-    // Clicking Discard & quit clears dirty buffers and calls confirm_quit RPC.
-    await page.locator("[data-quit-discard]").click();
-    await expect(quitModal).toBeHidden();
     await expect.poll(() => confirmQuitCalls).toBe(1);
+    await expect(page.locator("[data-quit-confirm-modal]")).toHaveCount(0);
   });
 });

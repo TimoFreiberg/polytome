@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDocumentBuffers, fileStateKey } from "./documentBuffers";
 import {
   flushPendingDraftWrites,
+  hasDraftWriteFailures,
+  hasPendingDraftWrites,
   hydrateDraftRegistry,
   recordCommentDraftEdit,
   recordDraftEdit,
@@ -423,6 +425,167 @@ describe("QuitCoordinator", () => {
 
     await vi.advanceTimersByTimeAsync(50);
     expect(sent).toEqual([2, 2]);
+
+    quit.dispose();
+  });
+
+  it("prevents uncontrolled unload while recovery or comment-draft writes are pending or failed, and allows after drain succeeds", async () => {
+    resetDraftRegistryForTest();
+    const buffers = createDocumentBuffers({ recoveryDebounceMs: 200 });
+    const recoveryGate = deferred<void>();
+    const draftGate = deferred<void>();
+    let failCommentWrite = false;
+
+    buffers.setRecoveryWriter(async () => {
+      await recoveryGate.promise;
+    });
+    hydrateDraftRegistry(undefined, async (ns) => {
+      if (ns === "comment_drafts") {
+        if (failCommentWrite) throw new Error("comment disk full");
+        await draftGate.promise;
+      }
+    });
+
+    const quit = createQuitCoordinator({
+      buffers,
+      flushPendingDraftWrites,
+      hasPendingDraftWrites,
+      hasDraftWriteFailures,
+      confirmQuit: async (opts) => {
+        opts?.onPersistenceDrained?.();
+      },
+    });
+
+    // Clean state: no unload prevention.
+    expect(quit.shouldPreventUnload()).toBe(false);
+
+    // 1. Debounced + in-flight recovery write prevents unload until settled.
+    buffers.setFileBuffer(fileStateKey("local:s1", "fs:a.txt"), {
+      content: "edited",
+      baseSha256: "sha-0",
+      diskContent: "orig",
+      dirty: true,
+      relPath: "a.txt",
+    });
+    expect(quit.shouldPreventUnload()).toBe(true);
+    buffers.flushPendingRecoveryWrites();
+    expect(quit.shouldPreventUnload()).toBe(true);
+
+    recoveryGate.resolve();
+    await Promise.all(buffers.getPendingRecoveryWritePromises());
+    expect(quit.shouldPreventUnload()).toBe(false);
+
+    // 2. Pending comment-draft write prevents unload until settled.
+    recordCommentDraftEdit("diff:[\"local:s1\",\"\",\"a.txt\",\"@\",\"new\",1,1]", "note");
+    expect(quit.shouldPreventUnload()).toBe(true);
+    flushPendingDraftWrites();
+    expect(quit.shouldPreventUnload()).toBe(true);
+
+    draftGate.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(quit.shouldPreventUnload()).toBe(false);
+
+    // 3. Failed comment-draft write prevents unload.
+    failCommentWrite = true;
+    recordCommentDraftEdit(
+      "diff:[\"local:s1\",\"\",\"a.txt\",\"@\",\"new\",1,1]",
+      "note 2",
+      { immediate: true },
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(quit.shouldPreventUnload()).toBe(true);
+
+    // 4. Coordinated quit drain succeeding allows prompt-free unload.
+    await quit.requestConfirmQuit({ ignorePersistenceFailures: true });
+    expect(quit.phase()).toBe("completed");
+    expect(quit.shouldPreventUnload()).toBe(false);
+
+    quit.dispose();
+    resetDraftRegistryForTest();
+  });
+
+  it("drains recovery deletions on discardAndQuit even when ignorePersistenceFailures is true, and surfaces deletion errors", async () => {
+    const buffers = createDocumentBuffers({ recoveryDebounceMs: 10 });
+    const key = fileStateKey("local:s1", "fs:discard-race.txt");
+    let deleteGate = deferred<void>();
+    let failDelete = false;
+    const events: string[] = [];
+
+    buffers.setRecoveryWriter(async (_k, snap) => {
+      if (snap !== null) {
+        events.push("put");
+        return;
+      }
+      events.push("delete-start");
+      await deleteGate.promise;
+      if (failDelete) {
+        events.push("delete-fail");
+        throw new Error("delete I/O error");
+      }
+      events.push("delete-done");
+    });
+
+    buffers.setFileBuffer(key, {
+      content: "persisted",
+      baseSha256: "sha-0",
+      diskContent: "orig",
+      dirty: true,
+      relPath: "discard-race.txt",
+    });
+    buffers.flushPendingRecoveryWrites();
+    await Promise.all(buffers.getPendingRecoveryWritePromises());
+
+    let failFirstQuit = true;
+    const confirmCalls: ConfirmQuitOptions[] = [];
+    const quit = createQuitCoordinator({
+      buffers,
+      ackQuitProbe: async () => ({ acknowledged: true, probe_gen: 7 }),
+      confirmQuit: async (opts) => {
+        confirmCalls.push(opts ?? {});
+        events.push("confirm_quit");
+        if (failFirstQuit) {
+          failFirstQuit = false;
+          const err = new Error("Prior persistence failure");
+          err.name = "PersistenceQuitError";
+          throw err;
+        }
+        opts?.onPersistenceDrained?.();
+      },
+    });
+
+    await quit.requestQuit(7);
+    expect(quit.phase()).toBe("awaiting_decision");
+    expect(quit.persistenceFailure()).toBe(true);
+
+    // 1. Discard & quit when deletion fails: must NOT call confirm_quit!
+    failDelete = true;
+    const failedDiscard = quit.discardAndQuit();
+    await Promise.resolve();
+    expect(confirmCalls).toHaveLength(1);
+    deleteGate.resolve();
+    await failedDiscard;
+
+    expect(confirmCalls).toHaveLength(1);
+    expect(quit.phase()).toBe("awaiting_decision");
+    expect(quit.persistenceFailure()).toBe(true);
+    expect(quit.error()).toContain("delete I/O error");
+
+    // 2. Retry Discard & quit when deletion succeeds: must wait for delete-done BEFORE confirm_quit!
+    failDelete = false;
+    deleteGate = deferred<void>();
+    const okDiscard = quit.discardAndQuit();
+    await Promise.resolve();
+    expect(confirmCalls).toHaveLength(1);
+    deleteGate.resolve();
+    await okDiscard;
+
+    expect(confirmCalls).toHaveLength(2);
+    expect(confirmCalls[1]?.ignorePersistenceFailures).toBe(true);
+    expect(quit.phase()).toBe("completed");
+    expect(events.indexOf("delete-done")).toBeGreaterThan(-1);
+    expect(events.indexOf("delete-done")).toBeLessThan(events.lastIndexOf("confirm_quit"));
 
     quit.dispose();
   });

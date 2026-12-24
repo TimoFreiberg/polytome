@@ -933,4 +933,150 @@ describe("DocumentBuffers service", () => {
       vi.useRealTimers();
     }
   });
+
+  it("retains source recovery snapshot across failed migration until destination write succeeds", async () => {
+    const svc = createDocumentBuffers({ recoveryDebounceMs: 10 });
+    const draftId = "new:draft-mig";
+    const realId = "local:real-mig";
+    const oldKey = fileStateKey(draftId, "fs:app.ts");
+    const newKey = fileStateKey(realId, "fs:app.ts");
+
+    const disk = new Map<string, string>();
+    const log: string[] = [];
+    let failDest = true;
+    svc.setRecoveryWriter(async (key, snapshot) => {
+      log.push(`${snapshot ? "PUT" : "DEL"}:${key}`);
+      if (key === newKey && snapshot && failDest) {
+        throw new Error("dest write failed");
+      }
+      if (snapshot === null) {
+        disk.delete(key);
+      } else {
+        disk.set(key, snapshot.content);
+      }
+    });
+
+    // 1. Persist initial dirty buffer on draft session.
+    svc.setFileBuffer(oldKey, {
+      content: "draft edit",
+      baseSha256: "sha-0",
+      diskContent: "orig",
+      dirty: true,
+      relPath: "app.ts",
+    });
+    svc.flushPendingRecoveryWrites();
+    await Promise.all(svc.getPendingRecoveryWritePromises());
+    expect(disk.get(oldKey)).toBe("draft edit");
+
+    // 2. Migrate to real session while destination write fails:
+    // source snapshot MUST NOT be deleted!
+    let settledCalled = 0;
+    svc.migrateSessionBuffers(draftId, realId);
+    const unsubSettled = svc.onRecoveryMigrationSettled(draftId, () => {
+      settledCalled += 1;
+    });
+    await Promise.all(svc.getPendingRecoveryWritePromises());
+
+    expect(svc.hasRecoveryWriteFailures()).toBe(true);
+    expect(svc.hasPendingRecoveryMigrationFrom(draftId)).toBe(true);
+    expect(disk.get(oldKey)).toBe("draft edit");
+    expect(disk.has(newKey)).toBe(false);
+    expect(settledCalled).toBe(0);
+
+    // 3. Retry destination write after storage recovers:
+    // destination persists FIRST, then source is deleted and settled callback fires.
+    failDest = false;
+    await Promise.all(svc.retryFailedRecoveryWrites());
+    await Promise.all(svc.getPendingRecoveryWritePromises());
+
+    expect(svc.hasRecoveryWriteFailures()).toBe(false);
+    expect(svc.hasPendingRecoveryMigrationFrom(draftId)).toBe(false);
+    expect(disk.get(newKey)).toBe("draft edit");
+    expect(disk.has(oldKey)).toBe(false);
+    expect(settledCalled).toBe(1);
+    expect(log).toEqual([
+      `PUT:${oldKey}`,
+      `PUT:${newKey}`,
+      `PUT:${newKey}`,
+      `DEL:${oldKey}`,
+    ]);
+    unsubSettled();
+  });
+
+  it("tracks pending recovery deletions and surfaces deletion failures on discardAllDirtyBuffers", async () => {
+    const svc = createDocumentBuffers({ recoveryDebounceMs: 10 });
+    const key = fileStateKey("local:s1", "fs:discard.txt");
+    let failDelete = true;
+    let releaseDelete: (() => void) | null = null;
+    const disk = new Map<string, string>();
+
+    svc.setRecoveryWriter(async (k, snapshot) => {
+      if (snapshot !== null) {
+        disk.set(k, snapshot.content);
+        return;
+      }
+      await new Promise<void>((resolve, reject) => {
+        releaseDelete = () => {
+          if (failDelete) {
+            reject(new Error("EIO: delete failed"));
+          } else {
+            disk.delete(k);
+            resolve();
+          }
+        };
+      });
+    });
+
+    svc.setFileBuffer(key, {
+      content: "persisted edit",
+      baseSha256: "sha-0",
+      diskContent: "orig",
+      dirty: true,
+      relPath: "discard.txt",
+    });
+    svc.flushPendingRecoveryWrites();
+    await Promise.all(svc.getPendingRecoveryWritePromises());
+    expect(disk.get(key)).toBe("persisted edit");
+
+    // Discard schedules async deletion tracked in getPendingRecoveryDeletionPromises().
+    svc.discardAllDirtyBuffers();
+    expect(svc.getPendingRecoveryDeletionPromises().length).toBe(1);
+    await Promise.resolve();
+
+    // Fail the deletion: failure is recorded and persistedKeys is preserved for retry.
+    releaseDelete!();
+    releaseDelete = null;
+    await Promise.all(svc.getPendingRecoveryDeletionPromises());
+    expect(svc.getRecoveryDeletionFailures()).toHaveLength(1);
+    expect(svc.getRecoveryDeletionFailures()[0]?.error).toContain("delete failed");
+    expect(disk.get(key)).toBe("persisted edit");
+
+    // Retrying discardAllDirtyBuffers re-schedules deletion and clears disk on success.
+    failDelete = false;
+    svc.discardAllDirtyBuffers();
+    expect(svc.getPendingRecoveryDeletionPromises().length).toBe(1);
+    await Promise.resolve();
+    releaseDelete!();
+    await Promise.all(svc.getPendingRecoveryDeletionPromises());
+    expect(svc.getRecoveryDeletionFailures()).toHaveLength(0);
+    expect(disk.has(key)).toBe(false);
+  });
+
+  it("notifies subscribeDirtySession when a dirty buffer is recorded", () => {
+    const svc = createDocumentBuffers({ recoveryDebounceMs: 100 });
+    const sessions: string[] = [];
+    const unsub = svc.subscribeDirtySession((s) => sessions.push(s));
+    const key = fileStateKey("new:draft-sub", "fs:notes.md");
+
+    svc.setFileBuffer(key, {
+      content: "hello",
+      baseSha256: "sha-0",
+      diskContent: "",
+      dirty: true,
+      relPath: "notes.md",
+    });
+
+    expect(sessions).toEqual(["new:draft-sub"]);
+    unsub();
+  });
 });

@@ -31,13 +31,18 @@ import {
   clearRecoveryWriteFailures,
   clearSessionFileBuffers,
   flushPendingRecoveryWrites,
+  getPendingRecoveryDeletionPromises,
   getPendingRecoveryWritePromises,
+  getRecoveryDeletionFailures,
   getRecoveryWriteFailures,
+  hasPendingRecoveryMigrationFrom,
   hasSessionDirtyOrSavingBuffers,
   hydrateDirtyBuffers,
   migrateSessionBuffers,
+  onRecoveryMigrationSettled,
   retryFailedRecoveryWrites,
   setRecoveryWriter,
+  subscribeDirtySession,
 } from "./documentBuffers";
 import { applyKeyOverrides, keyOverrides, setKeySync } from "./keys";
 import {
@@ -56,11 +61,13 @@ import {
   getPromptDraft,
   getRecallAmbiguityTick,
   getStoredDraftSessions,
+  hasSessionCommentDrafts,
   hasUnsentDraft,
   hydrateDraftRegistry,
   isBaseDraftPayloadNonEmpty,
   isDraftPayloadNonEmpty,
   isPasteBlock,
+  onCommentDraftSessionChange,
   onNextDraftWriteSuccess,
   reconcileAcceptedDraft,
   reconcileAmbiguousRecallQueueItems,
@@ -2374,12 +2381,20 @@ export async function live(): Promise<Live> {
   });
   const pinnedProjects = () => preferences().pinned_projects ?? [];
   let promotedCb: ((draftId: string, realId: string) => void) | undefined;
+  const isDraftSessionRetainable = (
+    d: Pick<RuntimeDraftSession, "id" | "explicitTitle">,
+  ) =>
+    isDraftPayloadNonEmpty(getPromptDraft(d.id)) ||
+    !!d.explicitTitle ||
+    hasSessionDirtyOrSavingBuffers(d.id) ||
+    hasSessionCommentDrafts(d.id) ||
+    hasPendingRecoveryMigrationFrom(d.id);
   const initialDrafts = getStoredDraftSessions().filter(
     (d) =>
       d &&
       typeof d.id === "string" &&
       d.id.startsWith("new:") &&
-      (isDraftPayloadNonEmpty(getPromptDraft(d.id)) || !!d.explicitTitle),
+      isDraftSessionRetainable(d),
   );
   const [drafts, setDrafts] = createSignal<RuntimeDraftSession[]>(initialDrafts);
   const [archivedDrafts, setArchivedDrafts] = createSignal<
@@ -2397,10 +2412,7 @@ export async function live(): Promise<Live> {
       }
     }
     const clean: StoredDraftSession[] = combined
-      .filter(
-        (d) =>
-          isDraftPayloadNonEmpty(getPromptDraft(d.id)) || !!d.explicitTitle,
-      )
+      .filter((d) => isDraftSessionRetainable(d))
       .map((d) => ({
         id: d.id,
         hostId: d.hostId,
@@ -2416,6 +2428,16 @@ export async function live(): Promise<Live> {
       }));
     saveStoredDraftSessions(clean, writeDraftStore);
   }
+  function ensureDraftSessionPersisted(sessionKey: string) {
+    if (!sessionKey.startsWith("new:")) return;
+    if (!drafts().some((d) => d.id === sessionKey)) return;
+    if (getStoredDraftSessions().some((d) => d.id === sessionKey)) return;
+    persistDraftSessions(drafts());
+  }
+  const unsubDirtySession = subscribeDirtySession(ensureDraftSessionPersisted);
+  const unsubCommentDraftSession = onCommentDraftSessionChange(
+    ensureDraftSessionPersisted,
+  );
   async function finalizeDraftMigrationSource(
     draftId: string,
     realKey: string,
@@ -2423,12 +2445,30 @@ export async function live(): Promise<Live> {
     requiresDestPersistence: boolean,
     migrationWriteSeq?: number,
   ) {
-    if (!requiresDestPersistence) {
+    const finishWhenRecoverySettled = () => {
+      if (hasPendingRecoveryMigrationFrom(draftId)) {
+        pendingMigrationSources.set(realKey, {
+          ...sourceEntry,
+          launching: false,
+        });
+        persistDraftSessions(drafts());
+        onRecoveryMigrationSettled(draftId, () => {
+          if (pendingMigrationSources.get(realKey)?.id === draftId) {
+            pendingMigrationSources.delete(realKey);
+            removeDraftStorage(draftId);
+            persistDraftSessions(drafts());
+          }
+        });
+        return;
+      }
       if (pendingMigrationSources.get(realKey)?.id === draftId) {
         pendingMigrationSources.delete(realKey);
       }
       removeDraftStorage(draftId);
       persistDraftSessions(drafts());
+    };
+    if (!requiresDestPersistence) {
+      finishWhenRecoverySettled();
       return;
     }
     const targetSeq =
@@ -2438,11 +2478,7 @@ export async function live(): Promise<Live> {
       persisted &&
       getConfirmedDraftWriteSeq("prompt_drafts", realKey) >= targetSeq
     ) {
-      if (pendingMigrationSources.get(realKey)?.id === draftId) {
-        pendingMigrationSources.delete(realKey);
-      }
-      removeDraftStorage(draftId);
-      persistDraftSessions(drafts());
+      finishWhenRecoverySettled();
       return;
     }
     // Destination write failed or has not yet been confirmed: retain source draft intact in durable storage & storedDraftSessions
@@ -2454,9 +2490,7 @@ export async function live(): Promise<Live> {
       realKey,
       () => {
         if (pendingMigrationSources.get(realKey)?.id === draftId) {
-          pendingMigrationSources.delete(realKey);
-          removeDraftStorage(draftId);
-          persistDraftSessions(drafts());
+          finishWhenRecoverySettled();
         }
       },
       targetSeq,
@@ -2612,7 +2646,8 @@ export async function live(): Promise<Live> {
     if (!cur || cur.launching) return;
     const nonEmpty = isDraftPayloadNonEmpty(getPromptDraft(draftId));
     const hasDocBuffers = hasSessionDirtyOrSavingBuffers(draftId);
-    if (!nonEmpty && !cur.explicitTitle && !hasDocBuffers) {
+    const hasComments = hasSessionCommentDrafts(draftId);
+    if (!nonEmpty && !cur.explicitTitle && !hasDocBuffers && !hasComments) {
       const next = drafts().filter((d) => d.id !== draftId);
       setDrafts(next);
       disposeSessionTerminal(draftId, call);
@@ -2626,6 +2661,8 @@ export async function live(): Promise<Live> {
       );
       setDrafts(next);
       persistDraftSessions(next);
+    } else {
+      persistDraftSessions(drafts());
     }
   }
   return {
@@ -2636,6 +2673,8 @@ export async function live(): Promise<Live> {
     reconnectNow,
     reconnectHost,
     dispose: () => {
+      unsubDirtySession();
+      unsubCommentDraftSession();
       dispose();
       call.dispose();
     },
@@ -3100,6 +3139,7 @@ export async function live(): Promise<Live> {
     },
     confirmQuit: async (opts) => {
       const ignorePersistence = Boolean(opts?.ignorePersistenceFailures);
+      const timeoutMs = opts?.flushTimeoutMs ?? 5000;
       if (!ignorePersistence) {
         flushPendingDraftWrites();
         flushPendingRecoveryWrites();
@@ -3138,7 +3178,6 @@ export async function live(): Promise<Live> {
           void retryAllFailedDraftWrites();
           void retryFailedRecoveryWrites();
         }
-        const timeoutMs = opts?.flushTimeoutMs ?? 5000;
         const deadline = Date.now() + timeoutMs;
         while (true) {
           flushPendingDraftWrites();
@@ -3207,6 +3246,61 @@ export async function live(): Promise<Live> {
             reasons.length > 1 ? ` (+${reasons.length - 1} more)` : "";
           const err = new Error(
             `Failed to save settings, drafts, or editor recovery state before quitting: ${first}${extra}`,
+          );
+          err.name = "PersistenceQuitError";
+          throw err;
+        }
+      } else {
+        // Even when bypassing prior persistence failures (e.g. Discard & quit),
+        // drain newly scheduled recovery deletions so discarded edits cannot
+        // resurrect on the next launch.
+        const deadline = Date.now() + timeoutMs;
+        while (true) {
+          const pendingDeletions = getPendingRecoveryDeletionPromises();
+          if (pendingDeletions.length === 0) break;
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
+            const err = new Error(
+              "Timed out waiting for discarded editor recovery snapshots to be deleted before quitting.",
+            );
+            err.name = "PersistenceQuitError";
+            throw err;
+          }
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const timeoutPromise = new Promise<"timeout">((resolve) => {
+            timer = setTimeout(() => resolve("timeout"), remaining);
+          });
+          const settled = await Promise.race([
+            Promise.all(pendingDeletions).then(() => "drained" as const),
+            timeoutPromise,
+          ]);
+          if (timer !== undefined) clearTimeout(timer);
+          if (settled === "timeout") {
+            const err = new Error(
+              "Timed out waiting for discarded editor recovery snapshots to be deleted before quitting.",
+            );
+            err.name = "PersistenceQuitError";
+            throw err;
+          }
+          const nextPending = getPendingRecoveryDeletionPromises();
+          if (
+            nextPending.length === 0 ||
+            (nextPending.length === pendingDeletions.length &&
+              nextPending.every((p, idx) => p === pendingDeletions[idx]))
+          ) {
+            break;
+          }
+        }
+        const deletionFailures = getRecoveryDeletionFailures();
+        if (deletionFailures.length > 0) {
+          const first =
+            deletionFailures[0]?.error ?? "Failed to delete recovery snapshot";
+          const extra =
+            deletionFailures.length > 1
+              ? ` (+${deletionFailures.length - 1} more)`
+              : "";
+          const err = new Error(
+            `Failed to clear discarded editor recovery state before quitting: ${first}${extra}`,
           );
           err.name = "PersistenceQuitError";
           throw err;

@@ -149,6 +149,25 @@ test.describe("R17 Shell dirty-quit guard, theme save errors, and clipboard noti
           dirtyCounts.push(req.count);
           return reply({ applied: true });
         }
+        if (
+          req.type === "put_client_store_entry" &&
+          req.namespace === "dirty_buffers" &&
+          req.value !== null &&
+          req.value !== undefined
+        ) {
+          return ws.send(
+            JSON.stringify({
+              id,
+              res: {
+                ok: false,
+                error: {
+                  code: "store_error",
+                  message: "Recovery persistence unavailable",
+                },
+              },
+            }),
+          );
+        }
         if (req.type === "confirm_quit") {
           confirmQuitCalls += 1;
           return reply({ applied: true });

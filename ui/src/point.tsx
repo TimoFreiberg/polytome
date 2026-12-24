@@ -14,6 +14,7 @@ import {
 } from "./keys";
 import { CommentEditor } from "./CommentEditor";
 import {
+  buildPointCommentDraftKey,
   clearCommentDraft,
   getCommentDraft,
   recordCommentDraftEdit,
@@ -321,16 +322,7 @@ export function Point(p: { client: Live; sessionKey: string }) {
     };
   }
   function pointCommentDraftKey(r: NewReferenceInput): string {
-    return (
-      "point:" +
-      JSON.stringify([
-        p.sessionKey,
-        r.source,
-        r.pane,
-        r.anchor ?? "",
-        r.title,
-      ])
-    );
+    return buildPointCommentDraftKey(p.sessionKey, r);
   }
   function pop(r: NewReferenceInput, x: number, y: number, editing: boolean) {
     if (editing && r.pane && r.pane !== "chat") {
