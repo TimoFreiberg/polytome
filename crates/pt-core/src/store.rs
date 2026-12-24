@@ -226,7 +226,9 @@ struct DraftRecordFile {
     value: Value,
 }
 
-fn acquire_draft_lock(lock_path: &Path) -> Result<std::fs::File> {
+struct DraftLock(#[allow(dead_code)] std::fs::File);
+
+fn acquire_draft_lock(lock_path: &Path) -> Result<DraftLock> {
     if let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create state directory {}", parent.display()))?;
@@ -243,7 +245,7 @@ fn acquire_draft_lock(lock_path: &Path) -> Result<std::fs::File> {
         .with_context(|| format!("open draft lock {}", lock_path.display()))?;
     file.lock()
         .with_context(|| format!("acquire exclusive draft lock {}", lock_path.display()))?;
-    Ok(file)
+    Ok(DraftLock(file))
 }
 
 fn collect_blob_digests_from_value(value: &Value, out: &mut BTreeSet<String>) {
@@ -301,11 +303,20 @@ impl DraftRecordStore {
             record_digests: BTreeMap::new(),
         };
 
-        let _lock = if store.drafts_dir.exists() || store.attachments_dir.exists() {
-            Some(acquire_draft_lock(&store.lock_path)?)
-        } else {
-            None
-        };
+        let has_drafts_dir = store.drafts_dir.try_exists().with_context(|| {
+            format!("stat drafts directory {}", store.drafts_dir.display())
+        })?;
+        let has_attachments_dir = store.attachments_dir.try_exists().with_context(|| {
+            format!(
+                "stat draft attachments directory {}",
+                store.attachments_dir.display()
+            )
+        })?;
+        if !has_drafts_dir && !has_attachments_dir {
+            return Ok(store);
+        }
+
+        let lock = acquire_draft_lock(&store.lock_path)?;
 
         let mut paths = Vec::new();
         let mut had_quarantine = false;
@@ -383,7 +394,7 @@ impl DraftRecordStore {
         }
 
         if !had_quarantine {
-            store.collect_orphaned_blobs();
+            store.collect_orphaned_blobs(&lock);
         }
 
         Ok(store)
@@ -426,7 +437,7 @@ impl DraftRecordStore {
     }
 
     fn put(&mut self, ns: DraftNamespace, key: String, value: Option<Value>) -> Result<()> {
-        let _lock = acquire_draft_lock(&self.lock_path)?;
+        let lock = acquire_draft_lock(&self.lock_path)?;
         let path = self.record_path(ns, &key);
         let old_digests = self
             .record_digests
@@ -445,7 +456,7 @@ impl DraftRecordStore {
                 ) {
                     Ok(v) => v,
                     Err(err) => {
-                        self.rollback_created_blobs(&created_blobs);
+                        self.rollback_created_blobs(&lock, &created_blobs);
                         return Err(err);
                     }
                 };
@@ -462,7 +473,7 @@ impl DraftRecordStore {
                     Ok(())
                 })();
                 if let Err(err) = write_res {
-                    self.rollback_created_blobs(&created_blobs);
+                    self.rollback_created_blobs(&lock, &created_blobs);
                     return Err(err);
                 }
 
@@ -479,7 +490,7 @@ impl DraftRecordStore {
                 } else {
                     self.record_digests.insert((ns, key), new_digests.clone());
                 }
-                self.prune_unreferenced_blobs(&old_digests, &new_digests);
+                self.prune_unreferenced_blobs(&lock, &old_digests, &new_digests);
             }
             None => {
                 match std::fs::remove_file(&path) {
@@ -499,18 +510,18 @@ impl DraftRecordStore {
                     }
                 }
                 self.record_digests.remove(&(ns, key));
-                self.prune_unreferenced_blobs(&old_digests, &BTreeSet::new());
+                self.prune_unreferenced_blobs(&lock, &old_digests, &BTreeSet::new());
             }
         }
         Ok(())
     }
 
-    /// Scans the actual on-disk `drafts/` directory (must be called while holding
-    /// the exclusive draft lock) to collect all live `blob_sha256` references.
+    /// Scans the actual on-disk `drafts/` directory while holding the exclusive
+    /// draft lock to collect all live `blob_sha256` references.
     /// Returns `DiskBlobScan::UnsafeToGc` if any `.corrupt-` quarantined file or
     /// unreadable/malformed draft record is present so destructive blob GC never
     /// strips blobs needed for manual recovery or written by another process.
-    fn scan_disk_blob_references(&self) -> DiskBlobScan {
+    fn scan_disk_blob_references(&self, _lock: &DraftLock) -> DiskBlobScan {
         let entries = match std::fs::read_dir(&self.drafts_dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -554,6 +565,7 @@ impl DraftRecordStore {
 
     fn prune_unreferenced_blobs(
         &self,
+        lock: &DraftLock,
         old_digests: &BTreeSet<String>,
         new_digests: &BTreeSet<String>,
     ) {
@@ -564,7 +576,7 @@ impl DraftRecordStore {
         if candidates.is_empty() {
             return;
         }
-        let DiskBlobScan::LiveDigests(disk_referenced) = self.scan_disk_blob_references() else {
+        let DiskBlobScan::LiveDigests(disk_referenced) = self.scan_disk_blob_references(lock) else {
             return;
         };
         for digest in candidates {
@@ -579,11 +591,11 @@ impl DraftRecordStore {
         }
     }
 
-    fn rollback_created_blobs(&self, created_blobs: &BTreeSet<String>) {
+    fn rollback_created_blobs(&self, lock: &DraftLock, created_blobs: &BTreeSet<String>) {
         if created_blobs.is_empty() {
             return;
         }
-        let DiskBlobScan::LiveDigests(disk_referenced) = self.scan_disk_blob_references() else {
+        let DiskBlobScan::LiveDigests(disk_referenced) = self.scan_disk_blob_references(lock) else {
             return;
         };
         for digest in created_blobs {
@@ -598,8 +610,8 @@ impl DraftRecordStore {
         }
     }
 
-    fn collect_orphaned_blobs(&self) {
-        let DiskBlobScan::LiveDigests(disk_referenced) = self.scan_disk_blob_references() else {
+    fn collect_orphaned_blobs(&self, lock: &DraftLock) {
+        let DiskBlobScan::LiveDigests(disk_referenced) = self.scan_disk_blob_references(lock) else {
             return;
         };
         let Ok(entries) = std::fs::read_dir(&self.attachments_dir) else {
@@ -3053,16 +3065,18 @@ mod tests {
 
         // 2. Rollback of `rollback_digest` must NOT delete it because the peer's on-disk
         //    draft record references it.
+        let lock = acquire_draft_lock(&store.drafts.lock_path).expect("acquire draft lock");
         let mut created = BTreeSet::new();
         created.insert(rollback_digest.clone());
-        store.drafts.rollback_created_blobs(&created);
+        store.drafts.rollback_created_blobs(&lock, &created);
         assert!(
             rollback_blob_path.is_file(),
             "blob referenced by another on-disk draft record must not be deleted during rollback"
         );
 
         // 3. Startup orphan GC on the stale in-memory store must NOT delete either peer blob.
-        store.drafts.collect_orphaned_blobs();
+        store.drafts.collect_orphaned_blobs(&lock);
+        drop(lock);
         assert!(
             dir.join("draft-attachments").join(&shared_digest).is_file(),
             "startup GC must preserve blob referenced by peer on-disk record"
@@ -3070,6 +3084,96 @@ mod tests {
         assert!(
             rollback_blob_path.is_file(),
             "startup GC must preserve rollback blob referenced by peer on-disk record"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draft_load_skips_lock_when_unused_and_waits_for_lock_before_gc() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-lock-guarded-gc-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        // 1. Fresh state dir with neither drafts/ nor draft-attachments/ returns an empty
+        //    store immediately without creating `.drafts.lock` or running GC.
+        let empty = ClientStore::load(&dir).expect("load unused state dir");
+        assert!(empty.snapshot().prompt_drafts.is_empty());
+        assert!(empty.snapshot().interview_drafts.is_empty());
+        assert!(
+            !dir.join(".drafts.lock").exists(),
+            "loading an unused state dir must not create .drafts.lock"
+        );
+
+        // 2. Simulate a peer holding `.drafts.lock` after creating `draft-attachments/<digest>`
+        //    but before publishing the referencing draft record in `drafts/`.
+        let peer_bytes = b"peer-in-flight-attachment";
+        let peer_b64 = base64::engine::general_purpose::STANDARD.encode(peer_bytes);
+        let peer_digest = sha256_hex(peer_bytes);
+
+        let peer_lock = acquire_draft_lock(&dir.join(".drafts.lock")).expect("acquire peer lock");
+        let attachments_dir = dir.join("draft-attachments");
+        std::fs::create_dir_all(&attachments_dir).expect("create draft-attachments dir");
+        let blob_path = attachments_dir.join(&peer_digest);
+        std::fs::write(&blob_path, peer_bytes).expect("write in-flight blob");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let loader_dir = dir.clone();
+        let loader = std::thread::spawn(move || {
+            let res = ClientStore::load(&loader_dir);
+            let _ = tx.send(res);
+        });
+
+        // While the peer holds `.drafts.lock`, the loader must block before scanning/GC
+        // and must not delete the unpublished blob.
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(150)).is_err(),
+            "ClientStore::load must wait on .drafts.lock before scanning or running GC"
+        );
+        assert!(
+            blob_path.is_file(),
+            "in-flight attachment blob must not be collected while peer holds .drafts.lock"
+        );
+
+        // Peer finishes publishing its draft record and releases `.drafts.lock`.
+        let drafts_dir = dir.join("drafts");
+        std::fs::create_dir_all(&drafts_dir).expect("create drafts dir");
+        let record_path = drafts_dir.join(format!(
+            "{}-{}.json",
+            DraftNamespace::Prompt.file_prefix(),
+            sha256_hex("local:peer-flight".as_bytes())
+        ));
+        let peer_record = DraftRecordFile {
+            schema_version: CURRENT_STORE_SCHEMA_VERSION,
+            namespace: DraftNamespace::Prompt.as_str().to_string(),
+            key: "local:peer-flight".to_string(),
+            value: json!({
+                "parts": ["from peer"],
+                "images": [{ "media_type": "image/png", "blob_sha256": peer_digest }]
+            }),
+        };
+        std::fs::write(
+            &record_path,
+            serde_json::to_vec_pretty(&peer_record).expect("serialize peer record"),
+        )
+        .expect("write peer record");
+        drop(peer_lock);
+
+        let loaded = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("loader must finish once .drafts.lock is released")
+            .expect("load after peer release");
+        loader.join().expect("join loader thread");
+
+        assert!(
+            blob_path.is_file(),
+            "published peer attachment blob must survive startup GC"
+        );
+        assert_eq!(
+            loaded.snapshot().prompt_drafts["local:peer-flight"]["images"][0]["data_base64"],
+            peer_b64
         );
 
         let _ = std::fs::remove_dir_all(&dir);
