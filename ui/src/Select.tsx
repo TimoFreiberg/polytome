@@ -3,6 +3,7 @@ import { Portal } from "solid-js/web";
 import { Check, ChevronDown } from "lucide-solid";
 import { registerInteractionScope } from "./interactionScope";
 import { getTopModalId, registerModalPopover, useModalId } from "./Modal";
+import { createPointerHoverGuard } from "./pointerHover";
 
 export interface SelectOption<T extends string = string> {
   value: T;
@@ -44,6 +45,7 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
 
   const [open, setOpen] = createSignal(false);
   const [activeIdx, setActiveIdx] = createSignal(0);
+  const pointerHover = createPointerHoverGuard();
   const [menuPos, setMenuPos] = createSignal({
     left: 0,
     top: 0,
@@ -100,6 +102,7 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
     if (p.disabled) return;
     p.onOpen?.();
     const selIdx = p.options.findIndex((o) => o.value === p.value && !o.disabled);
+    pointerHover.reset();
     setActiveIdx(selIdx >= 0 ? selIdx : Math.max(0, firstEnabledIndex(0, 1)));
     computePosition();
     setOpen(true);
@@ -183,6 +186,7 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
         const dir: 1 | -1 = ev.key === "ArrowDown" ? 1 : -1;
         const next = firstEnabledIndex(activeIdx() + dir, dir);
         if (next >= 0) {
+          pointerHover.reset();
           setActiveIdx(next);
           menuEl
             ?.querySelector<HTMLElement>(`[data-select-idx="${next}"]`)
@@ -199,6 +203,7 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
             ? firstEnabledIndex(0, 1)
             : firstEnabledIndex(p.options.length - 1, -1);
         if (next >= 0) {
+          pointerHover.reset();
           setActiveIdx(next);
           menuEl
             ?.querySelector<HTMLElement>(`[data-select-idx="${next}"]`)
@@ -248,6 +253,7 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
         if (match >= 0) {
           ev.preventDefault();
           ev.stopPropagation();
+          pointerHover.reset();
           setActiveIdx(match);
           menuEl
             ?.querySelector<HTMLElement>(`[data-select-idx="${match}"]`)
@@ -389,8 +395,9 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
                       data-select-idx={i()}
                       data-select-value={opt.value}
                       data-kbd-focus={isActive() ? "true" : undefined}
-                      onMouseEnter={() => {
-                        if (!opt.disabled) setActiveIdx(i());
+                      onMouseMove={(e) => {
+                        if (opt.disabled) return;
+                        pointerHover.onMove(e, () => setActiveIdx(i()));
                       }}
                       onClick={() => selectOption(opt)}
                     >

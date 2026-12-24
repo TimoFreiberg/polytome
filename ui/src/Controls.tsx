@@ -19,6 +19,7 @@ import type {
 } from "./bridge-contract";
 import { binding, isImeEvent, pretty } from "./keys";
 import { hasOpenModal, MODAL_OPENED_EVENT } from "./Modal";
+import { createPointerHoverGuard } from "./pointerHover";
 import { shortcutTitle } from "./Tooltip";
 
 export type SessionPopupKind =
@@ -198,6 +199,7 @@ export function SessionFooter(p: {
   const [err, setErr] = createSignal<string | null>(null);
   const [modelQuery, setModelQuery] = createSignal("");
   const [activeModelIdx, setActiveModelIdx] = createSignal(0);
+  const modelHover = createPointerHoverGuard();
   const [kbdIdx, setKbdIdx] = createSignal(0);
   const [goalDraft, setGoalDraft] = createSignal("");
   let instructionRevision = 0;
@@ -389,6 +391,7 @@ export function SessionFooter(p: {
       setModelQuery("");
       const idx = c().models.findIndex((m) => isModelActive(m));
       setActiveModelIdx(Math.max(0, idx));
+      modelHover.reset();
     }
     setPopup(next);
     const seq = popupInstanceSeq;
@@ -554,6 +557,7 @@ export function SessionFooter(p: {
           e.preventDefault();
           e.stopPropagation();
           const next = (activeModelIdx() + delta + list.length) % list.length;
+          modelHover.reset();
           setActiveModelIdx(next);
           const group = popEl.querySelector<HTMLElement>(
             `[data-model-group="${next}"]`,
@@ -970,6 +974,7 @@ export function SessionFooter(p: {
             value={modelQuery()}
             onInput={(e) => {
               setModelQuery(e.currentTarget.value);
+              modelHover.reset();
               setActiveModelIdx(0);
             }}
           />
@@ -1003,8 +1008,11 @@ export function SessionFooter(p: {
                         "kbd-active": isTargeted(),
                       }}
                       disabled={off()}
-                      onFocus={activateRow}
-                      onMouseEnter={activateRow}
+                      onFocus={() => {
+                        modelHover.reset();
+                        activateRow();
+                      }}
+                      onMouseMove={(e) => modelHover.onMove(e, activateRow)}
                       onClick={() => selectModel(m)}
                     >
                       <span class="fill truncate">{m.locator}</span>

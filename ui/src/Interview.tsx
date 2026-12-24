@@ -26,6 +26,7 @@ import type { PendingInterrogative } from "./bridge-contract";
 import { openExternalUrl } from "./transport";
 import { Markdown } from "./Transcript";
 import { registerInteractionScope } from "./interactionScope";
+import { createPointerHoverGuard } from "./pointerHover";
 import {
   KEYBOARD_GRACE_MS,
   interviewPlanLabel,
@@ -309,6 +310,7 @@ export function Interview(p: Props) {
     [scope, setScope] = createSignal(""),
     [scopeOpen, setScopeOpen] = createSignal(false),
     [scopeActiveIdx, setScopeActiveIdx] = createSignal(0),
+    scopeHover = createPointerHoverGuard(),
     [scopePos, setScopePos] = createSignal({
       top: 8,
       left: 8,
@@ -384,6 +386,7 @@ export function Interview(p: Props) {
     if (pending()) return;
     const targets = permissionScopeTargets();
     const selIdx = targets.indexOf(scope());
+    scopeHover.reset();
     setScopeActiveIdx(selIdx >= 0 ? selIdx : 0);
     positionScopeMenu();
     setScopeOpen(true);
@@ -848,6 +851,7 @@ export function Interview(p: Props) {
           e.key,
         );
         if (next >= 0) {
+          scopeHover.reset();
           setScopeActiveIdx(next);
           scopeMenuEl
             ?.querySelector<HTMLElement>(`[data-permission-scope-idx="${next}"]`)
@@ -1516,8 +1520,10 @@ export function Interview(p: Props) {
                                         data-kbd-focus={
                                           isKbdActive() ? "true" : undefined
                                         }
-                                        onMouseEnter={() =>
-                                          setScopeActiveIdx(idx())
+                                        onMouseMove={(e) =>
+                                          scopeHover.onMove(e, () =>
+                                            setScopeActiveIdx(idx()),
+                                          )
                                         }
                                         onClick={() =>
                                           selectScopeTarget(target)

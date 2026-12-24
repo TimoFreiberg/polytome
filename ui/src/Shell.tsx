@@ -17,6 +17,7 @@ import {
   installPaneFindBridge,
 } from "./paneRouter";
 import { Modal, hasOpenModal } from "./Modal";
+import { createPointerHoverGuard } from "./pointerHover";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { Select, type SelectOption } from "./Select";
 import { SwitchRow } from "./SwitchRow";
@@ -725,6 +726,11 @@ export function Shell(p: {
     [hostAlias, setHostAlias] = createSignal(""),
     [hostNote, setHostNote] = createSignal(""),
     [modalKbdIdx, setModalKbdIdx] = createSignal(0),
+    modalHover = createPointerHoverGuard(),
+    resetModalKbdIdx = (idx = 0) => {
+      modalHover.reset();
+      setModalKbdIdx(idx);
+    },
     [projectRows, setProjectRows] = createSignal<ProjectCandidateEntry[]>([]),
     [projectRoots, setProjectRoots] = createSignal<string[]>(["~/src"]),
     [rootsOpen, setRootsOpen] = createSignal(false),
@@ -1883,7 +1889,7 @@ export function Shell(p: {
     setRecordConflict(null);
     setShortcutQuery("");
     search("");
-    setModalKbdIdx(0);
+    resetModalKbdIdx(0);
     setReturnToPicker(false);
     setRootsOpen(false);
     setRootsSaved(false);
@@ -2375,7 +2381,7 @@ export function Shell(p: {
   function selectCurrentProjectIndex(items: ProjectCandidateEntry[]) {
     const cur = destinationFromSession(current());
     if (!cur) {
-      setModalKbdIdx(0);
+      resetModalKbdIdx(0);
       return;
     }
     const cleanCur = cur.projectPath.replace(/\/+$/, "");
@@ -2384,12 +2390,12 @@ export function Shell(p: {
       .findIndex((p) =>
         p.host_id === cur.hostId && p.project_path.replace(/\/+$/, "") === cleanCur,
       );
-    setModalKbdIdx(idx >= 0 ? idx : 0);
+    resetModalKbdIdx(idx >= 0 ? idx : 0);
     scrollPickerSelectionIntoView();
   }
   function selectPickerHost(host: string) {
     setPickerHost(host);
-    setModalKbdIdx(0);
+    resetModalKbdIdx(0);
     setRootsOpen(false);
     document.querySelector<HTMLInputElement>(".picker-toolbar input")?.focus();
   }
@@ -2404,7 +2410,7 @@ export function Shell(p: {
       setPickerHost("local");
       if (modal() === "Open project" || returnToPicker()) {
         search("");
-        setModalKbdIdx(0);
+        resetModalKbdIdx(0);
         setRootsOpen(false);
         if (modal() === "Open project") {
           selectCurrentProjectIndex(projectRows());
@@ -2436,7 +2442,7 @@ export function Shell(p: {
         if (!query().trim()) {
           selectCurrentProjectIndex(res.projects);
         } else {
-          setModalKbdIdx(0);
+          resetModalKbdIdx(0);
         }
       })
       .catch((e) => {
@@ -2686,7 +2692,7 @@ export function Shell(p: {
           const nextIdx =
             (curIdx + (e.key === "ArrowDown" ? 1 : -1) + opts.length) %
             opts.length;
-          setModalKbdIdx(nextIdx);
+          resetModalKbdIdx(nextIdx);
           opts[nextIdx]?.scrollIntoView({ block: "nearest" });
         }
       }
@@ -5970,7 +5976,7 @@ export function Shell(p: {
                   value={query()}
                   onInput={(e) => {
                     search(e.currentTarget.value);
-                    setModalKbdIdx(0);
+                    resetModalKbdIdx(0);
                   }}
                 />
                 <Select
@@ -6125,7 +6131,9 @@ export function Shell(p: {
                                 entry.idx === modalKbdIdx() ? "true" : undefined
                               }
                               classList={{ chosen: entry.idx === modalKbdIdx() }}
-                              onMouseEnter={() => setModalKbdIdx(entry.idx)}
+                              onMouseMove={(e) =>
+                                modalHover.onMove(e, () => setModalKbdIdx(entry.idx))
+                              }
                               onClick={() => pickProjectFromModal(entry.item.dest)}
                             >
                               <Folder />
@@ -6231,7 +6239,7 @@ export function Shell(p: {
                   value={query()}
                   onInput={(e) => {
                     search(e.currentTarget.value);
-                    setModalKbdIdx(0);
+                    resetModalKbdIdx(0);
                     fetchHistory(e.currentTarget.value);
                   }}
                 />
@@ -6261,7 +6269,9 @@ export function Shell(p: {
                         i() === modalKbdIdx() ? "true" : undefined
                       }
                       classList={{ chosen: i() === modalKbdIdx() }}
-                      onMouseEnter={() => setModalKbdIdx(i())}
+                      onMouseMove={(e) =>
+                        modalHover.onMove(e, () => setModalKbdIdx(i()))
+                      }
                       onClick={() => void resumeHistory(entry)}
                     >
                       <History class="archive-row-icon" aria-hidden="true" />
@@ -6307,7 +6317,9 @@ export function Shell(p: {
                           rowIdx() === modalKbdIdx() ? "true" : undefined
                         }
                         classList={{ chosen: rowIdx() === modalKbdIdx() }}
-                        onMouseEnter={() => setModalKbdIdx(rowIdx())}
+                        onMouseMove={(e) =>
+                          modalHover.onMove(e, () => setModalKbdIdx(rowIdx()))
+                        }
                         onClick={() => restore(x.id)}
                       >
                         <ArchiveRestore class="archive-row-icon" aria-hidden="true" />

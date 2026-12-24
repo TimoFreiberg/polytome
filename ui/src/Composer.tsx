@@ -52,6 +52,7 @@ import { SessionFooter } from "./Controls";
 import { fileUriPath } from "./links";
 import { local, persist } from "./model";
 import { binding, isImeEvent, pretty, registerCommandHandlers } from "./keys";
+import { createPointerHoverGuard } from "./pointerHover";
 import type { StripActions } from "./Workbench";
 import { Point } from "./point";
 import {
@@ -466,6 +467,7 @@ export function Composer(p: {
     [sugMaxHeight, setSugMaxHeight] = createSignal(230),
     [sugIdx, setSugIdx] = createSignal(0),
     [sugMoved, setSugMoved] = createSignal(false),
+    sugHover = createPointerHoverGuard(),
     [suppressSuggest, setSuppressSuggest] = createSignal(false),
     [caretTick, bumpCaret] = createSignal(0),
     [dropping, setDropping] = createSignal(false),
@@ -3257,6 +3259,7 @@ export function Composer(p: {
           (v.aliases?.join(",") ?? "") === (next[i].aliases?.join(",") ?? ""),
       );
     if (!same) {
+      sugHover.reset();
       suggest(next);
       if (next.length === 0) {
         setSugIdx(0);
@@ -4643,10 +4646,12 @@ export function Composer(p: {
                       aria-selected={active()}
                       aria-disabled={stale() ? "true" : undefined}
                       data-suggestion-category={s.badge}
-                      onMouseEnter={() => {
+                      onMouseMove={(e) => {
                         if (stale()) return;
-                        setSugIdx(i());
-                        setSugMoved(true);
+                        sugHover.onMove(e, () => {
+                          setSugIdx(i());
+                          setSugMoved(true);
+                        });
                       }}
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => {
@@ -5397,6 +5402,7 @@ export function Composer(p: {
                     : delta > 0
                       ? 0
                       : selectableIndices.length - 1;
+                sugHover.reset();
                 setSugIdx(selectableIndices[nextPos]);
                 setSugMoved(true);
               }
