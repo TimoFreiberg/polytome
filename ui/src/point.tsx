@@ -492,10 +492,25 @@ export function Point(p: { client: Live; sessionKey: string }) {
     if (!el || !el.closest(".pane")) return null;
     return inspect(el, text, sel);
   }
+  function captureFocusedTerminalSelection(): TerminalSelectionSnapshot | null {
+    const activeTerminalPane =
+      document.activeElement instanceof Element
+        ? document.activeElement.closest<HTMLElement>("[data-terminal-pane]")
+        : null;
+    if (activeTerminalPane?.dataset.terminalSessionKey !== p.sessionKey) {
+      return null;
+    }
+    return captureTerminalSelection(p.sessionKey);
+  }
   function handlePaletteOpen(e: Event) {
     const detail = (e as CustomEvent<{ sessionKey?: string }>).detail;
     if (detail?.sessionKey && detail.sessionKey !== p.sessionKey) {
       stashedDomSelection = null;
+      return;
+    }
+    const h = hit();
+    if (h?.editing) {
+      stashedDomSelection = { ...h.r, note: note() };
       return;
     }
     const domSel = captureNonTerminalDomSelection();
@@ -503,7 +518,6 @@ export function Point(p: { client: Live; sessionKey: string }) {
       stashedDomSelection = domSel;
       return;
     }
-    const h = hit();
     stashedDomSelection = h && h.r.source !== "terminal" ? h.r : null;
   }
   function handlePaletteClose() {
@@ -521,10 +535,15 @@ export function Point(p: { client: Live; sessionKey: string }) {
     set();
   }
   function referSelection(): boolean {
-    const liveDom = captureNonTerminalDomSelection();
     const stashedDom = stashedDomSelection;
     stashedDomSelection = null;
     const stashedTerminal = consumeStashedTerminalSelection(p.sessionKey);
+    const currentHit = hit();
+    if (currentHit?.editing) {
+      add();
+      return true;
+    }
+    const liveDom = captureNonTerminalDomSelection();
     if (liveDom) {
       cancelPendingSelect();
       addReference(p.sessionKey, liveDom);
@@ -546,24 +565,17 @@ export function Point(p: { client: Live; sessionKey: string }) {
       mode(false);
       return true;
     }
-    if (!hit()) {
-      const activeTerminalPane =
-        document.activeElement instanceof Element
-          ? document.activeElement.closest<HTMLElement>("[data-terminal-pane]")
-          : null;
-      const liveTerminal =
-        activeTerminalPane?.dataset.terminalSessionKey === p.sessionKey
-          ? captureTerminalSelection(p.sessionKey)
-          : null;
-      if (liveTerminal) {
-        pop(buildTerminalReferenceInput(liveTerminal), 20, 20, false);
-      }
-    }
-    if (hit()) {
-      add();
+    if (!currentHit || currentHit.r.source === "terminal") {
+      const liveTerminal = captureFocusedTerminalSelection();
+      if (!liveTerminal) return false;
+      cancelPendingSelect();
+      addReference(p.sessionKey, buildTerminalReferenceInput(liveTerminal));
+      set();
+      mode(false);
       return true;
     }
-    return false;
+    add();
+    return true;
   }
   function commandContext(e: KeyboardEvent): CommandContext {
     return {
