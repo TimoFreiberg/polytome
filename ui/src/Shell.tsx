@@ -1411,7 +1411,14 @@ export function Shell(p: {
       .filter(Boolean)
       .join(" · ");
   }
+  let failedSshPrefVersion: number | undefined;
+  function discardFailedSshHostSave() {
+    if (failedSshPrefVersion === undefined) return;
+    c.clearFailedPrefWrite?.("ssh_hosts", failedSshPrefVersion);
+    failedSshPrefVersion = undefined;
+  }
   function manageHosts(alias = "", fromPicker = false) {
+    discardFailedSshHostSave();
     if (fromPicker) {
       setReturnToPicker(true);
       setModal("SSH Hosts");
@@ -1425,6 +1432,7 @@ export function Shell(p: {
     );
   }
   function resumePicker(host = pickerHost()) {
+    discardFailedSshHostSave();
     setReturnToPicker(false);
     setHostNote("");
     setArmedRemoveHost(null);
@@ -1474,10 +1482,12 @@ export function Shell(p: {
     setHostNote("");
     try {
       await c.configure(hosts);
+      failedSshPrefVersion = undefined;
       setHostAlias("");
       setHostNote("Saved");
       return true;
     } catch (e) {
+      failedSshPrefVersion = c.failedPrefWriteVersion?.("ssh_hosts");
       setHostNote(String(e));
     } finally {
       setSavingHosts(false);
@@ -1528,6 +1538,7 @@ export function Shell(p: {
               type="button"
               data-host-cancel-edit
               onClick={() => {
+                discardFailedSshHostSave();
                 setEditingHost("");
                 setHostAlias("");
                 setHostNote("");
@@ -1652,6 +1663,7 @@ export function Shell(p: {
     modal() === "Shortcuts" ||
     modal() === "SSH Hosts";
   function dialog(t = "", restoreFocus = true) {
+    discardFailedSshHostSave();
     skipRestore = !restoreFocus;
     setModal(t);
     if (t !== "Search sessions") setPaletteInitialQuery("");

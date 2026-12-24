@@ -161,6 +161,13 @@ export interface Live extends Client {
   savePrefs: (
     preferences: Partial<ClientStoreSnapshot["preferences"]>,
   ) => Promise<void>;
+  failedPrefWriteVersion: (
+    field: keyof ClientStoreSnapshot["preferences"],
+  ) => number | undefined;
+  clearFailedPrefWrite: (
+    field: keyof ClientStoreSnapshot["preferences"],
+    maxVersion?: number,
+  ) => void;
 }
 function attachments(v?: SessionViewSnapshot): Pane[] {
   const out: Pane[] = [{ id: "files", kind: "file", title: "Files" }];
@@ -2570,6 +2577,14 @@ export async function live(): Promise<Live> {
     },
     configure: async (hosts: SshHostInput[]) => {
       await configureSshHosts(hosts);
+    },
+    failedPrefWriteVersion: (field) => prefWriteFailures.get(field)?.version,
+    clearFailedPrefWrite: (field, maxVersion) => {
+      const failed = prefWriteFailures.get(field);
+      if (!failed) return;
+      if (maxVersion === undefined || failed.version <= maxVersion) {
+        prefWriteFailures.delete(field);
+      }
     },
     archive: async (id, confirmed): Promise<ArchiveOutcome> => {
       if (id.startsWith("new:")) {

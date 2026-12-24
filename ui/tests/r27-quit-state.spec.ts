@@ -491,4 +491,272 @@ test.describe("R27 quit generation threading, timeout escape path, and separate 
     ).toBe(true);
     expect(pageErrors).toEqual([]);
   });
+
+  test("cancelling a failed SSH host edit clears its retry so clean quit does not persist it", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    let bridgeWs: WebSocketRoute | null = null;
+    let failSshWrites = true;
+    const configureCalls: Array<{ hosts: Array<{ alias: string }> }> = [];
+    const confirmedProbeGens: Array<number | undefined> = [];
+
+    await page.routeWebSocket("**/api/bridge*", (ws) => {
+      bridgeWs = ws;
+      ws.onMessage((raw) => {
+        const { id, req } = JSON.parse(String(raw));
+        if (!req || typeof req.type !== "string") return;
+        const reply = (data: unknown = { applied: true }) =>
+          ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+        if (req.type === "get_bootstrap") {
+          return reply({
+            sessions: [makeSessionSummary("s1", "SSH Cancel Clean Quit")],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [
+              {
+                host_id: "ssh:prod-box",
+                label: "prod-box",
+                is_local: false,
+                connection_state: "connected",
+                last_error: null,
+              },
+            ],
+            client_store: {
+              preferences: {
+                theme_id: "polytome-dark",
+                ssh_hosts: [{ alias: "prod-box" }],
+              },
+              prompt_drafts: {},
+            },
+          });
+        }
+        if (req.type === "subscribe_session") {
+          return reply(makeView(req.session_key, "SSH Cancel Clean Quit"));
+        }
+        if (req.type === "configure_ssh_hosts") {
+          configureCalls.push({ hosts: req.hosts });
+          if (failSshWrites) {
+            return ws.send(
+              JSON.stringify({
+                id,
+                res: {
+                  ok: false,
+                  error: { code: "io_error", message: "SSH storage unavailable" },
+                },
+              }),
+            );
+          }
+          return reply({
+            hosts: (req.hosts as Array<{ alias: string }>).map((h) => ({
+              host_id: `ssh:${h.alias}`,
+              label: h.alias,
+              is_local: false,
+              connection_state: "connected",
+              last_error: null,
+            })),
+          });
+        }
+        if (req.type === "ack_quit_probe") {
+          return reply({ acknowledged: true, probe_gen: req.probe_gen ?? 41 });
+        }
+        if (req.type === "confirm_quit") {
+          confirmedProbeGens.push(req.probe_gen);
+          return reply({ applied: true });
+        }
+        return reply();
+      });
+    });
+
+    await page.goto("/?pt_token=test");
+    await expect(
+      page.getByText("Transcript answer for SSH Cancel Clean Quit."),
+    ).toBeVisible();
+
+    // 1. Open Settings -> SSH Hosts, edit prod-box -> prod-renamed, and fail the save.
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const settingsModal = page.getByRole("dialog", { name: "Settings" });
+    await settingsModal.getByRole("tab", { name: "SSH Hosts" }).click();
+    await settingsModal.locator('[data-host-edit="prod-box"]').click();
+    const aliasInput = settingsModal.locator("[data-host-select-form] input");
+    await aliasInput.fill("prod-renamed");
+    await settingsModal.locator('[data-host-select-form] button[type="submit"]').click();
+
+    await expect(settingsModal.locator(".host-form-note")).toContainText(
+      "SSH storage unavailable",
+    );
+    expect(configureCalls).toHaveLength(1);
+    expect(configureCalls[0]!.hosts).toEqual([{ alias: "prod-renamed" }]);
+
+    // 2. User cancels the failed SSH host edit.
+    await settingsModal.locator("[data-host-cancel-edit]").click();
+    await expect(settingsModal.locator("[data-host-cancel-edit]")).toHaveCount(0);
+
+    // 3. Storage recovers and user triggers quit -> completes cleanly without retrying SSH edit.
+    failSshWrites = false;
+    bridgeWs!.send(
+      JSON.stringify({
+        event: { type: "menu_action", action: "requestQuit", probe_gen: 41 },
+      }),
+    );
+
+    await expect.poll(() => confirmedProbeGens.length).toBe(1);
+    expect(confirmedProbeGens).toEqual([41]);
+    await expect(page.locator("[data-quit-confirm-modal]")).toHaveCount(0);
+    expect(configureCalls).toHaveLength(1);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("Save all & quit retries other failed writes without re-applying a cancelled SSH host edit", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    let bridgeWs: WebSocketRoute | null = null;
+    let failWrites = true;
+    const configureCalls: Array<{ hosts: Array<{ alias: string }> }> = [];
+    const savedDraftPayloads: Array<{ key: string; value: unknown }> = [];
+    const confirmedProbeGens: Array<number | undefined> = [];
+
+    await page.routeWebSocket("**/api/bridge*", (ws) => {
+      bridgeWs = ws;
+      ws.onMessage((raw) => {
+        const { id, req } = JSON.parse(String(raw));
+        if (!req || typeof req.type !== "string") return;
+        const reply = (data: unknown = { applied: true }) =>
+          ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+        if (req.type === "get_bootstrap") {
+          return reply({
+            sessions: [makeSessionSummary("s1", "SSH Cancel Save All Quit")],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [
+              {
+                host_id: "ssh:prod-box",
+                label: "prod-box",
+                is_local: false,
+                connection_state: "connected",
+                last_error: null,
+              },
+            ],
+            client_store: {
+              preferences: {
+                theme_id: "polytome-dark",
+                ssh_hosts: [{ alias: "prod-box" }],
+              },
+              prompt_drafts: {},
+            },
+          });
+        }
+        if (req.type === "subscribe_session") {
+          return reply(makeView(req.session_key, "SSH Cancel Save All Quit"));
+        }
+        if (req.type === "put_client_store_entry") {
+          if (failWrites) {
+            return ws.send(
+              JSON.stringify({
+                id,
+                res: {
+                  ok: false,
+                  error: { code: "io_error", message: "Disk full" },
+                },
+              }),
+            );
+          }
+          savedDraftPayloads.push({ key: req.key, value: req.value });
+          return reply({ applied: true });
+        }
+        if (req.type === "configure_ssh_hosts") {
+          configureCalls.push({ hosts: req.hosts });
+          if (failWrites) {
+            return ws.send(
+              JSON.stringify({
+                id,
+                res: {
+                  ok: false,
+                  error: { code: "io_error", message: "SSH storage unavailable" },
+                },
+              }),
+            );
+          }
+          return reply({
+            hosts: (req.hosts as Array<{ alias: string }>).map((h) => ({
+              host_id: `ssh:${h.alias}`,
+              label: h.alias,
+              is_local: false,
+              connection_state: "connected",
+              last_error: null,
+            })),
+          });
+        }
+        if (req.type === "ack_quit_probe") {
+          return reply({ acknowledged: true, probe_gen: req.probe_gen ?? 42 });
+        }
+        if (req.type === "confirm_quit") {
+          confirmedProbeGens.push(req.probe_gen);
+          return reply({ applied: true });
+        }
+        return reply();
+      });
+    });
+
+    await page.goto("/?pt_token=test");
+    await expect(
+      page.getByText("Transcript answer for SSH Cancel Save All Quit."),
+    ).toBeVisible();
+
+    // 1. Trigger a failed draft write so Save all & quit will run the retry loop.
+    const composer = page.locator("[data-composer]").first();
+    await composer.click();
+    await page.keyboard.type("keep this draft");
+
+    // 2. Edit SSH host -> fails -> click Cancel -> close Settings.
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const settingsModal = page.getByRole("dialog", { name: "Settings" });
+    await settingsModal.getByRole("tab", { name: "SSH Hosts" }).click();
+    await settingsModal.locator('[data-host-edit="prod-box"]').click();
+    await settingsModal.locator("[data-host-select-form] input").fill("prod-renamed");
+    await settingsModal.locator('[data-host-select-form] button[type="submit"]').click();
+    await expect(settingsModal.locator(".host-form-note")).toContainText(
+      "SSH storage unavailable",
+    );
+    expect(configureCalls).toHaveLength(1);
+
+    await settingsModal.locator("[data-host-cancel-edit]").click();
+    await settingsModal.getByRole("button", { name: "Close" }).click();
+    await expect(settingsModal).toHaveCount(0);
+
+    // 3. Request quit -> only the draft failure surfaces (not the cancelled SSH failure).
+    bridgeWs!.send(
+      JSON.stringify({
+        event: { type: "menu_action", action: "requestQuit", probe_gen: 42 },
+      }),
+    );
+    const quitModal = page.locator("[data-quit-confirm-modal]");
+    await expect(quitModal).toBeVisible();
+    await expect(quitModal).toContainText("Disk full");
+    await expect(quitModal).not.toContainText("SSH storage unavailable");
+
+    // 4. Storage recovers, user clicks "Save all & quit" -> draft is retried and saved,
+    // cancelled SSH edit is NOT persisted, and confirm_quit completes cleanly.
+    failWrites = false;
+    await page.locator("[data-quit-save]").click();
+
+    await expect.poll(() => confirmedProbeGens.length).toBe(1);
+    expect(confirmedProbeGens).toEqual([42]);
+    expect(
+      savedDraftPayloads.some(
+        (entry) =>
+          entry.key === "local:s1" &&
+          JSON.stringify(entry.value).includes("keep this draft"),
+      ),
+    ).toBe(true);
+    expect(configureCalls).toHaveLength(1);
+    expect(pageErrors).toEqual([]);
+  });
 });

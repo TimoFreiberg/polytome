@@ -165,6 +165,13 @@ export interface Client {
   savePrefs?: (
     preferences: Partial<ClientStoreSnapshot["preferences"]>,
   ) => Promise<void>;
+  failedPrefWriteVersion?: (
+    field: keyof ClientStoreSnapshot["preferences"],
+  ) => number | undefined;
+  clearFailedPrefWrite?: (
+    field: keyof ClientStoreSnapshot["preferences"],
+    maxVersion?: number,
+  ) => void;
   preferences?: () => ClientStoreSnapshot["preferences"];
 }
 export function isScratchProject(path?: string, name?: string): boolean {
