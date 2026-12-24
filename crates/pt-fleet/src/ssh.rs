@@ -199,6 +199,28 @@ async fn run_ssh_command(
     })
 }
 
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: JoinHandle<T>) -> Self {
+        Self(handle)
+    }
+
+    fn abort(&self) {
+        self.0.abort();
+    }
+
+    async fn join(mut self) -> Result<T, tokio::task::JoinError> {
+        (&mut self.0).await
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub(crate) async fn run_ssh_command_stream(
     ssh_bin: &std::ffi::OsStr,
     alias: &str,
@@ -228,7 +250,7 @@ pub(crate) async fn run_ssh_command_stream(
         .take()
         .ok_or_else(|| FleetError::Spawn("ssh: stderr pipe unavailable".to_string()))?;
 
-    let stderr_task = tokio::spawn(async move {
+    let stderr_task = AbortOnDrop::new(tokio::spawn(async move {
         let mut stderr = Vec::new();
         let mut chunk = vec![0u8; 8192];
         loop {
@@ -244,7 +266,7 @@ pub(crate) async fn run_ssh_command_stream(
             }
         }
         stderr
-    });
+    }));
 
     let mut chunk = vec![0u8; 32768];
     loop {
@@ -267,7 +289,7 @@ pub(crate) async fn run_ssh_command_stream(
     }
 
     let status = child.wait().await?;
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.join().await.unwrap_or_default();
     Ok(SshStreamStatus {
         status: status.code(),
         stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
@@ -1620,6 +1642,117 @@ mod tests {
         assert_eq!(status.stderr.len(), MAX_SSH_STREAM_STDERR_BYTES);
         assert!(status.stderr.bytes().all(|b| b == b'e'));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_run_ssh_command_stream_aborts_stderr_reader_and_closes_pipe() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct KillPidOnDrop(Option<i32>);
+        impl Drop for KillPidOnDrop {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0 {
+                    unsafe {
+                        let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "pt-fleet-ssh-stream-cancel-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let grandchild_pid_tmp = dir.join("grandchild.pid.tmp");
+        let grandchild_pid_file = dir.join("grandchild.pid");
+        let closed_marker = dir.join("stderr-closed");
+        let fake_ssh = dir.join("ssh");
+        // Spawn a grandchild that inherits stderr and keeps writing to it until the read end
+        // is closed (EPIPE). Dropping `run_ssh_command_stream` kills the direct child, so the
+        // stderr pipe only closes if the stderr reader task is aborted on drop.
+        let script = format!(
+            "#!/bin/sh\n(\n  trap '' PIPE\n  echo $$ > '{gc_tmp}'\n  mv '{gc_tmp}' '{gc_pid}'\n  while printf 'x' >&2 2>/dev/null; do\n    sleep 0.02\n  done\n  echo closed > '{closed}'\n) </dev/null >/dev/null &\nprintf 'ready\\n'\nexec sleep 60\n",
+            gc_tmp = grandchild_pid_tmp.display(),
+            gc_pid = grandchild_pid_file.display(),
+            closed = closed_marker.display(),
+        );
+        std::fs::write(&fake_ssh, script).expect("write fake ssh");
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake ssh");
+
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
+        let mut ready_tx = Some(ready_tx);
+        let mut seen_stdout = Vec::new();
+        let mut on_stdout = |chunk: &[u8]| {
+            seen_stdout.extend_from_slice(chunk);
+            if seen_stdout.windows(b"ready".len()).any(|w| w == b"ready") {
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+            Ok(())
+        };
+
+        let wait_ready_and_grandchild = async {
+            let _ = ready_rx.await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(raw) = std::fs::read_to_string(&grandchild_pid_file) {
+                    if let Ok(pid) = raw.trim().parse::<i32>() {
+                        if pid > 1 {
+                            return pid;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("timed out waiting for grandchild pidfile");
+        };
+
+        let mut grandchild_guard = KillPidOnDrop(None);
+        {
+            let fut = run_ssh_command_stream(
+                fake_ssh.as_os_str(),
+                "cancel-stream-host",
+                "ignored",
+                &mut on_stdout,
+            );
+            tokio::pin!(fut);
+            let gc_pid = tokio::select! {
+                res = &mut fut => panic!("blocking fake ssh exited unexpectedly: {res:?}"),
+                pid = wait_ready_and_grandchild => pid,
+            };
+            grandchild_guard.0 = Some(gc_pid);
+            // Dropping `fut` here simulates cancelling `run_ssh_command_stream`.
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !closed_marker.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "stderr pipe remained open after cancelling run_ssh_command_stream (stderr reader task leaked)"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let gc_pid = grandchild_guard.0.expect("grandchild pid");
+        let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let rc = unsafe { libc::kill(gc_pid as libc::pid_t, 0) };
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if rc == -1 && err == Some(libc::ESRCH) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < exit_deadline,
+                "grandchild pid {gc_pid} did not exit after stderr pipe closed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        grandchild_guard.0 = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

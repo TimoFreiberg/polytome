@@ -72,6 +72,7 @@ struct StreamingLineSlicer {
     max_slice_bytes: usize,
     total_bytes: usize,
     slice_bytes: usize,
+    decoded_slice_bytes: usize,
     current_line: u32,
     current_line_has_bytes: bool,
     current_buf: Vec<u8>,
@@ -114,6 +115,7 @@ impl StreamingLineSlicer {
             max_slice_bytes,
             total_bytes: 0,
             slice_bytes: 0,
+            decoded_slice_bytes: 0,
             current_line: 1,
             current_line_has_bytes: false,
             current_buf: Vec::new(),
@@ -127,13 +129,21 @@ impl StreamingLineSlicer {
         self.current_line >= self.start_line && self.current_line <= self.effective_end
     }
 
-    fn flush_in_range_line(&mut self) {
+    fn flush_in_range_line(&mut self) -> Result<(), FleetError> {
         while self.current_buf.last() == Some(&b'\r') {
             self.current_buf.pop();
         }
-        self.lines
-            .push(String::from_utf8_lossy(&self.current_buf).into_owned());
+        let decoded = String::from_utf8_lossy(&self.current_buf).into_owned();
         self.current_buf.clear();
+        self.decoded_slice_bytes = self.decoded_slice_bytes.saturating_add(decoded.len());
+        if self.decoded_slice_bytes > self.max_slice_bytes {
+            return Err(FleetError::InvalidArgument(format!(
+                "requested line slice exceeds maximum size of {} bytes",
+                self.max_slice_bytes
+            )));
+        }
+        self.lines.push(decoded);
+        Ok(())
     }
 
     fn push(&mut self, chunk: &[u8]) -> Result<(), FleetError> {
@@ -166,7 +176,7 @@ impl StreamingLineSlicer {
             }
             if let Some(idx) = nl {
                 if self.in_range() {
-                    self.flush_in_range_line();
+                    self.flush_in_range_line()?;
                 }
                 self.completed_lines = self.completed_lines.saturating_add(1);
                 self.current_line = self.current_line.saturating_add(1);
@@ -179,16 +189,16 @@ impl StreamingLineSlicer {
         Ok(())
     }
 
-    fn finish(mut self) -> VcsFileLinesResponse {
+    fn finish(mut self) -> Result<VcsFileLinesResponse, FleetError> {
         if self.current_line_has_bytes {
             if self.in_range() {
-                self.flush_in_range_line();
+                self.flush_in_range_line()?;
             }
             self.completed_lines = self.completed_lines.saturating_add(1);
         }
         let total_lines = self.completed_lines;
         if total_lines == 0 || self.start_line > total_lines {
-            return VcsFileLinesResponse {
+            return Ok(VcsFileLinesResponse {
                 path: self.path,
                 start_line: self.start_line,
                 end_line: self.start_line.saturating_sub(1),
@@ -196,12 +206,12 @@ impl StreamingLineSlicer {
                 total_lines,
                 truncated: false,
                 has_more: false,
-            };
+            });
         }
         let clamped_end = self.effective_end.min(total_lines);
         let truncated = self.effective_end < self.end_line && clamped_end < total_lines;
         let has_more = clamped_end < total_lines;
-        VcsFileLinesResponse {
+        Ok(VcsFileLinesResponse {
             path: self.path,
             start_line: self.start_line,
             end_line: clamped_end,
@@ -209,7 +219,7 @@ impl StreamingLineSlicer {
             total_lines,
             truncated,
             has_more,
-        }
+        })
     }
 }
 
@@ -222,7 +232,7 @@ fn slice_file_lines(
 ) -> Result<VcsFileLinesResponse, FleetError> {
     let mut slicer = StreamingLineSlicer::new(path, start_line, end_line)?;
     slicer.push(content.as_bytes())?;
-    Ok(slicer.finish())
+    slicer.finish()
 }
 
 use crate::jj::shell_quote;
@@ -416,7 +426,7 @@ impl<'a> Repo<'a> {
                 stderr: stderr.trim().into(),
             });
         }
-        Ok(slicer.finish())
+        slicer.finish()
     }
 
     pub async fn jj_lines(
@@ -942,7 +952,7 @@ mod tests {
         for chunk in content.as_bytes().chunks(3) {
             slicer.push(chunk).expect("push chunk");
         }
-        let streamed = slicer.finish();
+        let streamed = slicer.finish().expect("finish streamed slice");
         assert_eq!(streamed.lines, resp.lines);
         assert_eq!(streamed.total_lines, resp.total_lines);
         assert_eq!(streamed.end_line, resp.end_line);
@@ -986,6 +996,64 @@ mod tests {
             .push(&vec![b'b'; 32])
             .expect_err("in-range line exceeding max_slice_bytes must fail");
         assert!(matches!(slice_err, FleetError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn streaming_line_slicer_enforces_slice_limit_after_lossy_utf8_expansion() {
+        // Each invalid 0xFF byte expands to 3 bytes (U+FFFD) under lossy UTF-8 decoding.
+        // Using MAX_VCS_SLICE_BYTES / 2 raw bytes stays under the raw limit (1 MiB < 2 MiB)
+        // but expands to 3 MiB > MAX_VCS_SLICE_BYTES when decoded.
+        let half_limit = MAX_VCS_SLICE_BYTES / 2;
+        assert!(half_limit < MAX_VCS_SLICE_BYTES);
+        assert!(half_limit * 3 > MAX_VCS_SLICE_BYTES);
+
+        // Case 1: newline-terminated line rejected during push().
+        let mut payload_nl = vec![0xFFu8; half_limit];
+        payload_nl.push(b'\n');
+        let mut slicer = StreamingLineSlicer::new("invalid-nl.bin".into(), 1, 1).expect("slicer");
+        let err = slicer
+            .push(&payload_nl)
+            .expect_err("lossy UTF-8 expansion exceeding MAX_VCS_SLICE_BYTES must fail on push");
+        match err {
+            FleetError::InvalidArgument(msg) => {
+                assert!(
+                    msg.contains(&format!("maximum size of {MAX_VCS_SLICE_BYTES} bytes")),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected FleetError::InvalidArgument, got: {other:?}"),
+        }
+
+        // Case 2: final line without trailing newline rejected during finish().
+        let payload_eof = vec![0xFFu8; half_limit];
+        let mut slicer_eof =
+            StreamingLineSlicer::new("invalid-eof.bin".into(), 1, 1).expect("slicer");
+        slicer_eof
+            .push(&payload_eof)
+            .expect("raw bytes below MAX_VCS_SLICE_BYTES accepted before finish");
+        let err_eof = slicer_eof
+            .finish()
+            .expect_err("lossy UTF-8 expansion exceeding MAX_VCS_SLICE_BYTES must fail on finish");
+        assert!(matches!(err_eof, FleetError::InvalidArgument(_)));
+
+        // Case 3: cumulative decoded bytes across multiple lines exceeding MAX_VCS_SLICE_BYTES.
+        // Each line is 1/6 of the limit in raw bytes (1/2 of the limit after 3x lossy expansion):
+        // line 1 -> 0.5x (fits), line 2 -> 1.0x (fits), line 3 -> 1.5x (fails, raw total 0.5x).
+        let sixth_limit = MAX_VCS_SLICE_BYTES / 6;
+        let mut line = vec![0xFFu8; sixth_limit];
+        line.push(b'\n');
+        let mut slicer_multi =
+            StreamingLineSlicer::new("invalid-multi.bin".into(), 1, 3).expect("slicer");
+        slicer_multi
+            .push(&line)
+            .expect("first line decoded size (~0.5x limit) fits");
+        slicer_multi
+            .push(&line)
+            .expect("second line cumulative decoded size (~1.0x limit) fits");
+        let err_multi = slicer_multi
+            .push(&line)
+            .expect_err("third line cumulative decoded size (~1.5x limit) must fail");
+        assert!(matches!(err_multi, FleetError::InvalidArgument(_)));
     }
 
     #[cfg(unix)]
