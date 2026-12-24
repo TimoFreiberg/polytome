@@ -661,10 +661,25 @@ export function Workbench(p: {
     preferredActiveId?: string,
   ): boolean {
     const activeBeforeClose = document.activeElement;
-    const closedTerminal = targetIds.some(
-      (id) =>
-        id === TERMINAL_PANE.id ||
-        tabs().some((t) => t.id === id && t.kind === "terminal"),
+    const closingTerminalIds = new Set(
+      targetIds.filter(
+        (id) =>
+          id === TERMINAL_PANE.id ||
+          tabs().some((t) => t.id === id && t.kind === "terminal"),
+      ),
+    );
+    const activePaneEl =
+      activeBeforeClose instanceof Element
+        ? activeBeforeClose.closest<HTMLElement>("[data-pane]")
+        : null;
+    const activePaneId = activePaneEl?.dataset.pane;
+    const focusWasInClosedTerminal = Boolean(
+      activePaneId &&
+        closingTerminalIds.has(activePaneId) &&
+        (activePaneEl?.dataset.tabPane === "terminal" ||
+          activePaneId === TERMINAL_PANE.id ||
+          (activeBeforeClose instanceof Element &&
+            Boolean(activeBeforeClose.closest("[data-terminal-pane]")))),
     );
     const focusWasInSidebar = Boolean(
       activeBeforeClose instanceof Node &&
@@ -704,12 +719,14 @@ export function Workbench(p: {
     const focusDroppedToBody =
       !activeAfterClose ||
       activeAfterClose === document.body ||
-      activeAfterClose === document.documentElement;
+      activeAfterClose === document.documentElement ||
+      !activeAfterClose.isConnected;
     if (
-      (sidebarClosed && (focusWasInSidebar || closedTerminal || focusDroppedToBody)) ||
-      (closedTerminal && (focusWasInSidebar || focusDroppedToBody))
+      (sidebarClosed &&
+        (focusWasInSidebar || focusWasInClosedTerminal || focusDroppedToBody)) ||
+      focusWasInClosedTerminal
     ) {
-      focusChatComposer();
+      focusChatComposer({ onlyIfFocusLost: true });
     }
     return true;
   }
@@ -1154,8 +1171,17 @@ export function Workbench(p: {
     flushPersistNow();
   }
 
-  function focusChatComposer() {
+  function focusChatComposer(opts?: { onlyIfFocusLost?: boolean }) {
     requestAnimationFrame(() => {
+      if (opts?.onlyIfFocusLost) {
+        const active = document.activeElement;
+        const focusLost =
+          !active ||
+          active === document.body ||
+          active === document.documentElement ||
+          !active.isConnected;
+        if (!focusLost) return;
+      }
       const comp = mainEl?.querySelector<HTMLElement>(
         "[data-composer], [data-composer-input], .compose-input",
       );

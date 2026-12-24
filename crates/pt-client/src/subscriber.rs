@@ -41,6 +41,18 @@ enum ProjectedMetaUpdate {
     },
 }
 
+/// Atomic snapshot of subscriber state for handing off to background polling on unsubscribe.
+#[derive(Debug, Clone)]
+pub struct SubscriberHandoffSnapshot {
+    pub cursor: String,
+    pub daemon_epoch: String,
+    pub known_history_count: usize,
+    pub history_offset: u64,
+    pub last_raw_index: Option<u64>,
+    pub history_item_fingerprints: BTreeMap<u64, u64>,
+    pub activity_machine: SessionActivityMachine,
+}
+
 /// Foreground subscriber: owns the reducer and can load baselines or ingest frames directly.
 #[derive(Clone)]
 pub struct SessionSubscriber {
@@ -193,6 +205,27 @@ impl SessionSubscriber {
 
     pub fn history_item_fingerprints(&self) -> BTreeMap<u64, u64> {
         self.lock_reducer().history_item_fingerprints()
+    }
+
+    /// Atomically capture all reducer state needed to seed background tracking on unsubscribe.
+    pub fn handoff_snapshot(&self) -> SubscriberHandoffSnapshot {
+        let reducer = self.lock_reducer();
+        let known_history_count = reducer.known_history_count();
+        let history_item_fingerprints = reducer.history_item_fingerprints();
+        let last_raw_index = history_item_fingerprints
+            .keys()
+            .next_back()
+            .copied()
+            .or_else(|| known_history_count.checked_sub(1).map(|n| n as u64));
+        SubscriberHandoffSnapshot {
+            cursor: reducer.cursor().to_string(),
+            daemon_epoch: reducer.daemon_epoch().to_string(),
+            known_history_count,
+            history_offset: known_history_count as u64,
+            last_raw_index,
+            history_item_fingerprints,
+            activity_machine: reducer.activity_machine().clone(),
+        }
     }
 
     pub fn projected_history_cursor(&self) -> u64 {
@@ -2462,5 +2495,165 @@ mod tests {
             "coalescing must stop at EpochStarted without draining trailing frames"
         );
         let _ = stop_tx;
+    }
+
+    #[tokio::test]
+    async fn handoff_snapshot_captures_atomic_consistent_state_across_concurrent_rewinds() {
+        let config_a = pt_sim::SimConfig::new()
+            .with_seeded_turn(
+                "turn 1",
+                pt_sim::ScriptedTurn::new().with_final_prose("ans 1"),
+            )
+            .with_seeded_turn(
+                "turn 2",
+                pt_sim::ScriptedTurn::new().with_final_prose("ans 2"),
+            );
+        let sim_a = pt_sim::SimDaemon::start(config_a).await.expect("start sim a");
+        let client_a = Arc::new(DaemonClient::new(
+            sim_a.base_url(),
+            crate::token::ZeroizingToken::new(sim_a.token()),
+        ));
+
+        let config_b = pt_sim::SimConfig::new().with_seeded_turn(
+            "rewound turn",
+            pt_sim::ScriptedTurn::new().with_final_prose("rewound ans"),
+        );
+        let sim_b = pt_sim::SimDaemon::start(config_b).await.expect("start sim b");
+        let client_b = Arc::new(DaemonClient::new(
+            sim_b.base_url(),
+            crate::token::ZeroizingToken::new(sim_b.token()),
+        ));
+
+        let sub_a = SessionSubscriber::new(
+            client_a.clone(),
+            SessionMetadata::local(sim_a.session_id(), "/tmp/pt-client-handoff-a"),
+        );
+        sub_a
+            .load_baseline(SnapshotReplaceReason::Initial)
+            .await
+            .expect("load baseline a");
+        let snap_a = sub_a.handoff_snapshot();
+        assert!(snap_a.known_history_count >= 4);
+        assert_eq!(
+            snap_a.history_item_fingerprints.len(),
+            snap_a.known_history_count
+        );
+        assert_eq!(snap_a.history_offset, snap_a.known_history_count as u64);
+        assert_eq!(
+            snap_a.last_raw_index,
+            snap_a.history_item_fingerprints.keys().next_back().copied()
+        );
+
+        let sub_b = SessionSubscriber::new(
+            client_b.clone(),
+            SessionMetadata::local(sim_b.session_id(), "/tmp/pt-client-handoff-b"),
+        );
+        sub_b
+            .load_baseline(SnapshotReplaceReason::Initial)
+            .await
+            .expect("load baseline b");
+        let snap_b = sub_b.handoff_snapshot();
+        assert!(snap_b.known_history_count < snap_a.known_history_count);
+        assert_ne!(snap_a.daemon_epoch, snap_b.daemon_epoch);
+
+        // Fetch raw baseline inputs for both states so a writer thread can rapidly swap the
+        // reducer between state A and state B while the reader calls handoff_snapshot().
+        let fetch_input = |client: Arc<DaemonClient>| async move {
+            let sync = client.get_sync().await.expect("sync");
+            let state = client.get_state().await.expect("state");
+            let daemon_state = client.get_daemon_state().await.expect("daemon_state");
+            let tail = fetch_history_tail(&client, 100).await.expect("history");
+            let mut items = Vec::new();
+            for page in tail.pages {
+                items.extend(page.value.items);
+            }
+            (sync, state, daemon_state, items)
+        };
+        let (sync_a, state_a, daemon_state_a, items_a) = fetch_input(client_a.clone()).await;
+        let (sync_b, state_b, daemon_state_b, items_b) = fetch_input(client_b.clone()).await;
+
+        let shared = Arc::new(sub_a);
+        let writer_sub = shared.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_done = done.clone();
+
+        let writer = std::thread::spawn(move || {
+            let mut use_b = true;
+            while !writer_done.load(Ordering::Relaxed) {
+                let (sync, state, daemon_state, items) = if use_b {
+                    (
+                        sync_b.clone(),
+                        state_b.clone(),
+                        daemon_state_b.clone(),
+                        items_b.clone(),
+                    )
+                } else {
+                    (
+                        sync_a.clone(),
+                        state_a.clone(),
+                        daemon_state_a.clone(),
+                        items_a.clone(),
+                    )
+                };
+                use_b = !use_b;
+                let input = BaselineInput {
+                    sync,
+                    state,
+                    daemon_state,
+                    history_items: items,
+                    history_diagnostics: Vec::new(),
+                    history_truncation: None,
+                    projected_tool_meta: HashMap::new(),
+                    jobs: Vec::new(),
+                    jobs_diagnostics: Vec::new(),
+                    permission_monitor: None,
+                    notification_autodrain: None,
+                    monitor_seq_before: 0,
+                    autodrain_seq_before: 0,
+                };
+                let mut reducer = writer_sub.lock_reducer();
+                let _ = reducer.replace_baseline(input, SnapshotReplaceReason::Resync);
+            }
+        });
+
+        let mut saw_a = 0usize;
+        let mut saw_b = 0usize;
+        for _ in 0..500 {
+            let snap = shared.handoff_snapshot();
+            if snap.daemon_epoch == snap_a.daemon_epoch {
+                saw_a += 1;
+                assert_eq!(snap.cursor, snap_a.cursor);
+                assert_eq!(snap.known_history_count, snap_a.known_history_count);
+                assert_eq!(snap.history_offset, snap_a.history_offset);
+                assert_eq!(snap.last_raw_index, snap_a.last_raw_index);
+                assert_eq!(
+                    snap.history_item_fingerprints,
+                    snap_a.history_item_fingerprints
+                );
+            } else if snap.daemon_epoch == snap_b.daemon_epoch {
+                saw_b += 1;
+                assert_eq!(snap.cursor, snap_b.cursor);
+                assert_eq!(snap.known_history_count, snap_b.known_history_count);
+                assert_eq!(snap.history_offset, snap_b.history_offset);
+                assert_eq!(snap.last_raw_index, snap_b.last_raw_index);
+                assert_eq!(
+                    snap.history_item_fingerprints,
+                    snap_b.history_item_fingerprints
+                );
+            } else {
+                panic!("unexpected daemon_epoch: {}", snap.daemon_epoch);
+            }
+            std::thread::yield_now();
+        }
+
+        done.store(true, Ordering::Relaxed);
+        writer.join().expect("writer thread");
+        assert!(
+            saw_a > 0 || saw_b > 0,
+            "handoff_snapshot must observe consistent snapshots"
+        );
+
+        sim_a.shutdown().await;
+        sim_b.shutdown().await;
     }
 }

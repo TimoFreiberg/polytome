@@ -38,6 +38,7 @@ async function setupSessionInfoMock(
   const heldMcpControls: Array<{
     req: Record<string, unknown>;
     resolve: (data: unknown) => void;
+    reject: (message: string) => void;
   }> = [];
   let sendEvent: ((ev: Record<string, unknown>) => void) | null = null;
 
@@ -185,7 +186,7 @@ async function setupSessionInfoMock(
         case "mcp_control": {
           if (failMcp) return fail("Server unreachable");
           if (holdMcpControl) {
-            heldMcpControls.push({ req, resolve: reply });
+            heldMcpControls.push({ req, resolve: reply, reject: fail });
             return;
           }
           const name = String(req.server_name ?? "");
@@ -578,13 +579,52 @@ test("R78 #3: late MCP disable response after disabled then external re-enable d
   await expect(github).toContainText("connected");
 
   // Late disabled RPC response arrives; must NOT resurrect "github: disabled" alongside "connected".
+  const disableBtn = github.getByRole("button", { name: "Disable" });
+  await expect(disableBtn).toBeDisabled();
   mock.heldMcpControls[0].resolve({
     server_name: "github",
     state: "disabled",
     enabled: false,
   });
 
+  // Wait for run()'s finally block to clear busy state before asserting feedback stayed absent.
+  await expect(disableBtn).toBeEnabled();
   await expect(github).toContainText("connected");
   await expect(github.getByRole("status")).toBeEmpty();
   await expect(github.locator("details")).toHaveCount(0);
+});
+
+test("R80 #3: late MCP rejection after server removal and recreation does not attach stale error", async ({
+  page,
+}) => {
+  const mock = await setupSessionInfoMock(page, {
+    mcpServers: [{ name: "github", state: "connected", enabled: true }],
+  });
+  mock.setHoldMcpControl(true);
+  await page.locator("[data-session-title-actions]").click();
+  await page.locator("[data-ctx-session-info]").click();
+  const github = page.locator('[data-si-mcp-server="github"]');
+
+  const disableBtn = github.getByRole("button", { name: "Disable" });
+  await disableBtn.click();
+  await expect.poll(() => mock.heldMcpControls.length).toBe(1);
+  await expect(disableBtn).toBeDisabled();
+
+  // While the disable RPC is still in flight, server is removed and recreated with the same name.
+  mock.updateMcpServers([]);
+  await expect(github).toHaveCount(0);
+
+  mock.updateMcpServers([
+    { name: "github", state: "connected", enabled: true },
+  ]);
+  await expect(github).toContainText("connected");
+  await expect(disableBtn).toBeDisabled();
+
+  // Late rejection arrives; must NOT attach the old error to the replacement server.
+  mock.heldMcpControls[0].reject("Old server timed out");
+
+  await expect(disableBtn).toBeEnabled();
+  await expect(github).toContainText("connected");
+  await expect(github.getByRole("alert")).toHaveCount(0);
+  await expect(github.getByRole("status")).toBeEmpty();
 });

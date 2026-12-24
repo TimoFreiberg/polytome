@@ -350,10 +350,18 @@ export function SessionInfo(p: {
     setBusy(id);
     setErr(null);
     setOut(null);
+    const mcpBefore =
+      req.type === "mcp_control"
+        ? {
+            sessionKey: req.session_key,
+            serverName: req.server_name,
+            snapshot: snapshotMcpServer(req.server_name),
+          }
+        : undefined;
     try {
       if (req.type === "mcp_control") {
         setMcpFeedback(undefined);
-        const before = snapshotMcpServer(req.server_name);
+        const before = mcpBefore!.snapshot;
         const response = await p.client.call(req);
         if (disposed || key() !== req.session_key) return;
         const after = snapshotMcpServer(req.server_name);
@@ -407,15 +415,22 @@ export function SessionInfo(p: {
       if (disposed) return;
       const message = e instanceof Error ? e.message : String(e);
       if (req.type === "mcp_control") {
+        if (!mcpBefore || key() !== mcpBefore.sessionKey) return;
+        const before = mcpBefore.snapshot;
+        const after = snapshotMcpServer(mcpBefore.serverName);
+        const unchangedDuringRpc =
+          before.sig !== undefined &&
+          after.sig === before.sig &&
+          after.rev === before.rev;
         const currentServer = mcpServers().find(
-          (s) => s.name === req.server_name,
+          (s) => s.name === mcpBefore.serverName,
         );
-        if (currentServer) {
+        if (currentServer && unchangedDuringRpc) {
           setMcpFeedback({
-            session: req.session_key,
-            server: req.server_name,
+            session: mcpBefore.sessionKey,
+            server: mcpBefore.serverName,
             error: true,
-            message: `${req.server_name}: ${message}`,
+            message: `${mcpBefore.serverName}: ${message}`,
             stateSignature: mcpServerStateSignature(currentServer),
           });
         }

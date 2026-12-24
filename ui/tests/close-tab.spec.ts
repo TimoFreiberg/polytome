@@ -358,4 +358,83 @@ test.describe("FR #25: Cmd+W closes active tab or transcript", () => {
     await expect(previewTab).toHaveAttribute("data-restored", "true");
     await expect(previewTab).toHaveClass(/rs-tab-restored/);
   });
+
+  test("R80 #4: closing an inactive terminal tab does not steal focus from a surviving tab", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1340, height: 870 });
+    await setupMockBridge(p, [
+      {
+        session_key: "local:alpha",
+        session_id: "alpha",
+        host_id: "local",
+        title: "Alpha live session",
+        project_name: "atlas",
+        project_path: "/tmp/atlas",
+        activity: {},
+        archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+        warm_cache: { state: "unknown_or_cold" },
+        lifecycle: "live",
+      },
+    ]);
+
+    await p.goto("/?pt_token=test");
+    await expect(
+      p.locator(".session", { hasText: "Alpha live session" }),
+    ).toBeVisible();
+
+    // Open Terminal tab, then open Files tab so Terminal is inactive in the background.
+    await p.keyboard.press("Meta+KeyJ");
+    const sidebar = p.locator("[data-right-sidebar]");
+    await expect(sidebar).toBeVisible();
+    await expect(sidebar.locator('[data-tab-id="terminal"]')).toBeVisible();
+
+    // Open a file tab so Terminal is inactive in the background.
+    await p.evaluate(() => {
+      window.dispatchEvent(
+        new CustomEvent("pt-open-file", {
+          detail: {
+            session_key: "local:alpha",
+            rel_path: "README.md",
+            pin: true,
+          },
+        }),
+      );
+    });
+    const fileTab = sidebar.locator('[data-tab-id="fs:README.md"]');
+    await expect(fileTab).toBeVisible();
+    await expect(sidebar.locator('[data-tab-id="terminal"]')).toBeVisible();
+
+    // Focus an interactive element inside the surviving file tab pane.
+    const filePane = sidebar.locator('section[data-pane="fs:README.md"]');
+    await expect(filePane).toBeVisible();
+    const editBtn = filePane.locator("button").first();
+    await editBtn.focus();
+    await expect(editBtn).toBeFocused();
+
+    // Close the inactive terminal tab without blurring the surviving tab's focused control
+    // (mirrors a background terminal close while editing/filtering in another tab).
+    await p.evaluate(() => {
+      const closeBtn = document.querySelector<HTMLButtonElement>(
+        '[data-tab-close="terminal"]',
+      );
+      closeBtn?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    await expect(sidebar.locator('[data-tab-id="terminal"]')).toHaveCount(0);
+    await expect(fileTab).toBeVisible();
+
+    // Wait past requestAnimationFrame so any scheduled composer focus would have run.
+    await p.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+    await expect(editBtn).toBeFocused();
+    await expect(p.locator("[data-composer]")).not.toBeFocused();
+  });
 });

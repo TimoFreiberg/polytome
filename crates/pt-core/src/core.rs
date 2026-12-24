@@ -4355,31 +4355,23 @@ async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), Rpc
 }
 
 fn stop_entry_returning_seed(entry: SubscriptionEntry) -> BackgroundTracker {
-    let cursor = entry.subscriber.cursor();
-    let daemon_epoch = entry.subscriber.daemon_epoch();
-    let known = entry.subscriber.known_history_count();
-    let fingerprints = entry.subscriber.history_item_fingerprints();
-    let activity = entry.subscriber.activity_machine();
     entry.task.abort();
+    let handoff = entry.subscriber.handoff_snapshot();
     BackgroundTracker {
         initialized: true,
-        last_cursor: cursor,
-        last_daemon_epoch: (!daemon_epoch.is_empty()).then_some(daemon_epoch),
-        history_offset: known as u64,
-        processed_high_water_items: known as u64,
-        last_raw_index: fingerprints
-            .keys()
-            .next_back()
-            .copied()
-            .or_else(|| known.checked_sub(1).map(|n| n as u64)),
+        last_cursor: handoff.cursor,
+        last_daemon_epoch: (!handoff.daemon_epoch.is_empty()).then_some(handoff.daemon_epoch),
+        history_offset: handoff.history_offset,
+        processed_high_water_items: handoff.history_offset,
+        last_raw_index: handoff.last_raw_index,
         initial_baseline_total_items: None,
         history_tail_incomplete: false,
         history_next_page: None,
         history_scan_offset: 0,
         history_scan_epoch: None,
         history_scan_total_items: None,
-        processed_item_fingerprints: fingerprints,
-        activity,
+        processed_item_fingerprints: handoff.history_item_fingerprints,
+        activity: handoff.activity_machine,
         last_summary_fp: None,
     }
 }
@@ -20566,6 +20558,52 @@ mod tests {
         assert!(
             tracker.activity.unread_error(),
             "replacement failure after unsubscribe handoff must surface unread_error"
+        );
+
+        sim.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_handoff_seed_matches_atomic_subscriber_snapshot() {
+        let config = pt_sim::SimConfig::new()
+            .with_seeded_turn("turn 1", pt_sim::ScriptedTurn::new().with_final_prose("ans 1"))
+            .with_seeded_turn("turn 2", pt_sim::ScriptedTurn::new().with_final_prose("ans 2"));
+        let sim = pt_sim::SimDaemon::start(config).await.expect("start sim");
+        let client = Arc::new(DaemonClient::new(
+            sim.base_url(),
+            pt_client::ZeroizingToken::new(sim.token().to_string()),
+        ));
+        let subscriber = SessionSubscriber::new(
+            client,
+            SessionMetadata::local("handoff-atomic", "/tmp/handoff-atomic"),
+        );
+        subscriber
+            .load_baseline(SnapshotReplaceReason::Initial)
+            .await
+            .expect("load baseline");
+        let expected = subscriber.handoff_snapshot();
+        let entry = SubscriptionEntry {
+            subscriber,
+            control: None,
+            task: tokio::spawn(async {}),
+        };
+        let tracker = stop_entry_returning_seed(entry);
+        assert!(tracker.initialized);
+        assert_eq!(tracker.last_cursor, expected.cursor);
+        assert_eq!(
+            tracker.last_daemon_epoch.as_deref(),
+            Some(expected.daemon_epoch.as_str())
+        );
+        assert_eq!(tracker.history_offset, expected.history_offset);
+        assert_eq!(tracker.processed_high_water_items, expected.history_offset);
+        assert_eq!(tracker.last_raw_index, expected.last_raw_index);
+        assert_eq!(
+            tracker.processed_item_fingerprints,
+            expected.history_item_fingerprints
+        );
+        assert_eq!(
+            tracker.processed_item_fingerprints.len(),
+            expected.known_history_count
         );
 
         sim.shutdown().await;
