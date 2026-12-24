@@ -614,6 +614,12 @@ impl Core {
             fleet: AsyncMutex::new(FleetState {
                 order: initial_order,
                 sessions: HashMap::new(),
+                next_runtime_gen: 0,
+                runtime_generations: HashMap::new(),
+                next_local_scan_gen: 0,
+                committed_local_scan_gen: 0,
+                next_ssh_scan_gen: 0,
+                committed_ssh_scan_gen: 0,
                 bg_trackers: HashMap::new(),
                 stopping_sessions: HashMap::new(),
                 archived_recent: Vec::new(),
@@ -622,8 +628,13 @@ impl Core {
                 hosts: vec![local_host_summary()],
             }),
             subscriptions: StdMutex::new(SubscriptionTable::default()),
+            evidence_sync_errors: StdMutex::new(HashMap::new()),
             #[cfg(test)]
             test_subscribe_after_baseline: StdMutex::new(None),
+            #[cfg(test)]
+            test_after_local_discovery_scan: StdMutex::new(None),
+            #[cfg(test)]
+            test_archive_before_post_commit: StdMutex::new(None),
             reload_states: StdMutex::new(HashMap::new()),
             reload_locks: StdMutex::new(HashMap::new()),
             auto_reload: AutoReloadCoordinator::new(initial_watcher_status),
@@ -715,6 +726,14 @@ impl Core {
 
     pub fn config_watcher_status(&self) -> ConfigWatcherStatus {
         self.inner.auto_reload.watcher_status()
+    }
+
+    pub fn evidence_sync_error(&self, session_key: &str) -> Option<String> {
+        self.inner
+            .evidence_sync_errors
+            .lock()
+            .ok()
+            .and_then(|errors| errors.get(session_key).cloned())
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
@@ -1065,8 +1084,13 @@ pub(crate) struct Inner {
     prompt_history: PromptHistoryStore,
     fleet: AsyncMutex<FleetState>,
     subscriptions: StdMutex<SubscriptionTable>,
+    evidence_sync_errors: StdMutex<HashMap<String, String>>,
     #[cfg(test)]
     test_subscribe_after_baseline: StdMutex<Option<SubscribeTestHook>>,
+    #[cfg(test)]
+    test_after_local_discovery_scan: StdMutex<Option<AsyncUnitTestHook>>,
+    #[cfg(test)]
+    test_archive_before_post_commit: StdMutex<Option<AsyncKeyTestHook>>,
     reload_states: StdMutex<HashMap<String, SessionReloadStatus>>,
     reload_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     auto_reload: AutoReloadCoordinator,
@@ -1094,6 +1118,18 @@ pub(crate) struct Inner {
 impl Inner {
     pub(crate) fn emit_event(&self, event: BridgeEvent) {
         self.event_coalescer.emit(event);
+    }
+
+    pub(crate) fn record_evidence_sync_error(&self, session_key: &str, message: String) {
+        if let Ok(mut errors) = self.evidence_sync_errors.lock() {
+            errors.insert(session_key.to_string(), message);
+        }
+    }
+
+    pub(crate) fn clear_evidence_sync_error(&self, session_key: &str) {
+        if let Ok(mut errors) = self.evidence_sync_errors.lock() {
+            errors.remove(session_key);
+        }
     }
 
     pub(crate) fn flush_session_deltas(&self, session_key: &str) {
@@ -1342,9 +1378,21 @@ struct BackgroundTracker {
     last_summary_fp: Option<SummaryFingerprint>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionIdentity {
+    runtime_gen: u64,
+    daemon_sig: Option<String>,
+}
+
 struct FleetState {
     order: Vec<String>,
     sessions: HashMap<String, SessionRuntime>,
+    next_runtime_gen: u64,
+    runtime_generations: HashMap<String, u64>,
+    next_local_scan_gen: u64,
+    committed_local_scan_gen: u64,
+    next_ssh_scan_gen: u64,
+    committed_ssh_scan_gen: u64,
     bg_trackers: HashMap<String, BackgroundTracker>,
     /// Sessions whose archive was accepted optimistically and whose daemon shutdown is
     /// still being verified in the background, mapped to the undo token of the archive
@@ -1368,8 +1416,51 @@ impl FleetState {
             .collect()
     }
 
+    fn insert_session(&mut self, key: String, runtime: SessionRuntime) {
+        self.next_runtime_gen = self.next_runtime_gen.wrapping_add(1).max(1);
+        let gen = self.next_runtime_gen;
+        if !self.order.contains(&key) {
+            self.order.push(key.clone());
+        }
+        self.runtime_generations.insert(key.clone(), gen);
+        self.sessions.insert(key, runtime);
+    }
+
+    fn session_identity(&self, key: &str) -> Option<SessionIdentity> {
+        let rt = self.sessions.get(key)?;
+        Some(SessionIdentity {
+            runtime_gen: self.runtime_generations.get(key).copied().unwrap_or(0),
+            daemon_sig: daemon_signature(rt),
+        })
+    }
+
+    fn begin_local_scan(&mut self) -> (u64, HashMap<String, SessionIdentity>) {
+        self.next_local_scan_gen = self.next_local_scan_gen.wrapping_add(1).max(1);
+        let scan_gen = self.next_local_scan_gen;
+        let eligible = self
+            .sessions
+            .iter()
+            .filter(|(_, rt)| rt.ssh_alias.is_none())
+            .filter_map(|(key, _)| Some((key.clone(), self.session_identity(key)?)))
+            .collect();
+        (scan_gen, eligible)
+    }
+
+    fn begin_ssh_scan(&mut self) -> (u64, HashMap<String, SessionIdentity>) {
+        self.next_ssh_scan_gen = self.next_ssh_scan_gen.wrapping_add(1).max(1);
+        let scan_gen = self.next_ssh_scan_gen;
+        let eligible = self
+            .sessions
+            .iter()
+            .filter(|(_, rt)| rt.ssh_alias.is_some())
+            .filter_map(|(key, _)| Some((key.clone(), self.session_identity(key)?)))
+            .collect();
+        (scan_gen, eligible)
+    }
+
     fn remove_session(&mut self, key: &str) {
         self.sessions.remove(key);
+        self.runtime_generations.remove(key);
         self.bg_trackers.remove(key);
         self.order.retain(|existing| existing != key);
     }
@@ -1393,6 +1484,7 @@ impl FleetState {
         stopping: bool,
     ) {
         let removed = self.sessions.remove(session_key);
+        self.runtime_generations.remove(session_key);
         self.bg_trackers.remove(session_key);
         self.order.retain(|key| key != session_key);
         if stopping {
@@ -1534,6 +1626,46 @@ impl SubscriptionTable {
             _ => None,
         }
     }
+
+    #[cfg(test)]
+    fn has_starting_slot(&self, session_key: &str) -> bool {
+        matches!(
+            self.slots.get(session_key),
+            Some(SubscriptionSlot::Starting { .. })
+        )
+    }
+}
+
+struct SubscriptionStartGuard {
+    inner: Arc<Inner>,
+    session_key: String,
+    gen: u64,
+    armed: bool,
+}
+
+impl SubscriptionStartGuard {
+    fn new(inner: Arc<Inner>, session_key: String, gen: u64) -> Self {
+        Self {
+            inner,
+            session_key,
+            gen,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SubscriptionStartGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut subscriptions) = self.inner.subscriptions.lock() {
+                subscriptions.release_starting(&self.session_key, self.gen);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1541,6 +1673,16 @@ type SubscribeTestHook = Arc<
     dyn Fn(&str, u64) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
         + Send
         + Sync,
+>;
+
+#[cfg(test)]
+type AsyncUnitTestHook = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+#[cfg(test)]
+type AsyncKeyTestHook = Arc<
+    dyn Fn(&str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
 >;
 
 struct SessionConnection {
@@ -2531,10 +2673,14 @@ async fn watch_ssh_fleet(weak: Weak<Inner>) {
 
 enum DiscoveryScope {
     Local {
+        scan_gen: u64,
+        eligible_at_scan_start: HashMap<String, SessionIdentity>,
         complete: bool,
         unreadable_keys: HashSet<String>,
     },
     Ssh {
+        scan_gen: u64,
+        eligible_at_scan_start: HashMap<String, SessionIdentity>,
         configured_aliases: HashSet<String>,
         successful_aliases: Vec<String>,
     },
@@ -2554,6 +2700,30 @@ async fn commit_scope_and_collect_polls(
     ssh_host_summaries: Option<Vec<HostSummary>>,
 ) -> ScopeCommitResult {
     let mut fleet = inner.fleet.lock().await;
+    match &scope {
+        DiscoveryScope::Local { scan_gen, .. } => {
+            if *scan_gen <= fleet.committed_local_scan_gen {
+                return ScopeCommitResult {
+                    poll_targets: Vec::new(),
+                    removed_keys: Vec::new(),
+                    changed_sessions: false,
+                    changed_hosts: false,
+                };
+            }
+            fleet.committed_local_scan_gen = *scan_gen;
+        }
+        DiscoveryScope::Ssh { scan_gen, .. } => {
+            if *scan_gen <= fleet.committed_ssh_scan_gen {
+                return ScopeCommitResult {
+                    poll_targets: Vec::new(),
+                    removed_keys: Vec::new(),
+                    changed_sessions: false,
+                    changed_hosts: false,
+                };
+            }
+            fleet.committed_ssh_scan_gen = *scan_gen;
+        }
+    }
     let old_sessions = fleet.sessions_vec();
     let old_hosts = fleet.hosts.clone();
 
@@ -2573,8 +2743,10 @@ async fn commit_scope_and_collect_polls(
 
     match &scope {
         DiscoveryScope::Local {
+            eligible_at_scan_start,
             complete,
             unreadable_keys,
+            ..
         } => {
             if *complete {
                 let recent_archived_keys: HashSet<String> = fleet
@@ -2590,6 +2762,11 @@ async fn commit_scope_and_collect_polls(
                             && !discovered_keys.contains(*key)
                             && !unreadable_keys.contains(*key)
                             && !recent_archived_keys.contains(*key)
+                            && eligible_at_scan_start
+                                .get(*key)
+                                .is_some_and(|expected| {
+                                    fleet.session_identity(key).as_ref() == Some(expected)
+                                })
                     })
                     .map(|(key, _)| key.clone())
                     .collect();
@@ -2600,8 +2777,10 @@ async fn commit_scope_and_collect_polls(
             }
         }
         DiscoveryScope::Ssh {
+            eligible_at_scan_start,
             configured_aliases,
             successful_aliases,
+            ..
         } => {
             let configured_removed: Vec<String> = fleet
                 .sessions
@@ -2611,6 +2790,13 @@ async fn commit_scope_and_collect_polls(
                         .ssh_alias
                         .as_ref()
                         .filter(|alias| !configured_aliases.contains(alias.as_str()))
+                        .filter(|_| {
+                            eligible_at_scan_start
+                                .get(key)
+                                .is_some_and(|expected| {
+                                    fleet.session_identity(key).as_ref() == Some(expected)
+                                })
+                        })
                         .map(|_| key.clone())
                 })
                 .collect();
@@ -2631,6 +2817,11 @@ async fn commit_scope_and_collect_polls(
                         runtime.ssh_alias.as_deref() == Some(alias.as_str())
                             && !discovered_keys.contains(*key)
                             && !recent_archived_keys.contains(*key)
+                            && eligible_at_scan_start
+                                .get(*key)
+                                .is_some_and(|expected| {
+                                    fleet.session_identity(key).as_ref() == Some(expected)
+                                })
                     })
                     .map(|(key, _)| key.clone())
                     .collect();
@@ -2677,10 +2868,7 @@ async fn commit_scope_and_collect_polls(
         if let Some(existing) = fleet.sessions.get_mut(&key) {
             merge_runtime(existing, runtime);
         } else {
-            if !fleet.order.contains(&key) {
-                fleet.order.push(key.clone());
-            }
-            fleet.sessions.insert(key, runtime);
+            fleet.insert_session(key, runtime);
         }
     }
 
@@ -2690,6 +2878,8 @@ async fn commit_scope_and_collect_polls(
         let mut combined = vec![local_host_summary()];
         combined.append(&mut ssh_hosts);
         fleet.hosts = combined;
+    } else if matches!(scope, DiscoveryScope::Local { .. }) && fleet.ssh_hosts.is_empty() {
+        fleet.hosts = vec![local_host_summary()];
     }
 
     // Commit membership updates WHILE holding `fleet` lock, BEFORE awaiting any background polls,
@@ -2836,8 +3026,9 @@ async fn run_polls_and_apply(
 }
 
 async fn refresh_local_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), RpcError> {
-    let (ssh_empty, tracked_local_ids) = {
-        let fleet = inner.fleet.lock().await;
+    let (scan_gen, eligible_at_scan_start, tracked_local_ids) = {
+        let mut fleet = inner.fleet.lock().await;
+        let (scan_gen, eligible) = fleet.begin_local_scan();
         let membership_snap = inner
             .membership
             .lock()
@@ -2853,7 +3044,7 @@ async fn refresh_local_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(
                 local_ids.insert(id.to_string());
             }
         }
-        (fleet.ssh_hosts.is_empty(), local_ids)
+        (scan_gen, eligible, local_ids)
     };
 
     let (local_complete, unreadable_local_keys, local_discovered) =
@@ -2877,14 +3068,28 @@ async fn refresh_local_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(
             Err(_) => (false, HashSet::new(), Vec::new()),
         };
 
+    #[cfg(test)]
+    {
+        let hook = inner
+            .test_after_local_discovery_scan
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
     let local_commit = commit_scope_and_collect_polls(
         inner,
         DiscoveryScope::Local {
+            scan_gen,
+            eligible_at_scan_start,
             complete: local_complete,
             unreadable_keys: unreadable_local_keys,
         },
         local_discovered,
-        if ssh_empty { Some(Vec::new()) } else { None },
+        None,
     )
     .await;
     for key in local_commit.removed_keys {
@@ -2908,11 +3113,9 @@ async fn refresh_local_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(
 }
 
 async fn refresh_ssh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), RpcError> {
-    let (ssh_configs, tracked_by_ssh) = {
-        let fleet = inner.fleet.lock().await;
-        if fleet.ssh_hosts.is_empty() {
-            return Ok(());
-        }
+    let (scan_gen, eligible_at_scan_start, ssh_configs, tracked_by_ssh) = {
+        let mut fleet = inner.fleet.lock().await;
+        let (scan_gen, eligible) = fleet.begin_ssh_scan();
         let membership_snap = inner
             .membership
             .lock()
@@ -2937,10 +3140,14 @@ async fn refresh_ssh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(),
                     .insert(rt.summary.session_id.clone());
             }
         }
-        (fleet.ssh_hosts.clone(), by_ssh)
+        (scan_gen, eligible, fleet.ssh_hosts.clone(), by_ssh)
     };
 
     let configured_aliases: HashSet<String> = ssh_configs
+        .iter()
+        .map(|config| config.alias.clone())
+        .collect();
+    let ordered_aliases: Vec<String> = ssh_configs
         .iter()
         .map(|config| config.alias.clone())
         .collect();
@@ -2977,10 +3184,6 @@ async fn refresh_ssh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(),
     let mut ssh_discovered = Vec::new();
     let mut successful_aliases = Vec::new();
     let mut ssh_host_summaries = Vec::new();
-    let ordered_aliases: Vec<String> = {
-        let fleet = inner.fleet.lock().await;
-        fleet.ssh_hosts.iter().map(|c| c.alias.clone()).collect()
-    };
     for alias in ordered_aliases {
         match ssh_results.remove(&alias) {
             Some(Ok(sessions)) => {
@@ -3006,6 +3209,8 @@ async fn refresh_ssh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(),
     let ssh_commit = commit_scope_and_collect_polls(
         inner,
         DiscoveryScope::Ssh {
+            scan_gen,
+            eligible_at_scan_start,
             configured_aliases,
             successful_aliases,
         },
@@ -4027,12 +4232,33 @@ pub(crate) async fn proxy_plugin_http(
         .map_err(client_error_to_rpc)
 }
 
+#[cfg(test)]
 async fn update_runtime_summary(
     inner: &Arc<Inner>,
     session_key: &str,
+    summary: SessionSummary,
+) -> bool {
+    update_runtime_summary_for_gen(inner, session_key, None, summary).await
+}
+
+async fn update_runtime_summary_for_gen(
+    inner: &Arc<Inner>,
+    session_key: &str,
+    expected_gen: Option<u64>,
     mut summary: SessionSummary,
 ) -> bool {
     let mut fleet = inner.fleet.lock().await;
+    if let Some(gen) = expected_gen {
+        // Strictly preserve `fleet -> subscriptions` lock order and never hold across awaits.
+        let active = inner
+            .subscriptions
+            .lock()
+            .map(|subs| subs.is_active_current(session_key, gen))
+            .unwrap_or(false);
+        if !active {
+            return false;
+        }
+    }
     let Some(runtime) = fleet.sessions.get_mut(session_key) else {
         return false;
     };
@@ -4067,25 +4293,40 @@ async fn update_runtime_summary(
     true
 }
 
+const EVIDENCE_SYNC_RETRY_BASE: Duration = Duration::from_millis(500);
+const EVIDENCE_SYNC_RETRY_MAX: Duration = Duration::from_secs(30);
+const EVIDENCE_SYNC_DIAG_THRESHOLD: u32 = 3;
+
+fn evidence_sync_backoff(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(6);
+    EVIDENCE_SYNC_RETRY_BASE
+        .saturating_mul(1u32 << shift)
+        .min(EVIDENCE_SYNC_RETRY_MAX)
+}
+
 async fn sync_session_evidence(
     inner: &Inner,
     session_key: &str,
     subscriber: &SessionSubscriber,
     merge_baseline: bool,
     is_rewind: bool,
-) {
-    let next = if merge_baseline {
+) -> Result<u64, anyhow::Error> {
+    let (captured_rev, next) = if merge_baseline {
         let persisted = inner.store.session_evidence(session_key);
-        subscriber.merge_evidence_with(|current, surviving_turns| {
+        let merged = subscriber.merge_evidence_with(|current, surviving_turns| {
             merge_reopened_evidence(persisted, current, surviving_turns, is_rewind)
-        })
+        });
+        (subscriber.evidence_revision(), merged)
     } else {
-        subscriber.evidence()
+        let rev = subscriber.evidence_revision();
+        let next = subscriber.evidence();
+        (rev, next)
     };
-    let _ = inner
+    inner
         .store
         .set_session_evidence(session_key.to_string(), next)
-        .await;
+        .await?;
+    Ok(captured_rev)
 }
 
 async fn start_live_subscription(
@@ -4105,16 +4346,10 @@ async fn start_live_subscription(
         }
         gen
     };
+    let mut start_guard =
+        SubscriptionStartGuard::new(Arc::clone(inner), session_key.to_string(), gen);
 
-    let connection = match connect_runtime(inner, runtime).await {
-        Ok(connection) => connection,
-        Err(err) => {
-            if let Ok(mut subscriptions) = inner.subscriptions.lock() {
-                subscriptions.release_starting(session_key, gen);
-            }
-            return Err(err);
-        }
-    };
+    let connection = connect_runtime(inner, runtime).await?;
 
     let still_current = inner
         .subscriptions
@@ -4147,15 +4382,9 @@ async fn start_live_subscription(
         initial_reload_status: inner.get_reload_status(session_key),
         ..SessionSubscriberConfig::default()
     };
-    let mut subscription = match start_subscription(client, metadata, config).await {
-        Ok(subscription) => subscription,
-        Err(err) => {
-            if let Ok(mut subscriptions) = inner.subscriptions.lock() {
-                subscriptions.release_starting(session_key, gen);
-            }
-            return Err(client_error_to_rpc(err));
-        }
-    };
+    let mut subscription = start_subscription(client, metadata, config)
+        .await
+        .map_err(client_error_to_rpc)?;
 
     #[cfg(test)]
     {
@@ -4183,15 +4412,21 @@ async fn start_live_subscription(
     }
 
     let subscriber = subscription.subscriber().clone();
-    sync_session_evidence(
+    let baseline_saved_rev = match sync_session_evidence(
         inner,
         session_key,
         &subscriber,
         true,
         replace_reason == Some(SnapshotReplaceReason::Rewind),
     )
-    .await;
-    let mut last_evidence_revision = subscriber.evidence_revision();
+    .await
+    {
+        Ok(rev) => {
+            inner.clear_evidence_sync_error(session_key);
+            Some(rev)
+        }
+        Err(_) => None,
+    };
     let snapshot = subscription.snapshot();
     let summary = subscription.summary();
     let mut baseline_events = subscription.drain_events();
@@ -4230,14 +4465,84 @@ async fn start_live_subscription(
                     subscription.shutdown().await;
                     return;
                 }
+                let mut last_saved_rev = baseline_saved_rev;
+                let mut evidence_failures: u32 = if last_saved_rev.is_some() { 0 } else { 1 };
+                let mut next_evidence_retry_at: Option<tokio::time::Instant> =
+                    if last_saved_rev.is_some() {
+                        None
+                    } else {
+                        Some(tokio::time::Instant::now() + evidence_sync_backoff(1))
+                    };
+                let mut last_logged_error: Option<String> = None;
+
                 loop {
-                    let Some(event) = subscription.next_event().await else {
-                        if let Some(inner) = weak.upgrade() {
-                            inner.flush_session_deltas(&key);
+                    let next_event = if let Some(deadline) = next_evidence_retry_at {
+                        tokio::select! {
+                            ev = subscription.next_event() => Some(ev),
+                            _ = tokio::time::sleep_until(deadline) => None,
                         }
+                    } else {
+                        Some(subscription.next_event().await)
+                    };
+
+                    let Some(inner) = weak.upgrade() else {
                         break;
                     };
-                    let Some(inner) = weak.upgrade() else {
+
+                    let Some(maybe_event) = next_event else {
+                        // Retry timer fired: verify generation and retry dirty evidence sync.
+                        let active = inner
+                            .subscriptions
+                            .lock()
+                            .map(|subs| subs.is_active_current(&key, gen))
+                            .unwrap_or(false);
+                        if !active {
+                            break;
+                        }
+                        let current_rev = subscription.evidence_revision();
+                        if last_saved_rev == Some(current_rev) {
+                            next_evidence_retry_at = None;
+                            continue;
+                        }
+                        match sync_session_evidence(
+                            &inner,
+                            &key,
+                            subscription.subscriber(),
+                            false,
+                            false,
+                        )
+                        .await
+                        {
+                            Ok(written_rev) => {
+                                last_saved_rev = Some(written_rev);
+                                evidence_failures = 0;
+                                next_evidence_retry_at = None;
+                                last_logged_error = None;
+                                inner.clear_evidence_sync_error(&key);
+                            }
+                            Err(err) => {
+                                evidence_failures = evidence_failures.saturating_add(1);
+                                next_evidence_retry_at = Some(
+                                    tokio::time::Instant::now()
+                                        + evidence_sync_backoff(evidence_failures),
+                                );
+                                if evidence_failures >= EVIDENCE_SYNC_DIAG_THRESHOLD {
+                                    let msg = format!(
+                                        "failed to persist session evidence after {evidence_failures} attempts: {err}"
+                                    );
+                                    inner.record_evidence_sync_error(&key, msg.clone());
+                                    if last_logged_error.as_deref() != Some(msg.as_str()) {
+                                        eprintln!("pt-core: evidence sync error for {key}: {msg}");
+                                        last_logged_error = Some(msg);
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    };
+
+                    let Some(event) = maybe_event else {
+                        inner.flush_session_deltas(&key);
                         break;
                     };
                     let active = inner
@@ -4249,44 +4554,111 @@ async fn start_live_subscription(
                         break;
                     }
                     let summary = subscription.summary();
-                    let changed = update_runtime_summary(&inner, &key, summary).await;
+                    let changed =
+                        update_runtime_summary_for_gen(&inner, &key, Some(gen), summary).await;
                     if let BridgeEvent::SessionSnapshotReplaced { reason, .. } = &event {
-                        sync_session_evidence(
+                        match sync_session_evidence(
                             &inner,
                             &key,
                             subscription.subscriber(),
                             true,
                             *reason == SnapshotReplaceReason::Rewind,
                         )
-                        .await;
-                        last_evidence_revision = subscription.evidence_revision();
+                        .await
+                        {
+                            Ok(written_rev) => {
+                                last_saved_rev = Some(written_rev);
+                                evidence_failures = 0;
+                                next_evidence_retry_at = None;
+                                last_logged_error = None;
+                                inner.clear_evidence_sync_error(&key);
+                            }
+                            Err(err) => {
+                                evidence_failures = evidence_failures.saturating_add(1);
+                                next_evidence_retry_at = Some(
+                                    tokio::time::Instant::now()
+                                        + evidence_sync_backoff(evidence_failures),
+                                );
+                                if evidence_failures >= EVIDENCE_SYNC_DIAG_THRESHOLD {
+                                    let msg = format!(
+                                        "failed to persist session evidence after {evidence_failures} attempts: {err}"
+                                    );
+                                    inner.record_evidence_sync_error(&key, msg.clone());
+                                    if last_logged_error.as_deref() != Some(msg.as_str()) {
+                                        eprintln!("pt-core: evidence sync error for {key}: {msg}");
+                                        last_logged_error = Some(msg);
+                                    }
+                                }
+                            }
+                        }
                     } else {
-                        let rev = subscription.evidence_revision();
-                        if rev != last_evidence_revision {
-                            sync_session_evidence(
+                        let current_rev = subscription.evidence_revision();
+                        let retry_due = next_evidence_retry_at
+                            .is_none_or(|deadline| tokio::time::Instant::now() >= deadline);
+                        if last_saved_rev != Some(current_rev) && retry_due {
+                            match sync_session_evidence(
                                 &inner,
                                 &key,
                                 subscription.subscriber(),
                                 false,
                                 false,
                             )
-                            .await;
-                            last_evidence_revision = rev;
+                            .await
+                            {
+                                Ok(written_rev) => {
+                                    last_saved_rev = Some(written_rev);
+                                    evidence_failures = 0;
+                                    next_evidence_retry_at = None;
+                                    last_logged_error = None;
+                                    inner.clear_evidence_sync_error(&key);
+                                }
+                                Err(err) => {
+                                    evidence_failures = evidence_failures.saturating_add(1);
+                                    next_evidence_retry_at = Some(
+                                        tokio::time::Instant::now()
+                                            + evidence_sync_backoff(evidence_failures),
+                                    );
+                                    if evidence_failures >= EVIDENCE_SYNC_DIAG_THRESHOLD {
+                                        let msg = format!(
+                                            "failed to persist session evidence after {evidence_failures} attempts: {err}"
+                                        );
+                                        inner.record_evidence_sync_error(&key, msg.clone());
+                                        if last_logged_error.as_deref() != Some(msg.as_str()) {
+                                            eprintln!(
+                                                "pt-core: evidence sync error for {key}: {msg}"
+                                            );
+                                            last_logged_error = Some(msg);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                    let cleared_status = match &event {
-                        BridgeEvent::SessionHeaderUpdated { header, .. } => {
-                            inner.set_persisted_reload_status(&key, header.reload_status.clone());
-                            header.reload_status.is_none()
+                    let published = {
+                        let Ok(subs) = inner.subscriptions.lock() else {
+                            break;
+                        };
+                        if !subs.is_active_current(&key, gen) {
+                            break;
                         }
-                        BridgeEvent::SessionSnapshotReplaced { snapshot, .. } => {
-                            inner.set_persisted_reload_status(&key, snapshot.header.reload_status.clone());
-                            snapshot.header.reload_status.is_none()
-                        }
-                        _ => false,
+                        let cleared_status = match &event {
+                            BridgeEvent::SessionHeaderUpdated { header, .. } => {
+                                inner.set_persisted_reload_status(&key, header.reload_status.clone());
+                                header.reload_status.is_none()
+                            }
+                            BridgeEvent::SessionSnapshotReplaced { snapshot, .. } => {
+                                inner.set_persisted_reload_status(
+                                    &key,
+                                    snapshot.header.reload_status.clone(),
+                                );
+                                snapshot.header.reload_status.is_none()
+                            }
+                            _ => false,
+                        };
+                        inner.emit_event(event);
+                        cleared_status
                     };
-                    inner.emit_event(event);
-                    if cleared_status
+                    if published
                         && inner.auto_reload.on_sse_queued_cleared(&key)
                             == QueuedClearOutcome::Exhausted
                     {
@@ -4303,9 +4675,13 @@ async fn start_live_subscription(
                     }
                 }
             });
-            subscriptions
+            let ok = subscriptions
                 .commit_active(session_key, gen, SubscriptionEntry { subscriber, task })
-                .is_ok()
+                .is_ok();
+            if ok {
+                start_guard.disarm();
+            }
+            ok
         }
     };
     if !committed {
@@ -4318,21 +4694,26 @@ async fn start_live_subscription(
         ));
     }
 
-    for event in baseline_events {
-        inner.emit_event(event);
+    // Complete baseline summary installation BEFORE publishing baseline events and releasing
+    // `ready_tx` to the live forwarding task, so live updates can never be overwritten by baseline.
+    let changed = update_runtime_summary_for_gen(inner, session_key, Some(gen), summary).await;
+    if changed {
+        inner.emit_sessions_updated().await;
     }
-    let _ = ready_tx.send(());
 
-    let still_active = inner
-        .subscriptions
-        .lock()
-        .map(|subs| subs.is_active_current(session_key, gen))
-        .unwrap_or(false);
-    if still_active {
-        let changed = update_runtime_summary(inner, session_key, summary).await;
-        if changed {
-            inner.emit_sessions_updated().await;
+    let baseline_published = {
+        match inner.subscriptions.lock() {
+            Ok(subs) if subs.is_active_current(session_key, gen) => {
+                for event in baseline_events {
+                    inner.emit_event(event);
+                }
+                true
+            }
+            _ => false,
         }
+    };
+    if baseline_published {
+        let _ = ready_tx.send(());
     }
     Ok(snapshot)
 }
@@ -4831,11 +5212,20 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                         if error.code == "transport_error" || error.code == "session_not_live" =>
                     {
                         let _ = refresh_fleet(inner, false).await;
-                        let refreshed = current_runtime(inner, &session_key)
-                            .await
-                            .unwrap_or(runtime);
-                        let snapshot = hydrate_stopped_snapshot(&refreshed);
-                        encode(snapshot)
+                        match current_runtime(inner, &session_key).await {
+                            Ok(refreshed)
+                                if refreshed.summary.lifecycle
+                                    == SessionLifecycleState::Stopped =>
+                            {
+                                let snapshot = hydrate_stopped_snapshot(&refreshed);
+                                encode(snapshot)
+                            }
+                            Err(_) => {
+                                let snapshot = hydrate_stopped_snapshot(&runtime);
+                                encode(snapshot)
+                            }
+                            Ok(_) => Err(error),
+                        }
                     }
                     Err(error) => Err(error),
                 }
@@ -5827,15 +6217,21 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .map_err(|error| rpc_error("store_error", error.to_string()))?;
             encode(SavedAckResponse { saved: true })
         }
-        BridgeRequest::SavePreferences { preferences } => {
-            let ssh_hosts_update = preferences.ssh_hosts.clone();
+        BridgeRequest::SavePreferences { mut preferences } => {
+            let ssh_hosts_update = match preferences.ssh_hosts.take() {
+                Some(hosts) => {
+                    let validated = validate_ssh_hosts(hosts)?;
+                    preferences.ssh_hosts = Some(validated.clone());
+                    Some(validated)
+                }
+                None => None,
+            };
             inner
                 .store
                 .save_preferences(preferences)
                 .await
                 .map_err(|error| rpc_error("store_error", error.to_string()))?;
             if let Some(hosts) = ssh_hosts_update {
-                let hosts = validate_ssh_hosts(hosts)?;
                 inner.fleet.lock().await.ssh_hosts = hosts;
                 let _ = refresh_fleet(inner, true).await;
             }
@@ -6443,12 +6839,7 @@ async fn register_session(
         fleet.stopping_sessions.remove(&key);
         fleet.purge_archived_recent_for_key(&key);
         inner.pty.unarchive_session(&key);
-        if fleet.sessions.contains_key(&key) {
-            fleet.sessions.insert(key.clone(), runtime);
-        } else {
-            fleet.order.push(key.clone());
-            fleet.sessions.insert(key.clone(), runtime);
-        }
+        fleet.insert_session(key.clone(), runtime);
         inner
             .membership
             .lock()
@@ -6703,10 +7094,7 @@ fn spawn_archive_terminate(
                     at_risk_items: vec![format!("shutdown unconfirmed ({detail})")],
                 };
                 let key = restored.summary.session_key.clone();
-                if !fleet.order.contains(&key) {
-                    fleet.order.push(key.clone());
-                }
-                fleet.sessions.insert(key.clone(), restored);
+                fleet.insert_session(key.clone(), restored);
                 inner.pty.unarchive_session(&key);
                 drop(fleet);
                 inner.emit_sessions_updated().await;
@@ -6835,11 +7223,29 @@ async fn archive_session(
         };
         stop_subscription(inner, session_key);
         inner.retire_managed_local_daemon(session_key);
-        invalidate_local_search_index(inner, session_key).await;
-        let pty = Arc::clone(&inner.pty);
-        let key_for_pty = session_key.to_string();
-        let _ = tokio::task::spawn_blocking(move || pty.archive_session(&key_for_pty)).await;
-        inner.emit_sessions_updated().await;
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let inner_task = Arc::clone(inner);
+        let key_task = session_key.to_string();
+        tokio::spawn(async move {
+            #[cfg(test)]
+            {
+                let hook = inner_task
+                    .test_archive_before_post_commit
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone());
+                if let Some(hook) = hook {
+                    hook(&key_task).await;
+                }
+            }
+            invalidate_local_search_index(&inner_task, &key_task).await;
+            let pty = Arc::clone(&inner_task.pty);
+            let key_for_pty = key_task.clone();
+            let _ = tokio::task::spawn_blocking(move || pty.archive_session(&key_for_pty)).await;
+            inner_task.emit_sessions_updated().await;
+            let _ = done_tx.send(());
+        });
+        let _ = done_rx.await;
         if let Err(err) = persist_result {
             return Err(RpcError {
                 code: "membership_persistence_failed".to_string(),
@@ -6874,19 +7280,37 @@ async fn archive_session(
     };
     stop_subscription(inner, session_key);
     inner.retire_managed_local_daemon(session_key);
-    invalidate_local_search_index(inner, session_key).await;
-    let pty = Arc::clone(&inner.pty);
-    let key_for_pty = session_key.to_string();
-    let _ = tokio::task::spawn_blocking(move || pty.archive_session(&key_for_pty)).await;
-    inner.emit_sessions_updated().await;
-    spawn_archive_terminate(
-        inner,
-        runtime,
-        session_key.to_string(),
-        undo_token,
-        archived_sig,
-        archived_at_ms,
-    );
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let inner_task = Arc::clone(inner);
+    let key_task = session_key.to_string();
+    tokio::spawn(async move {
+        #[cfg(test)]
+        {
+            let hook = inner_task
+                .test_archive_before_post_commit
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            if let Some(hook) = hook {
+                hook(&key_task).await;
+            }
+        }
+        invalidate_local_search_index(&inner_task, &key_task).await;
+        let pty = Arc::clone(&inner_task.pty);
+        let key_for_pty = key_task.clone();
+        let _ = tokio::task::spawn_blocking(move || pty.archive_session(&key_for_pty)).await;
+        inner_task.emit_sessions_updated().await;
+        spawn_archive_terminate(
+            &inner_task,
+            runtime,
+            key_task,
+            undo_token,
+            archived_sig,
+            archived_at_ms,
+        );
+        let _ = done_tx.send(());
+    });
+    let _ = done_rx.await;
     Ok(response)
 }
 
@@ -6944,10 +7368,7 @@ async fn undo_archive_session(
         runtime.summary.archive_risk = empty_risk();
         let restored = runtime.summary.clone();
         let key = restored.session_key.clone();
-        if !fleet.order.contains(&key) {
-            fleet.order.push(key.clone());
-        }
-        fleet.sessions.insert(key.clone(), runtime);
+        fleet.insert_session(key.clone(), runtime);
         let persist_res = inner
             .membership
             .lock()
@@ -10604,6 +11025,623 @@ mod tests {
 
         let _ = std::fs::remove_dir(&membership_path);
         drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn aborting_start_live_subscription_mid_baseline_cleans_up_starting_slot() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-sub-abort-guard-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let handle = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id("0simabort")
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Abort mid-baseline"),
+        )
+        .await
+        .expect("start simulator");
+        handle
+            .write_session_files(&sessions_v1)
+            .expect("write session files");
+
+        let core = Arc::new(
+            Core::with_options(CoreOptions {
+                app_mode: AppMode::Desktop,
+                state_dir_override: Some(state_dir),
+                polytoken_data_dir_override: Some(data_dir),
+                polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+                ..CoreOptions::default()
+            })
+            .await
+            .expect("create core"),
+        );
+
+        let session_key = "local:0simabort";
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<u64>();
+        let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+        *core
+            .inner
+            .test_subscribe_after_baseline
+            .lock()
+            .expect("hook lock") = Some(Arc::new(move |_key: &str, gen: u64| {
+            let entered_tx = Arc::clone(&entered_tx);
+            Box::pin(async move {
+                if let Some(tx) = entered_tx.lock().expect("entered lock").take() {
+                    let _ = tx.send(gen);
+                }
+                std::future::pending::<()>().await;
+            })
+        }));
+
+        let core_for_sub = Arc::clone(&core);
+        let sub_task = tokio::spawn(async move {
+            core_for_sub
+                .rpc(json!({
+                    "type": "subscribe_session",
+                    "session_key": session_key,
+                }))
+                .await
+        });
+
+        let started_gen = tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("timed out waiting for baseline hook")
+            .expect("entered_tx dropped");
+        assert!(started_gen >= 1);
+        assert!(
+            core.inner
+                .subscriptions
+                .lock()
+                .expect("subs lock")
+                .has_starting_slot(session_key),
+            "expected Starting slot while subscribe is in flight"
+        );
+
+        // Abort the RPC future mid-baseline (simulating a dropped WebSocket RPC).
+        sub_task.abort();
+        let join_err = sub_task
+            .await
+            .expect_err("aborted subscribe task should return JoinError");
+        assert!(join_err.is_cancelled());
+
+        // SubscriptionStartGuard::drop must immediately release the Starting slot.
+        {
+            let subs = core.inner.subscriptions.lock().expect("subs lock");
+            assert!(
+                !subs.has_starting_slot(session_key),
+                "Starting slot must be cleaned up when start_live_subscription is aborted"
+            );
+            assert!(
+                !subs.subscribed_or_starting_keys().contains(session_key),
+                "aborted startup must not suppress background polling"
+            );
+            assert_eq!(subs.active_generation(session_key), None);
+        }
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn registering_session_during_inflight_discovery_scan_preserves_membership_and_subscription() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-scan-register-race-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let core = Arc::new(
+            Core::with_options(CoreOptions {
+                app_mode: AppMode::Desktop,
+                state_dir_override: Some(state_dir.clone()),
+                polytoken_data_dir_override: Some(data_dir.clone()),
+                polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+                ..CoreOptions::default()
+            })
+            .await
+            .expect("create core"),
+        );
+
+        let (scan_entered_tx, scan_entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (scan_release_tx, scan_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let scan_entered_tx = Arc::new(StdMutex::new(Some(scan_entered_tx)));
+        let scan_release_rx = Arc::new(AsyncMutex::new(Some(scan_release_rx)));
+        *core
+            .inner
+            .test_after_local_discovery_scan
+            .lock()
+            .expect("hook lock") = Some(Arc::new(move || {
+            let scan_entered_tx = Arc::clone(&scan_entered_tx);
+            let scan_release_rx = Arc::clone(&scan_release_rx);
+            Box::pin(async move {
+                if let Some(tx) = scan_entered_tx.lock().expect("entered lock").take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = scan_release_rx.lock().await.take() {
+                    let _ = rx.await;
+                }
+            })
+        }));
+
+        // Start a local discovery scan that sees an empty sessions-v1 directory.
+        let inner_for_scan = Arc::clone(&core.inner);
+        let scan_task =
+            tokio::spawn(async move { refresh_local_fleet(&inner_for_scan, false).await });
+
+        tokio::time::timeout(Duration::from_secs(5), scan_entered_rx)
+            .await
+            .expect("timed out waiting for local discovery scan hook")
+            .expect("scan_entered_tx dropped");
+
+        // While the scan is paused before commit, launch, register, and subscribe to a new session.
+        let handle = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id("0simscanrace")
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Registered during scan"),
+        )
+        .await
+        .expect("start simulator");
+        handle
+            .write_session_files(&sessions_v1)
+            .expect("write session files");
+
+        let session_key = "local:0simscanrace";
+        let discovered = core
+            .inner
+            .local
+            .discover_active_and_tracked_report(&HashSet::from(["0simscanrace".to_string()]))
+            .await
+            .expect("discover new session")
+            .sessions
+            .into_iter()
+            .find(|s| s.session_key() == session_key)
+            .expect("new session present");
+        register_session(&core.inner, runtime_from_local(discovered))
+            .await
+            .expect("register new session");
+
+        let sub_res = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+            }))
+            .await;
+        assert_eq!(sub_res["ok"], json!(true), "subscribe failed: {sub_res}");
+        let active_gen = core
+            .inner
+            .subscriptions
+            .lock()
+            .expect("subs lock")
+            .active_generation(session_key)
+            .expect("subscription must be active");
+
+        // Clear the hook so future background ticks don't hit it, then release the paused scan.
+        *core
+            .inner
+            .test_after_local_discovery_scan
+            .lock()
+            .expect("hook lock") = None;
+        let _ = scan_release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), scan_task)
+            .await
+            .expect("timed out waiting for scan task")
+            .expect("scan task join")
+            .expect("refresh_local_fleet ok");
+
+        // The newly registered session must still exist with its subscription & membership intact.
+        {
+            let fleet = core.inner.fleet.lock().await;
+            assert!(
+                fleet.sessions.contains_key(session_key),
+                "session registered during in-flight scan must not be deleted"
+            );
+        }
+        assert_eq!(
+            core.inner
+                .subscriptions
+                .lock()
+                .expect("subs lock")
+                .active_generation(session_key),
+            Some(active_gen),
+            "subscription of session registered during scan must remain active"
+        );
+        let persisted = SidebarMembershipStore::load(&state_dir).expect("reload membership");
+        assert!(
+            persisted.snapshot().working_set.contains(session_key),
+            "working-set membership must be preserved"
+        );
+
+        let _ = core
+            .rpc(json!({
+                "type": "unsubscribe_session",
+                "session_key": session_key,
+            }))
+            .await;
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn save_preferences_validates_ssh_hosts_before_persist_and_tears_down_last_removed_host() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-save-prefs-ssh-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+        std::fs::create_dir_all(&data_dir).expect("data_dir");
+
+        let mock_ssh = Arc::new(MockSshRunner::new());
+        mock_ssh.add_session(
+            "devbox",
+            MockRemoteSession::new("0simrem1", "/remote/repo", 4123, "tok-rem1"),
+        );
+
+        let core = Core::with_ssh_runner(
+            CoreOptions {
+                state_dir_override: Some(state_dir.clone()),
+                polytoken_data_dir_override: Some(data_dir),
+                ..CoreOptions::default()
+            },
+            mock_ssh,
+        )
+        .await
+        .expect("core");
+
+        // 1. Save a valid SSH host (with surrounding whitespace to verify normalization).
+        let ok = core
+            .rpc(json!({
+                "type": "save_preferences",
+                "preferences": {
+                    "ssh_hosts": [{ "alias": " devbox " }]
+                }
+            }))
+            .await;
+        assert_eq!(ok["ok"], json!(true), "save_preferences valid failed: {ok}");
+        let remote_key = "ssh:devbox:0simrem1";
+        {
+            let fleet = core.inner.fleet.lock().await;
+            assert!(
+                fleet.sessions.contains_key(remote_key),
+                "expected remote session to be discovered"
+            );
+        }
+
+        // 2. SavePreferences with an invalid SSH host must fail and leave disk unchanged.
+        let invalid = core
+            .rpc(json!({
+                "type": "save_preferences",
+                "preferences": {
+                    "ssh_hosts": [{ "alias": "-oProxyCommand=bad" }]
+                }
+            }))
+            .await;
+        assert_eq!(invalid["ok"], json!(false));
+        assert_eq!(invalid["error"]["code"], json!("invalid_argument"));
+
+        let reloaded_store = AsyncClientStore::load(state_dir.clone())
+            .await
+            .expect("reload store");
+        let persisted_aliases: Vec<String> = reloaded_store
+            .ssh_hosts()
+            .into_iter()
+            .map(|h| h.alias)
+            .collect();
+        assert_eq!(
+            persisted_aliases,
+            vec!["devbox".to_string()],
+            "invalid SavePreferences must not overwrite persisted ssh_hosts on disk"
+        );
+
+        // 3. Install a dummy active subscription slot for the remote session, then remove the
+        //    last SSH host via SavePreferences and verify session, subscription, and host teardown.
+        {
+            let dummy_client = Arc::new(DaemonClient::new(
+                "http://127.0.0.1:1".to_string(),
+                ZeroizingToken::from("tok".to_string()),
+            ));
+            let subscriber = SessionSubscriber::new(
+                dummy_client,
+                SessionMetadata {
+                    session_key: remote_key.to_string(),
+                    host_id: "ssh:devbox".to_string(),
+                    remote_host_label: Some("devbox".to_string()),
+                    session_id: "0simrem1".to_string(),
+                    project_path: "/remote/repo".to_string(),
+                    project_name: "repo".to_string(),
+                    started_at: None,
+                    last_active_at_ms: None,
+                    lifecycle: SessionLifecycleState::Live,
+                },
+            );
+            let dummy_task = tokio::spawn(std::future::pending::<()>());
+            let mut subs = core.inner.subscriptions.lock().expect("subs lock");
+            let (gen, _) = subs.claim_start(remote_key);
+            assert!(
+                subs.commit_active(
+                    remote_key,
+                    gen,
+                    SubscriptionEntry {
+                        subscriber,
+                        task: dummy_task,
+                    },
+                )
+                .is_ok(),
+                "commit dummy active subscription"
+            );
+        }
+
+        let removed = core
+            .rpc(json!({
+                "type": "save_preferences",
+                "preferences": {
+                    "ssh_hosts": []
+                }
+            }))
+            .await;
+        assert_eq!(
+            removed["ok"],
+            json!(true),
+            "removing last SSH host failed: {removed}"
+        );
+
+        {
+            let fleet = core.inner.fleet.lock().await;
+            assert!(
+                !fleet.sessions.contains_key(remote_key),
+                "removing the last SSH host must remove its remote session from fleet"
+            );
+            assert_eq!(
+                fleet.hosts.len(),
+                1,
+                "fleet.hosts must only contain local host after removing last SSH host"
+            );
+            assert_eq!(fleet.hosts[0].host_id, "local");
+        }
+        assert_eq!(
+            core.inner
+                .subscriptions
+                .lock()
+                .expect("subs lock")
+                .active_generation(remote_key),
+            None,
+            "removing the last SSH host must tear down its remote subscription"
+        );
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn transport_error_on_still_live_session_returns_retryable_error_not_stopped_snapshot() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-transport-still-live-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let handle = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id("0simliveerr")
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Still live transport error"),
+        )
+        .await
+        .expect("start simulator");
+        handle
+            .write_session_files(&sessions_v1)
+            .expect("write session files");
+
+        let core = Core::with_options(CoreOptions {
+            app_mode: AppMode::Desktop,
+            state_dir_override: Some(state_dir),
+            polytoken_data_dir_override: Some(data_dir),
+            polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+            ..CoreOptions::default()
+        })
+        .await
+        .expect("create core");
+
+        let session_key = "local:0simliveerr";
+
+        // Allocate an ephemeral port and immediately close it so connecting produces an
+        // immediate Transport error while the real SimDaemon remains live on disk.
+        let closed_port = {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+            listener.local_addr().expect("addr").port()
+        };
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            let rt = fleet
+                .sessions
+                .get_mut(session_key)
+                .expect("session present");
+            rt.record
+                .as_mut()
+                .expect("record present")
+                .port = Some(closed_port);
+        }
+
+        // SubscribeSession hits transport_error, refreshes discovery (which confirms the real
+        // daemon is still Live), and must return the retryable transport error rather than
+        // downgrading to a hydrated stopped snapshot.
+        let res = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+            }))
+            .await;
+        assert_eq!(
+            res["ok"],
+            json!(false),
+            "still-live session must return error instead of stopped snapshot: {res}"
+        );
+        assert_eq!(res["error"]["code"], json!("transport_error"));
+        assert_eq!(res["error"]["retryable"], json!(true));
+
+        // Now shut down the simulator and point fleet to the closed port again: discovery now
+        // confirms Stopped, so SubscribeSession should fall back to a hydrated stopped snapshot.
+        handle.shutdown().await;
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            let rt = fleet
+                .sessions
+                .get_mut(session_key)
+                .expect("session present");
+            rt.summary.lifecycle = SessionLifecycleState::Live;
+            rt.record
+                .as_mut()
+                .expect("record present")
+                .port = Some(closed_port);
+        }
+        let stopped_res = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+            }))
+            .await;
+        assert_eq!(
+            stopped_res["ok"],
+            json!(true),
+            "confirmed-stopped session should hydrate stopped snapshot: {stopped_res}"
+        );
+        assert_eq!(stopped_res["data"]["daemon_epoch"], json!("stopped"));
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn dropping_archive_session_rpc_after_fleet_commit_still_completes_termination() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-archive-drop-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let handle = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id("0simarchdrop")
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Archive RPC drop"),
+        )
+        .await
+        .expect("start simulator");
+        handle
+            .write_session_files(&sessions_v1)
+            .expect("write session files");
+
+        let core = Arc::new(
+            Core::with_options(CoreOptions {
+                app_mode: AppMode::Desktop,
+                state_dir_override: Some(state_dir),
+                polytoken_data_dir_override: Some(data_dir),
+                polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+                ..CoreOptions::default()
+            })
+            .await
+            .expect("create core"),
+        );
+
+        let session_key = "local:0simarchdrop";
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(AsyncMutex::new(Some(release_rx)));
+        *core
+            .inner
+            .test_archive_before_post_commit
+            .lock()
+            .expect("hook lock") = Some(Arc::new(move |_key: &str| {
+            let entered_tx = Arc::clone(&entered_tx);
+            let release_rx = Arc::clone(&release_rx);
+            Box::pin(async move {
+                if let Some(tx) = entered_tx.lock().expect("entered lock").take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().await.take() {
+                    let _ = rx.await;
+                }
+            })
+        }));
+
+        let core_for_rpc = Arc::clone(&core);
+        let rpc_task = tokio::spawn(async move {
+            core_for_rpc
+                .rpc(json!({
+                    "type": "archive_session",
+                    "session_key": session_key,
+                    "confirmed_active_work": true,
+                }))
+                .await
+        });
+
+        // Wait until fleet commit has happened and the core-owned post-commit task is running.
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("timed out waiting for archive post-commit hook")
+            .expect("entered_tx dropped");
+
+        // Drop/abort the RPC future (simulating WebSocket disconnect) while post-commit is paused.
+        rpc_task.abort();
+        let join_err = rpc_task
+            .await
+            .expect_err("aborted archive RPC task should return JoinError");
+        assert!(join_err.is_cancelled());
+
+        // Release the core-owned post-commit task and verify termination still runs to completion.
+        let _ = release_tx.send(());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let done = {
+                let fleet = core.inner.fleet.lock().await;
+                !fleet.stopping_sessions.contains_key(session_key)
+                    && fleet.archived_recent.iter().any(|entry| {
+                        entry.session_key == session_key
+                            && entry.stop_outcome == ArchiveStopOutcome::Stopped
+                    })
+            };
+            if done {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session remained stranded in Stopping after archive RPC future was dropped"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        drop(core);
+        handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
