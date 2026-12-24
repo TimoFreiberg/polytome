@@ -941,7 +941,6 @@ small svg.lucide {
   margin-top: 2px;
 }
 .msg-time {
-  opacity: 0.72;
   font-size: calc(11px * var(--pt-font-scale, 1));
   font-variant-numeric: tabular-nums;
 }
@@ -4367,6 +4366,14 @@ input.jj-rev-input,
   background: color-mix(in srgb, var(--diff-del) 28%, transparent);
   border-radius: 2px;
 }
+.shell[data-variant="light"] .diff-word-add {
+  background: #cef6d5;
+  color: #0f3d17;
+}
+.shell[data-variant="light"] .diff-word-del {
+  background: #ffdddd;
+  color: #5c1010;
+}
 .diff-ws {
   color: var(--dim);
   opacity: 0.55;
@@ -4391,17 +4398,38 @@ input.jj-rev-input,
   opacity: 1;
 }
 .diff-comment-form {
-  margin: 4px 0 6px 20px;
-  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  margin: 4px 10px 6px 20px;
+  padding: 8px;
   background: var(--box);
   border: 1px solid var(--line);
   border-radius: 6px;
   gap: 6px;
   font-family: var(--sans);
-  flex-wrap: wrap;
-  align-items: flex-start;
 }
-.diff-comment-form .comment-editor,
+.diff-comment-form .diff-range-badge {
+  align-self: flex-start;
+}
+.diff-comment-form .comment-editor {
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: calc(12px * var(--pt-font-scale, 1));
+}
+.diff-comment-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+}
 .diff-review-tray-edit-form .comment-editor {
   min-width: 180px;
   min-height: 28px;
@@ -10166,4 +10194,115 @@ button.danger-ghost:hover:not(:disabled) {
 }
 .si-feedback {
   margin: 0;
+}
+.session-info:focus {
+  outline: none;
+}
+
+/* Inline submitted review comments in DiffViewer (Opus #7) */
+.diff-inline-comments {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 4px 10px 6px 20px;
+  font-family: var(--sans);
+}
+.diff-inline-comment {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 10px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--box));
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--line));
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+}
+.diff-inline-comment-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.diff-inline-comment-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: calc(11px * var(--pt-font-scale, 1));
+  color: var(--mut);
+}
+.diff-inline-comment-meta svg.lucide {
+  width: 12px;
+  height: 12px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.diff-inline-comment-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.diff-inline-comment-note {
+  font-size: calc(12.5px * var(--pt-font-scale, 1));
+  line-height: 1.45;
+  color: var(--fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.diff-inline-comment-edit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.diff-inline-comment-edit-form .comment-editor {
+  width: 100%;
+  min-width: 0;
+  min-height: 28px;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: calc(12px * var(--pt-font-scale, 1));
+}
+
+/* Synced per-side horizontal scrollers for side-by-side diffs (Opus #10) */
+.diff-split-table .diff-split-cell .diff-text {
+  overflow-x: hidden;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.diff-split-cell .diff-text-inner {
+  display: inline-block;
+  min-width: 100%;
+}
+.diff-split-cell.left .diff-text-inner {
+  transform: translateX(calc(-1 * var(--diff-split-scroll-left, 0px)));
+}
+.diff-split-cell.right .diff-text-inner {
+  transform: translateX(calc(-1 * var(--diff-split-scroll-right, 0px)));
+}
+.diff-viewer[data-diff-wrap="true"] .diff-split-table .diff-split-cell .diff-text {
+  overflow-x: visible;
+}
+.diff-viewer[data-diff-wrap="true"] .diff-split-cell .diff-text-inner {
+  display: inline;
+  transform: none;
+}
+.diff-split-scrollers {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  border-top: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+  background: color-mix(in srgb, var(--rail) 65%, transparent);
+}
+.diff-split-scroller {
+  overflow-x: auto;
+  overflow-y: hidden;
+  height: 12px;
+  scrollbar-width: thin;
+}
+.diff-split-scroller.right {
+  border-left: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+}
+.diff-split-scroller-spacer {
+  height: 1px;
 }

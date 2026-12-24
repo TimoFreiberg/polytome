@@ -1217,6 +1217,12 @@ export function DiffViewer(p: DocumentProps) {
   const [editingTrayNote, setEditingTrayNote] = createSignal("");
   const [trayEditFocusToken, setTrayEditFocusToken] = createSignal(0);
   let nextTrayEditFocusToken = 0;
+  const [editingInlineUid, setEditingInlineUid] = createSignal<string | null>(
+    null,
+  );
+  const [editingInlineNote, setEditingInlineNote] = createSignal("");
+  const [inlineEditFocusToken, setInlineEditFocusToken] = createSignal(0);
+  let nextInlineEditFocusToken = 0;
   const [copiedFilePath, setCopiedFilePath] = createSignal<string | null>(null);
   const [jumpNotice, setJumpNotice] = createSignal<string | null>(null);
   const [pendingJumpRef, setPendingJumpRef] = createSignal<{
@@ -1540,6 +1546,32 @@ export function DiffViewer(p: DocumentProps) {
   );
 
   const loadedSpec = createMemo<VcsDiffSpec | null>(() => data()?.spec ?? null);
+
+  const inlineCommentsByLineKey = createMemo(() => {
+    const map = new Map<string, ReferenceItem[]>();
+    const ws = loadedWorkspace();
+    const specVal = loadedSpec();
+    const currentScope = specVal ? diffComparisonScopeKey(specVal) : null;
+    for (const r of diffRefs()) {
+      if (r.stale || !r.diff) continue;
+      if ((r.diff.workspace ?? null) !== ws) continue;
+      if (
+        r.diff.comparisonScope &&
+        currentScope &&
+        r.diff.comparisonScope !== currentScope
+      ) {
+        continue;
+      }
+      const lineNum = r.diff.endLine ?? r.diff.startLine;
+      if (lineNum == null) continue;
+      const keySide: "old" | "new" = r.diff.side === "old" ? "old" : "new";
+      const key = commentLineKey(r.diff.filePath, keySide, lineNum);
+      const bucket = map.get(key);
+      if (bucket) bucket.push(r);
+      else map.set(key, [r]);
+    }
+    return map;
+  });
 
   const requestedWorkspace = createMemo<string | null>(
     () => workspace() || null,
@@ -4010,6 +4042,19 @@ export function DiffViewer(p: DocumentProps) {
     return false;
   }
 
+  function restoreDiffFocusIfDropped(wasInRoot: boolean) {
+    if (
+      wasInRoot &&
+      rootEl?.isConnected &&
+      (!document.activeElement ||
+        document.activeElement === document.body ||
+        document.activeElement === document.documentElement ||
+        !rootEl.contains(document.activeElement))
+    ) {
+      rootEl.focus({ preventScroll: true });
+    }
+  }
+
   function submitReviewSelection(
     ev: Event | null,
     draft: DiffSelectionDraft,
@@ -4017,6 +4062,10 @@ export function DiffViewer(p: DocumentProps) {
   ) {
     ev?.preventDefault();
     if (isStale()) return;
+    const wasInRoot =
+      !!rootEl &&
+      document.activeElement instanceof Node &&
+      rootEl.contains(document.activeElement);
     const doc = diffDoc();
     const ws = loadedWorkspace();
     const extraBlocks: DiffLineEntry[][] = [];
@@ -4031,6 +4080,7 @@ export function DiffViewer(p: DocumentProps) {
     if (!doc || !draftMatchesDoc(draft, p.view.session_key, ws, doc, extraBlocks)) {
       setSelectionDraft(null);
       setDraftFocusToken(0);
+      restoreDiffFocusIfDropped(wasInRoot);
       return;
     }
     const draftKey = diffCommentDraftKey(draft);
@@ -4065,6 +4115,189 @@ export function DiffViewer(p: DocumentProps) {
     if (mode === "comment") clearDiffDraftNote(draftKey);
     setSelectionDraft(null);
     setDraftFocusToken(0);
+    restoreDiffFocusIfDropped(wasInRoot);
+  }
+
+  function renderInlineComments(items: ReferenceItem[]) {
+    return (
+      <div class="diff-inline-comments" data-diff-inline-comments>
+        <For each={items}>
+          {(item) => {
+            const isEditing = () => editingInlineUid() === item.uid;
+            const rangeLabel = () =>
+              item.diff
+                ? formatDiffLineRange(
+                    item.diff.side,
+                    item.diff.startLine,
+                    item.diff.endLine,
+                  )
+                : item.title;
+            return (
+              <div
+                class="diff-inline-comment"
+                data-diff-inline-comment={item.uid}
+              >
+                <div class="diff-inline-comment-head">
+                  <span class="diff-inline-comment-meta">
+                    <MessageSquare aria-hidden="true" />
+                    <span class="diff-inline-comment-range mono">
+                      {rangeLabel()}
+                    </span>
+                  </span>
+                  <div class="diff-inline-comment-actions">
+                    <button
+                      type="button"
+                      class="diff-review-action-btn"
+                      data-diff-inline-comment-edit
+                      title="Edit comment"
+                      aria-label="Edit comment"
+                      onClick={() => {
+                        const draftKey = trayCommentDraftKey(
+                          p.view.session_key,
+                          item.uid,
+                        );
+                        setInlineEditFocusToken(++nextInlineEditFocusToken);
+                        setEditingInlineUid(item.uid);
+                        setEditingInlineNote(
+                          getCommentDraft(draftKey) || item.note,
+                        );
+                      }}
+                    >
+                      <Pencil />
+                    </button>
+                    <button
+                      type="button"
+                      class="diff-review-action-btn"
+                      data-diff-inline-comment-delete
+                      title="Delete comment"
+                      aria-label="Delete comment"
+                      onClick={() => {
+                        const wasInRoot =
+                          !!rootEl &&
+                          document.activeElement instanceof Node &&
+                          rootEl.contains(document.activeElement);
+                        if (editingInlineUid() === item.uid) {
+                          setEditingInlineUid(null);
+                        }
+                        if (editingTrayUid() === item.uid) {
+                          setEditingTrayUid(null);
+                        }
+                        removeReference(p.view.session_key, item.uid);
+                        restoreDiffFocusIfDropped(wasInRoot);
+                      }}
+                    >
+                      <Trash2 />
+                    </button>
+                  </div>
+                </div>
+                <Show
+                  when={isEditing()}
+                  fallback={
+                    <div
+                      class="diff-inline-comment-note"
+                      data-diff-inline-comment-note
+                    >
+                      {item.note || (
+                        <span class="muted">Quoted reference</span>
+                      )}
+                    </div>
+                  }
+                >
+                  <form
+                    class="diff-inline-comment-edit-form"
+                    onSubmit={(ev) => {
+                      ev.preventDefault();
+                      const wasInRoot =
+                        !!rootEl &&
+                        document.activeElement instanceof Node &&
+                        rootEl.contains(document.activeElement);
+                      clearCommentDraft(
+                        trayCommentDraftKey(p.view.session_key, item.uid),
+                      );
+                      updateReference(p.view.session_key, item.uid, {
+                        note: editingInlineNote().trim(),
+                      });
+                      setEditingInlineUid(null);
+                      setInlineEditFocusToken(0);
+                      restoreDiffFocusIfDropped(wasInRoot);
+                    }}
+                  >
+                    <CommentEditor
+                      class="fill"
+                      ariaLabel="Edit inline review comment"
+                      placeholder="Add a comment…"
+                      value={editingInlineNote()}
+                      onInput={(val) => {
+                        setEditingInlineNote(val);
+                        recordCommentDraftEdit(
+                          trayCommentDraftKey(p.view.session_key, item.uid),
+                          val,
+                        );
+                      }}
+                      onSubmit={() => {
+                        const wasInRoot =
+                          !!rootEl &&
+                          document.activeElement instanceof Node &&
+                          rootEl.contains(document.activeElement);
+                        clearCommentDraft(
+                          trayCommentDraftKey(p.view.session_key, item.uid),
+                        );
+                        updateReference(p.view.session_key, item.uid, {
+                          note: editingInlineNote().trim(),
+                        });
+                        setEditingInlineUid(null);
+                        setInlineEditFocusToken(0);
+                        restoreDiffFocusIfDropped(wasInRoot);
+                      }}
+                      onCancel={() => {
+                        const wasInRoot =
+                          !!rootEl &&
+                          document.activeElement instanceof Node &&
+                          rootEl.contains(document.activeElement);
+                        clearCommentDraft(
+                          trayCommentDraftKey(p.view.session_key, item.uid),
+                        );
+                        setEditingInlineUid(null);
+                        setInlineEditFocusToken(0);
+                        restoreDiffFocusIfDropped(wasInRoot);
+                      }}
+                      focusToken={inlineEditFocusToken()}
+                      onAutoFocused={(tok) => {
+                        if (inlineEditFocusToken() === tok) {
+                          setInlineEditFocusToken(0);
+                        }
+                      }}
+                    />
+                    <div class="diff-comment-form-actions">
+                      <button type="submit" class="primary">
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const wasInRoot =
+                            !!rootEl &&
+                            document.activeElement instanceof Node &&
+                            rootEl.contains(document.activeElement);
+                          clearCommentDraft(
+                            trayCommentDraftKey(p.view.session_key, item.uid),
+                          );
+                          setEditingInlineUid(null);
+                          setInlineEditFocusToken(0);
+                          restoreDiffFocusIfDropped(wasInRoot);
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                </Show>
+              </div>
+            );
+          }}
+        </For>
+      </div>
+    );
   }
 
   function renderUnifiedSelectionForm(draft: DiffSelectionDraft) {
@@ -4088,7 +4321,7 @@ export function DiffViewer(p: DocumentProps) {
           });
           scheduleEnsureCommentFormInView(el);
         }}
-        class="diff-comment-form row"
+        class="diff-comment-form"
         data-diff-comment-form
         data-diff-selection-lines={draft.lines.length}
         onSubmit={(ev) => submitReviewSelection(ev, draft, "comment")}
@@ -4100,10 +4333,10 @@ export function DiffViewer(p: DocumentProps) {
           </span>
         </Show>
         <CommentEditor
-          class="fill"
+          class="diff-comment-input"
           dataDiffCommentInput
           ariaLabel={`Line comment for ${shortLabel}`}
-          placeholder={`Comment on ${shortLabel}…`}
+          placeholder="Add a comment…"
           value={getDiffDraftNote(draftKey)}
           onInput={(val) => setDiffDraftNote(draftKey, val)}
           onSubmit={() => submitReviewSelection(null, draft, "comment")}
@@ -4113,22 +4346,24 @@ export function DiffViewer(p: DocumentProps) {
             if (draftFocusToken() === tok) setDraftFocusToken(0);
           }}
         />
-        <button type="submit" class="primary">
-          Add to prompt
-        </button>
-        <button
-          type="button"
-          data-diff-quote-btn
-          onClick={(ev) => submitReviewSelection(ev, draft, "quote")}
-        >
-          Quote
-        </button>
-        <button
-          type="button"
-          onClick={() => cancelSelectionDraft(draft)}
-        >
-          Cancel
-        </button>
+        <div class="diff-comment-form-actions">
+          <button type="submit" class="primary">
+            Add to prompt
+          </button>
+          <button
+            type="button"
+            data-diff-quote-btn
+            onClick={(ev) => submitReviewSelection(ev, draft, "quote")}
+          >
+            Quote
+          </button>
+          <button
+            type="button"
+            onClick={() => cancelSelectionDraft(draft)}
+          >
+            Cancel
+          </button>
+        </div>
       </form>
     );
   }
@@ -4270,16 +4505,18 @@ export function DiffViewer(p: DocumentProps) {
               </span>
               <span class="sign">{sign}</span>
               <span class="diff-text">
-                {renderHighlightedLine(
-                  spans,
-                  col === "left" && ln().oldText !== undefined
-                    ? ln().oldText!
-                    : ln().text,
-                  showWhitespace(),
-                  lineMatches(),
-                  findIdx(),
-                  allowCurrentMark,
-                )}
+                <span class="diff-text-inner">
+                  {renderHighlightedLine(
+                    spans,
+                    col === "left" && ln().oldText !== undefined
+                      ? ln().oldText!
+                      : ln().text,
+                    showWhitespace(),
+                    lineMatches(),
+                    findIdx(),
+                    allowCurrentMark,
+                  )}
+                </span>
               </span>
             </>
           )}
@@ -4403,6 +4640,105 @@ export function DiffViewer(p: DocumentProps) {
       return rows.slice(win.start, win.end);
     });
 
+    let splitTableEl: HTMLDivElement | undefined;
+    let leftScrollerEl: HTMLDivElement | undefined;
+    let rightScrollerEl: HTMLDivElement | undefined;
+    const [leftOverflow, setLeftOverflow] = createSignal(0);
+    const [rightOverflow, setRightOverflow] = createSignal(0);
+
+    const syncSplitScrollVar = (side: "left" | "right", px: number) => {
+      if (!splitTableEl) return;
+      splitTableEl.style.setProperty(
+        side === "left" ? "--diff-split-scroll-left" : "--diff-split-scroll-right",
+        `${Math.max(0, px)}px`,
+      );
+    };
+
+    const measureSplitOverflow = () => {
+      if (!splitTableEl || effectiveMode() !== "split" || wrapLines()) {
+        setLeftOverflow(0);
+        setRightOverflow(0);
+        syncSplitScrollVar("left", 0);
+        syncSplitScrollVar("right", 0);
+        return;
+      }
+      let maxLeft = 0;
+      let maxRight = 0;
+      const leftTexts = splitTableEl.querySelectorAll<HTMLElement>(
+        ".diff-split-cell.left .diff-text",
+      );
+      for (const el of leftTexts) {
+        const inner = el.firstElementChild as HTMLElement | null;
+        const contentW = inner ? inner.scrollWidth : el.scrollWidth;
+        const over = Math.ceil(contentW - el.clientWidth);
+        if (over > maxLeft) maxLeft = over;
+      }
+      const rightTexts = splitTableEl.querySelectorAll<HTMLElement>(
+        ".diff-split-cell.right .diff-text",
+      );
+      for (const el of rightTexts) {
+        const inner = el.firstElementChild as HTMLElement | null;
+        const contentW = inner ? inner.scrollWidth : el.scrollWidth;
+        const over = Math.ceil(contentW - el.clientWidth);
+        if (over > maxRight) maxRight = over;
+      }
+      setLeftOverflow(maxLeft);
+      setRightOverflow(maxRight);
+      if (leftScrollerEl) {
+        const clamped = Math.min(leftScrollerEl.scrollLeft, maxLeft);
+        if (leftScrollerEl.scrollLeft !== clamped) {
+          leftScrollerEl.scrollLeft = clamped;
+        }
+        syncSplitScrollVar("left", clamped);
+      } else if (maxLeft === 0) {
+        syncSplitScrollVar("left", 0);
+      }
+      if (rightScrollerEl) {
+        const clamped = Math.min(rightScrollerEl.scrollLeft, maxRight);
+        if (rightScrollerEl.scrollLeft !== clamped) {
+          rightScrollerEl.scrollLeft = clamped;
+        }
+        syncSplitScrollVar("right", clamped);
+      } else if (maxRight === 0) {
+        syncSplitScrollVar("right", 0);
+      }
+    };
+
+    createEffect(() => {
+      const isSplit = effectiveMode() === "split";
+      const wrapped = wrapLines();
+      splitSlice();
+      viewerWidth();
+      showWhitespace();
+      if (!isSplit || wrapped) {
+        setLeftOverflow(0);
+        setRightOverflow(0);
+        syncSplitScrollVar("left", 0);
+        syncSplitScrollVar("right", 0);
+        return;
+      }
+      const raf = requestAnimationFrame(measureSplitOverflow);
+      onCleanup(() => cancelAnimationFrame(raf));
+    });
+
+    const onSplitWheel = (ev: WheelEvent) => {
+      if (wrapLines() || ev.deltaX === 0) return;
+      const target = ev.target instanceof Element ? ev.target : null;
+      const cell = target?.closest<HTMLElement>(".diff-split-cell");
+      if (!cell) return;
+      const isLeft = cell.classList.contains("left");
+      const scroller = isLeft ? leftScrollerEl : rightScrollerEl;
+      const maxOver = isLeft ? leftOverflow() : rightOverflow();
+      if (!scroller || maxOver <= 0) return;
+      const prev = scroller.scrollLeft;
+      const next = Math.max(0, Math.min(maxOver, prev + ev.deltaX));
+      if (next !== prev) {
+        ev.preventDefault();
+        scroller.scrollLeft = next;
+        syncSplitScrollVar(isLeft ? "left" : "right", next);
+      }
+    };
+
     return (
       <div
         ref={blockEl}
@@ -4455,6 +4791,19 @@ export function DiffViewer(p: DocumentProps) {
                     return a;
                   }
                   return null;
+                };
+                const lineComments = () => {
+                  const map = inlineCommentsByLineKey();
+                  const primary = map.get(lineKey);
+                  const alt =
+                    altOldKey && altOldKey !== lineKey
+                      ? map.get(altOldKey)
+                      : undefined;
+                  if (!primary && !alt) return [];
+                  if (!alt) return primary!;
+                  if (!primary) return alt;
+                  const seen = new Set(primary.map((c) => c.uid));
+                  return [...primary, ...alt.filter((c) => !seen.has(c.uid))];
                 };
                 const selected = () =>
                   isLineInActiveRange(filePath, blockId, entry.idx, l, lineNum);
@@ -4555,6 +4904,9 @@ export function DiffViewer(p: DocumentProps) {
                         )}
                       </span>
                     </div>
+                    <Show when={lineComments().length > 0}>
+                      {renderInlineComments(lineComments())}
+                    </Show>
                     <Show when={activeDraft()} keyed>
                       {(draft) => renderUnifiedSelectionForm(draft)}
                     </Show>
@@ -4564,7 +4916,23 @@ export function DiffViewer(p: DocumentProps) {
             </For>
           }
         >
-          <div class="diff-split-table" data-diff-split-table>
+          <div
+            ref={(el) => {
+              splitTableEl = el;
+              let ro: ResizeObserver | undefined;
+              if (typeof ResizeObserver !== "undefined") {
+                ro = new ResizeObserver(() => measureSplitOverflow());
+                ro.observe(el);
+              }
+              onCleanup(() => {
+                ro?.disconnect();
+                if (splitTableEl === el) splitTableEl = undefined;
+              });
+            }}
+            class="diff-split-table"
+            data-diff-split-table
+            onWheel={onSplitWheel}
+          >
             <For each={splitSlice()}>
               {(row) => {
                 const leftKey = row.left
@@ -4573,6 +4941,19 @@ export function DiffViewer(p: DocumentProps) {
                 const rightKey = row.right
                   ? commentLineKey(filePath, "new", row.right.new_line)
                   : "";
+                const rowComments = () => {
+                  const map = inlineCommentsByLineKey();
+                  const leftList = leftKey ? map.get(leftKey) : undefined;
+                  const rightList = rightKey ? map.get(rightKey) : undefined;
+                  if (!leftList && !rightList) return [];
+                  if (!rightList) return leftList!;
+                  if (!leftList) return rightList;
+                  const seen = new Set(leftList.map((c) => c.uid));
+                  return [
+                    ...leftList,
+                    ...rightList.filter((c) => !seen.has(c.uid)),
+                  ];
+                };
                 const activeDraft = () => {
                   const a = selectionDraft();
                   if (!a) return null;
@@ -4630,6 +5011,9 @@ export function DiffViewer(p: DocumentProps) {
                         true,
                       )}
                     </div>
+                    <Show when={rowComments().length > 0}>
+                      {renderInlineComments(rowComments())}
+                    </Show>
                     <Show when={activeDraft()} keyed>
                       {(draft) => renderUnifiedSelectionForm(draft)}
                     </Show>
@@ -4637,6 +5021,58 @@ export function DiffViewer(p: DocumentProps) {
                 );
               }}
             </For>
+            <Show
+              when={!wrapLines() && (leftOverflow() > 0 || rightOverflow() > 0)}
+            >
+              <div class="diff-split-scrollers" data-diff-split-scrollers>
+                <div
+                  ref={(el) => {
+                    leftScrollerEl = el;
+                    onCleanup(() => {
+                      if (leftScrollerEl === el) leftScrollerEl = undefined;
+                    });
+                  }}
+                  class="diff-split-scroller left"
+                  data-diff-split-scroller="left"
+                  onScroll={(ev) =>
+                    syncSplitScrollVar("left", ev.currentTarget.scrollLeft)
+                  }
+                >
+                  <div
+                    class="diff-split-scroller-spacer"
+                    style={{
+                      width:
+                        leftOverflow() > 0
+                          ? `calc(100% + ${leftOverflow()}px)`
+                          : "100%",
+                    }}
+                  />
+                </div>
+                <div
+                  ref={(el) => {
+                    rightScrollerEl = el;
+                    onCleanup(() => {
+                      if (rightScrollerEl === el) rightScrollerEl = undefined;
+                    });
+                  }}
+                  class="diff-split-scroller right"
+                  data-diff-split-scroller="right"
+                  onScroll={(ev) =>
+                    syncSplitScrollVar("right", ev.currentTarget.scrollLeft)
+                  }
+                >
+                  <div
+                    class="diff-split-scroller-spacer"
+                    style={{
+                      width:
+                        rightOverflow() > 0
+                          ? `calc(100% + ${rightOverflow()}px)`
+                          : "100%",
+                    }}
+                  />
+                </div>
+              </div>
+            </Show>
           </div>
         </Show>
         <Show when={virtualWindow().padBottom > 0}>
@@ -5617,6 +6053,32 @@ export function DiffViewer(p: DocumentProps) {
                         ev.preventDefault();
                         ev.stopPropagation();
                         updateTreeFilter("");
+                        return;
+                      }
+                      if (ev.key === "ArrowDown") {
+                        const rows = visibleTreeRows();
+                        if (rows.length === 0) return;
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        const target =
+                          (treeFilter().trim()
+                            ? rows.find((r) => r.kind === "file")
+                            : undefined) ?? rows[0]!;
+                        focusTreeRow(target.key);
+                        return;
+                      }
+                      if (ev.key === "Enter") {
+                        const rows = visibleTreeRows();
+                        if (rows.length === 0) return;
+                        const firstFile = rows.find((r) => r.kind === "file");
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        if (firstFile) {
+                          setFocusedTreeKey(firstFile.key);
+                          jumpToFile(firstFile.path);
+                        } else {
+                          focusTreeRow(rows[0]!.key);
+                        }
                       }
                     }}
                   />

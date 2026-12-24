@@ -1320,8 +1320,10 @@ export function Workbench(p: {
         } else if (a === "openReview") {
           openDiff({ pin: true });
           focusSidebarTarget("[data-diff-viewer]");
+        } else if (a === "mcpMenu") {
+          openPane(SESSION_INFO_PANE, { pin: true });
+          focusSidebarTarget("[data-session-info-pane]");
         }
-        else if (a === "mcpMenu") openPane(SESSION_INFO_PANE, { pin: true });
         else if (a === "overview") toggleOverview();
         else if (a === "zoom") toggleZoom();
         else if (a === "nextPane") cycleTab(1);

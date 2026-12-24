@@ -1316,6 +1316,36 @@ export function FileTree(p: {
                   e.preventDefault();
                   e.stopPropagation();
                   setFilterQuery("");
+                  return;
+                }
+                if (e.key === "ArrowDown") {
+                  const list = rows();
+                  if (list.length === 0) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const target =
+                    (filterQuery().trim()
+                      ? list.find((r) => r.kind === "file" || r.kind === "symlink")
+                      : undefined) ?? list[0];
+                  selectRow(target.key);
+                  treeEl?.focus({ preventScroll: true });
+                  return;
+                }
+                if (e.key === "Enter") {
+                  const list = rows();
+                  if (list.length === 0) return;
+                  const match = list.find(
+                    (r) => r.kind === "file" || r.kind === "symlink",
+                  );
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (match) {
+                    selectRow(match.key);
+                    p.onOpenFile(match.relPath, { pin: e.shiftKey });
+                  } else {
+                    selectRow(list[0].key);
+                    treeEl?.focus({ preventScroll: true });
+                  }
                 }
               }}
             />

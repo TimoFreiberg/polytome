@@ -500,7 +500,7 @@ export function SessionInfo(p: {
   };
 
   return (
-    <div class="session-info scroll" data-session-info-pane>
+    <div class="session-info scroll" data-session-info-pane tabIndex={-1}>
       <div class="si-head row">
         <Info class="si-head-icon" aria-hidden="true" />
         <div class="fill truncate">
