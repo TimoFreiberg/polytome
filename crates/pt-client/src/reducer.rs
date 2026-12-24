@@ -3789,20 +3789,34 @@ impl SessionReducer {
         let anonymous_turn_in_flight =
             state_value.turn_in_flight && active_turn_id.is_none() && !active_turn_already_finalized;
         let systemic_error = summarize_systemic_failure(&state_value.systemic_failure);
+        // History can race ahead of an idle /sync. A prompt appended after that snapshot
+        // may still be waiting for its TurnStarted event to replay.
+        let protected_turn_id = active_turn_id.as_deref().or_else(|| {
+            let item = history_items.last()?;
+            let id = item.prompt_id.as_deref()?;
+            (item.raw_index >= sync_value.history.total_items
+                && matches!(item.body, PublicHistoryBodyV1::UserMessage(_))
+                && !is_turn_already_finalized(id))
+            .then_some(id)
+        });
+
+        // Reconciliation excludes turns still active or awaiting an outcome after replay.
+        // While an anonymous turn is in flight, any unresolved prompt could be that turn.
+        let finalized_turn_ids: Vec<String> = self
+            .slots
+            .iter()
+            .filter_map(|slot| match slot {
+                TranscriptSlot::Turn(id)
+                    if protected_turn_id != Some(id.as_str())
+                        && (!anonymous_turn_in_flight
+                            || is_turn_already_finalized(id.as_str())) =>
+                {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .collect();
         if use_reconcile {
-            let finalized_turn_ids: Vec<String> = self
-                .slots
-                .iter()
-                .filter_map(|slot| match slot {
-                    TranscriptSlot::Turn(id)
-                        if active_turn_id.as_deref() != Some(id.as_str())
-                            && is_turn_already_finalized(id.as_str()) =>
-                    {
-                        Some(id.clone())
-                    }
-                    _ => None,
-                })
-                .collect();
             self.activity_machine
                 .apply(ActivityTransition::ReconcileBaseline {
                     finalized_turn_ids,
@@ -3812,20 +3826,6 @@ impl SessionReducer {
                     systemic_error,
                 });
         } else {
-            let finalized_turn_ids: Vec<String> = self
-                .slots
-                .iter()
-                .filter_map(|slot| match slot {
-                    TranscriptSlot::Turn(id)
-                        if active_turn_id.as_deref() != Some(id.as_str())
-                            && (!anonymous_turn_in_flight
-                                || is_turn_already_finalized(id.as_str())) =>
-                    {
-                        Some(id.clone())
-                    }
-                    _ => None,
-                })
-                .collect();
             self.activity_machine
                 .apply(ActivityTransition::SeedBaseline {
                     finalized_turn_ids,
@@ -3850,9 +3850,7 @@ impl SessionReducer {
             }
         }
 
-        // Only finalize historical turns that are already finalized in the activity machine;
-        // unresolved/pending turns keep InProgress until their confirmed TurnOutcomeV1 arrives.
-        let _ = self.finalize_inactive_turns_reconciled(active_turn_id.as_deref(), use_reconcile);
+        let _ = self.finalize_inactive_turns(protected_turn_id);
 
         let surviving_turns = self.surviving_turns();
         let fresh_evidence = std::mem::take(&mut self.evidence);
@@ -3935,14 +3933,6 @@ impl SessionReducer {
     }
 
     pub fn finalize_inactive_turns(&mut self, active_turn_id: Option<&str>) -> Vec<String> {
-        self.finalize_inactive_turns_reconciled(active_turn_id, false)
-    }
-
-    fn finalize_inactive_turns_reconciled(
-        &mut self,
-        active_turn_id: Option<&str>,
-        require_machine_finalized: bool,
-    ) -> Vec<String> {
         let machine_active = self.activity_machine.active_turn_id().map(str::to_string);
         let machine_pending = self
             .activity_machine
@@ -3960,9 +3950,7 @@ impl SessionReducer {
             {
                 continue;
             }
-            if (require_machine_finalized || anonymous_active_or_pending)
-                && !self.activity_machine.is_turn_finalized(turn_id)
-            {
+            if anonymous_active_or_pending && !self.activity_machine.is_turn_finalized(turn_id) {
                 continue;
             }
             if let Some(turn) = self.turns.get_mut(turn_id) {
@@ -8806,6 +8794,38 @@ mod tests {
         let _ = r.replace_baseline(resync_again, SnapshotReplaceReason::Resync);
         assert_eq!(r.activity().error_domains.turn.as_deref(), Some("Turn failed"));
         assert!(r.activity().unread_error);
+    }
+
+    #[test]
+    fn tracker_seeded_idle_baseline_finalizes_history_without_outcome() {
+        let mut r = test_reducer();
+        r.seed_activity_machine(SessionActivityMachine::new());
+        let mut baseline = make_idle_baseline(0, serde_json::Value::Null);
+        baseline.sync.value.history.total_items = 2;
+        baseline.history_items = vec![
+            make_user_history_item(0, "t1", "Hello", Vec::new()),
+            serde_json::from_value(serde_json::json!({
+                "raw_index": 1,
+                "lineage": "main",
+                "prompt_id": "t1",
+                "emitted_at": "2026-12-19T20:00:05Z",
+                "attribution": { "provenance": "model", "secret_coverage": "none" },
+                "body": { "type": "assistant_message", "blocks": [text_block("Hi")] }
+            }))
+            .expect("assistant history item"),
+        ];
+
+        let _ = r.replace_baseline(baseline, SnapshotReplaceReason::Initial);
+
+        assert!(matches!(
+            get_turn(&r, "t1").completion,
+            TurnCompletionState::CompletedCollapsed {
+                duration_ms: Some(5_000),
+                ..
+            }
+        ));
+        assert!(r.activity_machine().is_turn_finalized("t1"));
+        assert!(!r.activity().unread_completion);
     }
 
     #[test]

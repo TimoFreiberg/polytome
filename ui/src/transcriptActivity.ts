@@ -12,20 +12,23 @@ function singleLine(raw: string): string {
   return raw.replace(/\s*\n+\s*/g, " ⏎ ");
 }
 
+function formatDurationSeconds(seconds: number): string {
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const remainder = `${seconds % 60}s`;
+  if (hours > 0) return `${hours}h ${minutes}m ${remainder}`;
+  if (minutes > 0) return `${minutes}m ${remainder}`;
+  return remainder;
+}
+
 export function fmtElapsed(ms: number): string {
-  const sec = Math.max(0, Math.floor(ms / 1000));
-  return (sec >= 60 ? Math.floor(sec / 60) + "m " : "") + (sec % 60) + "s";
+  return formatDurationSeconds(Math.max(0, Math.floor(ms / 1000)));
 }
 
 export function fmtDurationLabel(durationMs?: number | null): string {
   if (durationMs == null) return "Worked";
-  const sec = Math.max(0, Math.round(durationMs / 1000));
-  return (
-    "Worked for " +
-    (sec >= 60 ? Math.floor(sec / 60) + "m " : "") +
-    (sec % 60) +
-    "s"
-  );
+  const seconds = Math.max(0, Math.round(durationMs / 1000));
+  return `Worked for ${formatDurationSeconds(seconds)}`;
 }
 
 export function countTurnActivitySteps(

@@ -5,6 +5,8 @@ import {
   computeTurnActivityToggle,
   countTurnActivitySteps,
   createJumpHistoryProgressTracker,
+  fmtDurationLabel,
+  fmtElapsed,
   formatCompletedTurnSummary,
   formatStepCountLabel,
   formatUnknownWireSummary,
@@ -36,6 +38,25 @@ function makeGroup(
     })),
   };
 }
+
+describe("turn durations", () => {
+  it.each([
+    [59, "59s"],
+    [60, "1m 0s"],
+    [3599, "59m 59s"],
+    [3600, "1h 0m 0s"],
+    [3912, "1h 5m 12s"],
+    [7204, "2h 0m 4s"],
+  ] as const)("formats %i seconds consistently", (seconds, expected) => {
+    expect(fmtElapsed(seconds * 1000)).toBe(expected);
+    expect(fmtDurationLabel(seconds * 1000)).toBe(`Worked for ${expected}`);
+  });
+
+  it("floors live time and rounds completed time at the hour boundary", () => {
+    expect(fmtElapsed(3_599_500)).toBe("59m 59s");
+    expect(fmtDurationLabel(3_599_500)).toBe("Worked for 1h 0m 0s");
+  });
+});
 
 describe("formatCompletedTurnSummary", () => {
   it("combines duration and concise 1-2 category phrasing", () => {
