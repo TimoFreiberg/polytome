@@ -754,15 +754,38 @@ export async function live(): Promise<Live> {
       });
     }
   }
-  const writeDraftStore = async (key: string, value: unknown | null) => {
-    if (!rpcRef) return;
-    await rpcRef({
-      type: "put_client_store_entry",
-      namespace: "prompt_drafts",
-      key,
-      value,
+  const storeWriteTails = new Map<string, Promise<void>>();
+  const enqueueStoreWrite = (
+    namespace: ClientStoreNamespace,
+    key: string,
+    value: unknown | null,
+  ): Promise<void> => {
+    if (!rpcRef) return Promise.resolve();
+    const callFn = rpcRef;
+    const queueKey = `${namespace}\0${key}`;
+    const prev = storeWriteTails.get(queueKey) ?? Promise.resolve();
+    const dispatch = () =>
+      callFn({
+        type: "put_client_store_entry",
+        namespace,
+        key,
+        value,
+      }).then(() => undefined);
+    const run = prev.then(dispatch, dispatch);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    storeWriteTails.set(queueKey, tail);
+    void tail.finally(() => {
+      if (storeWriteTails.get(queueKey) === tail) {
+        storeWriteTails.delete(queueKey);
+      }
     });
+    return run;
   };
+  const writeDraftStore = (key: string, value: unknown | null) =>
+    enqueueStoreWrite("prompt_drafts", key, value);
   let fleetEventEpoch = 0;
   const [configWatcherStatus, setConfigWatcherStatus] =
     createSignal<ConfigWatcherStatus | null>(null);
@@ -1398,11 +1421,6 @@ export async function live(): Promise<Live> {
     for (const cfg of preferences().ssh_hosts ?? []) {
       configs.set(cfg.alias, cfg);
     }
-    for (const h of rows.hosts) {
-      if (h.is_local) continue;
-      const alias = h.ssh_target || h.host_id.replace(/^ssh:/, "");
-      if (!configs.has(alias)) configs.set(alias, { alias });
-    }
     if (targetAlias && !configs.has(targetAlias)) {
       configs.set(targetAlias, { alias: targetAlias });
     }
@@ -1496,14 +1514,8 @@ export async function live(): Promise<Live> {
   });
   hydrateClientStore(boot.client_store);
   refreshUnsentDraftFlags();
-  const putStore: Live["putStore"] = async (namespace, key, value) => {
-    await call({
-      type: "put_client_store_entry",
-      namespace,
-      key,
-      value,
-    });
-  };
+  const putStore: Live["putStore"] = (namespace, key, value) =>
+    enqueueStoreWrite(namespace, key, value);
   const savePrefs: Live["savePrefs"] = async (patch) => {
     const keys = Object.keys(patch) as PrefKey[];
     const versions = new Map<PrefKey, number>();
@@ -2152,7 +2164,48 @@ export async function live(): Promise<Live> {
     setDirtyBufferCount: async (count) => {
       await call({ type: "set_dirty_buffer_count", count });
     },
-    confirmQuit: async () => {
+    confirmQuit: async (opts) => {
+      const timeoutMs = opts?.flushTimeoutMs ?? 5000;
+      const deadline = Date.now() + timeoutMs;
+      while (true) {
+        const pending: Promise<void>[] = [
+          prefWriteTail,
+          ...storeWriteTails.values(),
+        ];
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error(
+            "Timed out waiting for pending settings and draft writes to finish.",
+          );
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeoutPromise = new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), remaining);
+        });
+        const settled = await Promise.race([
+          Promise.all(pending).then(() => "drained" as const),
+          timeoutPromise,
+        ]);
+        if (timer !== undefined) clearTimeout(timer);
+        if (settled === "timeout") {
+          throw new Error(
+            "Timed out waiting for pending settings and draft writes to finish.",
+          );
+        }
+        const nextPending: Promise<void>[] = [
+          prefWriteTail,
+          ...storeWriteTails.values(),
+        ];
+        if (
+          nextPending.length === pending.length &&
+          nextPending.every((p, idx) => p === pending[idx])
+        ) {
+          break;
+        }
+      }
+      if (opts?.shouldAbort?.()) {
+        return;
+      }
       await call({ type: "confirm_quit" });
     },
     hideWindow: async () => {

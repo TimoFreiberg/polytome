@@ -3397,7 +3397,7 @@ export function Shell(p: {
   }
   const DIRTY_SYNC_BASE_RETRY_MS = 200;
   const DIRTY_SYNC_MAX_RETRY_MS = 3200;
-  let ackedDirtyCount = -1;
+  let ackedDirtyCount: number | null = null;
   let desiredDirtyCount = 0;
   let dirtySyncInFlight = false;
   let dirtySyncForce = false;
@@ -3406,6 +3406,7 @@ export function Shell(p: {
   let shellDisposed = false;
   let allowUnloadWithoutPrompt = false;
   let confirmQuitSeq = 0;
+  const [confirmingQuit, setConfirmingQuit] = createSignal(false);
   let quitSaveBtnEl: HTMLButtonElement | undefined;
   function clearDirtySyncRetryTimer() {
     if (dirtySyncRetryTimer !== undefined) {
@@ -3444,7 +3445,10 @@ export function Shell(p: {
           ackedDirtyCount = nextCount;
           dirtySyncRetryDelayMs = DIRTY_SYNC_BASE_RETRY_MS;
         } catch {
-          // Preserve forced sync across failures and retry with bounded backoff.
+          // Any failed update leaves Rust's state uncertain (e.g. request reached
+          // Rust but its response was lost), so invalidate ackedDirtyCount and
+          // preserve forced sync across failures with bounded backoff.
+          ackedDirtyCount = null;
           if (wasForced) dirtySyncForce = true;
           scheduleDirtySyncRetry();
           break;
@@ -3475,21 +3479,51 @@ export function Shell(p: {
     }
   }
   async function requestConfirmQuit() {
-    if (!c.confirmQuit) return;
+    if (!c.confirmQuit || confirmingQuit()) return;
+    const initialDirty = getAllDirtyBuffers().length;
+    if (hasAnyDirtyBuffers() || initialDirty > 0) {
+      allowUnloadWithoutPrompt = false;
+      scheduleDirtyBufferSync(Math.max(initialDirty, 1), true);
+      setQuitError("");
+      setQuitPrompt(true);
+      return;
+    }
     const seq = ++confirmQuitSeq;
-    allowUnloadWithoutPrompt = true;
+    allowUnloadWithoutPrompt = false;
+    setConfirmingQuit(true);
     try {
-      await c.confirmQuit();
+      await c.confirmQuit({
+        shouldAbort: () =>
+          hasAnyDirtyBuffers() || getAllDirtyBuffers().length > 0,
+      });
+      const remainingDirty = getAllDirtyBuffers().length;
+      if (hasAnyDirtyBuffers() || remainingDirty > 0) {
+        allowUnloadWithoutPrompt = false;
+        scheduleDirtyBufferSync(Math.max(remainingDirty, 1), true);
+        setQuitError("");
+        setQuitPrompt(true);
+        return;
+      }
+      if (seq === confirmQuitSeq) {
+        allowUnloadWithoutPrompt = true;
+      }
     } catch (err) {
       if (seq === confirmQuitSeq) {
         allowUnloadWithoutPrompt = false;
       }
       const detail = err instanceof Error ? err.message : String(err ?? "");
       note(detail ? `Could not quit: ${detail}` : "Could not quit.", 8000);
+    } finally {
+      if (seq === confirmQuitSeq) {
+        setConfirmingQuit(false);
+      }
     }
   }
   createEffect(() => {
     const count = getAllDirtyBuffers().length;
+    if (count > 0) {
+      allowUnloadWithoutPrompt = false;
+    }
     scheduleDirtyBufferSync(count);
   });
   let lastScrolledActiveId = "";
