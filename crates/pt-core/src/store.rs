@@ -1,7 +1,9 @@
 //! Durable client store and sidebar membership store persisted under the state directory.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::{Context, Result};
 use pt_bridge::{
@@ -10,6 +12,7 @@ use pt_bridge::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
 
 fn atomic_write_0600(target_path: &Path, label: &str, bytes: &[u8]) -> Result<()> {
     let parent = target_path
@@ -25,21 +28,32 @@ fn atomic_write_0600(target_path: &Path, label: &str, bytes: &[u8]) -> Result<()
         "{file_name}.tmp-{}",
         uuid::Uuid::new_v4().simple()
     ));
-    std::fs::write(&temp_path, bytes)
-        .with_context(|| format!("write temporary {label} {}", temp_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(error) =
-            std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600))
+    let write_result: Result<()> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(error)
-                .with_context(|| format!("chmod {label} {}", temp_path.display()));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-    }
-    if let Ok(file) = std::fs::File::open(&temp_path) {
-        let _ = file.sync_all();
+        let mut file = opts
+            .open(&temp_path)
+            .with_context(|| format!("create temporary {label} {}", temp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("chmod {label} {}", temp_path.display()))?;
+        }
+        file.write_all(bytes)
+            .with_context(|| format!("write temporary {label} {}", temp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("sync temporary {label} {}", temp_path.display()))?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
     }
     if let Err(error) = std::fs::rename(&temp_path, target_path) {
         let _ = std::fs::remove_file(&temp_path);
@@ -49,48 +63,75 @@ fn atomic_write_0600(target_path: &Path, label: &str, bytes: &[u8]) -> Result<()
     Ok(())
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct ClientStoreFile {
+#[derive(Debug, Clone, Default, Deserialize)]
+struct LegacyClientStoreFile {
     #[serde(flatten)]
     snapshot: ClientStoreSnapshot,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default)]
     session_evidence: BTreeMap<String, Vec<EvidenceEntry>>,
 }
 
-/// Loads and atomically persists `client-store.json` in the state directory.
+/// Loads and atomically persists `client-store.json` and `session-evidence.json`
+/// in the state directory.
 pub struct ClientStore {
     path: PathBuf,
-    file: ClientStoreFile,
+    evidence_path: PathBuf,
+    snapshot: ClientStoreSnapshot,
+    session_evidence: BTreeMap<String, Vec<EvidenceEntry>>,
 }
 
 impl ClientStore {
     /// Load the store from `state_dir`, falling back to defaults when absent.
+    ///
+    /// Transparently migrates any legacy `session_evidence` embedded in `client-store.json`
+    /// into `session-evidence.json` when the separate evidence partition does not yet exist.
     pub fn load(state_dir: &Path) -> Result<Self> {
         let path = state_dir.join("client-store.json");
-        let file = match std::fs::read_to_string(&path) {
+        let evidence_path = state_dir.join("session-evidence.json");
+        let legacy: LegacyClientStoreFile = match std::fs::read_to_string(&path) {
             Ok(raw) => serde_json::from_str(&raw)
                 .with_context(|| format!("parse client store {}", path.display()))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                ClientStoreFile::default()
+                LegacyClientStoreFile::default()
             }
             Err(error) => {
                 return Err(error).with_context(|| format!("read client store {}", path.display()));
             }
         };
-        Ok(Self { path, file })
+        let session_evidence = match std::fs::read_to_string(&evidence_path) {
+            Ok(raw) => serde_json::from_str(&raw)
+                .with_context(|| format!("parse session evidence {}", evidence_path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !legacy.session_evidence.is_empty() {
+                    let bytes = serde_json::to_vec_pretty(&legacy.session_evidence)
+                        .context("serialize migrated session evidence")?;
+                    atomic_write_0600(&evidence_path, "session evidence", &bytes)?;
+                }
+                legacy.session_evidence
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("read session evidence {}", evidence_path.display()));
+            }
+        };
+        Ok(Self {
+            path,
+            evidence_path,
+            snapshot: legacy.snapshot,
+            session_evidence,
+        })
     }
 
     pub fn snapshot(&self) -> ClientStoreSnapshot {
-        self.file.snapshot.clone()
+        self.snapshot.clone()
     }
 
     pub fn ssh_hosts(&self) -> Vec<SshHostConfig> {
-        self.file.snapshot.preferences.ssh_hosts.clone()
+        self.snapshot.preferences.ssh_hosts.clone()
     }
 
     pub fn session_evidence(&self, session_key: &str) -> Vec<EvidenceEntry> {
-        self.file
-            .session_evidence
+        self.session_evidence
             .get(session_key)
             .cloned()
             .unwrap_or_default()
@@ -101,34 +142,34 @@ impl ClientStore {
         session_key: &str,
         entries: Vec<EvidenceEntry>,
     ) -> Result<()> {
-        let mut next = self.file.clone();
+        let mut next = self.session_evidence.clone();
         if entries.is_empty() {
-            if next.session_evidence.remove(session_key).is_none() {
+            if next.remove(session_key).is_none() {
                 return Ok(());
             }
         } else {
-            if next.session_evidence.get(session_key) == Some(&entries) {
+            if next.get(session_key) == Some(&entries) {
                 return Ok(());
             }
-            next.session_evidence
-                .insert(session_key.to_string(), entries);
+            next.insert(session_key.to_string(), entries);
         }
-        self.commit_file(next)
+        self.commit_evidence(next)
     }
 
-    /// Insert or remove a namespaced entry, then persist the store.
+    /// Insert or remove a namespaced entry, then persist `client-store.json`
+    /// without cloning or serializing `session_evidence`.
     pub fn put_entry(
         &mut self,
         namespace: ClientStoreNamespace,
         key: String,
         value: Option<Value>,
     ) -> Result<()> {
-        let mut next = self.file.clone();
+        let mut next = self.snapshot.clone();
         let map = match namespace {
-            ClientStoreNamespace::PromptDrafts => &mut next.snapshot.prompt_drafts,
-            ClientStoreNamespace::InterviewDrafts => &mut next.snapshot.interview_drafts,
-            ClientStoreNamespace::ViewStrips => &mut next.snapshot.view_strips,
-            ClientStoreNamespace::WorkbenchTabs => &mut next.snapshot.workbench_tabs,
+            ClientStoreNamespace::PromptDrafts => &mut next.prompt_drafts,
+            ClientStoreNamespace::InterviewDrafts => &mut next.interview_drafts,
+            ClientStoreNamespace::ViewStrips => &mut next.view_strips,
+            ClientStoreNamespace::WorkbenchTabs => &mut next.workbench_tabs,
         };
         match value {
             Some(value) => {
@@ -138,13 +179,13 @@ impl ClientStore {
                 map.remove(&key);
             }
         }
-        self.commit_file(next)
+        self.commit_snapshot(next)
     }
 
     /// Merge partial preferences into the store, persisting to disk before updating memory.
     pub fn save_preferences(&mut self, partial: PartialClientPreferences) -> Result<()> {
-        let mut next = self.file.clone();
-        let preferences = &mut next.snapshot.preferences;
+        let mut next = self.snapshot.clone();
+        let preferences = &mut next.preferences;
         if let Some(theme_id) = partial.theme_id {
             let trimmed = theme_id.trim();
             preferences.theme_id = if trimmed.is_empty() {
@@ -221,7 +262,7 @@ impl ClientStore {
         if let Some(prevent_sleep) = partial.prevent_sleep_while_running {
             preferences.prevent_sleep_while_running = Some(prevent_sleep);
         }
-        self.commit_file(next)
+        self.commit_snapshot(next)
     }
 
     pub fn record_recent_project(
@@ -231,8 +272,8 @@ impl ClientStore {
         project_name: &str,
         at_ms: i64,
     ) -> Result<()> {
-        let mut next = self.file.clone();
-        let recents = &mut next.snapshot.preferences.recent_projects;
+        let mut next = self.snapshot.clone();
+        let recents = &mut next.preferences.recent_projects;
         recents.retain(|r| !(r.host_id == host_id && r.project_path == project_path));
         recents.insert(
             0,
@@ -246,15 +287,239 @@ impl ClientStore {
         if recents.len() > 60 {
             recents.truncate(60);
         }
-        self.commit_file(next)
+        self.commit_snapshot(next)
     }
 
-    fn commit_file(&mut self, next: ClientStoreFile) -> Result<()> {
+    fn commit_snapshot(&mut self, next: ClientStoreSnapshot) -> Result<()> {
         let bytes =
             serde_json::to_vec_pretty(&next).context("serialize client store snapshot")?;
         atomic_write_0600(&self.path, "client store", &bytes)?;
-        self.file = next;
+        self.snapshot = next;
         Ok(())
+    }
+
+    fn commit_evidence(&mut self, next: BTreeMap<String, Vec<EvidenceEntry>>) -> Result<()> {
+        let bytes =
+            serde_json::to_vec_pretty(&next).context("serialize session evidence")?;
+        atomic_write_0600(&self.evidence_path, "session evidence", &bytes)?;
+        self.session_evidence = next;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ClientStoreReadCache {
+    snapshot: ClientStoreSnapshot,
+    session_evidence: BTreeMap<String, Vec<EvidenceEntry>>,
+}
+
+enum StoreWriteOp {
+    PutEntry {
+        namespace: ClientStoreNamespace,
+        key: String,
+        value: Option<Value>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SavePreferences {
+        partial: PartialClientPreferences,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    RecordRecentProject {
+        host_id: String,
+        project_path: String,
+        project_name: String,
+        at_ms: i64,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SetSessionEvidence {
+        session_key: String,
+        entries: Vec<EvidenceEntry>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+}
+
+fn run_store_worker(
+    mut store: ClientStore,
+    cache: Arc<StdMutex<ClientStoreReadCache>>,
+    mut rx: mpsc::UnboundedReceiver<StoreWriteOp>,
+) {
+    while let Some(op) = rx.blocking_recv() {
+        match op {
+            StoreWriteOp::PutEntry {
+                namespace,
+                key,
+                value,
+                reply,
+            } => {
+                let res = store.put_entry(namespace, key, value);
+                if res.is_ok() {
+                    if let Ok(mut guard) = cache.lock() {
+                        guard.snapshot = store.snapshot();
+                    }
+                }
+                let _ = reply.send(res);
+            }
+            StoreWriteOp::SavePreferences { partial, reply } => {
+                let res = store.save_preferences(partial);
+                if res.is_ok() {
+                    if let Ok(mut guard) = cache.lock() {
+                        guard.snapshot = store.snapshot();
+                    }
+                }
+                let _ = reply.send(res);
+            }
+            StoreWriteOp::RecordRecentProject {
+                host_id,
+                project_path,
+                project_name,
+                at_ms,
+                reply,
+            } => {
+                let res =
+                    store.record_recent_project(&host_id, &project_path, &project_name, at_ms);
+                if res.is_ok() {
+                    if let Ok(mut guard) = cache.lock() {
+                        guard.snapshot = store.snapshot();
+                    }
+                }
+                let _ = reply.send(res);
+            }
+            StoreWriteOp::SetSessionEvidence {
+                session_key,
+                entries,
+                reply,
+            } => {
+                let res = store.set_session_evidence(&session_key, entries);
+                if res.is_ok() {
+                    let updated = store.session_evidence(&session_key);
+                    if let Ok(mut guard) = cache.lock() {
+                        if updated.is_empty() {
+                            guard.session_evidence.remove(&session_key);
+                        } else {
+                            guard.session_evidence.insert(session_key, updated);
+                        }
+                    }
+                }
+                let _ = reply.send(res);
+            }
+        }
+    }
+}
+
+/// Async handle to [`ClientStore`] that serves reads from an in-memory cache and
+/// serializes all blocking disk writes on a dedicated `spawn_blocking` worker in FIFO order.
+///
+/// Failed writes leave both the worker's authoritative store and the read cache unchanged.
+pub struct AsyncClientStore {
+    cache: Arc<StdMutex<ClientStoreReadCache>>,
+    tx: mpsc::UnboundedSender<StoreWriteOp>,
+}
+
+impl AsyncClientStore {
+    pub async fn load(state_dir: PathBuf) -> Result<Self> {
+        let store = tokio::task::spawn_blocking(move || ClientStore::load(&state_dir))
+            .await
+            .context("client store load task failed")??;
+        Ok(Self::from_store(store))
+    }
+
+    pub fn from_store(store: ClientStore) -> Self {
+        let cache = Arc::new(StdMutex::new(ClientStoreReadCache {
+            snapshot: store.snapshot.clone(),
+            session_evidence: store.session_evidence.clone(),
+        }));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker_cache = Arc::clone(&cache);
+        tokio::task::spawn_blocking(move || run_store_worker(store, worker_cache, rx));
+        Self { cache, tx }
+    }
+
+    pub fn snapshot(&self) -> ClientStoreSnapshot {
+        self.cache
+            .lock()
+            .map(|guard| guard.snapshot.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn ssh_hosts(&self) -> Vec<SshHostConfig> {
+        self.cache
+            .lock()
+            .map(|guard| guard.snapshot.preferences.ssh_hosts.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn session_evidence(&self, session_key: &str) -> Vec<EvidenceEntry> {
+        self.cache
+            .lock()
+            .ok()
+            .and_then(|guard| guard.session_evidence.get(session_key).cloned())
+            .unwrap_or_default()
+    }
+
+    pub async fn put_entry(
+        &self,
+        namespace: ClientStoreNamespace,
+        key: String,
+        value: Option<Value>,
+    ) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreWriteOp::PutEntry {
+                namespace,
+                key,
+                value,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("client store persistence worker stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("client store persistence worker dropped reply"))?
+    }
+
+    pub async fn save_preferences(&self, partial: PartialClientPreferences) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreWriteOp::SavePreferences { partial, reply })
+            .map_err(|_| anyhow::anyhow!("client store persistence worker stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("client store persistence worker dropped reply"))?
+    }
+
+    pub async fn record_recent_project(
+        &self,
+        host_id: String,
+        project_path: String,
+        project_name: String,
+        at_ms: i64,
+    ) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreWriteOp::RecordRecentProject {
+                host_id,
+                project_path,
+                project_name,
+                at_ms,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("client store persistence worker stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("client store persistence worker dropped reply"))?
+    }
+
+    pub async fn set_session_evidence(
+        &self,
+        session_key: String,
+        entries: Vec<EvidenceEntry>,
+    ) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreWriteOp::SetSessionEvidence {
+                session_key,
+                entries,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("client store persistence worker stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("client store persistence worker dropped reply"))?
     }
 }
 
@@ -718,6 +983,177 @@ mod tests {
             Some(&serde_json::json!("hello"))
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_0600_creates_private_file_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-atomic-0600-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let target = dir.join("secret.json");
+
+        atomic_write_0600(&target, "test secret", b"{\"ok\":true}").expect("atomic write");
+        assert_eq!(std::fs::read(&target).expect("read target"), b"{\"ok\":true}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target)
+                .expect("stat target")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "target file must be 0600, got {mode:o}");
+        }
+
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["secret.json".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_evidence_is_partitioned_and_migrates_legacy_client_store() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-evidence-partition-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let legacy_entry = EvidenceEntry {
+            call_id: Some("call-legacy".to_string()),
+            prompt_id: Some("p-legacy".to_string()),
+            turn_index: 0,
+            kind: pt_bridge::EvidenceKind::Write,
+            abs_path: "/tmp/repo/legacy.rs".to_string(),
+            diff_preview: None,
+            subagent_id: None,
+        };
+        let legacy = json!({
+            "prompt_drafts": { "local:abc": { "text": "draft" } },
+            "interview_drafts": {},
+            "view_strips": {},
+            "workbench_tabs": {},
+            "preferences": { "theme_id": "default" },
+            "session_evidence": {
+                "local:abc": [legacy_entry]
+            }
+        });
+        std::fs::write(
+            dir.join("client-store.json"),
+            serde_json::to_vec_pretty(&legacy).expect("serialize legacy"),
+        )
+        .expect("write legacy store");
+        assert!(!dir.join("session-evidence.json").exists());
+
+        // Load migrates legacy session_evidence into session-evidence.json.
+        let mut store = ClientStore::load(&dir).expect("load legacy store");
+        assert_eq!(store.session_evidence("local:abc"), vec![legacy_entry.clone()]);
+        assert!(
+            dir.join("session-evidence.json").is_file(),
+            "legacy session_evidence should migrate to session-evidence.json on load"
+        );
+
+        // Subsequent client-store.json write omits session_evidence completely.
+        store
+            .put_entry(
+                ClientStoreNamespace::PromptDrafts,
+                "local:abc".to_string(),
+                Some(json!({ "text": "updated" })),
+            )
+            .expect("put_entry");
+        let raw_store: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("client-store.json")).expect("read client-store"),
+        )
+        .expect("parse client-store");
+        assert!(
+            raw_store.get("session_evidence").is_none(),
+            "client-store.json must omit session_evidence when saved: {raw_store}"
+        );
+
+        // Reloading preserves both updated draft and migrated session evidence.
+        let reloaded = ClientStore::load(&dir).expect("reload store");
+        assert_eq!(reloaded.snapshot().prompt_drafts["local:abc"]["text"], "updated");
+        assert_eq!(reloaded.session_evidence("local:abc"), vec![legacy_entry]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn async_client_store_preserves_fifo_order_and_stage_then_commit_on_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-async-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let store = AsyncClientStore::load(dir.clone())
+            .await
+            .expect("load async store");
+
+        // Enqueue multiple writes concurrently; FIFO ordering ensures the final value is "v3".
+        let f1 = store.put_entry(
+            ClientStoreNamespace::PromptDrafts,
+            "k".to_string(),
+            Some(json!("v1")),
+        );
+        let f2 = store.put_entry(
+            ClientStoreNamespace::PromptDrafts,
+            "k".to_string(),
+            Some(json!("v2")),
+        );
+        let f3 = store.put_entry(
+            ClientStoreNamespace::PromptDrafts,
+            "k".to_string(),
+            Some(json!("v3")),
+        );
+        let (r1, r2, r3) = tokio::join!(f1, f2, f3);
+        r1.expect("v1");
+        r2.expect("v2");
+        r3.expect("v3");
+        assert_eq!(store.snapshot().prompt_drafts.get("k"), Some(&json!("v3")));
+
+        // Block client-store.json with a directory so the next write fails.
+        let store_path = dir.join("client-store.json");
+        std::fs::remove_file(&store_path).expect("remove store file");
+        std::fs::create_dir(&store_path).expect("block store path");
+
+        let err = store
+            .save_preferences(PartialClientPreferences {
+                theme_id: Some("should-not-commit".to_string()),
+                ..PartialClientPreferences::default()
+            })
+            .await;
+        assert!(err.is_err(), "blocked save_preferences must fail");
+        assert_eq!(
+            store.snapshot().preferences.theme_id,
+            None,
+            "failed async write must leave in-memory snapshot unchanged"
+        );
+
+        // Unblock and verify an evidence write succeeds independently in session-evidence.json.
+        let entry = EvidenceEntry {
+            call_id: Some("c1".to_string()),
+            prompt_id: None,
+            turn_index: 0,
+            kind: pt_bridge::EvidenceKind::Read,
+            abs_path: "/tmp/a.rs".to_string(),
+            diff_preview: None,
+            subagent_id: None,
+        };
+        store
+            .set_session_evidence("local:s1".to_string(), vec![entry.clone()])
+            .await
+            .expect("evidence write succeeds even while client-store.json is blocked");
+        assert_eq!(store.session_evidence("local:s1"), vec![entry]);
+
+        std::fs::remove_dir(&store_path).expect("unblock store path");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

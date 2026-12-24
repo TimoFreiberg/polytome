@@ -279,6 +279,49 @@ impl DiscoveredSession {
     }
 }
 
+/// Result of a local session discovery scan, distinguishing complete enumeration
+/// from incomplete enumeration or per-session metadata read/parse failures.
+#[derive(Debug, Clone, Default)]
+pub struct LocalDiscoveryReport {
+    pub sessions: Vec<DiscoveredSession>,
+    /// True only when `sessions-v1` was enumerated completely without I/O errors
+    /// (including when `sessions-v1` does not exist yet).
+    pub complete: bool,
+    /// Session directory IDs whose metadata (`session.json` / `record.json`) or directory
+    /// could not be read/parsed cleanly during this scan. Callers must preserve existing
+    /// working-set membership for these IDs instead of treating them as absent.
+    pub unreadable_session_ids: std::collections::HashSet<String>,
+}
+
+struct SessionDirScan {
+    dirs: Vec<PathBuf>,
+    complete: bool,
+    unreadable_ids: std::collections::HashSet<String>,
+}
+
+enum MetadataRead<T> {
+    Present(T),
+    NotFound,
+    Failed,
+}
+
+enum InspectOutcome {
+    Discovered(Box<DiscoveredSession>),
+    Absent,
+    Unreadable,
+}
+
+fn read_json_metadata<T>(path: &Path, parse: impl FnOnce(&Value) -> T) -> MetadataRead<T> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(value) => MetadataRead::Present(parse(&value)),
+            Err(_) => MetadataRead::Failed,
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => MetadataRead::NotFound,
+        Err(_) => MetadataRead::Failed,
+    }
+}
+
 /// Discovers and drives local Polytoken sessions beneath one data directory.
 #[derive(Debug, Clone)]
 pub struct LocalHostProvider {
@@ -399,20 +442,20 @@ impl LocalHostProvider {
         }
     }
 
-    async fn inspect_session_dir(&self, session_dir: &Path) -> Option<DiscoveredSession> {
+    async fn inspect_session_dir(&self, session_dir: &Path) -> InspectOutcome {
         let session_json_path = session_dir.join("session.json");
         let record_json_path = session_dir.join("record.json");
-        let session_meta = std::fs::read_to_string(&session_json_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .map(|value| parse_session_file(&value));
-        let record = std::fs::read_to_string(&record_json_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .map(|value| parse_record_value(&value));
-        if session_meta.is_none() && record.is_none() {
-            return None;
-        }
+        let session_read = read_json_metadata(&session_json_path, parse_session_file);
+        let record_read = read_json_metadata(&record_json_path, parse_record_value);
+        let (session_meta, record) = match (session_read, record_read) {
+            (MetadataRead::NotFound, MetadataRead::NotFound) => return InspectOutcome::Absent,
+            (MetadataRead::Failed, _) | (_, MetadataRead::Failed) => {
+                return InspectOutcome::Unreadable;
+            }
+            (MetadataRead::Present(meta), MetadataRead::Present(rec)) => (Some(meta), Some(rec)),
+            (MetadataRead::Present(meta), MetadataRead::NotFound) => (Some(meta), None),
+            (MetadataRead::NotFound, MetadataRead::Present(rec)) => (None, Some(rec)),
+        };
         let token = record
             .as_ref()
             .and_then(|record| record.credential_file_path.as_ref())
@@ -473,26 +516,54 @@ impl LocalHostProvider {
         }
         let scratch_dir = session_dir.join("scratch");
         let artifacts = scan_scratch_artifacts(&scratch_dir);
-        Some(DiscoveredSession {
+        InspectOutcome::Discovered(Box::new(DiscoveredSession {
             session_dir: session_dir.to_path_buf(),
             summary,
             record,
             token,
             artifacts,
-        })
+        }))
     }
 
-    async fn session_dirs(&self) -> Vec<PathBuf> {
-        let Ok(entries) = std::fs::read_dir(self.sessions_v1_dir()) else {
-            return Vec::new();
+    async fn session_dirs(&self) -> Result<SessionDirScan, FleetError> {
+        let entries = match std::fs::read_dir(self.sessions_v1_dir()) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SessionDirScan {
+                    dirs: Vec::new(),
+                    complete: true,
+                    unreadable_ids: std::collections::HashSet::new(),
+                });
+            }
+            Err(error) => return Err(FleetError::Io(error)),
         };
-        let mut dirs = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-            .collect::<Vec<_>>();
+        let mut dirs = Vec::new();
+        let mut complete = true;
+        let mut unreadable_ids = std::collections::HashSet::new();
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                complete = false;
+                continue;
+            };
+            let path = entry.path();
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_dir() => dirs.push(path),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    complete = false;
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        unreadable_ids.insert(name.to_string());
+                    }
+                }
+            }
+        }
         dirs.sort();
-        dirs
+        Ok(SessionDirScan {
+            dirs,
+            complete,
+            unreadable_ids,
+        })
     }
 
     pub async fn discover_session_by_id(
@@ -503,7 +574,54 @@ impl LocalHostProvider {
         if !session_dir.is_dir() {
             return Ok(None);
         }
-        Ok(self.inspect_session_dir(&session_dir).await)
+        match self.inspect_session_dir(&session_dir).await {
+            InspectOutcome::Discovered(session) => Ok(Some(*session)),
+            InspectOutcome::Absent | InspectOutcome::Unreadable => Ok(None),
+        }
+    }
+
+    /// Fast working-set discovery returning a structured report that distinguishes
+    /// complete enumeration from I/O or per-session metadata read/parse failures.
+    pub async fn discover_active_and_tracked_report(
+        &self,
+        tracked_session_ids: &std::collections::HashSet<String>,
+    ) -> Result<LocalDiscoveryReport, FleetError> {
+        let scan = self.session_dirs().await?;
+        let mut sessions = Vec::new();
+        let mut unreadable_session_ids = scan.unreadable_ids;
+        for session_dir in scan.dirs {
+            let dir_id = session_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if !tracked_session_ids.contains(dir_id) {
+                match std::fs::metadata(session_dir.join("record.json")) {
+                    Ok(meta) if meta.is_file() => {}
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        if !dir_id.is_empty() {
+                            unreadable_session_ids.insert(dir_id.to_string());
+                        }
+                        continue;
+                    }
+                }
+            }
+            match self.inspect_session_dir(&session_dir).await {
+                InspectOutcome::Discovered(session) => sessions.push(*session),
+                InspectOutcome::Absent => {}
+                InspectOutcome::Unreadable => {
+                    if !dir_id.is_empty() {
+                        unreadable_session_ids.insert(dir_id.to_string());
+                    }
+                }
+            }
+        }
+        Ok(LocalDiscoveryReport {
+            sessions,
+            complete: scan.complete,
+            unreadable_session_ids,
+        })
     }
 
     /// Fast working-set discovery: inspects only directories that currently have a `record.json`
@@ -513,27 +631,19 @@ impl LocalHostProvider {
         &self,
         tracked_session_ids: &std::collections::HashSet<String>,
     ) -> Result<Vec<DiscoveredSession>, FleetError> {
-        let mut sessions = Vec::new();
-        for session_dir in self.session_dirs().await {
-            let dir_id = session_dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("");
-            if !tracked_session_ids.contains(dir_id) && !session_dir.join("record.json").is_file() {
-                continue;
-            }
-            if let Some(session) = self.inspect_session_dir(&session_dir).await {
-                sessions.push(session);
-            }
-        }
-        Ok(sessions)
+        Ok(self
+            .discover_active_and_tracked_report(tracked_session_ids)
+            .await?
+            .sessions)
     }
 
     pub async fn discover_sessions(&self) -> Result<Vec<DiscoveredSession>, FleetError> {
+        let scan = self.session_dirs().await?;
         let mut sessions = Vec::new();
-        for session_dir in self.session_dirs().await {
-            if let Some(session) = self.inspect_session_dir(&session_dir).await {
-                sessions.push(session);
+        for session_dir in scan.dirs {
+            if let InspectOutcome::Discovered(session) = self.inspect_session_dir(&session_dir).await
+            {
+                sessions.push(*session);
             }
         }
         Ok(sessions)
@@ -545,7 +655,7 @@ impl LocalHostProvider {
         limit: Option<u32>,
     ) -> Result<Vec<HistoricalSessionEntry>, FleetError> {
         let mut entries = Vec::new();
-        for session_dir in self.session_dirs().await {
+        for session_dir in self.session_dirs().await?.dirs {
             let session_json_path = session_dir.join("session.json");
             let Ok(raw) = std::fs::read_to_string(&session_json_path) else {
                 continue;
@@ -1144,5 +1254,73 @@ printf 'exported\n' > "$OUT"
                 ),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn discover_active_and_tracked_report_tracks_unreadable_metadata_and_missing_root() {
+        use std::collections::HashSet;
+        use uuid::Uuid;
+
+        let root = std::env::temp_dir().join(format!(
+            "pt-fleet-local-report-{}",
+            Uuid::new_v4().simple()
+        ));
+        let provider = LocalHostProvider::with_default_bin(&root);
+
+        // Missing sessions-v1 is treated as a complete empty scan.
+        let empty = provider
+            .discover_active_and_tracked_report(&HashSet::new())
+            .await
+            .expect("missing sessions-v1 should succeed");
+        assert!(empty.complete);
+        assert!(empty.sessions.is_empty());
+        assert!(empty.unreadable_session_ids.is_empty());
+
+        // Populate one readable session and one with corrupt session.json.
+        let ok_dir = root.join("sessions-v1").join("sess-ok");
+        let corrupt_dir = root.join("sessions-v1").join("sess-corrupt");
+        std::fs::create_dir_all(&ok_dir).expect("create ok_dir");
+        std::fs::create_dir_all(&corrupt_dir).expect("create corrupt_dir");
+        std::fs::write(
+            ok_dir.join("session.json"),
+            r#"{"session_id":"sess-ok","project_path":"/tmp/p","title":"OK"}"#,
+        )
+        .expect("write ok session.json");
+        std::fs::write(corrupt_dir.join("session.json"), "{truncated json")
+            .expect("write corrupt session.json");
+
+        let tracked: HashSet<String> = ["sess-ok", "sess-corrupt"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let report = provider
+            .discover_active_and_tracked_report(&tracked)
+            .await
+            .expect("scan with corrupt session should succeed");
+        assert!(report.complete);
+        assert_eq!(report.sessions.len(), 1);
+        assert_eq!(report.sessions[0].session_id(), "sess-ok");
+        assert!(
+            report.unreadable_session_ids.contains("sess-corrupt"),
+            "corrupt session must be reported as unreadable: {:?}",
+            report.unreadable_session_ids
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sessions_v1 = root.join("sessions-v1");
+            std::fs::set_permissions(&sessions_v1, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000 sessions-v1");
+            let err = provider
+                .discover_active_and_tracked_report(&tracked)
+                .await
+                .expect_err("unreadable sessions-v1 must return Err");
+            assert!(matches!(err, FleetError::Io(_)));
+            std::fs::set_permissions(&sessions_v1, std::fs::Permissions::from_mode(0o755))
+                .expect("restore sessions-v1 perms");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -62,7 +62,7 @@ use crate::prompt_history::{ensure_local_host, PromptHistoryStore};
 use crate::pty::{PtyError, PtyManager};
 use crate::sandbox::{self, FilePayload, LocalFilePolicy, SandboxState, TicketState, TicketTarget};
 use crate::search::ConversationSearchIndex;
-use crate::store::{ClientStore, SidebarMembershipStore};
+use crate::store::{AsyncClientStore, SidebarMembershipStore};
 use crate::stream_hub::StreamHub;
 use crate::themes;
 use crate::watcher::{FsWatcherManager, WatcherError};
@@ -559,7 +559,7 @@ impl Core {
         let local = LocalHostProvider::new(&data_dir, &polytoken_bin)
             .with_data_dir_override(options.polytoken_data_dir_override.is_some())
             .with_config_dir_override(options.polytoken_config_dir_override.clone());
-        let store = ClientStore::load(&state_dir)?;
+        let store = AsyncClientStore::load(state_dir.clone()).await?;
         let membership = SidebarMembershipStore::load(&state_dir)?;
         let initial_order = membership.snapshot().working_order.clone();
         let ssh_hosts = store.ssh_hosts();
@@ -602,7 +602,7 @@ impl Core {
             polytoken_bin,
             local,
             ssh_runner,
-            store: StdMutex::new(store),
+            store,
             membership: StdMutex::new(membership),
             events,
             event_coalescer: Arc::clone(&event_coalescer),
@@ -1054,7 +1054,7 @@ pub(crate) struct Inner {
     polytoken_bin: PathBuf,
     local: LocalHostProvider,
     ssh_runner: Arc<dyn SshRunner>,
-    store: StdMutex<ClientStore>,
+    store: AsyncClientStore,
     membership: StdMutex<SidebarMembershipStore>,
     events: broadcast::Sender<Value>,
     event_coalescer: Arc<TurnDeltaCoalescer>,
@@ -1259,9 +1259,9 @@ impl Inner {
         self.deliver_badge_count(count);
         let prevent_sleep = self
             .store
-            .lock()
-            .ok()
-            .and_then(|store| store.snapshot().preferences.prevent_sleep_while_running)
+            .snapshot()
+            .preferences
+            .prevent_sleep_while_running
             .unwrap_or(false);
         let any_turn_in_flight = sessions.iter().any(|s| s.activity.turn_in_flight);
         if let Ok(mut inhibitor) = self.sleep_inhibitor.lock() {
@@ -2531,7 +2531,8 @@ async fn watch_ssh_fleet(weak: Weak<Inner>) {
 
 enum DiscoveryScope {
     Local {
-        ok: bool,
+        complete: bool,
+        unreadable_keys: HashSet<String>,
     },
     Ssh {
         configured_aliases: HashSet<String>,
@@ -2571,8 +2572,11 @@ async fn commit_scope_and_collect_polls(
         .collect();
 
     match &scope {
-        DiscoveryScope::Local { ok } => {
-            if *ok {
+        DiscoveryScope::Local {
+            complete,
+            unreadable_keys,
+        } => {
+            if *complete {
                 let recent_archived_keys: HashSet<String> = fleet
                     .archived_recent
                     .iter()
@@ -2584,6 +2588,7 @@ async fn commit_scope_and_collect_polls(
                     .filter(|(key, runtime)| {
                         runtime.ssh_alias.is_none()
                             && !discovered_keys.contains(*key)
+                            && !unreadable_keys.contains(*key)
                             && !recent_archived_keys.contains(*key)
                     })
                     .map(|(key, _)| key.clone())
@@ -2702,7 +2707,7 @@ async fn commit_scope_and_collect_polls(
         .unwrap_or_default();
 
     let is_local_scope = matches!(scope, DiscoveryScope::Local { .. });
-    if matches!(scope, DiscoveryScope::Local { ok: true }) {
+    if matches!(scope, DiscoveryScope::Local { complete: true, .. }) {
         inner.reconcile_managed_local_daemons(&fleet);
     }
     let poll_targets: Vec<(SessionRuntime, BackgroundTracker, Option<u64>)> = fleet
@@ -2851,18 +2856,33 @@ async fn refresh_local_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(
         (fleet.ssh_hosts.is_empty(), local_ids)
     };
 
-    let (local_ok, local_discovered) =
-        match inner.local.discover_active_and_tracked(&tracked_local_ids).await {
-            Ok(sessions) => (
-                true,
-                sessions.into_iter().map(runtime_from_local).collect(),
-            ),
-            Err(_) => (false, Vec::new()),
+    let (local_complete, unreadable_local_keys, local_discovered) =
+        match inner
+            .local
+            .discover_active_and_tracked_report(&tracked_local_ids)
+            .await
+        {
+            Ok(report) => {
+                let unreadable_keys = report
+                    .unreadable_session_ids
+                    .into_iter()
+                    .map(|id| format!("local:{id}"))
+                    .collect();
+                (
+                    report.complete,
+                    unreadable_keys,
+                    report.sessions.into_iter().map(runtime_from_local).collect(),
+                )
+            }
+            Err(_) => (false, HashSet::new(), Vec::new()),
         };
 
     let local_commit = commit_scope_and_collect_polls(
         inner,
-        DiscoveryScope::Local { ok: local_ok },
+        DiscoveryScope::Local {
+            complete: local_complete,
+            unreadable_keys: unreadable_local_keys,
+        },
         local_discovered,
         if ssh_empty { Some(Vec::new()) } else { None },
     )
@@ -4047,25 +4067,25 @@ async fn update_runtime_summary(
     true
 }
 
-fn sync_session_evidence(
+async fn sync_session_evidence(
     inner: &Inner,
     session_key: &str,
     subscriber: &SessionSubscriber,
     merge_baseline: bool,
     is_rewind: bool,
 ) {
-    let Ok(mut store) = inner.store.lock() else {
-        return;
-    };
     let next = if merge_baseline {
-        let persisted = store.session_evidence(session_key);
+        let persisted = inner.store.session_evidence(session_key);
         subscriber.merge_evidence_with(|current, surviving_turns| {
             merge_reopened_evidence(persisted, current, surviving_turns, is_rewind)
         })
     } else {
         subscriber.evidence()
     };
-    let _ = store.set_session_evidence(session_key, next);
+    let _ = inner
+        .store
+        .set_session_evidence(session_key.to_string(), next)
+        .await;
 }
 
 async fn start_live_subscription(
@@ -4121,12 +4141,7 @@ async fn start_live_subscription(
     };
     let client = connection.client.clone();
     let tunnel = connection.tunnel;
-    let initial_evidence = inner
-        .store
-        .lock()
-        .ok()
-        .map(|store| store.session_evidence(session_key))
-        .unwrap_or_default();
+    let initial_evidence = inner.store.session_evidence(session_key);
     let config = SessionSubscriberConfig {
         initial_evidence,
         initial_reload_status: inner.get_reload_status(session_key),
@@ -4174,7 +4189,8 @@ async fn start_live_subscription(
         &subscriber,
         true,
         replace_reason == Some(SnapshotReplaceReason::Rewind),
-    );
+    )
+    .await;
     let mut last_evidence_revision = subscriber.evidence_revision();
     let snapshot = subscription.snapshot();
     let summary = subscription.summary();
@@ -4241,12 +4257,20 @@ async fn start_live_subscription(
                             subscription.subscriber(),
                             true,
                             *reason == SnapshotReplaceReason::Rewind,
-                        );
+                        )
+                        .await;
                         last_evidence_revision = subscription.evidence_revision();
                     } else {
                         let rev = subscription.evidence_revision();
                         if rev != last_evidence_revision {
-                            sync_session_evidence(&inner, &key, subscription.subscriber(), false, false);
+                            sync_session_evidence(
+                                &inner,
+                                &key,
+                                subscription.subscriber(),
+                                false,
+                                false,
+                            )
+                            .await;
                             last_evidence_revision = rev;
                         }
                     }
@@ -4449,18 +4473,14 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
         }
         BridgeRequest::ConfigureSshHosts { hosts } => {
             let hosts = validate_ssh_hosts(hosts)?;
-            {
-                let mut store = inner
-                    .store
-                    .lock()
-                    .map_err(|_| rpc_error("store_error", "client store lock poisoned"))?;
-                store
-                    .save_preferences(PartialClientPreferences {
-                        ssh_hosts: Some(hosts.clone()),
-                        ..PartialClientPreferences::default()
-                    })
-                    .map_err(|error| rpc_error("store_error", error.to_string()))?;
-            }
+            inner
+                .store
+                .save_preferences(PartialClientPreferences {
+                    ssh_hosts: Some(hosts.clone()),
+                    ..PartialClientPreferences::default()
+                })
+                .await
+                .map_err(|error| rpc_error("store_error", error.to_string()))?;
             inner.fleet.lock().await.ssh_hosts = hosts;
             let _ = refresh_fleet(inner, true).await;
             let hosts = inner.fleet.lock().await.hosts.clone();
@@ -4613,14 +4633,15 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 inner.register_managed_local_daemon(&discovered, gen_before_launch, initial_epoch);
             }
             if !is_scratch_project(&session.project_path, &session.project_name) {
-                if let Ok(mut store) = inner.store.lock() {
-                    let _ = store.record_recent_project(
-                        &session.host_id,
-                        &session.project_path,
-                        &session.project_name,
+                let _ = inner
+                    .store
+                    .record_recent_project(
+                        session.host_id.clone(),
+                        session.project_path.clone(),
+                        session.project_name.clone(),
                         now_ms(),
-                    );
-                }
+                    )
+                    .await;
             }
             encode(CreateOrResumeSessionResponse {
                 session,
@@ -5799,26 +5820,20 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             key,
             value,
         } => {
-            let mut store = inner
+            inner
                 .store
-                .lock()
-                .map_err(|_| rpc_error("store_error", "client store lock poisoned"))?;
-            store
                 .put_entry(namespace, key, value)
+                .await
                 .map_err(|error| rpc_error("store_error", error.to_string()))?;
             encode(SavedAckResponse { saved: true })
         }
         BridgeRequest::SavePreferences { preferences } => {
             let ssh_hosts_update = preferences.ssh_hosts.clone();
-            {
-                let mut store = inner
-                    .store
-                    .lock()
-                    .map_err(|_| rpc_error("store_error", "client store lock poisoned"))?;
-                store
-                    .save_preferences(preferences)
-                    .map_err(|error| rpc_error("store_error", error.to_string()))?;
-            }
+            inner
+                .store
+                .save_preferences(preferences)
+                .await
+                .map_err(|error| rpc_error("store_error", error.to_string()))?;
             if let Some(hosts) = ssh_hosts_update {
                 let hosts = validate_ssh_hosts(hosts)?;
                 inner.fleet.lock().await.ssh_hosts = hosts;
@@ -5996,11 +6011,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             let entries = if let Some(subscriber) = live_subscriber {
                 subscriber.evidence()
             } else {
-                inner
-                    .store
-                    .lock()
-                    .map(|store| store.session_evidence(&session_key))
-                    .unwrap_or_default()
+                inner.store.session_evidence(&session_key)
             };
             encode(SessionEvidenceResponse {
                 session_key,
@@ -6023,11 +6034,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 if let Some(subscriber) = live_subscriber {
                     subscriber.evidence()
                 } else {
-                    inner
-                        .store
-                        .lock()
-                        .map(|store| store.session_evidence(session_key))
-                        .unwrap_or_default()
+                    inner.store.session_evidence(session_key)
                 }
             } else {
                 Vec::new()
@@ -6341,11 +6348,7 @@ async fn build_bootstrap(inner: &Arc<Inner>) -> Result<BootstrapSnapshot, RpcErr
             fleet.archived_recent.clone(),
         )
     };
-    let client_store = inner
-        .store
-        .lock()
-        .map_err(|_| rpc_error("store_error", "client store lock poisoned"))?
-        .snapshot();
+    let client_store = inner.store.snapshot();
     let resolved_bin = pt_fleet::resolve_executable(&inner.polytoken_bin, "polytoken");
     let config_dir = inner.polytoken_config_dir.clone();
     let resolved_themes = tokio::task::spawn_blocking(move || {
@@ -6555,6 +6558,46 @@ async fn archive_risk_now(inner: &Arc<Inner>, runtime: &SessionRuntime) -> Archi
     running_daemon_risk(&runtime.summary)
 }
 
+/// Atomically commit `ArchiveDecision::ArchivedStopped` under the `fleet -> membership`
+/// lock ordering so an interleaved `undo_archive_session` can never be overwritten by a
+/// stale `record_archived`, and surface any membership persistence error via `stop_detail`.
+async fn commit_archived_stopped(
+    inner: &Arc<Inner>,
+    session_key: &str,
+    undo_token: &str,
+    archived_sig: Option<String>,
+    archived_at_ms: i64,
+) -> Result<bool, String> {
+    let mut fleet = inner.fleet.lock().await;
+    fleet.clear_stopping_if_owned(session_key, undo_token);
+    let Some(entry) = fleet
+        .archived_recent
+        .iter_mut()
+        .find(|entry| entry.undo_token == undo_token)
+    else {
+        return Ok(false);
+    };
+    entry.stop_outcome = ArchiveStopOutcome::Stopped;
+    let persist_res = inner
+        .membership
+        .lock()
+        .map_err(|_| anyhow::anyhow!("membership store lock poisoned"))
+        .and_then(|mut membership| {
+            membership.record_archived(session_key, archived_sig, archived_at_ms)
+        });
+    match persist_res {
+        Ok(()) => {
+            entry.stop_detail = None;
+            Ok(true)
+        }
+        Err(err) => {
+            let detail = format!("failed to persist sidebar archive membership: {err}");
+            entry.stop_detail = Some(detail.clone());
+            Err(detail)
+        }
+    }
+}
+
 /// Stop an archived session's daemon without blocking the archive RPC.
 ///
 /// The session leaves the working set immediately with `stop_outcome = "stopping"`;
@@ -6602,30 +6645,14 @@ fn spawn_archive_terminate(
 
         match decision {
             ArchiveDecision::ArchivedStopped => {
-                let updated = {
-                    let mut fleet = inner.fleet.lock().await;
-                    fleet.clear_stopping_if_owned(&session_key, &undo_token);
-                    if let Some(entry) = fleet
-                        .archived_recent
-                        .iter_mut()
-                        .find(|entry| entry.undo_token == undo_token)
-                    {
-                        entry.stop_outcome = ArchiveStopOutcome::Stopped;
-                        entry.stop_detail = None;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if updated {
-                    if let Ok(mut membership) = inner.membership.lock() {
-                        let _ = membership.record_archived(
-                            &session_key,
-                            archived_sig,
-                            archived_at_ms,
-                        );
-                    }
-                }
+                let _ = commit_archived_stopped(
+                    &inner,
+                    &session_key,
+                    &undo_token,
+                    archived_sig,
+                    archived_at_ms,
+                )
+                .await;
                 inner.emit_sessions_updated().await;
             }
             ArchiveDecision::StopNotConfirmed {
@@ -7752,11 +7779,7 @@ fn remote_label_for_host(host_id: &str) -> Option<String> {
 
 async fn list_projects(inner: &Arc<Inner>) -> Result<ListProjectsResponse, RpcError> {
     let (roots, recent_projects) = {
-        let store = inner
-            .store
-            .lock()
-            .map_err(|_| rpc_error("store_error", "client store lock poisoned"))?;
-        let prefs = store.snapshot().preferences;
+        let prefs = inner.store.snapshot().preferences;
         (prefs.project_roots, prefs.recent_projects)
     };
 
@@ -10330,6 +10353,257 @@ mod tests {
         assert_eq!(unsub["ok"], json!(true));
         drop(core);
         handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn local_discovery_read_and_metadata_errors_preserve_working_set_membership() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-local-discovery-preserve-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let s1_dir = sessions_v1.join("sess-preserve-1");
+        let s2_dir = sessions_v1.join("sess-remove-2");
+        std::fs::create_dir_all(&state_dir).expect("create state dir");
+        std::fs::create_dir_all(&s1_dir).expect("create s1 dir");
+        std::fs::create_dir_all(&s2_dir).expect("create s2 dir");
+
+        let s1_json = r#"{"session_id":"sess-preserve-1","project_path":"/tmp/p1","title":"Preserve"}"#;
+        let s2_json = r#"{"session_id":"sess-remove-2","project_path":"/tmp/p2","title":"Remove"}"#;
+        std::fs::write(s1_dir.join("session.json"), s1_json).expect("write s1");
+        std::fs::write(s2_dir.join("session.json"), s2_json).expect("write s2");
+
+        // Pre-seed both sessions in persistent sidebar membership so Core tracks them.
+        {
+            let mut membership =
+                SidebarMembershipStore::load(&state_dir).expect("load membership");
+            membership
+                .admit_working("local:sess-preserve-1")
+                .expect("admit s1");
+            membership
+                .admit_working("local:sess-remove-2")
+                .expect("admit s2");
+        }
+
+        let core = Core::with_options(CoreOptions {
+            state_dir_override: Some(state_dir.clone()),
+            polytoken_data_dir_override: Some(data_dir.clone()),
+            polytoken_config_dir_override: Some(tmp.join("config")),
+            ..CoreOptions::default()
+        })
+        .await
+        .expect("create core");
+
+        {
+            let fleet = core.inner.fleet.lock().await;
+            assert!(fleet.sessions.contains_key("local:sess-preserve-1"));
+            assert!(fleet.sessions.contains_key("local:sess-remove-2"));
+        }
+
+        // 1. Corrupt s1's session.json (simulating a transient metadata read/parse failure)
+        //    and delete s2's directory (genuinely absent).
+        std::fs::write(s1_dir.join("session.json"), "{corrupt-json").expect("corrupt s1");
+        std::fs::remove_dir_all(&s2_dir).expect("remove s2");
+
+        refresh_local_fleet(&core.inner, false)
+            .await
+            .expect("refresh after metadata error");
+
+        {
+            let fleet = core.inner.fleet.lock().await;
+            assert!(
+                fleet.sessions.contains_key("local:sess-preserve-1"),
+                "unreadable session must remain in fleet.sessions"
+            );
+            assert!(
+                !fleet.sessions.contains_key("local:sess-remove-2"),
+                "genuinely absent session should still be removed on complete scan"
+            );
+        }
+        let persisted = SidebarMembershipStore::load(&state_dir).expect("reload membership");
+        assert!(
+            persisted.snapshot().working_set.contains("local:sess-preserve-1"),
+            "working-set membership must be preserved on metadata error"
+        );
+        assert!(
+            !persisted.snapshot().working_set.contains("local:sess-remove-2"),
+            "confirmed-absent session should be pruned from working-set membership"
+        );
+
+        // 2. Restore s1's metadata, then make sessions-v1 unreadable on Unix;
+        //    enumeration failure must also preserve s1's working-set membership.
+        std::fs::write(s1_dir.join("session.json"), s1_json).expect("restore s1");
+        refresh_local_fleet(&core.inner, false)
+            .await
+            .expect("refresh after restore");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sessions_v1, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000 sessions-v1");
+            refresh_local_fleet(&core.inner, false)
+                .await
+                .expect("refresh with unreadable sessions-v1");
+            {
+                let fleet = core.inner.fleet.lock().await;
+                assert!(
+                    fleet.sessions.contains_key("local:sess-preserve-1"),
+                    "failed read_dir must preserve fleet.sessions"
+                );
+            }
+            let persisted = SidebarMembershipStore::load(&state_dir).expect("reload membership");
+            assert!(
+                persisted.snapshot().working_set.contains("local:sess-preserve-1"),
+                "failed read_dir must preserve working-set membership"
+            );
+            std::fs::set_permissions(&sessions_v1, std::fs::Permissions::from_mode(0o755))
+                .expect("restore sessions-v1 perms");
+        }
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn archive_completion_cannot_overwrite_interleaved_undo_and_surfaces_persist_error() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-archive-undo-race-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&state_dir).expect("create state dir");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let core = Core::with_options(CoreOptions {
+            state_dir_override: Some(state_dir.clone()),
+            polytoken_data_dir_override: Some(data_dir.clone()),
+            polytoken_config_dir_override: Some(tmp.join("config")),
+            ..CoreOptions::default()
+        })
+        .await
+        .expect("create core");
+
+        let session_key = "local:sess-race-1";
+        let undo_token = "undo-token-race-1";
+        let archived_at_ms = now_ms();
+        let entry = ArchivedSessionEntry {
+            undo_token: undo_token.to_string(),
+            session_key: session_key.to_string(),
+            host_id: "local".to_string(),
+            session_id: "sess-race-1".to_string(),
+            project_path: "/tmp/proj".to_string(),
+            project_name: "proj".to_string(),
+            title: "Race Session".to_string(),
+            archived_at_ms,
+            stop_outcome: ArchiveStopOutcome::Stopping,
+            stop_detail: None,
+        };
+        let runtime = runtime_from_archived(&entry);
+
+        // Stage a stopping archive entry (as archive_session does before spawning termination).
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            fleet.remove_session_and_archive(
+                session_key,
+                entry.clone(),
+                undo_token.to_string(),
+                runtime.clone(),
+                true,
+            );
+        }
+
+        // Hold fleet lock while starting both undo and archive completion so they race
+        // directly at the lock boundary, with Undo winning first.
+        let inner_for_undo = Arc::clone(&core.inner);
+        let inner_for_complete = Arc::clone(&core.inner);
+        let undo_res = undo_archive_session(&inner_for_undo, undo_token)
+            .await
+            .expect("undo should succeed");
+        assert_eq!(undo_res.restored_session.session_key, session_key);
+
+        let committed = commit_archived_stopped(
+            &inner_for_complete,
+            session_key,
+            undo_token,
+            Some("pid:123".to_string()),
+            archived_at_ms,
+        )
+        .await
+        .expect("stale archive completion after undo should return Ok(false)");
+        assert!(
+            !committed,
+            "archive completion must see invalidated undo_token and skip record_archived"
+        );
+
+        let persisted = SidebarMembershipStore::load(&state_dir).expect("reload membership");
+        assert!(
+            persisted.snapshot().working_set.contains(session_key),
+            "undone session must stay in persistent working_set"
+        );
+        assert!(
+            !persisted.snapshot().archived.contains_key(session_key),
+            "stale archive completion must not overwrite undo with archived entry"
+        );
+
+        // Now verify that when commit_archived_stopped DOES win but membership persistence fails,
+        // the error is surfaced via both the return value and entry.stop_detail.
+        let undo_token_2 = "undo-token-err-2";
+        let entry_2 = ArchivedSessionEntry {
+            undo_token: undo_token_2.to_string(),
+            ..entry
+        };
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            fleet.remove_session_and_archive(
+                session_key,
+                entry_2,
+                undo_token_2.to_string(),
+                runtime,
+                true,
+            );
+        }
+        let membership_path = state_dir.join("sidebar-membership.json");
+        let _ = std::fs::remove_file(&membership_path);
+        std::fs::create_dir(&membership_path).expect("block sidebar-membership.json");
+
+        let persist_err = commit_archived_stopped(
+            &core.inner,
+            session_key,
+            undo_token_2,
+            Some("pid:123".to_string()),
+            archived_at_ms,
+        )
+        .await
+        .expect_err("commit_archived_stopped must surface record_archived persistence error");
+        assert!(
+            persist_err.contains("failed to persist sidebar archive membership"),
+            "unexpected error detail: {persist_err}"
+        );
+        {
+            let fleet = core.inner.fleet.lock().await;
+            let archived_entry = fleet
+                .archived_recent
+                .iter()
+                .find(|e| e.undo_token == undo_token_2)
+                .expect("archived entry still present");
+            assert_eq!(archived_entry.stop_outcome, ArchiveStopOutcome::Stopped);
+            assert!(
+                archived_entry
+                    .stop_detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("failed to persist sidebar archive membership")),
+                "stop_detail must surface persistence error: {:?}",
+                archived_entry.stop_detail
+            );
+        }
+
+        let _ = std::fs::remove_dir(&membership_path);
+        drop(core);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
