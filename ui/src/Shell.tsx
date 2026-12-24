@@ -107,15 +107,19 @@ import {
   type CommandContext,
 } from "./keys";
 import {
+  type ArchiveRiskSnapshot,
   type Client,
   type DraftDestination,
   type Session,
   type Pane,
   type SshHostInput,
   isSessionWorking,
-  archiveRiskPopoverText,
   archiveRiskToastText,
+  formatArchiveRiskPopoverText,
+  hasUnwarnedActiveWork,
+  hasUnwarnedArchiveRisk,
   needsArchiveConfirm,
+  snapshotArchiveRisk,
   isScratchProject,
   persist,
   local,
@@ -684,7 +688,10 @@ export function Shell(p: {
     [pending, stop] = createSignal(""),
     [alert, notify] = createSignal(""),
     [undo, allow] = createSignal(""),
-    [confirm, arm] = createSignal<Session>(),
+    [confirm, arm] = createSignal<{
+      id: string;
+      risk: ArchiveRiskSnapshot;
+    }>(),
     [confirmAnchor, setConfirmAnchor] = createSignal<HTMLElement | null>(null),
     [confirmPopoverEl, setConfirmPopoverEl] = createSignal<
       HTMLElement | undefined
@@ -2268,79 +2275,94 @@ export function Shell(p: {
   }
   async function archive(x: Session, anchorEl?: HTMLElement | null) {
     if (pending()) return;
-    if (x.isDraft && x.launching) {
+    const liveSession = c.sessions().find((s) => s.id === x.id) ?? x;
+    if (liveSession.isDraft && liveSession.launching) {
       note("Session is still starting — wait a moment before archiving.", 4000);
       return;
     }
-    const dirtyFiles = getDirtyFilesForSession(x.id);
-    const activeRisk = needsArchiveConfirm(x);
-    const isArmed = confirm()?.id === x.id;
+    const dirtyFiles = getDirtyFilesForSession(liveSession.id);
+    const nowRisk = snapshotArchiveRisk(liveSession, dirtyFiles);
+    const armed = confirm();
+    const isArmed = armed?.id === liveSession.id;
     if (isArmed && performance.now() - armedAt < 400) return;
-    const needsConfirm = activeRisk || dirtyFiles.length > 0;
-    if (needsConfirm && !isArmed) {
+    const needsConfirm = nowRisk.activeRisk || nowRisk.dirtyFiles.length > 0;
+    const unwarnedRisk =
+      isArmed && hasUnwarnedArchiveRisk(armed.risk, nowRisk);
+    if (needsConfirm && (!isArmed || unwarnedRisk)) {
       const resolvedAnchor =
         anchorEl && anchorEl.isConnected
           ? anchorEl
-          : findVisibleArchiveButton(x.id);
-      if (activeRisk && dirtyFiles.length === 0 && resolvedAnchor) {
+          : findVisibleArchiveButton(liveSession.id);
+      if (
+        nowRisk.activeRisk &&
+        nowRisk.dirtyFiles.length === 0 &&
+        resolvedAnchor
+      ) {
         dismissHoverPreview();
         clear();
-        arm(x);
+        arm({ id: liveSession.id, risk: nowRisk });
         setConfirmAnchor(resolvedAnchor);
         armedAt = performance.now();
         timer = window.setTimeout(clear, 4000);
         return;
       }
       const dirtyClause =
-        dirtyFiles.length === 1
-          ? `unsaved edits in ${dirtyFiles[0]}`
-          : dirtyFiles.length > 1
-            ? `${dirtyFiles.length} unsaved files`
+        nowRisk.dirtyFiles.length === 1
+          ? `unsaved edits in ${nowRisk.dirtyFiles[0]}`
+          : nowRisk.dirtyFiles.length > 1
+            ? `${nowRisk.dirtyFiles.length} unsaved files`
             : "";
-      const message = activeRisk
-        ? archiveRiskToastText(x, dirtyClause)
-        : "Archive “" + x.title + "”? This discards " + dirtyClause + ".";
-      note(message, dirtyFiles.length > 0 ? 5000 : 4000);
-      arm(x);
+      const message = nowRisk.activeRisk
+        ? archiveRiskToastText(liveSession, dirtyClause)
+        : "Archive “" + liveSession.title + "”? This discards " + dirtyClause + ".";
+      note(message, nowRisk.dirtyFiles.length > 0 ? 5000 : 4000);
+      arm({ id: liveSession.id, risk: nowRisk });
       setConfirmAnchor(null);
       armedAt = performance.now();
       return;
     }
-    const confirmed = isArmed && needsConfirm;
+    const confirmedActiveWork =
+      isArmed &&
+      armed.risk.activeRisk &&
+      nowRisk.activeRisk &&
+      !hasUnwarnedActiveWork(armed.risk, nowRisk);
     clear();
-    stop(x.id);
-    asyncArchiveFailures.delete(x.id);
-    const was = current()?.id === x.id,
+    stop(liveSession.id);
+    asyncArchiveFailures.delete(liveSession.id);
+    const was = current()?.id === liveSession.id,
       rows = c.sessions(),
-      idx = rows.findIndex((r) => r.id === x.id);
+      idx = rows.findIndex((r) => r.id === liveSession.id);
     const next =
-      recentVisited((v) => v !== x.id && rows.some((r) => r.id === v)) ??
+      recentVisited((v) => v !== liveSession.id && rows.some((r) => r.id === v)) ??
       (idx >= 0 ? rows[idx + 1]?.id ?? rows[idx - 1]?.id : undefined);
     // The archive call drops the row locally before its first await, so switch panes now
     // instead of waiting for the daemon to finish shutting down.
-    markArchivePending([x.id]);
-    const archival = c.archive(x.id, confirmed);
+    markArchivePending([liveSession.id]);
+    const archival = c.archive(liveSession.id, confirmedActiveWork);
     if (was) go(next ?? "");
     try {
       const outcome = await archival;
       if (outcome === "restored") {
-        clearArchivePending([x.id]);
+        clearArchivePending([liveSession.id]);
         clear();
       } else if (outcome === "stopping") {
-        note("Stopping and archiving “" + x.title + "”…");
-        toastOwnerId = x.id;
-        allow(x.id);
+        note("Stopping and archiving “" + liveSession.title + "”…");
+        toastOwnerId = liveSession.id;
+        allow(liveSession.id);
       } else {
-        clearArchivePending([x.id]);
-        unsnoozeSession(x.id);
-        clearSessionFileBuffers(x.id);
-        note("Archived “" + x.title + "”");
-        toastOwnerId = x.id;
-        allow(x.id);
+        clearArchivePending([liveSession.id]);
+        unsnoozeSession(liveSession.id);
+        clearSessionFileBuffers(liveSession.id);
+        note("Archived “" + liveSession.title + "”");
+        toastOwnerId = liveSession.id;
+        allow(liveSession.id);
       }
     } catch (e) {
-      clearArchivePending([x.id]);
-      note("Could not archive “" + x.title + "”. " + formatError(e), 10000);
+      clearArchivePending([liveSession.id]);
+      note(
+        "Could not archive “" + liveSession.title + "”. " + formatError(e),
+        10000,
+      );
     } finally {
       stop("");
     }
@@ -5475,9 +5497,7 @@ export function Shell(p: {
                 top: `${confirmPopoverPos().top}px`,
               }}
             >
-              {archiveRiskPopoverText(
-                c.sessions().find((s) => s.id === armed().id) ?? armed(),
-              )}
+              {formatArchiveRiskPopoverText(armed().risk)}
             </div>
           </Portal>
         )}
@@ -5489,8 +5509,16 @@ export function Shell(p: {
             <Show when={confirm() || confirmBatch() || undo()}>
               <div class="row">
                 <Show when={confirm()}>
-                  {(x) => (
-                    <button class="danger" onClick={() => archive(x())}>
+                  {(armed) => (
+                    <button
+                      class="danger"
+                      onClick={() => {
+                        const live = c
+                          .sessions()
+                          .find((s) => s.id === armed().id);
+                        if (live) void archive(live);
+                      }}
+                    >
                       Stop &amp; archive
                       {binding("archive") ? ` ${pretty(binding("archive"))}` : ""}
                     </button>

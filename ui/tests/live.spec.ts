@@ -1165,6 +1165,271 @@ test("REQ-029 archive: obsolete arm still enforces 400ms guard and sends confirm
   expect(archiveCalls).toHaveLength(1);
 });
 
+test("REQ-029 archive: dirty-only and cleared-work arms never authorize unwarned active work", async ({
+  page: p,
+}) => {
+  const archiveCalls: Array<{
+    session_key: string;
+    confirmed_active_work: boolean;
+  }> = [];
+  let emit = (_event: unknown) => {};
+  let sessionsList: Array<Record<string, unknown>> = [
+    {
+      ...session,
+      session_key: "local:dirty-observed",
+      session_id: "dirty-observed",
+      title: "Dirty Observed",
+      lifecycle: "live",
+      activity: { active_job_count: 0 },
+      archive_risk: {
+        requires_double_confirm: false,
+        at_risk_items: [],
+      },
+    },
+    {
+      ...session,
+      session_key: "local:dirty-unobserved",
+      session_id: "dirty-unobserved",
+      title: "Dirty Unobserved",
+      lifecycle: "live",
+      activity: { active_job_count: 0 },
+      archive_risk: {
+        requires_double_confirm: false,
+        at_risk_items: [],
+      },
+    },
+    {
+      ...session,
+      session_key: "local:busy-dirty",
+      session_id: "busy-dirty",
+      title: "Busy Dirty",
+      lifecycle: "live",
+      activity: { active_job_count: 1 },
+      archive_risk: {
+        requires_double_confirm: true,
+        at_risk_items: ["1 running job"],
+      },
+    },
+  ];
+  let archivedList: Array<Record<string, unknown>> = [];
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: sessionsList,
+          archived_recent: archivedList,
+          slash_commands: [],
+          hosts: [],
+        };
+      }
+      if (req.type === "subscribe_session") {
+        data = { ...view, session_key: req.session_key };
+      }
+      if (req.type === "archive_session") {
+        archiveCalls.push({
+          session_key: req.session_key,
+          confirmed_active_work: !!req.confirmed_active_work,
+        });
+        if (
+          req.session_key === "local:dirty-unobserved" &&
+          !req.confirmed_active_work
+        ) {
+          const updatedSession = {
+            ...sessionsList.find((s) => s.session_key === req.session_key)!,
+            activity: { active_job_count: 1 },
+            archive_risk: {
+              requires_double_confirm: true,
+              at_risk_items: ["1 running job"],
+            },
+          };
+          sessionsList = sessionsList.map((s) =>
+            s.session_key === req.session_key ? updatedSession : s,
+          );
+          emit({
+            type: "sessions_updated",
+            sessions: sessionsList,
+            archived_recent: archivedList,
+          });
+          data = {
+            accepted: false,
+            reason: "active_work_unconfirmed",
+            archive_risk: updatedSession.archive_risk,
+            session: updatedSession,
+          };
+        } else {
+          const target = sessionsList.find(
+            (s) => s.session_key === req.session_key,
+          );
+          sessionsList = sessionsList.filter(
+            (s) => s.session_key !== req.session_key,
+          );
+          const archivedEntry = {
+            undo_token: "u-" + req.session_key,
+            session_key: req.session_key,
+            host_id: "local",
+            session_id: target?.session_id ?? req.session_key,
+            project_path: "/work/atlas",
+            project_name: "atlas",
+            title: target?.title ?? "",
+            archived_at_ms: Date.now(),
+            stop_outcome: "stopped",
+          };
+          archivedList = [archivedEntry, ...archivedList];
+          data = {
+            accepted: true,
+            archived: archivedEntry,
+            sessions: sessionsList,
+            archived_recent: archivedList,
+          };
+        }
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await p.evaluate(async () => {
+    const keysMod = "/src/keys.ts";
+    const keys = (await import(keysMod)) as typeof import("../src/keys");
+    keys.rebind("archive", "Alt+KeyA");
+    const bufMod = "/src/documentBuffers.ts";
+    const bufs = (await import(
+      bufMod
+    )) as typeof import("../src/documentBuffers");
+    bufs.setFileDirty("local:dirty-observed\0src/notes.ts", true);
+    bufs.setFileDirty("local:dirty-unobserved\0src/draft.ts", true);
+    bufs.setFileDirty("local:busy-dirty\0src/plan.ts", true);
+  });
+
+  const toast = p.locator(".toast");
+
+  // 1. Dirty-only session armed -> UI observes a running job before second press ->
+  //    second press after 400 ms updates the warning and restarts the 400 ms guard
+  //    instead of dispatching archive.
+  await p.locator('[data-session-id="local:dirty-observed"]').click();
+  await p.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await p.keyboard.press("Alt+KeyA");
+  await expect(toast).toContainText(
+    "Archive “Dirty Observed”? This discards unsaved edits in notes.ts.",
+  );
+  expect(archiveCalls).toHaveLength(0);
+
+  sessionsList = sessionsList.map((s) =>
+    s.session_key === "local:dirty-observed"
+      ? {
+          ...s,
+          activity: { active_job_count: 1 },
+          archive_risk: {
+            requires_double_confirm: true,
+            at_risk_items: ["1 running job"],
+          },
+        }
+      : s,
+  );
+  emit({
+    type: "sessions_updated",
+    sessions: sessionsList,
+    archived_recent: archivedList,
+  });
+
+  await p.waitForTimeout(430);
+  await p.keyboard.press("Alt+KeyA");
+  expect(archiveCalls).toHaveLength(0);
+  await expect(
+    p.locator('[data-session-id="local:dirty-observed"]'),
+  ).toHaveCount(1);
+  await expect(toast).toContainText(
+    "Stop and archive “Dirty Observed”? This stops 1 running job and discards unsaved edits in notes.ts.",
+  );
+
+  // Rapid third press within 400 ms of the updated warning is still guarded.
+  await p.keyboard.press("Alt+KeyA");
+  expect(archiveCalls).toHaveLength(0);
+
+  // After 400 ms from the updated warning, confirming dispatches with confirmed_active_work: true.
+  await p.waitForTimeout(430);
+  await p.keyboard.press("Alt+KeyA");
+  await expect(
+    p.locator('[data-session-id="local:dirty-observed"]'),
+  ).toHaveCount(0);
+  expect(archiveCalls).toEqual([
+    { session_key: "local:dirty-observed", confirmed_active_work: true },
+  ]);
+
+  // 2. Dirty-only session armed -> not-yet-observed running job on backend ->
+  //    second press after 400 ms sends confirmed_active_work: false so backend
+  //    rejects with ActiveWorkUnconfirmed and surfaces the work warning.
+  await p.locator('[data-session-id="local:dirty-unobserved"]').click();
+  await p.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await p.keyboard.press("Alt+KeyA");
+  await expect(toast).toContainText(
+    "Archive “Dirty Unobserved”? This discards unsaved edits in draft.ts.",
+  );
+
+  await p.waitForTimeout(430);
+  await p.getByRole("button", { name: /Stop & archive/ }).click();
+  await expect(
+    p.locator('[data-session-id="local:dirty-unobserved"]'),
+  ).toHaveCount(1);
+  await expect(toast).toContainText(
+    "Could not archive “Dirty Unobserved”. Session became active. Retry to confirm.",
+  );
+  expect(archiveCalls).toEqual([
+    { session_key: "local:dirty-observed", confirmed_active_work: true },
+    { session_key: "local:dirty-unobserved", confirmed_active_work: false },
+  ]);
+
+  // Retrying now surfaces the newly discovered running job alongside the dirty file.
+  await p.locator('[data-session-id="local:dirty-unobserved"]').click();
+  await p.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await p.keyboard.press("Alt+KeyA");
+  await expect(toast).toContainText(
+    "Stop and archive “Dirty Unobserved”? This stops 1 running job and discards unsaved edits in draft.ts.",
+  );
+
+  // 3. Active-work + dirty session armed -> work clears while dirty files remain ->
+  //    second press after 400 ms sends confirmed_active_work: false.
+  await p.locator('[data-session-id="local:busy-dirty"]').click();
+  await p.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await p.keyboard.press("Alt+KeyA");
+  await expect(toast).toContainText(
+    "Stop and archive “Busy Dirty”? This stops 1 running job and discards unsaved edits in plan.ts.",
+  );
+
+  sessionsList = sessionsList.map((s) =>
+    s.session_key === "local:busy-dirty"
+      ? {
+          ...s,
+          activity: { active_job_count: 0 },
+          archive_risk: {
+            requires_double_confirm: false,
+            at_risk_items: [],
+          },
+        }
+      : s,
+  );
+  emit({
+    type: "sessions_updated",
+    sessions: sessionsList,
+    archived_recent: archivedList,
+  });
+
+  await p.waitForTimeout(430);
+  await p.getByRole("button", { name: /Stop & archive/ }).click();
+  await expect(p.locator('[data-session-id="local:busy-dirty"]')).toHaveCount(
+    0,
+  );
+  expect(archiveCalls).toEqual([
+    { session_key: "local:dirty-observed", confirmed_active_work: true },
+    { session_key: "local:dirty-unobserved", confirmed_active_work: false },
+    { session_key: "local:busy-dirty", confirmed_active_work: false },
+  ]);
+});
+
 test("long shell summary clamps to one line with full hover tooltip, chip preview stays scrollable, and contextual footer popups work", async ({
   page: p,
 }) => {

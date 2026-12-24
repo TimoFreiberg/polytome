@@ -3,7 +3,11 @@ import {
   archiveRiskItems,
   archiveRiskPopoverText,
   archiveRiskToastText,
+  formatArchiveRiskPopoverText,
+  hasUnwarnedActiveWork,
+  hasUnwarnedArchiveRisk,
   needsArchiveConfirm,
+  snapshotArchiveRisk,
   type Session,
 } from "./model";
 
@@ -157,5 +161,74 @@ describe("archive risk copy", () => {
     expect(archiveRiskToastText(inferredWaitingUnverified, "")).toBe(
       "Stop and archive “Test session”? This stops pending interview (daemon state could not be verified).",
     );
+  });
+});
+
+describe("archive risk snapshots and escalation checks", () => {
+  it("snapshots plain values decoupled from later mutations", () => {
+    const risk = ["1 running job"];
+    const dirty = ["a.ts"];
+    const s = makeSession({ requiresArchiveConfirm: true, risk });
+    const snap = snapshotArchiveRisk(s, dirty);
+    risk.push("active turn");
+    dirty.push("b.ts");
+    expect(snap).toEqual({
+      activeRisk: true,
+      items: ["1 running job"],
+      unverified: false,
+      dirtyFiles: ["a.ts"],
+    });
+    expect(formatArchiveRiskPopoverText(snap)).toBe(
+      "Stops 1 running job — confirm?",
+    );
+  });
+
+  it("treats newly observed active work after a dirty-only arm as unwarned", () => {
+    const warned = snapshotArchiveRisk(makeSession(), ["notes.ts"]);
+    const now = snapshotArchiveRisk(
+      makeSession({ requiresArchiveConfirm: true, risk: ["1 running job"] }),
+      ["notes.ts"],
+    );
+    expect(warned.activeRisk).toBe(false);
+    expect(hasUnwarnedActiveWork(warned, now)).toBe(true);
+    expect(hasUnwarnedArchiveRisk(warned, now)).toBe(true);
+  });
+
+  it("flags new risk items, newly unverified state, or newly dirtied files", () => {
+    const warnedJob = snapshotArchiveRisk(
+      makeSession({ requiresArchiveConfirm: true, risk: ["1 running job"] }),
+      ["a.ts"],
+    );
+    const sameJob = snapshotArchiveRisk(
+      makeSession({ requiresArchiveConfirm: true, risk: ["1 running job"] }),
+      ["a.ts"],
+    );
+    const addedTurn = snapshotArchiveRisk(
+      makeSession({
+        requiresArchiveConfirm: true,
+        risk: ["1 running job", "active turn"],
+      }),
+      ["a.ts"],
+    );
+    const becameUnverified = snapshotArchiveRisk(
+      makeSession({
+        requiresArchiveConfirm: true,
+        risk: ["1 running job", "inaccessible daemon (active work unverified)"],
+      }),
+      ["a.ts"],
+    );
+    const addedDirty = snapshotArchiveRisk(
+      makeSession({ requiresArchiveConfirm: true, risk: ["1 running job"] }),
+      ["a.ts", "b.ts"],
+    );
+    const clearedWork = snapshotArchiveRisk(makeSession(), ["a.ts"]);
+
+    expect(hasUnwarnedArchiveRisk(warnedJob, sameJob)).toBe(false);
+    expect(hasUnwarnedActiveWork(warnedJob, addedTurn)).toBe(true);
+    expect(hasUnwarnedActiveWork(warnedJob, becameUnverified)).toBe(true);
+    expect(hasUnwarnedActiveWork(warnedJob, addedDirty)).toBe(false);
+    expect(hasUnwarnedArchiveRisk(warnedJob, addedDirty)).toBe(true);
+    expect(hasUnwarnedActiveWork(warnedJob, clearedWork)).toBe(false);
+    expect(hasUnwarnedArchiveRisk(warnedJob, clearedWork)).toBe(false);
   });
 });

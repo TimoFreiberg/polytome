@@ -366,8 +366,48 @@ export function archiveRiskItems(x: Session): {
   }
   return { items: [], unverified: !!x.requiresArchiveConfirm };
 }
-export function archiveRiskPopoverText(x: Session): string {
-  const { items, unverified } = archiveRiskItems(x);
+export interface ArchiveRiskSnapshot {
+  activeRisk: boolean;
+  items: string[];
+  unverified: boolean;
+  dirtyFiles: string[];
+}
+export function snapshotArchiveRisk(
+  x: Session,
+  dirtyFiles: readonly string[],
+): ArchiveRiskSnapshot {
+  const activeRisk = needsArchiveConfirm(x);
+  const { items, unverified } = activeRisk
+    ? archiveRiskItems(x)
+    : { items: [], unverified: false };
+  return {
+    activeRisk,
+    items: [...items],
+    unverified,
+    dirtyFiles: [...dirtyFiles],
+  };
+}
+export function hasUnwarnedActiveWork(
+  warned: ArchiveRiskSnapshot,
+  now: ArchiveRiskSnapshot,
+): boolean {
+  if (!now.activeRisk) return false;
+  if (!warned.activeRisk) return true;
+  if (now.unverified && !warned.unverified) return true;
+  return now.items.some((item) => !warned.items.includes(item));
+}
+export function hasUnwarnedArchiveRisk(
+  warned: ArchiveRiskSnapshot,
+  now: ArchiveRiskSnapshot,
+): boolean {
+  if (hasUnwarnedActiveWork(warned, now)) return true;
+  return now.dirtyFiles.some((file) => !warned.dirtyFiles.includes(file));
+}
+export function formatArchiveRiskPopoverText(risk: {
+  items: string[];
+  unverified: boolean;
+}): string {
+  const { items, unverified } = risk;
   if (items.length > 0) {
     const joined = items.join(", ");
     return unverified
@@ -378,6 +418,9 @@ export function archiveRiskPopoverText(x: Session): string {
     return "Daemon state unverified — confirm?";
   }
   return "Stops active work — confirm?";
+}
+export function archiveRiskPopoverText(x: Session): string {
+  return formatArchiveRiskPopoverText(archiveRiskItems(x));
 }
 export function archiveRiskToastText(x: Session, dirtyClause: string): string {
   const { items, unverified } = archiveRiskItems(x);
