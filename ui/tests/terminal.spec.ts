@@ -2817,3 +2817,202 @@ test("UI2 #7: running terminal reconnect reattaches via scrollback replay and de
   expect(closeCalls).toHaveLength(0);
   expect(pageErrors).toEqual([]);
 });
+
+test("UI3 M7: keystrokes typed during reconnect reattachment of a surviving terminal are delivered to terminal_write", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  let connectionCount = 0;
+  let activeWs: { send: (data: string) => void; close: () => void } | null = null;
+  let terminalAlive = false;
+  let releaseReconnectList: (() => void) | null = null;
+  let releaseReconnectAttach: (() => void) | null = null;
+  const receivedWrites: Array<{ terminal_id: string; data: string }> = [];
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    connectionCount += 1;
+    const connNum = connectionCount;
+    activeWs = ws;
+
+    ws.onMessage((raw) => {
+      const parsed = JSON.parse(String(raw));
+      if (parsed.stream_sub || parsed.stream_unsub) return;
+      const { req, id } = parsed;
+      if (!req || typeof req.type !== "string") return;
+
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+      if (req.type === "get_bootstrap") {
+        return reply({
+          sessions: [
+            {
+              session_key: "local:sess-m7",
+              host_id: "local",
+              session_id: "sess-m7",
+              title: "Terminal M7 Input",
+              project_path: "/tmp/m7-proj",
+              lifecycle: "live",
+              activity: "idle",
+              active_model: "Model",
+              active_facet: "execute",
+              updated_at: "2026-12-24T00:00:00Z",
+              unread: false,
+              pinned: false,
+              pending_interrogatives: 0,
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+      }
+      if (req.type === "subscribe_session") {
+        return reply({
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          header: {
+            active_model: "Model",
+            permission_monitor: "ask",
+            active_facet: "execute",
+            project_cwd: "/tmp/m7-proj",
+            cwd: "/tmp/m7-proj",
+          },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        });
+      }
+      if (req.type === "terminal_list") {
+        const payload = {
+          terminals: terminalAlive
+            ? [
+                {
+                  terminal_id: "term-m7-1",
+                  stream_name: "term-stream-m7-1",
+                  cwd: "/tmp/m7-proj",
+                  cols: 80,
+                  rows: 24,
+                  alive: true,
+                },
+              ]
+            : [],
+        };
+        if (connNum >= 2 && terminalAlive && !releaseReconnectList) {
+          releaseReconnectList = () => reply(payload);
+          return;
+        }
+        return reply(payload);
+      }
+      if (req.type === "terminal_create") {
+        terminalAlive = true;
+        return reply({
+          terminal_id: "term-m7-1",
+          stream_name: "term-stream-m7-1",
+          cwd: "/tmp/m7-proj",
+          cols: req.cols ?? 80,
+          rows: req.rows ?? 24,
+          alive: true,
+        });
+      }
+      if (req.type === "terminal_attach") {
+        const payload = {
+          terminal: {
+            terminal_id: "term-m7-1",
+            stream_name: "term-stream-m7-1",
+            cwd: "/tmp/m7-proj",
+            cols: 80,
+            rows: 24,
+            alive: true,
+          },
+          scrollback_base64: Buffer.from("M7_READY$\r\n", "utf8").toString("base64"),
+          scrollback_seq: 1,
+        };
+        if (connNum >= 2 && !releaseReconnectAttach) {
+          releaseReconnectAttach = () => reply(payload);
+          return;
+        }
+        return reply(payload);
+      }
+      if (req.type === "terminal_write") {
+        receivedWrites.push({
+          terminal_id: String(req.terminal_id ?? ""),
+          data: String(req.data ?? ""),
+        });
+        return reply({ ok: true });
+      }
+      if (req.type === "terminal_resize" || req.type === "terminal_close") {
+        return reply({ ok: true });
+      }
+      if (req.type === "put_client_store_entry") return reply({ saved: true });
+      if (req.type === "get_prompt_history") return reply({ entries: [] });
+      return reply();
+    });
+  });
+
+  await page.setViewportSize({ width: 1340, height: 870 });
+  await page.goto("/?pt_token=test");
+  const row = page.locator(".session", { hasText: "Terminal M7 Input" });
+  await expect(row).toBeVisible({ timeout: 10_000 });
+  await row.locator("button.fill").click();
+
+  await page.keyboard.press("Meta+j");
+  const pane = page.locator("[data-terminal-pane]");
+  await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 10_000 });
+  await expect(pane).toHaveAttribute("data-terminal-id", "term-m7-1");
+  await page.locator("[data-terminal-viewport]").click();
+
+  // Drop the bridge WebSocket and trigger immediate reconnect.
+  activeWs!.close();
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const h = (window as unknown as { __ptHeadlessStreamTest?: { getConnectionState: () => string } })
+            .__ptHeadlessStreamTest;
+          return h?.getConnectionState();
+        }),
+      { timeout: 5_000 },
+    )
+    .toBe("reconnecting");
+
+  await page.evaluate(() => {
+    (window as unknown as { __ptHeadlessStreamTest?: { reconnectNow: () => void } })
+      .__ptHeadlessStreamTest?.reconnectNow();
+  });
+
+  await expect.poll(() => connectionCount, { timeout: 5_000 }).toBe(2);
+  await expect.poll(() => releaseReconnectList !== null, { timeout: 5_000 }).toBe(true);
+
+  // Type 'a' while reconnect's terminal_list is in flight (before streamGen bump).
+  await page.keyboard.press("KeyA");
+  await page.waitForTimeout(50);
+  expect(receivedWrites).toEqual([]);
+
+  // Release terminal_list -> reconcile bumps streamGen and starts terminal_attach.
+  releaseReconnectList!();
+  await expect.poll(() => releaseReconnectAttach !== null, { timeout: 5_000 }).toBe(true);
+
+  // Type 'b' while terminal_attach is in flight (after streamGen bump).
+  await page.keyboard.press("KeyB");
+  await page.waitForTimeout(50);
+  expect(receivedWrites).toEqual([]);
+
+  // Complete reattachment -> both queued keystrokes must be delivered in order!
+  releaseReconnectAttach!();
+  await expect
+    .poll(() => receivedWrites, { timeout: 5_000 })
+    .toEqual([
+      { terminal_id: "term-m7-1", data: "a" },
+      { terminal_id: "term-m7-1", data: "b" },
+    ]);
+
+  await expect(page.locator("[data-terminal-write-error]")).toHaveCount(0);
+  await expect(pane).toHaveAttribute("data-terminal-status", "running");
+  expect(pageErrors).toEqual([]);
+});

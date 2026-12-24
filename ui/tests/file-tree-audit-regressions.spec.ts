@@ -819,4 +819,197 @@ test.describe("FileTree audit regressions (UI #7, #8, #11)", () => {
     await expect(filesPane.locator('[data-tree-key="src/after-race.ts"]')).toBeVisible();
     expect(pageErrors).toEqual([]);
   });
+
+  test("UI3 M5: reopening a collapsed directory revalidates via fs_list while keeping cached rows visible in flight", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    let holdNextSrcList = false;
+    let releaseSrcList: (() => void) | null = null;
+    let srcListCalls = 0;
+
+    const fsEntries = new Map<string, FsEntry[]>([
+      [
+        "",
+        [
+          { name: "src", rel_path: "src", kind: "dir" },
+          { name: "README.md", rel_path: "README.md", kind: "file" },
+        ],
+      ],
+      ["src", [{ name: "before-collapse.ts", rel_path: "src/before-collapse.ts", kind: "file" }]],
+    ]);
+
+    await page.routeWebSocket("**/api/bridge*", (ws) => {
+      ws.onMessage((raw) => {
+        const parsed = JSON.parse(String(raw));
+        if (parsed.stream_sub || parsed.stream_unsub) return;
+        const { id, req } = parsed;
+        if (!req || typeof req.type !== "string") return;
+        const reply = (data: unknown = { applied: true }) =>
+          ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+        if (req.type === "get_bootstrap") {
+          return reply({
+            sessions: [SESSION],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+          });
+        }
+        if (req.type === "subscribe_session") return reply(makeView());
+        if (req.type === "get_vcs_status") return reply({ files: [] });
+        if (req.type === "fs_watch_start") {
+          return reply({ watch_id: "watch-m5", stream_name: "fs-watch-m5" });
+        }
+        if (req.type === "fs_watch_update" || req.type === "fs_watch_stop") {
+          return reply({ ok: true });
+        }
+        if (req.type === "fs_list") {
+          const rel = String(req.rel_path ?? "");
+          if (rel === "src") {
+            srcListCalls += 1;
+            if (holdNextSrcList) {
+              holdNextSrcList = false;
+              releaseSrcList = () => reply({ entries: fsEntries.get("src") ?? [] });
+              return;
+            }
+          }
+          return reply({ entries: fsEntries.get(rel) ?? [] });
+        }
+        return reply();
+      });
+    });
+
+    const filesPane = await openFilesPane(page);
+    const srcRow = filesPane.locator('[data-tree-key="src"]');
+    await expect(srcRow).toBeVisible();
+
+    // Expand `src` initially.
+    await srcRow.click();
+    await expect(srcRow).toHaveAttribute("aria-expanded", "true");
+    await expect(filesPane.locator('[data-tree-key="src/before-collapse.ts"]')).toBeVisible();
+    expect(srcListCalls).toBe(1);
+
+    // Collapse `src` (removes it from the watch set while keeping cached entries).
+    await srcRow.click();
+    await expect(srcRow).toHaveAttribute("aria-expanded", "false");
+    await expect(filesPane.locator('[data-tree-key="src/before-collapse.ts"]')).toHaveCount(0);
+
+    // Mutate backend contents for `src` while collapsed, and hold the revalidation fetch.
+    fsEntries.set("src", [
+      { name: "after-reopen.ts", rel_path: "src/after-reopen.ts", kind: "file" },
+    ]);
+    holdNextSrcList = true;
+
+    // Reopen `src`: cached rows remain visible with zero flash while fs_list is in flight.
+    await srcRow.click();
+    await expect(srcRow).toHaveAttribute("aria-expanded", "true");
+    await expect.poll(() => releaseSrcList !== null).toBe(true);
+    await expect(filesPane.locator('[data-tree-key="src/before-collapse.ts"]')).toBeVisible();
+    await expect(srcRow.locator("[data-ft-loading-spinner]")).toBeVisible();
+
+    // Resolve revalidation fetch -> updated entries replace stale cache.
+    releaseSrcList!();
+    await expect(filesPane.locator('[data-tree-key="src/after-reopen.ts"]')).toBeVisible();
+    await expect(filesPane.locator('[data-tree-key="src/before-collapse.ts"]')).toHaveCount(0);
+    await expect(srcRow.locator("[data-ft-loading-spinner]")).toHaveCount(0);
+    expect(srcListCalls).toBe(2);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("UI3 L3: real directory named __workspaces__ behaves as an ordinary directory without colliding with Workspaces group", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    const watchUpdates: string[][] = [];
+    const fsEntries = new Map<string, FsEntry[]>([
+      [
+        "",
+        [
+          { name: "__workspaces__", rel_path: "__workspaces__", kind: "dir" },
+          { name: ".workspaces", rel_path: ".workspaces", kind: "dir" },
+          { name: "README.md", rel_path: "README.md", kind: "file" },
+        ],
+      ],
+      [
+        "__workspaces__",
+        [{ name: "real-file.ts", rel_path: "__workspaces__/real-file.ts", kind: "file" }],
+      ],
+      [
+        ".workspaces",
+        [{ name: "ws-alpha", rel_path: ".workspaces/ws-alpha", kind: "dir" }],
+      ],
+    ]);
+
+    await page.routeWebSocket("**/api/bridge*", (ws) => {
+      ws.onMessage((raw) => {
+        const parsed = JSON.parse(String(raw));
+        if (parsed.stream_sub || parsed.stream_unsub) return;
+        const { id, req } = parsed;
+        if (!req || typeof req.type !== "string") return;
+        const reply = (data: unknown = { applied: true }) =>
+          ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+        if (req.type === "get_bootstrap") {
+          return reply({
+            sessions: [SESSION],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+          });
+        }
+        if (req.type === "subscribe_session") return reply(makeView());
+        if (req.type === "get_vcs_status") {
+          return reply({ files: [{ path: "__workspaces__/real-file.ts", status: "modified" }] });
+        }
+        if (req.type === "fs_watch_start") {
+          return reply({ watch_id: "watch-l3", stream_name: "fs-watch-l3" });
+        }
+        if (req.type === "fs_watch_update") {
+          watchUpdates.push(Array.isArray(req.paths) ? req.paths.map(String) : []);
+          return reply({ ok: true });
+        }
+        if (req.type === "fs_watch_stop") return reply({ ok: true });
+        if (req.type === "fs_list") {
+          const rel = String(req.rel_path ?? "");
+          return reply({ entries: fsEntries.get(rel) ?? [] });
+        }
+        return reply();
+      });
+    });
+
+    const filesPane = await openFilesPane(page);
+
+    const wsGroup = filesPane.locator('[data-workspaces-group="true"]');
+    const realDir = filesPane.locator('[data-tree-key="__workspaces__"]');
+    await expect(wsGroup).toBeVisible();
+    await expect(realDir).toBeVisible();
+
+    // Synthetic Workspaces group starts expanded; real `__workspaces__` dir starts collapsed.
+    await expect(wsGroup).toHaveAttribute("aria-expanded", "true");
+    await expect(filesPane.locator('[data-tree-key=".workspaces/ws-alpha"]')).toBeVisible();
+    await expect(realDir).toHaveAttribute("aria-expanded", "false");
+    await expect(realDir).toHaveAttribute("data-tree-kind", "dir");
+    await expect(realDir).not.toHaveAttribute("data-workspaces-group", "true");
+    await expect(filesPane.locator('[data-tree-key="__workspaces__/real-file.ts"]')).toHaveCount(0);
+
+    // Expanding real `__workspaces__` shows its child and adds it to watched paths.
+    await realDir.click();
+    await expect(realDir).toHaveAttribute("aria-expanded", "true");
+    await expect(filesPane.locator('[data-tree-key="__workspaces__/real-file.ts"]')).toBeVisible();
+    await expect.poll(() => watchUpdates.some((paths) => paths.includes("__workspaces__"))).toBe(true);
+
+    // Collapsing the synthetic Workspaces group must not collapse real `__workspaces__`.
+    await wsGroup.click();
+    await expect(wsGroup).toHaveAttribute("aria-expanded", "false");
+    await expect(filesPane.locator('[data-tree-key=".workspaces/ws-alpha"]')).toHaveCount(0);
+    await expect(realDir).toHaveAttribute("aria-expanded", "true");
+    await expect(filesPane.locator('[data-tree-key="__workspaces__/real-file.ts"]')).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+  });
 });

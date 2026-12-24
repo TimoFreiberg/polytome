@@ -118,7 +118,8 @@ type RawTreeRow = Omit<TreeRow, "setSize" | "posInSet">;
 type FilterSearchEntry = { path: string; kind: "file" | "dir" };
 
 const HIDDEN_VCS_DIRS = new Set([".git", ".jj"]);
-const WORKSPACES_KEY = "__workspaces__";
+const WORKSPACES_KEY = "/__workspaces__";
+const ROOT_GROUP_KEY = "/__root__";
 const VIRTUAL_THRESHOLD = 160;
 const ROW_HEIGHT = 26;
 const VIRTUAL_OVERSCAN = 12;
@@ -128,12 +129,12 @@ const FILTER_SEARCH_DEBOUNCE_MS = 80;
 function annotateAriaTreeMeta(list: RawTreeRow[]): TreeRow[] {
   const counts = new Map<string, number>();
   for (const row of list) {
-    const group = row.parentKey ?? "__root__";
+    const group = row.parentKey ?? ROOT_GROUP_KEY;
     counts.set(group, (counts.get(group) ?? 0) + 1);
   }
   const seen = new Map<string, number>();
   return list.map((row) => {
-    const group = row.parentKey ?? "__root__";
+    const group = row.parentKey ?? ROOT_GROUP_KEY;
     const posInSet = (seen.get(group) ?? 0) + 1;
     seen.set(group, posInSet);
     return {
@@ -735,6 +736,14 @@ export function FileTree(p: {
     for (let i = 0; i < parts.length; i += 1) {
       prefixes.push(parts.slice(0, i + 1).join("/"));
     }
+    const prevExp = untrack(() => expanded());
+    const newlyOpened = new Set<string>();
+    if (parts[0] === ".workspaces" && prevExp.get(WORKSPACES_KEY) === false) {
+      newlyOpened.add(".workspaces");
+    }
+    for (const pref of prefixes) {
+      if (!prevExp.get(pref)) newlyOpened.add(pref);
+    }
     setExpanded((prev) => {
       const next = new Map(prev);
       if (parts[0] === ".workspaces") next.set(WORKSPACES_KEY, true);
@@ -742,7 +751,11 @@ export function FileTree(p: {
       return next;
     });
     for (const pref of prefixes) {
-      if (!untrack(() => entriesByDir()).has(pref) && !untrack(() => loadingDirs()).has(pref)) {
+      if (
+        newlyOpened.has(pref) ||
+        ((!untrack(() => entriesByDir()).has(pref) || untrack(() => dirErrors()).has(pref)) &&
+          !untrack(() => loadingDirs()).has(pref))
+      ) {
         void fetchDir(pref, seq);
       }
     }
@@ -1201,6 +1214,7 @@ export function FileTree(p: {
       });
       return;
     }
+    const wasOpen = !!untrack(() => expanded()).get(row.key);
     setExpanded((prev) => {
       const next = new Map(prev);
       next.set(row.key, open);
@@ -1208,7 +1222,7 @@ export function FileTree(p: {
     });
     if (open) {
       const dir = row.kind === "group" ? ".workspaces" : row.relPath;
-      if ((!entriesByDir().has(dir) || dirErrors().has(dir)) && !loadingDirs().has(dir)) {
+      if (!wasOpen || ((!entriesByDir().has(dir) || dirErrors().has(dir)) && !loadingDirs().has(dir))) {
         void fetchDir(dir, loadSeq);
       }
     }
