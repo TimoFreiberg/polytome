@@ -80,6 +80,7 @@ import {
   getQueuedItemPayload,
   isBaseDraftPayloadNonEmpty,
   isDraftPayloadNonEmpty,
+  isMountedDraftEditorActive,
   isPasteBlock,
   pruneQueuedItemPayloads,
   reconcileAcceptedDraft,
@@ -378,6 +379,8 @@ export function Composer(p: {
     peekTimer: number | undefined,
     historyIdx = -1,
     isMounted = true,
+    disposed = false,
+    draftGeneration = 0,
     stashedDraft: DraftPayload | null = null,
     reverseSearchStash: DraftBasePayload | null = null,
     reverseSearchReqSeq = 0,
@@ -468,14 +471,36 @@ export function Composer(p: {
     invalidateActiveDialog();
   }
 
+  const editorToken = Symbol("composer-draft-editor");
+  function invalidateDraftGeneration() {
+    draftGeneration += 1;
+    setPendingImageCount(0);
+  }
+  const isDraftGenerationActive = (gen: number) =>
+    !disposed &&
+    isMounted &&
+    gen === draftGeneration &&
+    p.view.session_key === id &&
+    !!el &&
+    el.isConnected;
+
   createEffect(() => {
     const currentKey = p.view.session_key;
+    if (currentKey !== id) {
+      invalidateDraftGeneration();
+    }
     const d = untrack(activeDialog);
     if (d && d.sessionKey !== currentKey) {
       invalidateActiveDialog();
     }
   });
-  onCleanup(() => invalidateActiveDialog());
+  onCleanup(() => {
+    disposed = true;
+    isMounted = false;
+    draftHydrated = false;
+    invalidateDraftGeneration();
+    invalidateActiveDialog();
+  });
   const composerLightboxImages = (): LightboxImage[] =>
     images().flatMap((img, idx) => {
       const mime = normalizeSafeImageMime(img.media_type);
@@ -524,15 +549,27 @@ export function Composer(p: {
     if (generation === null && prompt_id === null) return undefined;
     return { generation, prompt_id };
   };
+  const hasPendingImages = () => pendingImageCount() > 0;
   const hasDraft = () => content().trim().length > 0 || images().length > 0;
-  const showStop = () => !hasDraft() && !!cancellableTurn();
+  const hasDraftOrPendingImages = () => hasDraft() || hasPendingImages();
+  const isSubmissionBlocked = () =>
+    hasPendingImages() || sending() || recallingQueue() || !!activeDialog();
+  const canSubmit = () => hasDraft() && !isSubmissionBlocked();
+  const showStop = () => !hasDraftOrPendingImages() && !!cancellableTurn();
   const willQueueSubmission = () => {
     if (!activeTurn() || p.client.isDraft(id)) return false;
     const text = content().trim();
     if (text.startsWith("/") || text.startsWith("!")) return false;
     return true;
   };
-  const submitLabel = () => (willQueueSubmission() ? "Queue" : "Send");
+  const submitLabel = () => {
+    if (hasPendingImages()) {
+      return pendingImageCount() === 1
+        ? "Preparing image…"
+        : "Preparing images…";
+    }
+    return willQueueSubmission() ? "Queue" : "Send";
+  };
   type SendTarget = NonNullable<ReturnType<typeof cancellableTurn>>;
   function cancelTarget(target: SendTarget) {
     return call({
@@ -684,6 +721,10 @@ export function Composer(p: {
     e.classList.toggle("stale", !!r.stale);
     if (r.stale) e.dataset.refStale = "true";
     else delete e.dataset.refStale;
+    const removeBtn = e.querySelector<HTMLButtonElement>("[data-chip-remove]");
+    if (removeBtn) {
+      removeBtn.setAttribute("aria-label", `Remove reference: ${r.title}`);
+    }
     const link = e.querySelector<HTMLButtonElement>("[data-chip-link]");
     if (!link) return;
     const labelText = r.title + (r.note ? " · " + r.note : "");
@@ -718,7 +759,9 @@ export function Composer(p: {
     link.onmouseleave = scheduleClosePeek;
     const x = document.createElement("button");
     x.type = "button";
+    x.setAttribute("data-chip-remove", "true");
     x.title = "Remove reference";
+    x.setAttribute("aria-label", `Remove reference: ${r.title}`);
     x.textContent = "×";
     x.onclick = () => {
       clearTimeout(peekTimer);
@@ -1728,7 +1771,13 @@ export function Composer(p: {
     );
     return value;
   }
-  function save() {
+  function save(expectedGeneration?: number) {
+    if (
+      !isDraftGenerationActive(expectedGeneration ?? draftGeneration) ||
+      !isMountedDraftEditorActive(id, editorToken)
+    ) {
+      return;
+    }
     if (!applyingHistory) {
       historyIdx = -1;
       stashedDraft = null;
@@ -1746,10 +1795,11 @@ export function Composer(p: {
       }
     }
     const value = syncContent();
-    if (!recordDraftEdit(id, value, writeDraftStore))
+    if (!recordDraftEdit(id, value, writeDraftStore, { editorToken }))
       info("Could not save this draft locally. Keep this view open.");
   }
   function clearMounted() {
+    invalidateDraftGeneration();
     if (el) el.replaceChildren();
     range = undefined;
     historyIdx = -1;
@@ -1837,7 +1887,15 @@ export function Composer(p: {
     storeRefs: ReferenceItem[],
     shouldSave: boolean,
   ) {
-    if (!isMounted || !el || applyingHistory || historyIdx >= 0) return;
+    if (
+      disposed ||
+      !isMounted ||
+      !el ||
+      !el.isConnected ||
+      applyingHistory ||
+      historyIdx >= 0
+    )
+      return;
     syncingFromStore = true;
     let changed = false;
     try {
@@ -1902,6 +1960,7 @@ export function Composer(p: {
         info(opts.notice);
       }
       if (!opts?.preserveDom) {
+        invalidateDraftGeneration();
         historyIdx = -1;
         stashedDraft = null;
         resetReverseSearchState();
@@ -1954,17 +2013,20 @@ export function Composer(p: {
       untrack(() => getSessionReferences(id)),
       false,
     );
-    draftHydrated = true;
     const unregister = registerMountedDraftEditor(
       id,
       clearMounted,
       restoreMounted,
       readMounted,
+      editorToken,
     );
+    draftHydrated = true;
     p.onRegisterDropHandler?.(handleDrop);
     onCleanup(() => {
+      disposed = true;
       draftHydrated = false;
       isMounted = false;
+      invalidateDraftGeneration();
       p.onRegisterDropHandler?.(null);
       unregister();
     });
@@ -2043,43 +2105,59 @@ export function Composer(p: {
       (f) => opts?.strictImages || isImageCandidateFile(f),
     );
     if (!candidates.length) return [];
+    const gen = draftGeneration;
+    if (!isDraftGenerationActive(gen)) return [];
     let added = false;
     const errors: string[] = [];
-    setPendingImageCount((n) => n + candidates.length);
-    for (const f of candidates) {
-      let img: DraftImage;
-      try {
-        img = await prepareImageAttachment(f);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg && !errors.includes(msg)) errors.push(msg);
-        continue;
-      } finally {
-        setPendingImageCount((n) => Math.max(0, n - 1));
-      }
-      if (!img.data_base64) continue;
-      setImages((prev) => {
-        if (
-          prev.some(
-            (x) =>
-              x.media_type === img.media_type &&
-              x.data_base64 === img.data_base64,
-          )
-        ) {
-          return prev;
+    let remaining = candidates.length;
+    setPendingImageCount((n) => n + remaining);
+    try {
+      for (const f of candidates) {
+        if (!isDraftGenerationActive(gen)) return [];
+        let img: DraftImage;
+        try {
+          img = await prepareImageAttachment(f);
+        } catch (err) {
+          if (!isDraftGenerationActive(gen)) return [];
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg && !errors.includes(msg)) errors.push(msg);
+          continue;
+        } finally {
+          remaining -= 1;
+          if (isDraftGenerationActive(gen)) {
+            setPendingImageCount((n) => Math.max(0, n - 1));
+          }
         }
-        added = true;
-        return [...prev, img];
-      });
+        if (!isDraftGenerationActive(gen)) return [];
+        if (!img.data_base64) continue;
+        setImages((prev) => {
+          if (
+            prev.some(
+              (x) =>
+                x.media_type === img.media_type &&
+                x.data_base64 === img.data_base64,
+            )
+          ) {
+            return prev;
+          }
+          added = true;
+          return [...prev, img];
+        });
+      }
+      if (!isDraftGenerationActive(gen)) return [];
+      if (added) {
+        pasteUndoStack = [];
+        save(gen);
+      }
+      if (errors.length && !opts?.suppressNotice) {
+        info(errors.join(" "));
+      }
+      return errors;
+    } finally {
+      if (remaining > 0 && isDraftGenerationActive(gen)) {
+        setPendingImageCount((n) => Math.max(0, n - remaining));
+      }
     }
-    if (added) {
-      pasteUndoStack = [];
-      save();
-    }
-    if (errors.length && !opts?.suppressNotice) {
-      info(errors.join(" "));
-    }
-    return errors;
   }
   function insertPastedText(raw: string) {
     if (!raw) return;
@@ -2319,10 +2397,13 @@ export function Composer(p: {
     source: "drop" | "paste",
     uriPaths?: string[],
   ) {
+    const gen = draftGeneration;
+    if (!isDraftGenerationActive(gen)) return;
     const imageFiles = files.filter((f) => isImageCandidateFile(f));
     const imageErrors = imageFiles.length
       ? await attach(imageFiles, { suppressNotice: true })
       : [];
+    if (!isDraftGenerationActive(gen)) return;
 
     const matchedUriPaths = uriPaths
       ? matchDroppedUriPaths(files, uriPaths)
@@ -2335,6 +2416,7 @@ export function Composer(p: {
       .filter(({ file }) => !imageFiles.includes(file));
     const unsupported: string[] = [];
     for (const { file: f, uriPath } of otherEntries) {
+      if (!isDraftGenerationActive(gen)) return;
       const matchedPath = resolveDroppedProjectRef(f, source, uriPath);
       if (matchedPath) {
         insertFileRefToken(matchedPath);
@@ -2347,14 +2429,17 @@ export function Composer(p: {
       if (isTextLike && f.size <= 512_000) {
         try {
           const txt = await f.text();
+          if (!isDraftGenerationActive(gen)) return;
           insertPastedText(txt);
           continue;
         } catch {
+          if (!isDraftGenerationActive(gen)) return;
           // Fall through to unsupported below.
         }
       }
       unsupported.push(f.name || "unnamed file");
     }
+    if (!isDraftGenerationActive(gen)) return;
     const notices = [...imageErrors];
     if (unsupported.length) {
       notices.push(
@@ -2371,6 +2456,7 @@ export function Composer(p: {
     e.preventDefault();
     e.stopPropagation();
     setDropping(false);
+    if (!isDraftGenerationActive(draftGeneration)) return;
     const dt = e.dataTransfer;
     if (!dt) return;
     placeCaretAtPoint(e.clientX, e.clientY);
@@ -3810,12 +3896,12 @@ export function Composer(p: {
     }
   }
   async function send() {
-    if (sending() || recallingQueue() || activeDialog()) return;
+    if (isSubmissionBlocked()) return;
     resetReverseSearchState();
     syncContent();
+    if (!canSubmit()) return;
     const raw = content(),
       text = raw.trim();
-    if (!text && !images().length) return;
     if (text.startsWith("/")) {
       const [rawCmd] = text.split(/\s+/);
       const cmd =
@@ -4006,7 +4092,7 @@ export function Composer(p: {
                         }
                       >
                         <span>Send now</span>
-                        <Show when={i() === 0 && !hasDraft()}>
+                        <Show when={i() === 0 && !hasDraftOrPendingImages()}>
                           <kbd class="queued-send-kbd" aria-hidden="true">
                             ⏎
                           </kbd>
@@ -5048,8 +5134,9 @@ export function Composer(p: {
           if (e.key === "Enter" && !e.shiftKey && e.target === el) {
             e.preventDefault();
             if (!e.repeat) {
+              if (isSubmissionBlocked()) return;
               if (
-                !hasDraft() &&
+                !hasDraftOrPendingImages() &&
                 !e.metaKey &&
                 !e.ctrlKey &&
                 !e.altKey &&
@@ -5128,12 +5215,15 @@ export function Composer(p: {
                   type="button"
                   class="primary compose-send"
                   data-composer-send
-                  disabled={!hasDraft() || sending() || recallingQueue()}
+                  data-preparing-images={hasPendingImages() ? "true" : undefined}
+                  disabled={!canSubmit()}
                   title={submitLabel()}
                   aria-label={submitLabel()}
                   onClick={send}
                 >
-                  <ArrowUp />
+                  <Show when={hasPendingImages()} fallback={<ArrowUp />}>
+                    <Loader2 class="spin" size={16} aria-hidden="true" />
+                  </Show>
                 </button>
               </>
             }

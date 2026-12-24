@@ -233,6 +233,7 @@ interface SessionDraftState {
   pendingMirrorFlush?: () => void;
   submissions: Map<string, number>;
   pendingNotice?: string;
+  activeEditorToken?: symbol;
   clearMounted?: () => void;
   restoreMounted?: (
     value: DraftPayload,
@@ -264,6 +265,13 @@ function stateFor(sessionKey: string): SessionDraftState {
   return state;
 }
 
+export function isMountedDraftEditorActive(
+  sessionKey: string,
+  editorToken: symbol,
+): boolean {
+  return registry.get(sessionKey)?.activeEditorToken === editorToken;
+}
+
 export function registerMountedDraftEditor(
   sessionKey: string,
   clearFn: () => void,
@@ -272,8 +280,10 @@ export function registerMountedDraftEditor(
     opts?: { notice?: string; preserveDom?: boolean },
   ) => void,
   readFn?: () => DraftPayload | null,
+  editorToken?: symbol,
 ): () => void {
   const state = stateFor(sessionKey);
+  state.activeEditorToken = editorToken;
   state.clearMounted = clearFn;
   state.restoreMounted = restoreFn;
   state.readMounted = readFn;
@@ -289,6 +299,9 @@ export function registerMountedDraftEditor(
     restoreFn(current, { notice, preserveDom: true });
   }
   return () => {
+    if (editorToken !== undefined && state.activeEditorToken === editorToken) {
+      state.activeEditorToken = undefined;
+    }
     if (state.clearMounted === clearFn) {
       state.clearMounted = undefined;
     }
@@ -393,8 +406,15 @@ export function recordDraftEdit(
   sessionKey: string,
   value: DraftPayload,
   writeStore: DraftStoreWriter,
+  opts?: { editorToken?: symbol },
 ): boolean {
   const state = stateFor(sessionKey);
+  if (
+    opts?.editorToken !== undefined &&
+    state.activeEditorToken !== opts.editorToken
+  ) {
+    return false;
+  }
   state.revision += 1;
   const nonEmpty = isDraftPayloadNonEmpty(value);
   setUnsentDraftFlag(sessionKey, nonEmpty);

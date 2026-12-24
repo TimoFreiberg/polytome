@@ -177,7 +177,7 @@ export function SessionPane(p: {
     const onDropBubble = (e: DragEvent) => {
       resetDropOverlay();
       if (e.defaultPrevented || !hasDraggedFiles(e.dataTransfer)) return;
-      if (composerDropHandler) {
+      if (composerDropHandler && !c.view(session_key)?.interrogatives[0]) {
         void composerDropHandler(e);
       } else {
         e.preventDefault();
