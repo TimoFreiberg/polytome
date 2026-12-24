@@ -755,8 +755,17 @@ export async function live(): Promise<Live> {
       });
     }
   }
+  type FailedStoreWrite = {
+    namespace: ClientStoreNamespace;
+    key: string;
+    value: unknown | null;
+    error: string;
+    seq: number;
+  };
+  let nextStoreWriteSeq = 0;
+  const latestStoreWriteSeq = new Map<string, number>();
   const storeWriteTails = new Map<string, Promise<void>>();
-  const storeWriteFailures = new Map<string, string>();
+  const storeWriteFailures = new Map<string, FailedStoreWrite>();
   const enqueueStoreWrite = (
     namespace: ClientStoreNamespace,
     key: string,
@@ -765,6 +774,8 @@ export async function live(): Promise<Live> {
     if (!rpcRef) return Promise.resolve();
     const callFn = rpcRef;
     const queueKey = `${namespace}\0${key}`;
+    const seq = ++nextStoreWriteSeq;
+    latestStoreWriteSeq.set(queueKey, seq);
     const prev = storeWriteTails.get(queueKey) ?? Promise.resolve();
     const dispatch = () =>
       callFn({
@@ -781,7 +792,13 @@ export async function live(): Promise<Live> {
             err instanceof Error
               ? err.message
               : String(err ?? "Store write failed");
-          storeWriteFailures.set(queueKey, detail);
+          storeWriteFailures.set(queueKey, {
+            namespace,
+            key,
+            value,
+            error: detail,
+            seq,
+          });
           throw err;
         },
       );
@@ -1306,9 +1323,23 @@ export async function live(): Promise<Live> {
     version: number;
     value: unknown;
   };
+  type FailedPrefWrite =
+    | {
+        kind: "pref";
+        key: PrefKey;
+        value: ClientStoreSnapshot["preferences"][PrefKey];
+        error: string;
+        version: number;
+      }
+    | {
+        kind: "ssh_hosts";
+        hosts: SshHostInput[];
+        error: string;
+        version: number;
+      };
   const committedPrefs = new Map<PrefKey, CommittedPrefEntry>();
   const pendingPrefWrites = new Map<PrefKey, PendingPrefWrite[]>();
-  const prefWriteFailures = new Map<PrefKey, string>();
+  const prefWriteFailures = new Map<PrefKey, FailedPrefWrite>();
   let nextPrefVersion = 0;
   let prefWriteTail: Promise<void> = Promise.resolve();
   function enqueuePrefWrite<T>(task: () => Promise<T>): Promise<T> {
@@ -1414,7 +1445,12 @@ export async function live(): Promise<Live> {
         err instanceof Error
           ? err.message
           : String(err ?? "Preference write failed");
-      prefWriteFailures.set("ssh_hosts", detail);
+      prefWriteFailures.set("ssh_hosts", {
+        kind: "ssh_hosts",
+        hosts,
+        error: detail,
+        version: v,
+      });
       removePending();
       syncPrefFields(["ssh_hosts"]);
       throw err;
@@ -1613,7 +1649,13 @@ export async function live(): Promise<Live> {
           ? err.message
           : String(err ?? "Preference write failed");
       for (const k of keys) {
-        prefWriteFailures.set(k, detail);
+        prefWriteFailures.set(k, {
+          kind: "pref",
+          key: k,
+          value: patch[k],
+          error: detail,
+          version: versions.get(k)!,
+        });
       }
       removePending();
       syncPrefFields(keys);
@@ -2223,6 +2265,36 @@ export async function live(): Promise<Live> {
       const ignorePersistence = Boolean(opts?.ignorePersistenceFailures);
       if (!ignorePersistence) {
         flushPendingDraftWrites();
+        if (opts?.retryFailedWrites) {
+          const prefPatch: Record<string, unknown> = {};
+          let hasPrefPatch = false;
+          let sshHostsRetry: SshHostInput[] | null = null;
+          for (const [k, failed] of prefWriteFailures) {
+            if (pendingPrefWrites.has(k)) continue;
+            if (failed.kind === "ssh_hosts") {
+              sshHostsRetry = failed.hosts;
+            } else {
+              prefPatch[k] = failed.value;
+              hasPrefPatch = true;
+            }
+          }
+          if (hasPrefPatch) {
+            void savePrefs(
+              prefPatch as Partial<ClientStoreSnapshot["preferences"]>,
+            ).catch(() => {});
+          }
+          if (sshHostsRetry !== null) {
+            void configureSshHosts(sshHostsRetry).catch(() => {});
+          }
+          for (const [queueKey, failed] of storeWriteFailures) {
+            if (latestStoreWriteSeq.get(queueKey) !== failed.seq) continue;
+            void enqueueStoreWrite(
+              failed.namespace,
+              failed.key,
+              failed.value,
+            ).catch(() => {});
+          }
+        }
         const timeoutMs = opts?.flushTimeoutMs ?? 5000;
         const deadline = Date.now() + timeoutMs;
         while (true) {
@@ -2269,8 +2341,8 @@ export async function live(): Promise<Live> {
         }
         if (prefWriteFailures.size > 0 || storeWriteFailures.size > 0) {
           const reasons = [
-            ...prefWriteFailures.values(),
-            ...storeWriteFailures.values(),
+            ...[...prefWriteFailures.values()].map((f) => f.error),
+            ...[...storeWriteFailures.values()].map((f) => f.error),
           ];
           const first = reasons[0] ?? "Persistence failed";
           const extra =

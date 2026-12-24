@@ -1345,7 +1345,12 @@ mod tests {
         }
     }
 
-    fn fixture_git_cmd(temp_root: &Path, repo: &Path, args: &[&str]) -> tokio::process::Command {
+    fn apply_fixture_git_isolation(
+        cmd: &mut tokio::process::Command,
+        temp_root: &Path,
+        repo: &Path,
+        args: &[&str],
+    ) {
         let home = temp_root.join("fixture-home");
         let xdg_config = temp_root.join("fixture-xdg-config");
         let xdg_data = temp_root.join("fixture-xdg-data");
@@ -1358,8 +1363,7 @@ mod tests {
         let mut template_cfg = std::ffi::OsString::from("init.templateDir=");
         template_cfg.push(empty_template.as_os_str());
 
-        let mut cmd = tokio::process::Command::new("git");
-        clear_inherited_git_env(&mut cmd);
+        clear_inherited_git_env(cmd);
         cmd.current_dir(repo)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", &xdg_config)
@@ -1375,6 +1379,11 @@ mod tests {
             .arg("-c")
             .arg(&template_cfg)
             .args(args);
+    }
+
+    fn fixture_git_cmd(temp_root: &Path, repo: &Path, args: &[&str]) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new("git");
+        apply_fixture_git_isolation(&mut cmd, temp_root, repo, args);
         cmd
     }
 
@@ -1735,11 +1744,63 @@ mod tests {
         std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755))
             .expect("chmod poison hook");
 
-        let repo = temp.path().join("repo");
-        std::fs::create_dir_all(&repo).expect("repo dir");
+        // 1. Control: without template isolation, pre-seeding GIT_TEMPLATE_DIR onto the
+        // command installs the poisoned pre-commit hook and causes `git commit` to run it.
+        let control_repo = temp.path().join("control-repo");
+        let control_home = temp.path().join("control-home");
+        std::fs::create_dir_all(&control_repo).expect("control repo dir");
+        std::fs::create_dir_all(&control_home).expect("control home dir");
+        let make_control_cmd = |args: &[&str]| {
+            let mut cmd = tokio::process::Command::new("git");
+            clear_inherited_git_env(&mut cmd);
+            cmd.current_dir(&control_repo)
+                .env("HOME", &control_home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_TEMPLATE_DIR", &poison_template)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args);
+            cmd
+        };
+        let control_init = make_control_cmd(&["init", "-b", "main"])
+            .output()
+            .await
+            .expect("control git init");
+        assert!(
+            control_init.status.success(),
+            "control git init failed: {}",
+            String::from_utf8_lossy(&control_init.stderr)
+        );
+        assert!(
+            control_repo.join(".git/hooks/pre-commit").exists(),
+            "control git init with poisoned GIT_TEMPLATE_DIR must install pre-commit hook"
+        );
+        std::fs::write(control_repo.join("file.txt"), "hello\n").expect("write control file");
+        let control_add = make_control_cmd(&["add", "file.txt"])
+            .output()
+            .await
+            .expect("control git add");
+        assert!(control_add.status.success(), "control git add failed");
+        let control_commit = make_control_cmd(&["commit", "-m", "init"])
+            .output()
+            .await
+            .expect("control git commit");
+        assert!(
+            !control_commit.status.success(),
+            "control git commit must fail when poisoned pre-commit hook runs"
+        );
+        assert!(
+            hook_marker.exists(),
+            "control git commit must execute poisoned pre-commit hook"
+        );
+        std::fs::remove_file(&hook_marker).expect("clear hook marker after control");
 
-        // Verify clear_inherited_git_env removes GIT_TEMPLATE_DIR.
+        // 2. Verify clear_inherited_git_env removes a pre-seeded GIT_TEMPLATE_DIR.
         let mut raw_cmd = tokio::process::Command::new("git");
+        raw_cmd.env("GIT_TEMPLATE_DIR", &poison_template);
         clear_inherited_git_env(&mut raw_cmd);
         let removed: std::collections::HashSet<&std::ffi::OsStr> = raw_cmd
             .as_std()
@@ -1751,28 +1812,52 @@ mod tests {
             "clear_inherited_git_env must remove GIT_TEMPLATE_DIR"
         );
 
-        // Even if a caller runs `git init` + `git commit` through fixture_git_cmd,
-        // GIT_TEMPLATE_DIR is overridden to an empty directory so no hooks are installed.
-        let init_out = fixture_git_cmd(temp.path(), &repo, &["init", "-b", "main"])
-            .output()
-            .await
-            .expect("fixture git init");
+        // 3. Applying fixture isolation to a command pre-seeded with poisoned
+        // GIT_TEMPLATE_DIR must prevent the hook from being installed or executed.
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        let mut init_cmd = tokio::process::Command::new("git");
+        init_cmd.env("GIT_TEMPLATE_DIR", &poison_template);
+        apply_fixture_git_isolation(&mut init_cmd, temp.path(), &repo, &["init", "-b", "main"]);
+        let init_out = init_cmd.output().await.expect("isolated git init");
         assert!(
             init_out.status.success(),
-            "fixture git init failed: {}",
+            "isolated git init failed: {}",
             String::from_utf8_lossy(&init_out.stderr)
         );
         assert!(
             !repo.join(".git/hooks/pre-commit").exists(),
-            "fixture git init must not copy hooks from any template dir"
+            "isolated git init must not copy hooks from pre-seeded poisoned GIT_TEMPLATE_DIR"
         );
 
         std::fs::write(repo.join("file.txt"), "hello\n").expect("write file");
-        run_fixture_git(temp.path(), &repo, &["add", "file.txt"]).await;
-        run_fixture_git(temp.path(), &repo, &["commit", "-m", "init"]).await;
+        let mut add_cmd = tokio::process::Command::new("git");
+        add_cmd.env("GIT_TEMPLATE_DIR", &poison_template);
+        apply_fixture_git_isolation(&mut add_cmd, temp.path(), &repo, &["add", "file.txt"]);
+        let add_out = add_cmd.output().await.expect("isolated git add");
+        assert!(
+            add_out.status.success(),
+            "isolated git add failed: {}",
+            String::from_utf8_lossy(&add_out.stderr)
+        );
+
+        let mut commit_cmd = tokio::process::Command::new("git");
+        commit_cmd.env("GIT_TEMPLATE_DIR", &poison_template);
+        apply_fixture_git_isolation(
+            &mut commit_cmd,
+            temp.path(),
+            &repo,
+            &["commit", "-m", "init"],
+        );
+        let commit_out = commit_cmd.output().await.expect("isolated git commit");
+        assert!(
+            commit_out.status.success(),
+            "isolated git commit failed: {}",
+            String::from_utf8_lossy(&commit_out.stderr)
+        );
         assert!(
             !hook_marker.exists(),
-            "poisoned template pre-commit hook must never run"
+            "poisoned template pre-commit hook must never run under fixture isolation"
         );
     }
 }

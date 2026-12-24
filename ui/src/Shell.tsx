@@ -3487,6 +3487,7 @@ export function Shell(p: {
   async function requestConfirmQuit(opts?: {
     probeGen?: number;
     ignorePersistenceFailures?: boolean;
+    retryFailedWrites?: boolean;
   }) {
     if (!c.confirmQuit || confirmingQuit()) return;
     flushPendingDraftWrites();
@@ -3511,6 +3512,7 @@ export function Shell(p: {
           hasAnyDirtyBuffers() || getAllDirtyBuffers().length > 0,
         probeGen: opts?.probeGen ?? activeQuitProbeGen,
         ignorePersistenceFailures: opts?.ignorePersistenceFailures,
+        retryFailedWrites: opts?.retryFailedWrites,
       });
       const remainingDirty = getAllDirtyBuffers().length;
       if (hasAnyDirtyBuffers() || remainingDirty > 0) {
@@ -6300,7 +6302,7 @@ export function Shell(p: {
                 return;
               }
               setQuitPrompt(false);
-              await requestConfirmQuit();
+              await requestConfirmQuit({ retryFailedWrites: true });
             } finally {
               setQuitBusy(false);
             }

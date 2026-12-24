@@ -392,4 +392,103 @@ test.describe("R27 quit generation threading, timeout escape path, and separate 
     expect(confirmedProbeGens).toEqual([21, 22]);
     expect(pageErrors).toEqual([]);
   });
+
+  test("Save all & quit retries failed draft write after storage recovers and completes confirm_quit", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    let bridgeWs: WebSocketRoute | null = null;
+    let failDraftWrites = true;
+    const savedDraftPayloads: Array<{ key: string; value: unknown }> = [];
+    const confirmedProbeGens: Array<number | undefined> = [];
+
+    await page.routeWebSocket("**/api/bridge*", (ws) => {
+      bridgeWs = ws;
+      ws.onMessage((raw) => {
+        const { id, req } = JSON.parse(String(raw));
+        if (!req || typeof req.type !== "string") return;
+        const reply = (data: unknown = { applied: true }) =>
+          ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+        if (req.type === "get_bootstrap") {
+          return reply({
+            sessions: [makeSessionSummary("s1", "Retry Draft Session")],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+            client_store: {
+              preferences: { theme_id: "polytome-dark" },
+              prompt_drafts: {},
+            },
+          });
+        }
+        if (req.type === "subscribe_session") {
+          return reply(makeView(req.session_key, "Retry Draft Session"));
+        }
+        if (req.type === "put_client_store_entry") {
+          if (failDraftWrites) {
+            return ws.send(
+              JSON.stringify({
+                id,
+                res: {
+                  ok: false,
+                  error: { code: "io_error", message: "Disk full" },
+                },
+              }),
+            );
+          }
+          savedDraftPayloads.push({ key: req.key, value: req.value });
+          return reply({ applied: true });
+        }
+        if (req.type === "ack_quit_probe") {
+          return reply({ acknowledged: true, probe_gen: req.probe_gen ?? 31 });
+        }
+        if (req.type === "confirm_quit") {
+          confirmedProbeGens.push(req.probe_gen);
+          return reply({ applied: true });
+        }
+        return reply();
+      });
+    });
+
+    await page.goto("/?pt_token=test");
+    await expect(
+      page.getByText("Transcript answer for Retry Draft Session."),
+    ).toBeVisible();
+
+    // 1. Type a draft; background persistence fails ("Disk full").
+    const composer = page.locator("[data-composer]").first();
+    await composer.click();
+    await page.keyboard.type("recovered draft text");
+
+    // 2. Request quit -> flushes draft, fails with "Disk full", opens persistence modal.
+    bridgeWs!.send(
+      JSON.stringify({
+        event: { type: "menu_action", action: "requestQuit", probe_gen: 31 },
+      }),
+    );
+    const modal = page.locator("[data-quit-confirm-modal]");
+    await expect(modal).toBeVisible();
+    await expect(modal).toContainText("Disk full");
+    expect(confirmedProbeGens).toEqual([]);
+    expect(savedDraftPayloads).toEqual([]);
+
+    // 3. Storage recovers, then user clicks "Save all & quit".
+    failDraftWrites = false;
+    await page.locator("[data-quit-save]").click();
+
+    // 4. Retried draft write succeeds with the retained payload and confirm_quit completes.
+    await expect.poll(() => confirmedProbeGens.length).toBe(1);
+    expect(confirmedProbeGens).toEqual([31]);
+    expect(
+      savedDraftPayloads.some(
+        (entry) =>
+          entry.key === "local:s1" &&
+          JSON.stringify(entry.value).includes("recovered draft text"),
+      ),
+    ).toBe(true);
+    expect(pageErrors).toEqual([]);
+  });
 });

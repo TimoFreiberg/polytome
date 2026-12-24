@@ -122,6 +122,7 @@ export interface Client {
     flushTimeoutMs?: number;
     probeGen?: number;
     ignorePersistenceFailures?: boolean;
+    retryFailedWrites?: boolean;
   }) => Promise<void>;
   hideWindow?: () => Promise<void>;
   rename?: (id: string, title: string) => Promise<void>;

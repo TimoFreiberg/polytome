@@ -904,6 +904,11 @@ impl Core {
         let mut state = self.inner.quit_state.lock().ok()?;
         if state.dirty_buffer_sync_seq != sync_seq_before {
             state.unresponsive_quit_armed_until = None;
+            if state.active_probe.is_some_and(|p| {
+                p.gen == probe_gen && !p.acked && p.sync_seq_before == sync_seq_before
+            }) {
+                state.active_probe = None;
+            }
             return None;
         }
         if state.is_quitting || state.fallback_dialog_open {
@@ -942,6 +947,11 @@ impl Core {
         state.fallback_dialog_open = false;
         if state.dirty_buffer_sync_seq != sync_seq_before {
             state.unresponsive_quit_armed_until = None;
+            if state.active_probe.is_some_and(|p| {
+                p.gen == probe_gen && !p.acked && p.sync_seq_before == sync_seq_before
+            }) {
+                state.active_probe = None;
+            }
             return QuitFallbackOutcome::Skipped;
         }
         if state.is_quitting {
@@ -9644,6 +9654,115 @@ mod tests {
         assert_eq!(stale_fallback, QuitFallbackOutcome::Skipped);
         assert!(!core.is_fallback_dialog_open());
         assert_eq!(core.begin_quit_probe(), QuitProbeStart::AlreadyQuitting);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn dirty_count_update_before_fallback_retires_unacked_probe_without_disturbing_newer_or_acked()
+    {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-quit-dirty-retire-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create tempdir");
+
+        let core = Core::with_options(CoreOptions {
+            state_dir_override: Some(tmp.join("state")),
+            polytoken_data_dir_override: Some(tmp.join("data")),
+            ..Default::default()
+        })
+        .await
+        .expect("core init");
+
+        // 1. Dirty-count update before try_enter_quit_fallback_dialog retires the matching
+        // unacknowledged probe so a subsequent begin_quit_probe starts a fresh probe.
+        let QuitProbeStart::Started {
+            probe_gen: gen1,
+            sync_seq_before: seq1,
+        } = core.begin_quit_probe()
+        else {
+            panic!("expected Started for gen1");
+        };
+        let sync_res = core
+            .rpc(serde_json::json!({ "type": "set_dirty_buffer_count", "count": 1 }))
+            .await;
+        assert_eq!(sync_res["ok"], serde_json::json!(true));
+        assert_eq!(core.try_enter_quit_fallback_dialog(gen1, seq1), None);
+
+        let QuitProbeStart::Started {
+            probe_gen: gen2,
+            sync_seq_before: seq2,
+        } = core.begin_quit_probe()
+        else {
+            panic!("expected Started for gen2 instead of permanent Coalesced");
+        };
+        assert!(gen2 > gen1, "fresh probe must advance generation");
+
+        // 2. Dirty-count update while fallback dialog is open causes resolve_quit_fallback_choice
+        // to skip and retire the matching unacknowledged probe so the next quit starts fresh.
+        assert_eq!(core.try_enter_quit_fallback_dialog(gen2, seq2), Some(1));
+        let sync_res2 = core
+            .rpc(serde_json::json!({ "type": "set_dirty_buffer_count", "count": 2 }))
+            .await;
+        assert_eq!(sync_res2["ok"], serde_json::json!(true));
+        let outcome = core.resolve_quit_fallback_choice(
+            gen2,
+            seq2,
+            QuitFallbackChoice::QuitAnyway,
+            std::time::Instant::now(),
+            Duration::from_secs(15),
+        );
+        assert_eq!(outcome, QuitFallbackOutcome::Skipped);
+        assert!(!core.is_fallback_dialog_open());
+        assert!(!core.is_quitting());
+
+        let QuitProbeStart::Started {
+            probe_gen: gen3,
+            sync_seq_before: seq3,
+        } = core.begin_quit_probe()
+        else {
+            panic!("expected Started for gen3 after resolve_quit_fallback_choice retired gen2");
+        };
+        assert!(gen3 > gen2);
+
+        // 3. A stale (gen1, seq1) fallback call must NOT disturb the newer unacked probe gen3.
+        assert_eq!(core.try_enter_quit_fallback_dialog(gen1, seq1), None);
+        assert_eq!(
+            core.begin_quit_probe(),
+            QuitProbeStart::Coalesced { probe_gen: gen3 }
+        );
+
+        // 4. An acknowledged probe must NOT be disturbed by a stale fallback check after a
+        // dirty-count update, nor should a re-armed probe with a newer sync_seq_before.
+        let ack = core
+            .rpc(serde_json::json!({ "type": "ack_quit_probe", "probe_gen": gen3 }))
+            .await;
+        assert_eq!(ack["data"]["acknowledged"], serde_json::json!(true));
+        let sync_res3 = core
+            .rpc(serde_json::json!({ "type": "set_dirty_buffer_count", "count": 0 }))
+            .await;
+        assert_eq!(sync_res3["ok"], serde_json::json!(true));
+        assert_eq!(core.try_enter_quit_fallback_dialog(gen3, seq3), None);
+
+        // Re-arming the acked gen3 reuses gen3 with a newer sync_seq_before.
+        let QuitProbeStart::Started {
+            probe_gen: reused_gen3,
+            sync_seq_before: seq3_rearmed,
+        } = core.begin_quit_probe()
+        else {
+            panic!("expected acked gen3 to remain active and re-arm");
+        };
+        assert_eq!(reused_gen3, gen3);
+        assert!(seq3_rearmed > seq3);
+
+        // A stale timer for (gen3, seq3) must NOT retire the re-armed (gen3, seq3_rearmed).
+        assert_eq!(core.try_enter_quit_fallback_dialog(gen3, seq3), None);
+        assert_eq!(
+            core.begin_quit_probe(),
+            QuitProbeStart::Coalesced { probe_gen: gen3 }
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
