@@ -1,0 +1,445 @@
+import { expect, test, type Page, type WebSocketRoute } from "@playwright/test";
+
+type FsEntry = { name: string; rel_path: string; kind: "dir" | "file" | "symlink" };
+
+const SESSION = {
+  session_key: "local:ft-audit",
+  session_id: "ft-audit",
+  host_id: "local",
+  title: "FileTree Audit Session",
+  project_name: "ft-audit",
+  project_path: "/repo/ft-audit",
+  activity: {},
+  archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+  warm_cache: { state: "unknown_or_cold" },
+  lifecycle: "live",
+  last_active_at_ms: 1_700_000_000_000,
+};
+
+function makeView() {
+  return {
+    session_key: SESSION.session_key,
+    daemon_epoch: "epoch-1",
+    header: {
+      title: SESSION.title,
+      active_model: "Model",
+      permission_monitor: "ask",
+      active_facet: "execute",
+      project_cwd: SESSION.project_path,
+      cwd: SESSION.project_path,
+    },
+    catalog: { models: [], facets: [], mcp_servers: [] },
+    transcript: [
+      {
+        kind: "turn",
+        turn_id: "t-1",
+        prompt_id: "p-1",
+        generation: 1,
+        user_prompt: { text: "Inspect files" },
+        pre_answer_prose: [],
+        activity_groups: [],
+        completion: { state: "completed_collapsed", duration_ms: 120 },
+        final_answer_markdown: "Ready.",
+      },
+    ],
+    interrogatives: [],
+    attached: {
+      jobs: [],
+      todos: [],
+      surfaces: [],
+      flags: [],
+      artifacts: [],
+    },
+    queued_inputs: [],
+    fyi_updates: [],
+  };
+}
+
+async function openFilesPane(page: Page) {
+  await page.goto("/?pt_token=test");
+  await expect(page.locator(".session", { hasText: SESSION.title })).toBeVisible();
+  await page.locator("[data-toggle-drawer]").click();
+  await page.locator('[data-rs-action="files"]').click();
+  const filesPane = page.locator("[data-files-pane]");
+  await expect(filesPane).toBeVisible();
+  return filesPane;
+}
+
+test.describe("FileTree audit regressions (UI #7, #8, #11)", () => {
+  test("UI #7: closed watch stream shows paused notice with reason, retires watch, and Refresh establishes replacement subscription", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    let activeWs: WebSocketRoute | null = null;
+    let watchSeq = 0;
+    const watchStarts: Array<{ watchId: string; streamName: string; paths: string[] }> = [];
+    const watchUpdates: Array<{ watchId: string; paths: string[] }> = [];
+    const streamSubs = new Map<string, number>();
+    const streamUnsubs: number[] = [];
+
+    const fsEntries = new Map<string, FsEntry[]>([
+      [
+        "",
+        [
+          { name: "src", rel_path: "src", kind: "dir" },
+          { name: "README.md", rel_path: "README.md", kind: "file" },
+        ],
+      ],
+      ["src", [{ name: "index.ts", rel_path: "src/index.ts", kind: "file" }]],
+    ]);
+
+    await page.routeWebSocket("**/api/bridge*", (ws) => {
+      activeWs = ws;
+      ws.onMessage((raw) => {
+        const parsed = JSON.parse(String(raw));
+        if (parsed.stream_sub) {
+          streamSubs.set(String(parsed.stream_sub.stream), Number(parsed.stream_sub.id));
+          return;
+        }
+        if (parsed.stream_unsub) {
+          streamUnsubs.push(Number(parsed.stream_unsub.id));
+          return;
+        }
+        const { id, req } = parsed;
+        if (!req || typeof req.type !== "string") return;
+        const reply = (data: unknown = { applied: true }) =>
+          ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+        if (req.type === "get_bootstrap") {
+          return reply({
+            sessions: [SESSION],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+          });
+        }
+        if (req.type === "subscribe_session") return reply(makeView());
+        if (req.type === "get_vcs_status") return reply({ files: [] });
+        if (req.type === "fs_list") {
+          const rel = String(req.rel_path ?? "");
+          return reply({ entries: fsEntries.get(rel) ?? [] });
+        }
+        if (req.type === "fs_watch_start") {
+          const n = ++watchSeq;
+          const watchId = `watch-${n}`;
+          const streamName = `fs-watch-${n}`;
+          watchStarts.push({ watchId, streamName, paths: Array.isArray(req.paths) ? req.paths : [] });
+          return reply({ watch_id: watchId, stream_name: streamName });
+        }
+        if (req.type === "fs_watch_update") {
+          watchUpdates.push({
+            watchId: String(req.watch_id ?? ""),
+            paths: Array.isArray(req.paths) ? req.paths : [],
+          });
+          return reply({ ok: true });
+        }
+        if (req.type === "fs_watch_stop") return reply({ ok: true });
+        return reply();
+      });
+    });
+
+    const filesPane = await openFilesPane(page);
+    await expect(filesPane.locator('[data-tree-key="README.md"]')).toBeVisible();
+    await expect.poll(() => streamSubs.has("fs-watch-1")).toBe(true);
+    expect(watchStarts).toHaveLength(1);
+
+    // Deliver an unexpected `closed` frame on the initial watch stream.
+    const sub1Id = streamSubs.get("fs-watch-1")!;
+    activeWs!.send(
+      JSON.stringify({
+        stream_id: sub1Id,
+        frame: { kind: "closed", seq: 1, reason: "watcher backend terminated" },
+      }),
+    );
+
+    const notice = filesPane.locator("[data-watch-paused-notice]");
+    await expect(notice).toBeVisible();
+    await expect(notice).toContainText("Auto-refresh paused");
+    await expect(notice).toHaveAttribute("data-watch-paused-reason", "watcher backend terminated");
+    await expect(notice).toHaveAttribute("title", "watcher backend terminated");
+
+    // Expanding a folder while paused must NOT issue fs_watch_update against the retired watch-1.
+    const updatesBeforeExpand = watchUpdates.length;
+    await filesPane.locator('[data-tree-key="src"]').click();
+    await expect(filesPane.locator('[data-tree-key="src/index.ts"]')).toBeVisible();
+    await page.waitForTimeout(100);
+    expect(watchUpdates.slice(updatesBeforeExpand).filter((u) => u.watchId === "watch-1")).toEqual([]);
+
+    // Update mock filesystem before clicking Refresh to verify resync.
+    fsEntries.set("", [
+      { name: "src", rel_path: "src", kind: "dir" },
+      { name: "README.md", rel_path: "README.md", kind: "file" },
+      { name: "resynced.ts", rel_path: "resynced.ts", kind: "file" },
+    ]);
+
+    await filesPane.locator("[data-watch-paused-refresh]").click();
+    await expect(notice).toHaveCount(0);
+    await expect.poll(() => watchStarts.length).toBe(2);
+    await expect.poll(() => streamSubs.has("fs-watch-2")).toBe(true);
+    await expect(filesPane.locator('[data-tree-key="resynced.ts"]')).toBeVisible();
+
+    // Verify the replacement watch stream actively delivers filesystem updates.
+    fsEntries.set("", [
+      { name: "src", rel_path: "src", kind: "dir" },
+      { name: "README.md", rel_path: "README.md", kind: "file" },
+      { name: "resynced.ts", rel_path: "resynced.ts", kind: "file" },
+      { name: "live-after-refresh.ts", rel_path: "live-after-refresh.ts", kind: "file" },
+    ]);
+    const sub2Id = streamSubs.get("fs-watch-2")!;
+    activeWs!.send(
+      JSON.stringify({
+        stream_id: sub2Id,
+        frame: {
+          kind: "json",
+          seq: 1,
+          data: { kind: "created", paths: ["live-after-refresh.ts"] },
+        },
+      }),
+    );
+    await expect(filesPane.locator('[data-tree-key="live-after-refresh.ts"]')).toBeVisible();
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("UI #8: out-of-order concurrent fetchDir refreshes preserve newer entries, expansion state, and loading indicator", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    let activeWs: WebSocketRoute | null = null;
+    const streamSubs = new Map<string, number>();
+    let holdSrcLists = false;
+    const pendingSrcReplies: Array<(entries: FsEntry[]) => void> = [];
+
+    const staticEntries = new Map<string, FsEntry[]>([
+      ["", [{ name: "src", rel_path: "src", kind: "dir" }]],
+      [
+        "src",
+        [
+          { name: "nested", rel_path: "src/nested", kind: "dir" },
+          { name: "old.ts", rel_path: "src/old.ts", kind: "file" },
+        ],
+      ],
+      ["src/nested", [{ name: "deep.ts", rel_path: "src/nested/deep.ts", kind: "file" }]],
+    ]);
+
+    await page.routeWebSocket("**/api/bridge*", (ws) => {
+      activeWs = ws;
+      ws.onMessage((raw) => {
+        const parsed = JSON.parse(String(raw));
+        if (parsed.stream_sub) {
+          streamSubs.set(String(parsed.stream_sub.stream), Number(parsed.stream_sub.id));
+          return;
+        }
+        if (parsed.stream_unsub) return;
+        const { id, req } = parsed;
+        if (!req || typeof req.type !== "string") return;
+        const reply = (data: unknown = { applied: true }) =>
+          ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+        if (req.type === "get_bootstrap") {
+          return reply({
+            sessions: [SESSION],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+          });
+        }
+        if (req.type === "subscribe_session") return reply(makeView());
+        if (req.type === "get_vcs_status") return reply({ files: [] });
+        if (req.type === "fs_watch_start") {
+          return reply({ watch_id: "watch-1", stream_name: "fs-watch-1" });
+        }
+        if (req.type === "fs_watch_update" || req.type === "fs_watch_stop") {
+          return reply({ ok: true });
+        }
+        if (req.type === "fs_list") {
+          const rel = String(req.rel_path ?? "");
+          if (rel === "src" && holdSrcLists) {
+            pendingSrcReplies.push((entries) => reply({ entries }));
+            return;
+          }
+          return reply({ entries: staticEntries.get(rel) ?? [] });
+        }
+        return reply();
+      });
+    });
+
+    const filesPane = await openFilesPane(page);
+    await expect.poll(() => streamSubs.has("fs-watch-1")).toBe(true);
+    const subId = streamSubs.get("fs-watch-1")!;
+
+    // Expand `src` and `src/nested`.
+    await filesPane.locator('[data-tree-key="src"]').click();
+    await expect(filesPane.locator('[data-tree-key="src/old.ts"]')).toBeVisible();
+    await filesPane.locator('[data-tree-key="src/nested"]').click();
+    await expect(filesPane.locator('[data-tree-key="src/nested/deep.ts"]')).toBeVisible();
+
+    // Hold subsequent `fs_list("src")` responses and issue two concurrent refreshes of `src`.
+    holdSrcLists = true;
+    activeWs!.send(
+      JSON.stringify({
+        stream_id: subId,
+        frame: { kind: "json", seq: 1, data: { kind: "changed", paths: ["src/req1.ts"] } },
+      }),
+    );
+    activeWs!.send(
+      JSON.stringify({
+        stream_id: subId,
+        frame: { kind: "json", seq: 2, data: { kind: "changed", paths: ["src/req2.ts"] } },
+      }),
+    );
+
+    await expect.poll(() => pendingSrcReplies.length).toBe(2);
+    const srcRow = filesPane.locator('[data-tree-key="src"]');
+    await expect(srcRow.locator("[data-ft-loading-spinner]")).toBeVisible();
+
+    // Resolve the NEWER request (req2) first.
+    const [resolveReq1, resolveReq2] = pendingSrcReplies.splice(0, 2);
+    resolveReq2([
+      { name: "nested", rel_path: "src/nested", kind: "dir" },
+      { name: "fresh.ts", rel_path: "src/fresh.ts", kind: "file" },
+    ]);
+
+    await expect(filesPane.locator('[data-tree-key="src/fresh.ts"]')).toBeVisible();
+    await expect(filesPane.locator('[data-tree-key="src/old.ts"]')).toHaveCount(0);
+    await expect(filesPane.locator('[data-tree-key="src/nested"]')).toHaveAttribute("aria-expanded", "true");
+    await expect(filesPane.locator('[data-tree-key="src/nested/deep.ts"]')).toBeVisible();
+    await expect(srcRow.locator("[data-ft-loading-spinner]")).toHaveCount(0);
+
+    // Now resolve the OLDER request (req1) with stale entries that omit `nested`.
+    // It must be ignored: `fresh.ts` and `src/nested/deep.ts` must survive!
+    resolveReq1([{ name: "stale.ts", rel_path: "src/stale.ts", kind: "file" }]);
+    await page.waitForTimeout(100);
+
+    await expect(filesPane.locator('[data-tree-key="src/fresh.ts"]')).toBeVisible();
+    await expect(filesPane.locator('[data-tree-key="src/stale.ts"]')).toHaveCount(0);
+    await expect(filesPane.locator('[data-tree-key="src/nested"]')).toHaveAttribute("aria-expanded", "true");
+    await expect(filesPane.locator('[data-tree-key="src/nested/deep.ts"]')).toBeVisible();
+
+    // Also verify an older response finishing first does NOT clear the newer request's loading spinner.
+    activeWs!.send(
+      JSON.stringify({
+        stream_id: subId,
+        frame: { kind: "json", seq: 3, data: { kind: "changed", paths: ["src/req3.ts"] } },
+      }),
+    );
+    activeWs!.send(
+      JSON.stringify({
+        stream_id: subId,
+        frame: { kind: "json", seq: 4, data: { kind: "changed", paths: ["src/req4.ts"] } },
+      }),
+    );
+    await expect.poll(() => pendingSrcReplies.length).toBe(2);
+    const [resolveReq3, resolveReq4] = pendingSrcReplies.splice(0, 2);
+
+    resolveReq3([{ name: "stale3.ts", rel_path: "src/stale3.ts", kind: "file" }]);
+    await page.waitForTimeout(100);
+    await expect(srcRow.locator("[data-ft-loading-spinner]")).toBeVisible();
+    await expect(filesPane.locator('[data-tree-key="src/stale3.ts"]')).toHaveCount(0);
+    await expect(filesPane.locator('[data-tree-key="src/fresh.ts"]')).toBeVisible();
+
+    resolveReq4([
+      { name: "nested", rel_path: "src/nested", kind: "dir" },
+      { name: "final.ts", rel_path: "src/final.ts", kind: "file" },
+    ]);
+    await expect(filesPane.locator('[data-tree-key="src/final.ts"]')).toBeVisible();
+    await expect(srcRow.locator("[data-ft-loading-spinner]")).toHaveCount(0);
+    await expect(filesPane.locator('[data-tree-key="src/nested/deep.ts"]')).toBeVisible();
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("UI #11: directories named constructor, toString, and __proto__ start collapsed and expand without errors", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    const fsEntries = new Map<string, FsEntry[]>([
+      [
+        "",
+        [
+          { name: "__proto__", rel_path: "__proto__", kind: "dir" },
+          { name: "constructor", rel_path: "constructor", kind: "dir" },
+          { name: "toString", rel_path: "toString", kind: "dir" },
+          { name: "readme.md", rel_path: "readme.md", kind: "file" },
+        ],
+      ],
+      ["constructor", [{ name: "init.ts", rel_path: "constructor/init.ts", kind: "file" }]],
+      ["toString", [{ name: "format.ts", rel_path: "toString/format.ts", kind: "file" }]],
+      ["__proto__", [{ name: "proto.ts", rel_path: "__proto__/proto.ts", kind: "file" }]],
+    ]);
+
+    await page.routeWebSocket("**/api/bridge*", (ws) => {
+      ws.onMessage((raw) => {
+        const parsed = JSON.parse(String(raw));
+        if (parsed.stream_sub || parsed.stream_unsub) return;
+        const { id, req } = parsed;
+        if (!req || typeof req.type !== "string") return;
+        const reply = (data: unknown = { applied: true }) =>
+          ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+        if (req.type === "get_bootstrap") {
+          return reply({
+            sessions: [SESSION],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+          });
+        }
+        if (req.type === "subscribe_session") return reply(makeView());
+        if (req.type === "get_vcs_status") {
+          return reply({ files: [{ path: "constructor/init.ts", status: "modified" }] });
+        }
+        if (req.type === "fs_watch_start") {
+          return reply({ watch_id: "watch-proto", stream_name: "fs-watch-proto" });
+        }
+        if (req.type === "fs_watch_update" || req.type === "fs_watch_stop") {
+          return reply({ ok: true });
+        }
+        if (req.type === "fs_list") {
+          const rel = String(req.rel_path ?? "");
+          return reply({ entries: fsEntries.get(rel) ?? [] });
+        }
+        return reply();
+      });
+    });
+
+    const filesPane = await openFilesPane(page);
+    await expect(filesPane.locator('[data-tree-key="readme.md"]')).toBeVisible();
+
+    const specialDirs = [
+      { dir: "constructor", child: "constructor/init.ts" },
+      { dir: "toString", child: "toString/format.ts" },
+      { dir: "__proto__", child: "__proto__/proto.ts" },
+    ];
+
+    // Each special directory must start collapsed with no children rendered.
+    for (const { dir, child } of specialDirs) {
+      const row = filesPane.locator(`[data-tree-key="${dir}"]`);
+      await expect(row).toBeVisible();
+      await expect(row).toHaveAttribute("aria-expanded", "false");
+      await expect(filesPane.locator(`[data-tree-key="${child}"]`)).toHaveCount(0);
+    }
+
+    // Expanding each special directory must render its child cleanly.
+    for (const { dir, child } of specialDirs) {
+      const row = filesPane.locator(`[data-tree-key="${dir}"]`);
+      await row.click();
+      await expect(row).toHaveAttribute("aria-expanded", "true");
+      await expect(filesPane.locator(`[data-tree-key="${child}"]`)).toBeVisible();
+    }
+
+    // Collapsing each special directory must work cleanly too.
+    for (const { dir, child } of specialDirs) {
+      const row = filesPane.locator(`[data-tree-key="${dir}"]`);
+      await row.click();
+      await expect(row).toHaveAttribute("aria-expanded", "false");
+      await expect(filesPane.locator(`[data-tree-key="${child}"]`)).toHaveCount(0);
+    }
+
+    expect(pageErrors).toEqual([]);
+  });
+});

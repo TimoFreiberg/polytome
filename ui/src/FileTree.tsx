@@ -146,7 +146,7 @@ function annotateAriaTreeMeta(list: RawTreeRow[]): TreeRow[] {
 
 function buildFilteredTreeRows(
   matches: FilterSearchEntry[],
-  collapsed: Record<string, boolean>,
+  collapsed: Set<string>,
 ): TreeRow[] {
   type FilterNode = {
     key: string;
@@ -234,7 +234,7 @@ function buildFilteredTreeRows(
   const walk = (nodes: FilterNode[], depth: number, parentKey: string | null) => {
     for (const node of nodes) {
       const expandable = node.kind === "dir" || node.kind === "group";
-      const isOpen = expandable && !collapsed[node.key];
+      const isOpen = expandable && !collapsed.has(node.key);
       out.push({
         key: node.key,
         label: node.label,
@@ -276,10 +276,10 @@ function formatActionError(action: string, err: unknown): string {
 
 const savedTreeState = new Map<
   string,
-  { expanded: Record<string, boolean>; selectedKey: string | null; scrollTop: number }
+  { expanded: Map<string, boolean>; selectedKey: string | null; scrollTop: number }
 >();
 
-const vcsStatusCache = new Map<string, Record<string, VcsBadgeCode>>();
+const vcsStatusCache = new Map<string, Map<string, VcsBadgeCode>>();
 
 export function FileTree(p: {
   client: Live;
@@ -297,12 +297,12 @@ export function FileTree(p: {
   };
   const initialSig = getTargetInfo().sig;
   const initialSaved = savedTreeState.get(initialSig);
-  const [entriesByDir, setEntriesByDir] = createSignal<Record<string, FsEntry[]>>({});
-  const [expanded, setExpanded] = createSignal<Record<string, boolean>>(
-    initialSaved ? { ...initialSaved.expanded } : { [WORKSPACES_KEY]: true },
+  const [entriesByDir, setEntriesByDir] = createSignal<Map<string, FsEntry[]>>(new Map());
+  const [expanded, setExpanded] = createSignal<Map<string, boolean>>(
+    initialSaved ? new Map(initialSaved.expanded) : new Map([[WORKSPACES_KEY, true]]),
   );
-  const [loadingDirs, setLoadingDirs] = createSignal<Record<string, boolean>>({});
-  const [dirErrors, setDirErrors] = createSignal<Record<string, string>>({});
+  const [loadingDirs, setLoadingDirs] = createSignal<Set<string>>(new Set());
+  const [dirErrors, setDirErrors] = createSignal<Map<string, string>>(new Map());
   const [selectedKey, setSelectedKey] = createSignal<string | null>(
     initialSaved?.selectedKey ?? null,
   );
@@ -314,15 +314,16 @@ export function FileTree(p: {
   const [actionError, setActionError] = createSignal("");
   const [watchId, setWatchId] = createSignal<string | null>(null);
   const [watchPaused, setWatchPaused] = createSignal(false);
+  const [watchPausedReason, setWatchPausedReason] = createSignal("");
   const [watchRetrySeq, setWatchRetrySeq] = createSignal(0);
   const [filterQuery, setFilterQuery] = createSignal("");
   const [filterStatus, setFilterStatus] = createSignal<"idle" | "searching" | "ready" | "error">("idle");
   const [filterError, setFilterError] = createSignal("");
   const [filterResults, setFilterResults] = createSignal<FilterSearchEntry[] | null>(null);
-  const [filterCollapsed, setFilterCollapsed] = createSignal<Record<string, boolean>>({});
+  const [filterCollapsed, setFilterCollapsed] = createSignal<Set<string>>(new Set());
   const [filterRetrySeq, setFilterRetrySeq] = createSignal(0);
-  const [vcsStatusByPath, setVcsStatusByPath] = createSignal<Record<string, VcsBadgeCode>>(
-    vcsStatusCache.get(initialSig) ?? {},
+  const [vcsStatusByPath, setVcsStatusByPath] = createSignal<Map<string, VcsBadgeCode>>(
+    new Map(vcsStatusCache.get(initialSig) ?? []),
   );
   const [vcsStatusError, setVcsStatusError] = createSignal("");
   const [ctxMenu, setCtxMenu] = createSignal<{
@@ -335,6 +336,7 @@ export function FileTree(p: {
   let treeEl: HTMLDivElement | undefined;
   let filterInputEl: HTMLInputElement | undefined;
   let loadSeq = 0;
+  const dirFetchGen = new Map<string, number>();
   let vcsSeq = 0;
   let filterSeq = 0;
   let filterDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -401,9 +403,9 @@ export function FileTree(p: {
     const exp = expanded();
     const map = entriesByDir();
     const set = new Set<string>([""]);
-    if (hasWorkspaces() && exp[WORKSPACES_KEY] !== false) set.add(".workspaces");
-    for (const [key, isOpen] of Object.entries(exp)) {
-      if (isOpen && key !== WORKSPACES_KEY && key !== ".workspaces" && map[key]) {
+    if (hasWorkspaces() && exp.get(WORKSPACES_KEY) !== false) set.add(".workspaces");
+    for (const [key, isOpen] of exp.entries()) {
+      if (isOpen && key !== WORKSPACES_KEY && key !== ".workspaces" && map.has(key)) {
         set.add(key);
       }
     }
@@ -426,52 +428,69 @@ export function FileTree(p: {
   }
 
   async function fetchDir(relPath: string, seq: number): Promise<FsEntry[] | null> {
-    setLoadingDirs((prev) => ({ ...prev, [relPath]: true }));
+    if (seq !== loadSeq) return null;
+    const gen = (dirFetchGen.get(relPath) ?? 0) + 1;
+    dirFetchGen.set(relPath, gen);
+    const isCurrent = () => seq === loadSeq && dirFetchGen.get(relPath) === gen;
+
+    setLoadingDirs((prev) => {
+      if (prev.has(relPath)) return prev;
+      const next = new Set(prev);
+      next.add(relPath);
+      return next;
+    });
     try {
       const res = await p.client.call({ type: "fs_list", ...targetSig().target, rel_path: relPath });
-      if (seq !== loadSeq) return null;
+      if (!isCurrent()) return null;
       const liveChildDirs = new Set(
         res.entries.filter((e) => e.kind === "dir").map((e) => e.rel_path),
       );
       setEntriesByDir((prev) => {
-        const next: Record<string, FsEntry[]> = {};
-        for (const [k, v] of Object.entries(prev)) {
-          if (!isStaleDescendant(relPath, k, liveChildDirs)) next[k] = v;
+        const next = new Map<string, FsEntry[]>();
+        for (const [k, v] of prev.entries()) {
+          if (!isStaleDescendant(relPath, k, liveChildDirs)) next.set(k, v);
         }
-        next[relPath] = res.entries;
+        next.set(relPath, res.entries);
         return next;
       });
       setExpanded((prev) => {
         let changed = false;
-        const next: Record<string, boolean> = {};
-        for (const [k, v] of Object.entries(prev)) {
+        const next = new Map<string, boolean>();
+        for (const [k, v] of prev.entries()) {
           if (isStaleDescendant(relPath, k, liveChildDirs)) changed = true;
-          else next[k] = v;
+          else next.set(k, v);
         }
         return changed ? next : prev;
       });
       setDirErrors((prev) => {
         let changed = false;
-        const next: Record<string, string> = {};
-        for (const [k, v] of Object.entries(prev)) {
+        const next = new Map<string, string>();
+        for (const [k, v] of prev.entries()) {
           if (k === relPath || isStaleDescendant(relPath, k, liveChildDirs)) changed = true;
-          else next[k] = v;
+          else next.set(k, v);
         }
         return changed ? next : prev;
       });
       return res.entries;
     } catch (err) {
-      if (seq !== loadSeq) return null;
+      if (!isCurrent()) return null;
       if (isUnsupportedRemoteError(err)) setRemoteUnsupported(true);
       else if (relPath === "") setRootError(String(err));
-      else setDirErrors((prev) => ({ ...prev, [relPath]: String(err) }));
+      else {
+        setDirErrors((prev) => {
+          const next = new Map(prev);
+          next.set(relPath, String(err));
+          return next;
+        });
+      }
       return null;
     } finally {
-      if (seq === loadSeq) {
+      if (isCurrent()) {
         setLoadingDirs((prev) => {
-          if (!prev[relPath]) return prev;
-          const { [relPath]: _, ...rest } = prev;
-          return rest;
+          if (!prev.has(relPath)) return prev;
+          const next = new Set(prev);
+          next.delete(relPath);
+          return next;
         });
       }
     }
@@ -483,7 +502,7 @@ export function FileTree(p: {
     const sessionKey = p.view.session_key;
     if (p.client.isDraft(sessionKey) || remoteUnsupported()) {
       vcsStatusCache.delete(info.sig);
-      setVcsStatusByPath({});
+      setVcsStatusByPath(new Map());
       setVcsStatusError("");
       return;
     }
@@ -494,7 +513,7 @@ export function FileTree(p: {
         session_key: sessionKey,
       });
       if (disposed || seq !== vcsSeq || info.sig !== untrack(targetSig).sig) return;
-      const next: Record<string, VcsBadgeCode> = {};
+      const next = new Map<string, VcsBadgeCode>();
       for (const f of res?.files ?? []) {
         const rawStatus = String(f.status ?? "").toLowerCase();
         const code: VcsBadgeCode =
@@ -505,7 +524,7 @@ export function FileTree(p: {
               : rawStatus === "untracked"
                 ? "U"
                 : "M";
-        if (f.path) next[f.path] = code;
+        if (f.path) next.set(f.path, code);
       }
       vcsStatusCache.set(info.sig, next);
       setVcsStatusByPath(next);
@@ -513,7 +532,7 @@ export function FileTree(p: {
     } catch (err) {
       if (disposed || seq !== vcsSeq || info.sig !== untrack(targetSig).sig) return;
       vcsStatusCache.delete(info.sig);
-      setVcsStatusByPath({});
+      setVcsStatusByPath(new Map());
       setVcsStatusError(formatActionError("VCS status unavailable", err));
     }
   }
@@ -640,28 +659,29 @@ export function FileTree(p: {
 
   async function loadRoot(preserveExpanded = false) {
     const seq = ++loadSeq;
+    dirFetchGen.clear();
     const sig = targetSig().sig;
     const saved = savedTreeState.get(sig);
     const nextExpanded = preserveExpanded
       ? untrack(() => expanded())
       : saved
-        ? { ...saved.expanded }
-        : { [WORKSPACES_KEY]: true };
+        ? new Map(saved.expanded)
+        : new Map<string, boolean>([[WORKSPACES_KEY, true]]);
     setRemoteUnsupported(false);
     setRootError("");
     setActionError("");
-    setLoadingDirs({});
-    setDirErrors({});
+    setLoadingDirs(new Set<string>());
+    setDirErrors(new Map());
     if (!preserveExpanded) {
       clearVcsRefreshTimer();
       vcsSeq += 1;
       vcsPending = false;
-      setEntriesByDir({});
+      setEntriesByDir(new Map());
       setExpanded(nextExpanded);
       setSelectedKey(saved?.selectedKey ?? null);
       setHasWorkspaces(false);
       const cachedVcs = vcsStatusCache.get(sig);
-      setVcsStatusByPath(cachedVcs ? { ...cachedVcs } : {});
+      setVcsStatusByPath(cachedVcs ? new Map(cachedVcs) : new Map());
       setVcsStatusError("");
       pendingRestoreScrollTop = saved?.scrollTop ?? 0;
       setScrollTop(saved?.scrollTop ?? 0);
@@ -674,10 +694,10 @@ export function FileTree(p: {
     const wsDir = rootEntries.find((e) => e.name === ".workspaces" && e.kind === "dir");
     setHasWorkspaces(!!wsDir);
     const subLoads: Promise<unknown>[] = [];
-    if (wsDir && nextExpanded[WORKSPACES_KEY] !== false) {
+    if (wsDir && nextExpanded.get(WORKSPACES_KEY) !== false) {
       subLoads.push(fetchDir(".workspaces", seq));
     }
-    for (const [key, isOpen] of Object.entries(nextExpanded)) {
+    for (const [key, isOpen] of nextExpanded.entries()) {
       if (isOpen && key !== WORKSPACES_KEY && key !== ".workspaces") {
         subLoads.push(fetchDir(key, seq));
       }
@@ -702,13 +722,13 @@ export function FileTree(p: {
       prefixes.push(parts.slice(0, i + 1).join("/"));
     }
     setExpanded((prev) => {
-      const next = { ...prev };
-      if (parts[0] === ".workspaces") next[WORKSPACES_KEY] = true;
-      for (const pref of prefixes) next[pref] = true;
+      const next = new Map(prev);
+      if (parts[0] === ".workspaces") next.set(WORKSPACES_KEY, true);
+      for (const pref of prefixes) next.set(pref, true);
       return next;
     });
     for (const pref of prefixes) {
-      if (!untrack(() => entriesByDir())[pref] && !untrack(() => loadingDirs())[pref]) {
+      if (!untrack(() => entriesByDir()).has(pref) && !untrack(() => loadingDirs()).has(pref)) {
         void fetchDir(pref, seq);
       }
     }
@@ -748,7 +768,7 @@ export function FileTree(p: {
       setFilterStatus("idle");
       setFilterError("");
       setFilterResults(null);
-      setFilterCollapsed({});
+      setFilterCollapsed(new Set<string>());
       return;
     }
 
@@ -766,7 +786,7 @@ export function FileTree(p: {
     setFilterError("");
     setFilterStatus("searching");
     setFilterResults(null);
-    setFilterCollapsed({});
+    setFilterCollapsed(new Set<string>());
 
     filterDebounceTimer = setTimeout(() => {
       filterDebounceTimer = null;
@@ -792,7 +812,7 @@ export function FileTree(p: {
     if (dir === "") {
       const wsDir = entries.find((e) => e.name === ".workspaces" && e.kind === "dir");
       setHasWorkspaces(!!wsDir);
-      if (wsDir && untrack(() => expanded())[WORKSPACES_KEY] !== false) void fetchDir(".workspaces", seq);
+      if (wsDir && untrack(() => expanded()).get(WORKSPACES_KEY) !== false) void fetchDir(".workspaces", seq);
     }
   }
 
@@ -800,6 +820,7 @@ export function FileTree(p: {
     const info = targetSig();
     watchRetrySeq();
     setWatchPaused(false);
+    setWatchPausedReason("");
     if (remoteUnsupported() || !info.projectRoot) { setWatchId(null); return; }
     let disposed = false, activeId: string | null = null, sub: StreamSubscription | null = null;
     void p.client.call({ type: "fs_watch_start", ...info.target, paths: untrack(watchedPaths) })
@@ -808,8 +829,22 @@ export function FileTree(p: {
         activeId = res.watch_id;
         setWatchId(res.watch_id);
         setWatchPaused(false);
-        sub = subscribeStream(res.stream_name, (frame) => {
-          if (disposed) return;
+        setWatchPausedReason("");
+        let streamClosed = false;
+        const nextSub = subscribeStream(res.stream_name, (frame) => {
+          if (disposed || streamClosed) return;
+          if (frame.kind === "closed") {
+            streamClosed = true;
+            const closedId = activeId;
+            const activeSub = sub;
+            activeId = null;
+            sub = null;
+            activeSub?.unsubscribe();
+            setWatchId((cur) => (cur === closedId ? null : cur));
+            setWatchPausedReason(typeof frame.reason === "string" ? frame.reason.trim() : "");
+            setWatchPaused(true);
+            return;
+          }
           if (frame.kind === "overflow") return void loadRoot(true);
           if (frame.kind !== "json") return;
           const ev = frame.data as FsWatchEvent | null;
@@ -818,8 +853,8 @@ export function FileTree(p: {
           for (const rel of ev.paths) {
             const slash = rel.lastIndexOf("/");
             const parent = slash === -1 ? "" : rel.slice(0, slash);
-            if (parent === "" || (parent === ".workspaces" && exp[WORKSPACES_KEY] !== false) || exp[parent]) dirs.add(parent);
-            if (exp[rel]) dirs.add(rel);
+            if (parent === "" || (parent === ".workspaces" && exp.get(WORKSPACES_KEY) !== false) || exp.get(parent)) dirs.add(parent);
+            if (exp.get(rel)) dirs.add(rel);
           }
           for (const dir of dirs) void refreshWatchedDir(dir);
           if (dirs.size > 0 || ev.paths.length > 0) scheduleVcsStatusRefresh();
@@ -831,16 +866,27 @@ export function FileTree(p: {
             scheduleFilterRefresh();
           }
         });
+        if (streamClosed) {
+          nextSub.unsubscribe();
+        } else {
+          sub = nextSub;
+        }
       })
       .catch((err) => {
         if (disposed) return;
-        if (!isUnsupportedRemoteError(err)) setWatchPaused(true);
+        if (!isUnsupportedRemoteError(err)) {
+          setWatchPausedReason(err instanceof Error ? err.message : String(err ?? ""));
+          setWatchPaused(true);
+        }
       });
     onCleanup(() => {
       disposed = true;
       sub?.unsubscribe();
-      setWatchId((cur) => (cur === activeId ? null : cur));
-      if (activeId) void p.client.call({ type: "fs_watch_stop", watch_id: activeId }).catch(() => {});
+      sub = null;
+      const cleanupId = activeId;
+      activeId = null;
+      setWatchId((cur) => (cur === cleanupId ? null : cur));
+      if (cleanupId) void p.client.call({ type: "fs_watch_stop", watch_id: cleanupId }).catch(() => {});
     });
   });
 
@@ -854,13 +900,16 @@ export function FileTree(p: {
     void p.client.call({ type: "fs_watch_update", watch_id: id, paths }).catch((err) => {
       if (cancelled) return;
       console.warn("fs_watch_update failed:", err);
-      if (!isUnsupportedRemoteError(err)) setWatchPaused(true);
+      if (!isUnsupportedRemoteError(err)) {
+        setWatchPausedReason(err instanceof Error ? err.message : String(err ?? ""));
+        setWatchPaused(true);
+      }
     });
   });
 
   const vcsDirtyDirs = createMemo<Set<string>>(() => {
     const dirs = new Set<string>();
-    for (const rel of Object.keys(vcsStatusByPath())) {
+    for (const rel of vcsStatusByPath().keys()) {
       let slash = rel.lastIndexOf("/");
       while (slash > 0) {
         const parent = rel.slice(0, slash);
@@ -887,8 +936,8 @@ export function FileTree(p: {
     const map = entriesByDir(), exp = expanded(), loading = loadingDirs(), errors = dirErrors();
     const out: RawTreeRow[] = [];
     const pushDirError = (dirPath: string, depth: number, parentKey: string) => {
-      const msg = errors[dirPath];
-      if (!msg || loading[dirPath]) return false;
+      const msg = errors.get(dirPath);
+      if (!msg || loading.has(dirPath)) return false;
       out.push({
         key: `err:${dirPath}`,
         label: formatFolderError(msg),
@@ -904,29 +953,29 @@ export function FileTree(p: {
     };
     const walk = (dirPath: string, depth: number, parentKey: string | null, skipWs: boolean) => {
       if (dirPath !== "" && parentKey && pushDirError(dirPath, depth, parentKey)) return;
-      for (const entry of map[dirPath] ?? []) {
+      for (const entry of map.get(dirPath) ?? []) {
         if (HIDDEN_VCS_DIRS.has(entry.name) || (skipWs && entry.name === ".workspaces")) continue;
-        const isOpen = entry.kind === "dir" && !!exp[entry.rel_path];
+        const isOpen = entry.kind === "dir" && !!exp.get(entry.rel_path);
         out.push({
           key: entry.rel_path, label: entry.name, relPath: entry.rel_path,
-          kind: entry.kind, depth, parentKey, expanded: isOpen, loading: !!loading[entry.rel_path],
+          kind: entry.kind, depth, parentKey, expanded: isOpen, loading: loading.has(entry.rel_path),
         });
         if (isOpen) walk(entry.rel_path, depth + 1, entry.rel_path, false);
       }
     };
     walk("", 0, null, true);
     if (hasWorkspaces()) {
-      const wsOpen = !!exp[WORKSPACES_KEY];
+      const wsOpen = !!exp.get(WORKSPACES_KEY);
       out.push({
         key: WORKSPACES_KEY, label: "Workspaces", relPath: ".workspaces",
-        kind: "group", depth: 0, parentKey: null, expanded: wsOpen, loading: !!loading[".workspaces"],
+        kind: "group", depth: 0, parentKey: null, expanded: wsOpen, loading: loading.has(".workspaces"),
       });
       if (wsOpen && !pushDirError(".workspaces", 1, WORKSPACES_KEY)) {
-        for (const ws of (map[".workspaces"] ?? []).filter((e) => e.kind === "dir" && !HIDDEN_VCS_DIRS.has(e.name))) {
-          const isOpen = !!exp[ws.rel_path];
+        for (const ws of (map.get(".workspaces") ?? []).filter((e) => e.kind === "dir" && !HIDDEN_VCS_DIRS.has(e.name))) {
+          const isOpen = !!exp.get(ws.rel_path);
           out.push({
             key: ws.rel_path, label: ws.name, relPath: ws.rel_path, kind: "dir",
-            depth: 1, parentKey: WORKSPACES_KEY, expanded: isOpen, loading: !!loading[ws.rel_path],
+            depth: 1, parentKey: WORKSPACES_KEY, expanded: isOpen, loading: loading.has(ws.rel_path),
             isWorkspaceRoot: true,
           });
           if (isOpen) walk(ws.rel_path, 2, ws.rel_path, false);
@@ -1024,14 +1073,14 @@ export function FileTree(p: {
 
   function collapseAll() {
     if (filterQuery().trim() && filterResults() !== null) {
-      const next: Record<string, boolean> = {};
+      const next = new Set<string>();
       for (const r of rows()) {
-        if (r.kind === "dir" || r.kind === "group") next[r.key] = true;
+        if (r.kind === "dir" || r.kind === "group") next.add(r.key);
       }
       setFilterCollapsed(next);
       return;
     }
-    setExpanded({});
+    setExpanded(new Map());
   }
 
   function selectRow(key: string) {
@@ -1085,13 +1134,24 @@ export function FileTree(p: {
 
   function setDirExpanded(row: TreeRow, open: boolean) {
     if (filterQuery().trim() && filterResults() !== null) {
-      setFilterCollapsed((prev) => ({ ...prev, [row.key]: !open }));
+      setFilterCollapsed((prev) => {
+        const next = new Set(prev);
+        if (open) next.delete(row.key);
+        else next.add(row.key);
+        return next;
+      });
       return;
     }
-    setExpanded((prev) => ({ ...prev, [row.key]: open }));
+    setExpanded((prev) => {
+      const next = new Map(prev);
+      next.set(row.key, open);
+      return next;
+    });
     if (open) {
       const dir = row.kind === "group" ? ".workspaces" : row.relPath;
-      if ((!entriesByDir()[dir] || dirErrors()[dir]) && !loadingDirs()[dir]) void fetchDir(dir, loadSeq);
+      if ((!entriesByDir().has(dir) || dirErrors().has(dir)) && !loadingDirs().has(dir)) {
+        void fetchDir(dir, loadSeq);
+      }
     }
   }
 
@@ -1203,7 +1263,13 @@ export function FileTree(p: {
             </Show>
           </div>
           <Show when={watchPaused()}>
-            <div class="watch-paused-notice" data-watch-paused-notice role="status">
+            <div
+              class="watch-paused-notice"
+              data-watch-paused-notice
+              data-watch-paused-reason={watchPausedReason() || undefined}
+              title={watchPausedReason() || undefined}
+              role="status"
+            >
               <span class="muted">Auto-refresh paused</span>
               <button
                 type="button"
@@ -1299,7 +1365,7 @@ export function FileTree(p: {
               when={rows().length > 0}
               fallback={
                 <Show
-                  when={!loadingDirs()[""]}
+                  when={!loadingDirs().has("")}
                   fallback={<p class="muted fs-notice">Loading files…</p>}
                 >
                   <Show
@@ -1357,7 +1423,7 @@ export function FileTree(p: {
                       : null;
                   const vcsStatus = () =>
                     row.kind === "file" || row.kind === "symlink"
-                      ? vcsStatusByPath()[row.relPath]
+                      ? vcsStatusByPath().get(row.relPath)
                       : undefined;
                   const dirHasVcsChanges = () =>
                     isExpandable && vcsDirtyDirs().has(row.key);
