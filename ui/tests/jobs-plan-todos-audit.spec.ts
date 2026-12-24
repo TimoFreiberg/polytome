@@ -813,6 +813,185 @@ for (const { initialStatus, terminalStatus, finalLine } of [
   });
 }
 
+test("Job pane final stderr fetch is not blocked by an obsolete stalled stdout poll", async ({
+  page,
+}) => {
+  page.on("pageerror", (err) => {
+    throw err;
+  });
+
+  let activeWs: { send: (data: string) => void } | null = null;
+  let stdoutCalls = 0;
+  let stderrCalls = 0;
+  let releaseStalledStdout: (() => void) | null = null;
+  let stderrContent = "stderr initial\n";
+  let currentJob = {
+    handle: "j-stream-stall",
+    job_kind: "shell",
+    label: "Build script",
+    command_or_model: "npm test",
+    status: "running",
+    started_at: new Date(Date.now() - 1000).toISOString(),
+  };
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    activeWs = ws;
+    ws.onMessage((raw) => {
+      const { id, req } = JSON.parse(String(raw));
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [makeSummary(false)],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {
+              "local:r2": {
+                open: true,
+                layout: "split",
+                active_tab_id: "job:j-stream-stall",
+                tabs: [
+                  {
+                    id: "job:j-stream-stall",
+                    kind: "job",
+                    title: "Build script",
+                    scroll_top: 0,
+                  },
+                ],
+                closed_tabs: [],
+              },
+            },
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: "local:r2",
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          header: BASE_HEADER,
+          transcript: [],
+          has_older_history: false,
+          oldest_history_token: null,
+          interrogatives: [],
+          fyi_updates: [],
+          queued_inputs: [],
+          attached: {
+            jobs: [currentJob],
+            todos: [],
+            active_plan: null,
+            surfaces: [],
+            flags: [],
+            artifacts: [],
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            models: [],
+            model_groups: [],
+            facets: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+        };
+      } else if (req.type === "get_job_output") {
+        const stream = req.stream ?? "stdout";
+        if (stream === "stdout") {
+          stdoutCalls += 1;
+          const payload = {
+            handle: req.handle,
+            stream: "stdout",
+            content: "stdout initial\n",
+            is_complete: false,
+          };
+          if (stdoutCalls === 2) {
+            releaseStalledStdout = () =>
+              ws.send(JSON.stringify({ id, res: { ok: true, data: payload } }));
+            return;
+          }
+          data = payload;
+        } else {
+          stderrCalls += 1;
+          data = {
+            handle: req.handle,
+            stream: "stderr",
+            content: stderrContent,
+            is_complete: currentJob.status !== "running",
+          };
+        }
+      } else if (req.type === "fs_list") {
+        data = { rel_path: "", entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.goto("/?live");
+  await page.locator(".session", { hasText: "Jobs Plan Todos Audit" }).click();
+
+  const pane = page.locator('[data-job-pane="j-stream-stall"]');
+  await expect(pane).toBeVisible();
+  await expect(pane.locator("[data-job-status]")).toHaveText("running");
+  await expect(pane.locator("[data-job-scroller='stdout']")).toContainText(
+    "stdout initial",
+  );
+
+  // Wait for stdout periodic poll #2 to stall in flight.
+  await expect.poll(() => stdoutCalls, { timeout: 5000 }).toBe(2);
+  expect(releaseStalledStdout).not.toBeNull();
+
+  // Switch to stderr while stdout poll #2 remains stalled.
+  await pane.locator('[data-job-stream="stderr"]').click();
+  await expect(pane.locator("[data-job-scroller='stderr']")).toContainText(
+    "stderr initial",
+  );
+  expect(stderrCalls).toBe(1);
+
+  // Complete the job while stdout poll #2 is still stalled; final stderr fetch
+  // must fire immediately without waiting for the obsolete stdout request.
+  stderrContent = "stderr initial\nfinal stderr line\n";
+  currentJob = { ...currentJob, status: "completed" };
+  activeWs!.send(
+    JSON.stringify({
+      event: {
+        type: "session_attached_updated",
+        session_key: "local:r2",
+        attached: {
+          jobs: [currentJob],
+          todos: [],
+          active_plan: null,
+          surfaces: [],
+          flags: [],
+          artifacts: [],
+        },
+      },
+    }),
+  );
+
+  await expect(pane.locator("[data-job-status]")).toHaveText("completed");
+  await expect(pane.locator("[data-job-scroller='stderr']")).toContainText(
+    "final stderr line",
+  );
+  expect(stderrCalls).toBe(2);
+  expect(stdoutCalls).toBe(2);
+
+  // Releasing the obsolete stalled stdout response later must not clobber stderr
+  // or trigger another fetch.
+  releaseStalledStdout!();
+  await expect(pane.locator("[data-job-scroller='stderr']")).toContainText(
+    "final stderr line",
+  );
+  expect(stderrCalls).toBe(2);
+});
+
 for (const { initialStatus, terminalStatus, finalAnswer } of [
   {
     initialStatus: "in_progress",
@@ -839,6 +1018,7 @@ for (const { initialStatus, terminalStatus, finalAnswer } of [
 
     let activeWs: { send: (data: string) => void } | null = null;
     let historyCalls = 0;
+    const historyOffsets: number[] = [];
     let releaseInFlightPoll: (() => void) | null = null;
     let includeFinalTurn = false;
     let currentJob = {
@@ -862,8 +1042,9 @@ for (const { initialStatus, terminalStatus, finalAnswer } of [
       started_at_ms: Date.now() - 1000,
     };
 
-    const finalTurn = {
+    const finalTurnDelta = {
       ...initialTurn,
+      pre_answer_prose: [],
       final_answer_markdown: finalAnswer,
       completion: { state: "completed_collapsed", duration_ms: 1500 },
       ended_at_ms: Date.now(),
@@ -939,19 +1120,42 @@ for (const { initialStatus, terminalStatus, finalAnswer } of [
           };
         } else if (req.type === "get_subagent_history") {
           historyCalls += 1;
-          const payload = includeFinalTurn
-            ? {
-                handle: req.handle,
-                items: [finalTurn],
-                has_more: false,
-                next_offset: 2,
-              }
-            : {
-                handle: req.handle,
-                items: [initialTurn],
-                has_more: false,
-                next_offset: 1,
-              };
+          const requestedOffset =
+            typeof req.offset === "number" ? req.offset : 0;
+          historyOffsets.push(requestedOffset);
+          const payload =
+            requestedOffset === 0
+              ? {
+                  handle: req.handle,
+                  status: currentJob.status,
+                  offset: 0,
+                  message_count: 1,
+                  truncated: false,
+                  cumulative: false,
+                  unchanged: false,
+                  items: [initialTurn],
+                }
+              : includeFinalTurn
+                ? {
+                    handle: req.handle,
+                    status: currentJob.status,
+                    offset: requestedOffset,
+                    message_count: 1,
+                    truncated: false,
+                    cumulative: false,
+                    unchanged: false,
+                    items: [finalTurnDelta],
+                  }
+                : {
+                    handle: req.handle,
+                    status: currentJob.status,
+                    offset: requestedOffset,
+                    message_count: 0,
+                    truncated: false,
+                    cumulative: false,
+                    unchanged: true,
+                    items: [],
+                  };
           if (historyCalls === 2) {
             releaseInFlightPoll = () =>
               ws.send(JSON.stringify({ id, res: { ok: true, data: payload } }));
@@ -1000,5 +1204,6 @@ for (const { initialStatus, terminalStatus, finalAnswer } of [
 
     await expect(pane).toContainText(finalAnswer);
     expect(historyCalls).toBe(3);
+    expect(historyOffsets).toEqual([0, 1, 1]);
   });
 }

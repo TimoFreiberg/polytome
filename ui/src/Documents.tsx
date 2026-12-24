@@ -779,7 +779,8 @@ function Job(p: DocumentProps) {
   let subagentNextOffset = 0;
   let subagentFetchSeq = 0;
   let disposed = false;
-  let activeFetches = 0;
+  let latestFetchGen = 0;
+  let inFlightLatestFetch = false;
   let pendingTerminalRefetch = false;
   onCleanup(() => {
     disposed = true;
@@ -788,7 +789,8 @@ function Job(p: DocumentProps) {
   const [data, { refetch }] = createResource(
     () => (p.pane.kind === "agent" ? ("agent" as const) : stream()),
     async (source) => {
-      activeFetches += 1;
+      const fetchGen = ++latestFetchGen;
+      inFlightLatestFetch = true;
       try {
         if (source === "agent") {
           const seq = ++subagentFetchSeq;
@@ -829,12 +831,14 @@ function Job(p: DocumentProps) {
           content: res.content,
         };
       } finally {
-        activeFetches -= 1;
-        if (!disposed && activeFetches === 0 && pendingTerminalRefetch) {
-          pendingTerminalRefetch = false;
-          queueMicrotask(() => {
-            if (!disposed) void refetch();
-          });
+        if (fetchGen === latestFetchGen) {
+          inFlightLatestFetch = false;
+          if (!disposed && pendingTerminalRefetch) {
+            pendingTerminalRefetch = false;
+            queueMicrotask(() => {
+              if (!disposed) void refetch();
+            });
+          }
         }
       }
     },
@@ -880,7 +884,7 @@ function Job(p: DocumentProps) {
     const currentJob = job();
     const active = isActiveJobStatus(currentJob?.status);
     if (wasActive && !active && currentJob) {
-      if (activeFetches > 0 || untrack(() => data.loading)) {
+      if (inFlightLatestFetch || untrack(() => data.loading)) {
         pendingTerminalRefetch = true;
       } else {
         void refetch();
