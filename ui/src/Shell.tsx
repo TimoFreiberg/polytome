@@ -15,6 +15,7 @@ import { Modal, hasOpenModal } from "./Modal";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { Select, type SelectOption } from "./Select";
 import { SwitchRow } from "./SwitchRow";
+import { SegmentedRadioGroup } from "./SegmentedRadioGroup";
 import {
   Archive,
   FolderPlus,
@@ -399,8 +400,6 @@ const LEFT_SIDEBAR_OPEN_STORAGE_KEY = "left-sidebar-open";
 const HOVER_PREVIEW_DELAY_MS = 450;
 const HOVER_PREVIEW_CLOSE_DELAY_MS = 160;
 const HOVER_PREVIEW_WIDTH = 304;
-const FILTER_MENU_MARGIN = 8;
-const FILTER_MENU_GAP = 4;
 
 function clampLeftSidebarPreference(width: number): number {
   return Math.round(
@@ -669,8 +668,9 @@ export function Shell(p: {
     [selected, setSelected] = createSignal<string[]>([]),
     [anchor, setAnchor] = createSignal(""),
     [ctxMenu, setCtxMenu] = createSignal<{
-      x: number;
-      y: number;
+      x?: number;
+      y?: number;
+      anchor?: HTMLElement | null;
       ids: string[];
       invoker?: HTMLElement | null;
     } | null>(null),
@@ -689,11 +689,7 @@ export function Shell(p: {
     ),
     [snoozedCollapsed, setSnoozedCollapsed] = createSignal(false),
     [reconnectingBanner, setReconnectingBanner] = createSignal(false),
-    [filterMenu, setFilterMenu] = createSignal<{
-      x: number;
-      y: number;
-      maxHeight: number;
-    } | null>(null),
+    [filterMenuOpen, setFilterMenuOpen] = createSignal(false),
     [renamingId, setRenamingId] = createSignal(""),
     [renameDraft, setRenameDraft] = createSignal(""),
     [relativeTimeNow, setRelativeTimeNow] = createSignal(Date.now()),
@@ -2583,10 +2579,10 @@ export function Shell(p: {
         e.stopPropagation();
         return;
       }
-      if (filterMenu()) {
+      if (filterMenuOpen()) {
         e.preventDefault();
         e.stopPropagation();
-        setFilterMenu(null);
+        setFilterMenuOpen(false);
         filterTriggerEl?.focus();
         return;
       }
@@ -2676,7 +2672,7 @@ export function Shell(p: {
     if (
       modal() ||
       hasOpenModal() ||
-      filterMenu() ||
+      filterMenuOpen() ||
       ctxMenu() ||
       projMenu() ||
       renamingId()
@@ -3114,7 +3110,7 @@ export function Shell(p: {
     if (unreadCount() > 0 && c.setUnread) {
       actions.push({
         id: "clearAllUnreads",
-        title: "Clear all unreads",
+        title: "Mark all as read",
         category: "Session",
         keywords: "mark all read unread notifications clear",
         onSelect: () => void clearAllUnreads(),
@@ -3124,136 +3120,19 @@ export function Shell(p: {
   });
 
   let filterTriggerEl: HTMLButtonElement | undefined;
-  const [filterMenuEl, setFilterMenuEl] = createSignal<
-    HTMLDivElement | undefined
-  >(undefined);
-  let filterMenuPointerDown = false;
-  let filterMenuFocusOnOpen = false;
 
-  function computeFilterMenuPosition(menuEl?: HTMLElement): {
-    x: number;
-    y: number;
-    maxHeight: number;
-  } {
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const rect = filterTriggerEl?.getBoundingClientRect();
-    const measuredW = menuEl
-      ? Math.ceil(menuEl.getBoundingClientRect().width)
-      : 0;
-    const menuW = Math.min(
-      measuredW > 0 ? measuredW : 200,
-      Math.max(120, vw - FILTER_MENU_MARGIN * 2),
-    );
-    const measuredH = menuEl ? Math.ceil(menuEl.scrollHeight) : 0;
-    const naturalH = measuredH > 0 ? measuredH : 260;
-    const maxViewportH = Math.max(80, vh - FILTER_MENU_MARGIN * 2);
-
-    const x = rect
-      ? Math.max(
-          FILTER_MENU_MARGIN,
-          Math.min(
-            Math.round(rect.right - menuW),
-            vw - menuW - FILTER_MENU_MARGIN,
-          ),
-        )
-      : Math.max(
-          FILTER_MENU_MARGIN,
-          Math.min(16, vw - menuW - FILTER_MENU_MARGIN),
-        );
-
-    if (!rect) {
-      const maxHeight = Math.min(
-        maxViewportH,
-        Math.max(80, vh - 120 - FILTER_MENU_MARGIN),
-      );
-      const y = Math.max(
-        FILTER_MENU_MARGIN,
-        Math.min(120, vh - FILTER_MENU_MARGIN - Math.min(naturalH, maxHeight)),
-      );
-      return { x, y, maxHeight };
-    }
-
-    const spaceBelow = Math.floor(
-      vh - (rect.bottom + FILTER_MENU_GAP) - FILTER_MENU_MARGIN,
-    );
-    const spaceAbove = Math.floor(
-      rect.top - FILTER_MENU_GAP - FILTER_MENU_MARGIN,
-    );
-
-    let y: number;
-    let maxHeight: number;
-    if (naturalH <= spaceBelow) {
-      y = Math.round(rect.bottom + FILTER_MENU_GAP);
-      maxHeight = Math.max(80, spaceBelow);
-    } else if (naturalH <= spaceAbove) {
-      y = Math.max(
-        FILTER_MENU_MARGIN,
-        Math.round(rect.top - FILTER_MENU_GAP - naturalH),
-      );
-      maxHeight = Math.max(80, spaceAbove);
-    } else if (spaceBelow >= spaceAbove && spaceBelow >= 100) {
-      y = Math.max(FILTER_MENU_MARGIN, Math.round(rect.bottom + FILTER_MENU_GAP));
-      maxHeight = Math.max(80, Math.floor(vh - y - FILTER_MENU_MARGIN));
-    } else if (spaceAbove > spaceBelow && spaceAbove >= 100) {
-      maxHeight = Math.max(80, spaceAbove);
-      y = Math.max(
-        FILTER_MENU_MARGIN,
-        Math.round(rect.top - FILTER_MENU_GAP - Math.min(naturalH, maxHeight)),
-      );
-    } else {
-      maxHeight = maxViewportH;
-      y = Math.max(
-        FILTER_MENU_MARGIN,
-        Math.min(
-          Math.round(rect.bottom + FILTER_MENU_GAP),
-          vh - FILTER_MENU_MARGIN - Math.min(naturalH, maxHeight),
-        ),
-      );
-    }
-    return { x, y, maxHeight: Math.min(maxHeight, maxViewportH) };
-  }
-
-  function filterMenuItems(): HTMLButtonElement[] {
-    const el = filterMenuEl();
-    if (!el) return [];
-    return Array.from(
-      el.querySelectorAll<HTMLButtonElement>(
-        '[role="menuitemradio"]:not(:disabled), [role="menuitem"]:not(:disabled)',
-      ),
-    );
-  }
-
-  function focusFilterMenuItem(item: HTMLButtonElement | undefined) {
-    if (!item) return;
-    item.focus({ preventScroll: true });
-    item.scrollIntoView({ block: "nearest" });
-  }
-
-  function focusInitialFilterMenuItem() {
-    const items = filterMenuItems();
-    if (items.length === 0) return;
-    const checked = items.find(
-      (el) =>
-        el.getAttribute("role") === "menuitemradio" &&
-        el.getAttribute("aria-checked") === "true",
-    );
-    focusFilterMenuItem(checked ?? items[0]);
-  }
-
-  function openFilterMenu(focusItem: boolean) {
+  function openFilterMenu() {
     setCtxMenu(null);
     setProjMenu(null);
-    filterMenuFocusOnOpen = focusItem;
-    setFilterMenu(computeFilterMenuPosition());
+    setFilterMenuOpen(true);
   }
 
-  function toggleFilterMenu(e?: MouseEvent) {
-    if (filterMenu()) {
-      setFilterMenu(null);
+  function toggleFilterMenu() {
+    if (filterMenuOpen()) {
+      setFilterMenuOpen(false);
       return;
     }
-    openFilterMenu(!e || e.detail === 0);
+    openFilterMenu();
   }
 
   function onFilterTriggerKeyDown(e: KeyboardEvent) {
@@ -3265,122 +3144,16 @@ export function Shell(p: {
     ) {
       e.preventDefault();
       e.stopPropagation();
-      if (!filterMenu()) {
-        openFilterMenu(true);
-      } else {
-        focusInitialFilterMenuItem();
+      if (!filterMenuOpen()) {
+        openFilterMenu();
       }
-    } else if (e.key === "Escape" && filterMenu()) {
+    } else if (e.key === "Escape" && filterMenuOpen()) {
       e.preventDefault();
       e.stopPropagation();
-      setFilterMenu(null);
+      setFilterMenuOpen(false);
       filterTriggerEl?.focus();
     }
   }
-
-  function onFilterMenuKeyDown(e: KeyboardEvent) {
-    const items = filterMenuItems();
-    if (items.length === 0) return;
-    const active = document.activeElement as HTMLButtonElement | null;
-    const idx = active ? items.indexOf(active) : -1;
-
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      e.stopPropagation();
-      const next = items[idx >= 0 ? (idx + 1) % items.length : 0];
-      focusFilterMenuItem(next);
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      e.stopPropagation();
-      const prev =
-        items[
-          idx >= 0 ? (idx - 1 + items.length) % items.length : items.length - 1
-        ];
-      focusFilterMenuItem(prev);
-    } else if (e.key === "Home") {
-      e.preventDefault();
-      e.stopPropagation();
-      focusFilterMenuItem(items[0]);
-    } else if (e.key === "End") {
-      e.preventDefault();
-      e.stopPropagation();
-      focusFilterMenuItem(items[items.length - 1]);
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      setFilterMenu(null);
-      filterTriggerEl?.focus();
-    } else if (e.key === "Tab") {
-      // The menu is portaled to the end of .shell, so return focus to the
-      // trigger synchronously without preventing default so the browser's
-      // native Tab/Shift+Tab moves to the adjacent focusable control.
-      filterTriggerEl?.focus({ preventScroll: true });
-      setFilterMenu(null);
-    } else if (e.key === "Enter" || e.key === " ") {
-      if (idx >= 0) {
-        e.preventDefault();
-        e.stopPropagation();
-        items[idx]!.click();
-        filterTriggerEl?.focus();
-      }
-    }
-  }
-
-  function onFilterFocusOut(e: FocusEvent) {
-    if (!filterMenu()) return;
-    const next = e.relatedTarget as Node | null;
-    if (
-      next &&
-      (filterMenuEl()?.contains(next) || filterTriggerEl?.contains(next))
-    ) {
-      return;
-    }
-    if (next) {
-      setFilterMenu(null);
-      return;
-    }
-    // WebKit may set relatedTarget=null on pointer click inside the menu.
-    requestAnimationFrame(() => {
-      if (!filterMenu() || filterMenuPointerDown) return;
-      const active = document.activeElement;
-      if (
-        active &&
-        (filterMenuEl()?.contains(active) || filterTriggerEl?.contains(active))
-      ) {
-        return;
-      }
-      setFilterMenu(null);
-    });
-  }
-
-  createEffect(() => {
-    const menuEl = filterMenuEl();
-    if (!menuEl) return;
-    const reposition = () => {
-      const next = computeFilterMenuPosition(menuEl);
-      setFilterMenu((cur) =>
-        cur &&
-        cur.x === next.x &&
-        cur.y === next.y &&
-        cur.maxHeight === next.maxHeight
-          ? cur
-          : cur
-            ? next
-            : null,
-      );
-    };
-    reposition();
-    if (filterMenuFocusOnOpen) {
-      filterMenuFocusOnOpen = false;
-      focusInitialFilterMenuItem();
-    }
-    const raf = requestAnimationFrame(reposition);
-    window.addEventListener("resize", reposition);
-    onCleanup(() => {
-      cancelAnimationFrame(raf);
-      window.removeEventListener("resize", reposition);
-    });
-  });
   function toggleActivityView() {
     const next = !activityViewActive();
     setActivityViewActive(next);
@@ -3390,7 +3163,7 @@ export function Shell(p: {
     if (next && activityFilter() !== "all") {
       setActivityFilter("all");
     }
-    setFilterMenu(null);
+    setFilterMenuOpen(false);
   }
   function beginRenameSession(x: Session) {
     if (x.isDraft && x.launching) return;
@@ -3430,25 +3203,22 @@ export function Shell(p: {
     if (confirm() || confirmBatch()) clear();
     setCtxMenu(null);
     setProjMenu(null);
-    setFilterMenu(null);
+    setFilterMenuOpen(false);
   };
   const closeMenu = (e: PointerEvent) => {
     if (
       (ctxMenu() || projMenu()) &&
       !(e.target instanceof Element && e.target.closest(".context-menu"))
     ) {
+      if (
+        ctxMenu()?.anchor &&
+        e.target instanceof Node &&
+        ctxMenu()!.anchor!.contains(e.target)
+      ) {
+        return;
+      }
       setCtxMenu(null);
       setProjMenu(null);
-    }
-    if (
-      filterMenu() &&
-      !(
-        e.target instanceof Element &&
-        (e.target.closest("[data-sidebar-filter-menu]") ||
-          e.target.closest("[data-sidebar-filter-trigger]"))
-      )
-    ) {
-      setFilterMenu(null);
     }
   };
   function renderSessionRenameInput(x: Session) {
@@ -4193,8 +3963,16 @@ export function Shell(p: {
           </button>
           <Show when={!side()}>
             <button
+              data-topbar-new-session
+              title={shortcutTitle("New session", "newSession")}
+              aria-label="New session"
+              onClick={() => act("newSession")}
+            >
+              <SquarePen />
+            </button>
+            <button
               data-quick-nav
-              title="Quick navigate"
+              title={shortcutTitle("Quick navigate", "search")}
               aria-label="Quick navigate"
               onClick={() => act("search")}
             >
@@ -4273,7 +4051,7 @@ export function Shell(p: {
                 class="sidebar-icon-btn"
                 classList={{
                   active: activityFilter() !== "all",
-                  open: !!filterMenu(),
+                  open: filterMenuOpen(),
                 }}
                 data-sidebar-filter-trigger
                 data-filter-active={
@@ -4286,10 +4064,9 @@ export function Shell(p: {
                     : "Filter sessions"
                 }
                 aria-haspopup="menu"
-                aria-expanded={!!filterMenu()}
+                aria-expanded={filterMenuOpen()}
                 onClick={toggleFilterMenu}
                 onKeyDown={onFilterTriggerKeyDown}
-                onFocusOut={onFilterFocusOut}
               >
                 <ListFilter />
                 <Show when={activityFilter() !== "all"}>
@@ -4300,145 +4077,106 @@ export function Shell(p: {
                   />
                 </Show>
               </button>
-              <Show when={filterMenu()}>
-                {(menu) => (
-                  <Portal mount={shellEl ?? document.body}>
-                    <div
-                      ref={(el) => {
-                        setFilterMenuEl(el);
-                        onCleanup(() =>
-                          setFilterMenuEl((cur) => (cur === el ? undefined : cur)),
-                        );
-                      }}
-                      class="context-menu sidebar-filter-menu"
-                      data-sidebar-filter-menu
-                      role="menu"
-                      aria-label="Filter sessions by activity"
-                      style={{
-                        left: menu().x + "px",
-                        top: menu().y + "px",
-                        "max-height": menu().maxHeight + "px",
-                      }}
-                      onKeyDown={onFilterMenuKeyDown}
-                      onFocusOut={onFilterFocusOut}
-                      onPointerDown={() => {
-                        filterMenuPointerDown = true;
-                        requestAnimationFrame(() => {
-                          filterMenuPointerDown = false;
-                        });
-                      }}
-                    >
-                    <For each={ACTIVITY_FILTERS}>
-                      {(f) => {
-                        const count = () => {
-                          const unsnoozed = c
-                            .sessions()
-                            .filter((s) => !isSessionSnoozed(s));
-                          return f.id === "all"
-                            ? unsnoozed.length
-                            : unsnoozed.filter((s) =>
-                                matchesActivityFilter(s, f.id),
-                              ).length;
-                        };
-                        const selected = () =>
-                          !activityViewActive() && activityFilter() === f.id;
-                        return (
-                          <button
-                            type="button"
-                            role="menuitemradio"
-                            tabIndex={-1}
-                            class="sidebar-filter-item"
-                            classList={{ active: selected() }}
-                            data-filter-option={f.id}
-                            aria-checked={selected()}
-                            onClick={() => {
-                              setActivityViewActive(false);
-                              setActivityFilter(f.id);
-                              setFilterMenu(null);
-                            }}
+              <Show when={filterMenuOpen()}>
+                {(() => {
+                  const filterItems = (): ContextMenuItem[] => {
+                    const unsnoozed = c
+                      .sessions()
+                      .filter((s) => !isSessionSnoozed(s));
+                    const list: ContextMenuItem[] = ACTIVITY_FILTERS.map((f) => {
+                      const count =
+                        f.id === "all"
+                          ? unsnoozed.length
+                          : unsnoozed.filter((s) =>
+                              matchesActivityFilter(s, f.id),
+                            ).length;
+                      const selected =
+                        !activityViewActive() && activityFilter() === f.id;
+                      return {
+                        role: "menuitemradio",
+                        checked: selected,
+                        label: f.label,
+                        itemClass: "sidebar-filter-item",
+                        icon: () => (selected ? <Check /> : undefined),
+                        trailing: () => (
+                          <small
+                            class="sidebar-filter-count"
+                            data-filter-count={f.id}
                           >
-                            <span
-                              class="sidebar-filter-check"
-                              aria-hidden="true"
-                            >
-                              <Show when={selected()}>
-                                <Check />
-                              </Show>
-                            </span>
-                            <span class="fill truncate">{f.label}</span>
-                            <small
-                              class="sidebar-filter-count"
-                              data-filter-count={f.id}
-                            >
-                              {count()}
-                            </small>
-                          </button>
-                        );
-                      }}
-                    </For>
-                    <Show
-                      when={activityFilter() !== "all" || activityViewActive()}
-                    >
-                      <div class="sidebar-filter-sep" role="separator" />
-                      <button
-                        type="button"
-                        role="menuitem"
-                        tabIndex={-1}
-                        class="sidebar-filter-action"
-                        data-filter-clear
-                        onClick={() => {
+                            {count}
+                          </small>
+                        ),
+                        attrs: { "data-filter-option": f.id },
+                        onSelect: () => {
                           setActivityViewActive(false);
-                          setActivityFilter("all");
-                          setFilterMenu(null);
-                        }}
-                      >
-                        Clear filter
-                      </button>
-                    </Show>
-                    <Show when={unreadCount() > 0 && c.setUnread}>
-                      <div class="sidebar-filter-sep" role="separator" />
-                      <button
-                        type="button"
-                        role="menuitem"
-                        tabIndex={-1}
-                        class="sidebar-filter-action"
-                        data-clear-all-unreads
-                        onClick={() => {
-                          setFilterMenu(null);
-                          void clearAllUnreads();
-                        }}
-                      >
-                        Mark all as read
-                      </button>
-                    </Show>
-                    <div class="sidebar-filter-sep" role="separator" />
-                    <button
-                      type="button"
-                      role="menuitem"
-                      tabIndex={-1}
-                      class="sidebar-filter-item sidebar-filter-action"
-                      data-filter-archived
-                      onClick={() => {
-                        setFilterMenu(null);
-                        dialog("Archive");
-                      }}
-                    >
-                      <span class="sidebar-filter-check" aria-hidden="true">
-                        <Archive />
-                      </span>
-                      <span class="fill truncate">Archived sessions…</span>
-                      <Show when={c.archived().length > 0}>
-                        <small
-                          class="sidebar-filter-count"
-                          data-filter-count="archived"
-                        >
-                          {c.archived().length}
-                        </small>
-                      </Show>
-                    </button>
-                  </div>
-                  </Portal>
-                )}
+                          setActivityFilter(f.id);
+                        },
+                      };
+                    });
+                    if (activityFilter() !== "all" || activityViewActive()) {
+                      list.push(
+                        { kind: "separator" },
+                        {
+                          label: "Clear filter",
+                          itemClass: "sidebar-filter-action",
+                          attrs: { "data-filter-clear": "" },
+                          onSelect: () => {
+                            setActivityViewActive(false);
+                            setActivityFilter("all");
+                          },
+                        },
+                      );
+                    }
+                    if (unreadCount() > 0 && c.setUnread) {
+                      list.push(
+                        { kind: "separator" },
+                        {
+                          label: "Mark all as read",
+                          itemClass: "sidebar-filter-action",
+                          attrs: { "data-clear-all-unreads": "" },
+                          onSelect: () => void clearAllUnreads(),
+                        },
+                      );
+                    }
+                    const archivedCount = c.archived().length;
+                    list.push(
+                      { kind: "separator" },
+                      {
+                        label: "Archived sessions…",
+                        itemClass: "sidebar-filter-item sidebar-filter-action",
+                        icon: () => <Archive />,
+                        trailing:
+                          archivedCount > 0
+                            ? () => (
+                                <small
+                                  class="sidebar-filter-count"
+                                  data-filter-count="archived"
+                                >
+                                  {archivedCount}
+                                </small>
+                              )
+                            : undefined,
+                        attrs: { "data-filter-archived": "" },
+                        onSelect: () => dialog("Archive"),
+                      },
+                    );
+                    return list;
+                  };
+                  return (
+                    <ContextMenu
+                      anchor={filterTriggerEl}
+                      placement="bottom-end"
+                      gap={4}
+                      invoker={filterTriggerEl}
+                      mount={shellEl}
+                      class="sidebar-filter-menu"
+                      attrs={{ "data-sidebar-filter-menu": "" }}
+                      ariaLabel="Filter sessions by activity"
+                      items={filterItems()}
+                      onClose={() => setFilterMenuOpen(false)}
+                    />
+                  );
+                })()}
               </Show>
             </div>
           </div>
@@ -4465,16 +4203,6 @@ export function Shell(p: {
                   <X />
                 </button>
               </span>
-              <Show when={unreadCount() > 0 && c.setUnread}>
-                <button
-                  type="button"
-                  class="sidebar-mark-all-read"
-                  data-sidebar-mark-all-read
-                  onClick={() => void clearAllUnreads()}
-                >
-                  Mark all read
-                </button>
-              </Show>
             </div>
           </Show>
           <div class="fill scroll" onScroll={() => dismissHoverPreview()}>
@@ -5003,6 +4731,7 @@ export function Shell(p: {
           keyed
           fallback={
             <>
+              <div class="bar workbench-bar" data-tauri-drag-region />
               {renderConnectionBanner()}
               <div class="empty session-empty" data-session-empty>
               <div class="session-empty-card">
@@ -5075,6 +4804,21 @@ export function Shell(p: {
                   relPath,
                 )
               }
+              onOpenSessionMenu={(opts) => {
+                setProjMenu(null);
+                setFilterMenuOpen(false);
+                if (opts.anchor && ctxMenu()?.anchor === opts.anchor) {
+                  setCtxMenu(null);
+                  return;
+                }
+                setCtxMenu({
+                  x: opts.x,
+                  y: opts.y,
+                  anchor: opts.anchor ?? null,
+                  ids: [sid],
+                  invoker: opts.invoker ?? opts.anchor ?? null,
+                });
+              }}
             />
           )}
         </Show>
@@ -5230,23 +4974,29 @@ export function Shell(p: {
                           </button>
                         </Show>
                       </div>
-                      <div class="row theme-variant-bar" role="radiogroup" aria-label="Theme variant">
-                        <small class="muted fill">Variant</small>
-                        <For each={["auto", "dark", "light"] as const}>
-                          {(v) => (
-                            <button
-                              type="button"
-                              role="radio"
-                              aria-checked={themeVariantPref() === v}
-                              classList={{ chosen: themeVariantPref() === v }}
-                              data-theme-variant={v}
-                              onClick={() => applyVariantPref(v)}
-                            >
-                              {v === "auto" ? "Auto" : v === "dark" ? "Dark" : "Light"}
-                            </button>
-                          )}
-                        </For>
-                      </div>
+                      <SegmentedRadioGroup
+                        ariaLabel="Theme variant"
+                        label={<small class="muted fill">Variant</small>}
+                        value={themeVariantPref()}
+                        options={[
+                          {
+                            value: "auto" as const,
+                            label: "Auto",
+                            attrs: { "data-theme-variant": "auto" },
+                          },
+                          {
+                            value: "dark" as const,
+                            label: "Dark",
+                            attrs: { "data-theme-variant": "dark" },
+                          },
+                          {
+                            value: "light" as const,
+                            label: "Light",
+                            attrs: { "data-theme-variant": "light" },
+                          },
+                        ]}
+                        onChange={(v) => applyVariantPref(v)}
+                      />
                     </div>
                     <div class="settings-panel-group">
                       <h3 class="settings-group-head">Theme</h3>
@@ -5308,29 +5058,35 @@ export function Shell(p: {
                   <Show when={modal() === "Notifications"}>
                     <div class="settings-section settings-section-flat" data-notifications-settings>
                       <div class="settings-field-block">
-                        <div class="row theme-variant-bar" role="radiogroup" aria-label="Turn completion notifications">
-                          <span class="settings-switch-label fill">Turn alerts</span>
-                          <For each={["off", "unfocused", "always"] as const}>
-                            {(mode) => (
-                              <button
-                                type="button"
-                                role="radio"
-                                aria-checked={notifTurnMode() === mode}
-                                classList={{ chosen: notifTurnMode() === mode }}
-                                data-notif-turn-mode={mode}
-                                onClick={() =>
-                                  updatePref({ notifications_turn_mode: mode })
-                                }
-                              >
-                                {mode === "off"
-                                  ? "Off"
-                                  : mode === "unfocused"
-                                    ? "Unfocused"
-                                    : "Always"}
-                              </button>
-                            )}
-                          </For>
-                        </div>
+                        <SegmentedRadioGroup
+                          ariaLabel="Turn completion notifications"
+                          label={
+                            <span class="settings-switch-label fill">
+                              Turn alerts
+                            </span>
+                          }
+                          value={notifTurnMode()}
+                          options={[
+                            {
+                              value: "off" as const,
+                              label: "Off",
+                              attrs: { "data-notif-turn-mode": "off" },
+                            },
+                            {
+                              value: "unfocused" as const,
+                              label: "Unfocused",
+                              attrs: { "data-notif-turn-mode": "unfocused" },
+                            },
+                            {
+                              value: "always" as const,
+                              label: "Always",
+                              attrs: { "data-notif-turn-mode": "always" },
+                            },
+                          ]}
+                          onChange={(mode) =>
+                            updatePref({ notifications_turn_mode: mode })
+                          }
+                        />
                         <small class="settings-switch-desc">
                           Choose when desktop notifications appear after a turn completes.
                         </small>
@@ -6198,6 +5954,9 @@ export function Shell(p: {
               list.push({
                 label: target.starred ? "Unpin" : "Pin",
                 icon: () => <Pin />,
+                shortcut: binding("togglePin")
+                  ? pretty(binding("togglePin"))
+                  : undefined,
                 attrs: { "data-ctx-toggle-pin": "" },
                 onSelect: () => togglePinSession(target),
               });
@@ -6300,6 +6059,8 @@ export function Shell(p: {
             <ContextMenu
               x={menu().x}
               y={menu().y}
+              anchor={menu().anchor}
+              placement={menu().anchor ? "bottom-start" : undefined}
               items={items()}
               invoker={menu().invoker}
               mount={shellEl}
@@ -6366,7 +6127,7 @@ export function Shell(p: {
               });
             }
             list.push({
-              label: "Copy Project Path",
+              label: "Copy project path",
               icon: () => <Copy />,
               attrs: { "data-copy-project-path": "" },
               onSelect: () =>

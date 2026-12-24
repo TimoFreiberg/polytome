@@ -2056,7 +2056,7 @@ function FileViewer(
   let viewerEl: HTMLDivElement | undefined;
   let toolbarEl: HTMLDivElement | undefined;
   let overflowBtnEl: HTMLButtonElement | undefined;
-  let altsWrapEl: HTMLDivElement | undefined;
+  let altsToggleEl: HTMLButtonElement | undefined;
   let gotoPopoverEl: HTMLFormElement | undefined;
   let gotoInputEl: HTMLInputElement | undefined;
   let syncSeq = 0;
@@ -2160,27 +2160,6 @@ function FileViewer(
     setAltsOpen(false);
     setBannerDismissed(false);
     setShowRetainedDiff(false);
-  });
-
-  createEffect(() => {
-    if (!altsOpen()) return;
-    const onPointerDown = (ev: MouseEvent) => {
-      if (altsWrapEl && !altsWrapEl.contains(ev.target as Node)) {
-        setAltsOpen(false);
-      }
-    };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        ev.stopPropagation();
-        setAltsOpen(false);
-      }
-    };
-    window.addEventListener("mousedown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown, true);
-    onCleanup(() => {
-      window.removeEventListener("mousedown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown, true);
-    });
   });
 
   const requestKey = () =>
@@ -2937,8 +2916,9 @@ function FileViewer(
             </span>
           </nav>
           <Show when={alternatives().length > 0}>
-            <div class="file-alts" ref={altsWrapEl}>
+            <div class="file-alts">
               <button
+                ref={altsToggleEl}
                 type="button"
                 class="file-alts-toggle"
                 data-file-alternatives-toggle
@@ -2954,39 +2934,37 @@ function FileViewer(
                 <span aria-hidden="true">▾</span>
               </button>
               <Show when={altsOpen()}>
-                <div
+                <ContextMenu
+                  anchor={altsToggleEl}
+                  placement="bottom-end"
+                  gap={4}
+                  invoker={altsToggleEl}
                   class="file-alts-menu"
-                  data-file-alternatives-menu
-                  role="menu"
-                  aria-label="Other matching file locations"
-                >
-                  <For each={alternatives()}>
-                    {(alt) => {
-                      const ws = alt.workspace ?? workspaceNameForRel(alt.rel_path);
-                      return (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          class="file-alt-item"
-                          data-file-alternative={alt.rel_path}
-                          onClick={() => selectAlternative(alt)}
-                        >
-                          <span class="mono truncate">{alt.rel_path}</span>
-                          <Show when={ws}>
-                            {(w) => (
-                              <span
-                                class="file-ws-badge mono"
-                                data-workspace-badge={w()}
-                              >
-                                .workspaces/{w()}
-                              </span>
-                            )}
-                          </Show>
-                        </button>
-                      );
-                    }}
-                  </For>
-                </div>
+                  attrs={{ "data-file-alternatives-menu": "" }}
+                  ariaLabel="Other matching file locations"
+                  items={alternatives().map((alt): ContextMenuItem => {
+                    const ws =
+                      alt.workspace ?? workspaceNameForRel(alt.rel_path);
+                    return {
+                      label: alt.rel_path,
+                      labelClass: "mono",
+                      itemClass: "file-alt-item",
+                      attrs: { "data-file-alternative": alt.rel_path },
+                      trailing: ws
+                        ? () => (
+                            <span
+                              class="file-ws-badge mono"
+                              data-workspace-badge={ws}
+                            >
+                              .workspaces/{ws}
+                            </span>
+                          )
+                        : undefined,
+                      onSelect: () => selectAlternative(alt),
+                    };
+                  })}
+                  onClose={() => setAltsOpen(false)}
+                />
               </Show>
             </div>
           </Show>

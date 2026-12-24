@@ -9,12 +9,23 @@ import {
   useModalId,
 } from "./Modal";
 
+export type ContextMenuPlacement =
+  | "bottom-start"
+  | "bottom-end"
+  | "top-start"
+  | "top-end";
+
 export type ContextMenuItem =
   | {
       kind?: "item";
       id?: string;
+      role?: "menuitem" | "menuitemradio";
+      checked?: boolean;
       label: string;
+      labelClass?: string;
+      itemClass?: string;
       icon?: () => JSX.Element;
+      trailing?: () => JSX.Element;
       shortcut?: string;
       danger?: boolean;
       disabled?: boolean;
@@ -27,8 +38,11 @@ export type ContextMenuItem =
     };
 
 export interface ContextMenuProps {
-  x: number;
-  y: number;
+  x?: number;
+  y?: number;
+  anchor?: HTMLElement | null;
+  placement?: ContextMenuPlacement;
+  gap?: number;
   items: readonly ContextMenuItem[];
   onClose: () => void;
   invoker?: HTMLElement | null;
@@ -40,11 +54,16 @@ export interface ContextMenuProps {
 }
 
 const VIEWPORT_MARGIN = 8;
+const DEFAULT_ANCHOR_GAP = 4;
 const TYPEAHEAD_RESET_MS = 500;
 
 export function ContextMenu(p: ContextMenuProps) {
   let menuEl: HTMLDivElement | undefined;
-  const [pos, setPos] = createSignal({ x: p.x, y: p.y });
+  const [pos, setPos] = createSignal<{
+    x: number;
+    y: number;
+    maxHeight?: number;
+  }>({ x: p.x ?? VIEWPORT_MARGIN, y: p.y ?? VIEWPORT_MARGIN });
   const modalId = useModalId();
   const capturedInvoker =
     document.activeElement instanceof HTMLElement &&
@@ -54,7 +73,7 @@ export function ContextMenu(p: ContextMenuProps) {
       : null;
 
   function resolveInvoker(): HTMLElement | null {
-    const candidates = [p.invoker ?? null, capturedInvoker];
+    const candidates = [p.invoker ?? null, p.anchor ?? null, capturedInvoker];
     for (const candidate of candidates) {
       if (!candidate || !candidate.isConnected) continue;
       if (menuEl && menuEl.contains(candidate)) continue;
@@ -143,10 +162,113 @@ export function ContextMenu(p: ContextMenuProps) {
   });
 
   const hasAnyIcon = createMemo(() =>
-    normalizedItems().some((item) => item.kind !== "separator" && !!item.icon),
+    normalizedItems().some(
+      (item) =>
+        item.kind !== "separator" &&
+        (!!item.icon || item.role === "menuitemradio"),
+    ),
   );
 
-  function clampPosition(rawX: number, rawY: number) {
+  function computeAnchoredPosition(anchor: HTMLElement): {
+    x: number;
+    y: number;
+    maxHeight: number;
+  } {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const gap = p.gap ?? DEFAULT_ANCHOR_GAP;
+    const placement = p.placement ?? "bottom-start";
+    const rect = anchor.getBoundingClientRect();
+    const measuredW = menuEl ? Math.ceil(menuEl.getBoundingClientRect().width) : 0;
+    const menuW = Math.min(
+      measuredW > 0 ? measuredW : 200,
+      Math.max(120, vw - VIEWPORT_MARGIN * 2),
+    );
+    const measuredH = menuEl ? Math.ceil(menuEl.scrollHeight) : 0;
+    const naturalH = measuredH > 0 ? measuredH : 260;
+    const maxViewportH = Math.max(80, vh - VIEWPORT_MARGIN * 2);
+
+    const alignEnd = placement.endsWith("-end");
+    const rawX = alignEnd ? Math.round(rect.right - menuW) : Math.round(rect.left);
+    const x = Math.max(
+      VIEWPORT_MARGIN,
+      Math.min(rawX, vw - menuW - VIEWPORT_MARGIN),
+    );
+
+    const spaceBelow = Math.floor(vh - (rect.bottom + gap) - VIEWPORT_MARGIN);
+    const spaceAbove = Math.floor(rect.top - gap - VIEWPORT_MARGIN);
+    const preferTop = placement.startsWith("top-");
+
+    let y: number;
+    let maxHeight: number;
+    if (preferTop) {
+      if (naturalH <= spaceAbove) {
+        y = Math.max(VIEWPORT_MARGIN, Math.round(rect.top - gap - naturalH));
+        maxHeight = Math.max(80, spaceAbove);
+      } else if (naturalH <= spaceBelow) {
+        y = Math.round(rect.bottom + gap);
+        maxHeight = Math.max(80, spaceBelow);
+      } else if (spaceAbove >= spaceBelow && spaceAbove >= 100) {
+        maxHeight = Math.max(80, spaceAbove);
+        y = Math.max(
+          VIEWPORT_MARGIN,
+          Math.round(rect.top - gap - Math.min(naturalH, maxHeight)),
+        );
+      } else if (spaceBelow > spaceAbove && spaceBelow >= 100) {
+        y = Math.max(VIEWPORT_MARGIN, Math.round(rect.bottom + gap));
+        maxHeight = Math.max(80, Math.floor(vh - y - VIEWPORT_MARGIN));
+      } else {
+        maxHeight = maxViewportH;
+        y = Math.max(
+          VIEWPORT_MARGIN,
+          Math.min(
+            Math.round(rect.top - gap - Math.min(naturalH, maxHeight)),
+            vh - VIEWPORT_MARGIN - Math.min(naturalH, maxHeight),
+          ),
+        );
+      }
+    } else if (naturalH <= spaceBelow) {
+      y = Math.round(rect.bottom + gap);
+      maxHeight = Math.max(80, spaceBelow);
+    } else if (naturalH <= spaceAbove) {
+      y = Math.max(VIEWPORT_MARGIN, Math.round(rect.top - gap - naturalH));
+      maxHeight = Math.max(80, spaceAbove);
+    } else if (spaceBelow >= spaceAbove && spaceBelow >= 100) {
+      y = Math.max(VIEWPORT_MARGIN, Math.round(rect.bottom + gap));
+      maxHeight = Math.max(80, Math.floor(vh - y - VIEWPORT_MARGIN));
+    } else if (spaceAbove > spaceBelow && spaceAbove >= 100) {
+      maxHeight = Math.max(80, spaceAbove);
+      y = Math.max(
+        VIEWPORT_MARGIN,
+        Math.round(rect.top - gap - Math.min(naturalH, maxHeight)),
+      );
+    } else {
+      maxHeight = maxViewportH;
+      y = Math.max(
+        VIEWPORT_MARGIN,
+        Math.min(
+          Math.round(rect.bottom + gap),
+          vh - VIEWPORT_MARGIN - Math.min(naturalH, maxHeight),
+        ),
+      );
+    }
+    return { x, y, maxHeight: Math.min(maxHeight, maxViewportH) };
+  }
+
+  function updatePosition() {
+    if (p.anchor && p.anchor.isConnected) {
+      const next = computeAnchoredPosition(p.anchor);
+      setPos((prev) =>
+        prev.x === next.x &&
+        prev.y === next.y &&
+        prev.maxHeight === next.maxHeight
+          ? prev
+          : next,
+      );
+      return;
+    }
+    const rawX = p.x ?? VIEWPORT_MARGIN;
+    const rawY = p.y ?? VIEWPORT_MARGIN;
     if (!menuEl) {
       setPos({ x: rawX, y: rawY });
       return;
@@ -156,13 +278,30 @@ export function ContextMenu(p: ContextMenuProps) {
     const maxY = Math.max(VIEWPORT_MARGIN, window.innerHeight - rect.height - VIEWPORT_MARGIN);
     const nextX = Math.max(VIEWPORT_MARGIN, Math.min(rawX, maxX));
     const nextY = Math.max(VIEWPORT_MARGIN, Math.min(rawY, maxY));
-    setPos((prev) => (prev.x === nextX && prev.y === nextY ? prev : { x: nextX, y: nextY }));
+    setPos((prev) =>
+      prev.x === nextX && prev.y === nextY && prev.maxHeight === undefined
+        ? prev
+        : { x: nextX, y: nextY },
+    );
+  }
+
+  function scrollItemIntoView(el: HTMLButtonElement) {
+    if (!menuEl) return;
+    const itemTop = el.offsetTop;
+    const itemBottom = itemTop + el.offsetHeight;
+    if (itemTop < menuEl.scrollTop) {
+      menuEl.scrollTop = itemTop;
+    } else if (itemBottom > menuEl.scrollTop + menuEl.clientHeight) {
+      menuEl.scrollTop = itemBottom - menuEl.clientHeight;
+    }
   }
 
   function getEnabledItems(): HTMLButtonElement[] {
     if (!menuEl) return [];
     return Array.from(
-      menuEl.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])'),
+      menuEl.querySelectorAll<HTMLButtonElement>(
+        '[role="menuitem"]:not([disabled]), [role="menuitemradio"]:not([disabled])',
+      ),
     );
   }
 
@@ -172,8 +311,11 @@ export function ContextMenu(p: ContextMenuProps) {
   }
 
   createEffect(() => {
-    const rawX = p.x;
-    const rawY = p.y;
+    void p.x;
+    void p.y;
+    void p.anchor;
+    void p.placement;
+    void p.gap;
     let typeaheadBuffer = "";
     let typeaheadTimer: number | undefined;
 
@@ -199,19 +341,34 @@ export function ContextMenu(p: ContextMenuProps) {
       return null;
     }
 
-    setPos({ x: rawX, y: rawY });
-    clampPosition(rawX, rawY);
+    let scrollListening = false;
+    updatePosition();
     const rafId = requestAnimationFrame(() => {
-      clampPosition(rawX, rawY);
-      const first = getEnabledItems()[0];
-      if (first) {
-        first.focus({ preventScroll: true });
-        first.scrollIntoView({ block: "nearest" });
+      updatePosition();
+      const items = getEnabledItems();
+      const initial =
+        items.find(
+          (el) =>
+            el.getAttribute("role") === "menuitemradio" &&
+            el.getAttribute("aria-checked") === "true",
+        ) ?? items[0];
+      if (initial) {
+        initial.focus({ preventScroll: true });
+        scrollItemIntoView(initial);
       }
+      window.addEventListener("scroll", onScroll, true);
+      scrollListening = true;
     });
 
     const onPointerDown = (ev: PointerEvent) => {
       if (menuEl && ev.target instanceof Node && menuEl.contains(ev.target)) {
+        return;
+      }
+      if (
+        p.anchor &&
+        ev.target instanceof Node &&
+        p.anchor.contains(ev.target)
+      ) {
         return;
       }
       p.onClose();
@@ -269,7 +426,7 @@ export function ContextMenu(p: ContextMenuProps) {
         const nextItem = items[nextIdx];
         if (nextItem) {
           nextItem.focus({ preventScroll: true });
-          nextItem.scrollIntoView({ block: "nearest" });
+          scrollItemIntoView(nextItem);
         }
         return;
       }
@@ -312,7 +469,7 @@ export function ContextMenu(p: ContextMenuProps) {
         }
         if (match) {
           match.focus({ preventScroll: true });
-          match.scrollIntoView({ block: "nearest" });
+          scrollItemIntoView(match);
         }
       }
     };
@@ -324,7 +481,7 @@ export function ContextMenu(p: ContextMenuProps) {
       p.onClose();
     };
 
-    const onResize = () => clampPosition(rawX, rawY);
+    const onResize = () => updatePosition();
     const onBlur = () => p.onClose();
 
     const ownerId = ownerModalId();
@@ -337,7 +494,6 @@ export function ContextMenu(p: ContextMenuProps) {
 
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", onResize);
     window.addEventListener("blur", onBlur);
 
@@ -347,7 +503,9 @@ export function ContextMenu(p: ContextMenuProps) {
       cancelAnimationFrame(rafId);
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("scroll", onScroll, true);
+      if (scrollListening) {
+        window.removeEventListener("scroll", onScroll, true);
+      }
       window.removeEventListener("resize", onResize);
       window.removeEventListener("blur", onBlur);
     });
@@ -368,6 +526,9 @@ export function ContextMenu(p: ContextMenuProps) {
         style={{
           left: `${pos().x}px`,
           top: `${pos().y}px`,
+          ...(pos().maxHeight !== undefined
+            ? { "max-height": `${pos().maxHeight}px` }
+            : {}),
         }}
       >
         <For each={normalizedItems()}>
@@ -377,16 +538,38 @@ export function ContextMenu(p: ContextMenuProps) {
             ) : (
               <button
                 type="button"
-                role="menuitem"
-                class="context-menu-item"
-                classList={{ danger: !!item.danger }}
+                role={item.role ?? "menuitem"}
+                aria-checked={
+                  item.role === "menuitemradio" ? !!item.checked : undefined
+                }
+                class={
+                  item.itemClass
+                    ? `context-menu-item ${item.itemClass}`
+                    : "context-menu-item"
+                }
+                classList={{
+                  danger: !!item.danger,
+                  active: item.role === "menuitemradio" && !!item.checked,
+                }}
                 disabled={item.disabled}
                 title={item.title}
                 {...(item.attrs ?? {})}
-                onClick={() => {
+                onClick={(ev) => {
                   if (item.disabled) return;
+                  const wasKeyboard = ev.detail === 0;
+                  const invoker = wasKeyboard ? resolveInvoker() : null;
                   p.onClose();
                   item.onSelect();
+                  if (
+                    wasKeyboard &&
+                    invoker &&
+                    invoker.isConnected &&
+                    (!document.activeElement ||
+                      document.activeElement === document.body ||
+                      document.activeElement === document.documentElement)
+                  ) {
+                    invoker.focus({ preventScroll: true });
+                  }
                 }}
               >
                 <Show when={hasAnyIcon()}>
@@ -394,9 +577,18 @@ export function ContextMenu(p: ContextMenuProps) {
                     {item.icon?.()}
                   </span>
                 </Show>
-                <span class="context-menu-label fill truncate">
+                <span
+                  class={
+                    item.labelClass
+                      ? `context-menu-label fill truncate ${item.labelClass}`
+                      : "context-menu-label fill truncate"
+                  }
+                >
                   {item.label}
                 </span>
+                <Show when={item.trailing}>
+                  <span class="context-menu-trailing">{item.trailing?.()}</span>
+                </Show>
                 <Show when={item.shortcut}>
                   <kbd class="context-menu-shortcut">{item.shortcut}</kbd>
                 </Show>

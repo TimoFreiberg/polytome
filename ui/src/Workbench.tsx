@@ -11,6 +11,7 @@ import {
 } from "solid-js";
 import { Portal } from "solid-js/web";
 import {
+  Ellipsis,
   Layers,
   PanelRight,
   Server,
@@ -18,6 +19,7 @@ import {
   X,
 } from "lucide-solid";
 import { hasOpenModal } from "./Modal";
+import { shortcutTitle } from "./Tooltip";
 import type {
   ResolvedTranscriptPath,
   SessionWorkbenchState,
@@ -123,6 +125,12 @@ export function Workbench(p: {
   onLayoutChange?: (layout: WorkbenchLayout) => void;
   onOpenSearch?: (initialQuery?: string) => void;
   onRecentFile?: (relPath: string) => void;
+  onOpenSessionMenu?: (opts: {
+    x?: number;
+    y?: number;
+    anchor?: HTMLElement | null;
+    invoker?: HTMLElement | null;
+  }) => void;
 }) {
   const sessionId = p.session.id;
   const storageKey = "workbench:" + sessionId;
@@ -168,6 +176,7 @@ export function Workbench(p: {
     initialLayout === "full" ? "full" : "split";
   let workbenchEl!: HTMLDivElement;
   let mainEl!: HTMLElement;
+  let titleActionsEl: HTMLButtonElement | undefined;
   let scrollPersistTimer: number | undefined;
   let pendingScrollFlush = false;
   let stopResizeDrag: (() => void) | undefined;
@@ -1260,15 +1269,51 @@ export function Workbench(p: {
           </div>
         </Show>
         <div class="bar workbench-bar" data-tauri-drag-region>
-          <div class="wb-bar-head" data-tauri-drag-region="deep">
-            <Show when={p.session.host && p.session.host !== "local"}>
-              <span class="wb-host" role="img"
-                aria-label={`SSH · ${p.session.host.replace(/^ssh:/, "")}`}
-                title={`SSH · ${p.session.host.replace(/^ssh:/, "")}`}>
-                <Server />
-              </span>
+          <div
+            class="wb-bar-head"
+            onContextMenu={(e) => {
+              if (!p.onOpenSessionMenu) return;
+              e.preventDefault();
+              p.onOpenSessionMenu({
+                x: e.clientX,
+                y: e.clientY,
+                invoker: titleActionsEl ?? (e.currentTarget as HTMLElement),
+              });
+            }}
+          >
+            <div class="wb-bar-title" data-tauri-drag-region="deep">
+              <Show when={p.session.host && p.session.host !== "local"}>
+                <span
+                  class="wb-host"
+                  role="img"
+                  aria-label={`SSH · ${p.session.host.replace(/^ssh:/, "")}`}
+                  title={`SSH · ${p.session.host.replace(/^ssh:/, "")}`}
+                >
+                  <Server />
+                </span>
+              </Show>
+              <span class="truncate">{p.session.title}</span>
+            </div>
+            <Show when={p.onOpenSessionMenu}>
+              <button
+                ref={titleActionsEl}
+                type="button"
+                class="wb-title-actions"
+                data-session-title-actions
+                aria-label="Session actions"
+                aria-haspopup="menu"
+                title="Session actions"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  p.onOpenSessionMenu?.({
+                    anchor: e.currentTarget,
+                    invoker: e.currentTarget,
+                  });
+                }}
+              >
+                <Ellipsis />
+              </button>
             </Show>
-            <span class="truncate">{p.session.title}</span>
           </div>
           <Show when={p.session.reloadStatus}>
             {(st) => (
@@ -1382,11 +1427,10 @@ export function Workbench(p: {
               class="wb-overview-trigger"
               data-overview-trigger
               data-overview-attention={overviewAttention() ? "true" : undefined}
-              title={
-                binding("overview")
-                  ? `Session overview (${pretty(binding("overview"))})`
-                  : "Session overview"
-              }
+              title={shortcutTitle(
+                "Session overview",
+                binding("overview") ? pretty(binding("overview")) : undefined,
+              )}
               aria-label="Overview"
               aria-haspopup="dialog"
               aria-expanded={overviewOpen()}
@@ -1411,11 +1455,12 @@ export function Workbench(p: {
                 type="button"
                 class="wb-drawer-toggle"
                 data-toggle-drawer
-                title={
+                title={shortcutTitle(
+                  "Expand right sidebar",
                   binding("toggleDrawer")
-                    ? `Expand right sidebar (${pretty(binding("toggleDrawer"))})`
-                    : "Expand right sidebar"
-                }
+                    ? pretty(binding("toggleDrawer"))
+                    : undefined,
+                )}
                 aria-label="Expand right sidebar"
                 aria-expanded={false}
                 onClick={() => toggleSidebar()}

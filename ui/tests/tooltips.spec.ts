@@ -165,7 +165,7 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     // Collapse sidebar so [data-quick-nav] is visible in the topbar.
     await p.locator("[data-sidebar-toggle]").click();
     const quickNavBtn = p.locator("[data-quick-nav]");
-    await expect(quickNavBtn).toHaveAttribute("title", "Quick navigate");
+    await expect(quickNavBtn).toHaveAttribute("title", /^Quick navigate \(.+\)$/);
 
     // Hover: native title is stashed and removed while custom tooltip is shown.
     await quickNavBtn.hover();
@@ -173,13 +173,13 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     await expect(quickNavBtn).not.toHaveAttribute("title", /.+/);
     await expect(quickNavBtn).toHaveAttribute(
       "data-pt-title-stash",
-      "Quick navigate",
+      /^Quick navigate \(.+\)$/,
     );
 
     // Mouseleave: native title is restored cleanly and tooltip disappears.
     await p.mouse.move(640, 420);
     await expect(p.locator("[data-pt-tooltip]")).toHaveCount(0);
-    await expect(quickNavBtn).toHaveAttribute("title", "Quick navigate");
+    await expect(quickNavBtn).toHaveAttribute("title", /^Quick navigate \(.+\)$/);
     await expect(quickNavBtn).not.toHaveAttribute("data-pt-title-stash", /.+/);
 
     // Hover sidebar toggle and click: native title is restored and tooltip dismisses immediately.

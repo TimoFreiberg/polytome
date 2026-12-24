@@ -889,15 +889,16 @@ test("sidebar shows calm idle relative timestamps without Cache countdown and ex
     p.locator('aside.sidebar .session[data-session-id="f"] [data-session-time]'),
   ).toHaveCount(0);
 
-  // Single-session right-click menu exposes Rename and Pin / Unpin.
+  // Single-session right-click menu exposes Rename and Pin / Unpin (with shortcut hint).
   await idleRow.click({ button: "right" });
   const ctxPin = p.locator("[data-ctx-toggle-pin]");
-  await expect(ctxPin).toHaveText("Pin");
+  await expect(ctxPin.locator(".context-menu-label")).toHaveText("Pin");
+  await expect(ctxPin.locator(".context-menu-shortcut")).toBeVisible();
   await ctxPin.click();
   await expect(idleRow).toHaveAttribute("data-session-pinned", "true");
 
   await idleRow.click({ button: "right" });
-  await expect(p.locator("[data-ctx-toggle-pin]")).toHaveText("Unpin");
+  await expect(p.locator("[data-ctx-toggle-pin] .context-menu-label")).toHaveText("Unpin");
   await p.locator("[data-ctx-rename]").click();
   const renameInput = p.locator("[data-rename-session]");
   await expect(renameInput).toBeVisible();

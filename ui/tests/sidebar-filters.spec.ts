@@ -631,7 +631,7 @@ test.describe("N4 sidebar pinning and activity filters", () => {
     ).toBeLessThanOrEqual(2);
   });
 
-  test("auto-expands collapsed projects while filtered without mutating fold, shows dismissible chip + Mark all read, pin badges/dividers, and session snooze", async ({
+  test("auto-expands collapsed projects while filtered without mutating fold, shows dismissible chip without duplicate Mark all read, pin badges/dividers, and session snooze", async ({
     page: p,
   }) => {
     p.on("pageerror", (err) => {
@@ -670,7 +670,7 @@ test.describe("N4 sidebar pinning and activity filters", () => {
     await p.locator("[data-sidebar-filter-trigger]").click();
     await p.locator('[data-filter-option="waiting"]').click();
     await expect(p.locator("[data-sidebar-active-filter]")).toBeVisible();
-    await expect(p.locator("[data-sidebar-mark-all-read]")).toBeVisible();
+    await expect(p.locator("[data-sidebar-mark-all-read]")).toHaveCount(0);
     await expect(p.locator('[data-session-id="c"]')).toBeVisible();
 
     const storedFoldDuringFilter = await p.evaluate(() =>
@@ -678,9 +678,10 @@ test.describe("N4 sidebar pinning and activity filters", () => {
     );
     expect(storedFoldDuringFilter).toContain("atlas");
 
-    // Direct "Mark all read" clears unread sessions.
-    await p.locator("[data-sidebar-mark-all-read]").click();
-    await expect(p.locator("[data-sidebar-mark-all-read]")).toHaveCount(0);
+    // "Mark all as read" lives in the filter menu (no duplicate chip button).
+    await p.locator("[data-sidebar-filter-trigger]").click();
+    await expect(p.locator("[data-clear-all-unreads]")).toHaveText("Mark all as read");
+    await p.locator("[data-clear-all-unreads]").click();
 
     // Dismiss active filter chip -> "atlas" returns to its collapsed state.
     await p.locator("[data-sidebar-active-filter-dismiss]").click();
