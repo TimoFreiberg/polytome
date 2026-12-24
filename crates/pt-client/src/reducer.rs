@@ -4158,23 +4158,28 @@ impl SessionReducer {
                 && incoming.payload.get("questions").is_none();
             let existing_is_preview = existing.payload.get("preview").is_some()
                 && existing.payload.get("questions").is_none();
+            let before = existing.clone();
+            if incoming_is_preview && !existing_is_preview {
+                if existing.registered_at.is_none() {
+                    existing.registered_at = incoming.registered_at;
+                }
+                return *existing != before;
+            }
             existing.kind = incoming.kind;
             if incoming.prompt_id.is_some() {
                 existing.prompt_id = incoming.prompt_id;
             }
-            if incoming.subagent_handle.is_some() {
+            if !incoming_is_preview || incoming.subagent_handle.is_some() {
                 existing.subagent_handle = incoming.subagent_handle;
             }
             if existing.registered_at.is_none() {
                 existing.registered_at = incoming.registered_at;
             }
-            if incoming.question.is_some() {
+            if !incoming_is_preview || incoming.question.is_some() {
                 existing.question = incoming.question;
             }
-            if !(incoming_is_preview && !existing_is_preview) {
-                existing.payload = incoming.payload;
-            }
-            return true;
+            existing.payload = incoming.payload;
+            return *existing != before;
         }
         self.interrogatives.push(incoming);
         true
@@ -5810,17 +5815,7 @@ impl SessionReducer {
                 .retain(|interrogative| ids.contains(&interrogative.id));
             for event in &incoming {
                 if let Some(pending) = pending_interrogative_from_event(event, None) {
-                    if let Some(existing) = self
-                        .interrogatives
-                        .iter_mut()
-                        .find(|existing| existing.id == pending.id)
-                    {
-                        if existing.registered_at.is_none() {
-                            existing.registered_at = pending.registered_at;
-                        }
-                    } else {
-                        self.interrogatives.push(pending);
-                    }
+                    self.upsert_interrogative(pending);
                 }
             }
             if before != self.interrogatives {
@@ -9470,5 +9465,130 @@ mod tests {
                 TurnContentOrderItem::ActivityGroup { group_id }
                     if group_id == &t1.activity_groups[0].group_id
             )));
+    }
+
+    #[test]
+    fn apply_state_snapshot_updates_existing_pending_interrogative_payload() {
+        let mut reducer = test_reducer();
+
+        // Seed an existing permission interrogative with a registration timestamp and `echo FIRST`.
+        let initial_event: DaemonEvent = serde_json::from_value(serde_json::json!({
+            "type": "interrogative",
+            "interrogative_id": "perm-1",
+            "prompt_id": "prompt-1",
+            "interrogative_type": "permission",
+            "question": "Run shell command?",
+            "permission_tool_call": {
+                "tool_use_id": "tu-1",
+                "tool_name": "Bash",
+                "input": { "command": "echo FIRST" }
+            },
+            "permission_candidate_rule": {
+                "candidate_rule_raw": "Bash(echo FIRST)",
+                "candidate_rule_resolved_today": "Bash(echo FIRST)",
+                "keep_targets": ["session", "project_local"],
+                "default_target": "session",
+                "floor_context": {}
+            }
+        }))
+        .expect("decode initial permission interrogative");
+        let initial_pending =
+            pending_interrogative_from_event(&initial_event, Some("2026-12-24T15:00:00Z"))
+                .expect("project initial permission interrogative");
+        assert!(reducer.upsert_interrogative(initial_pending));
+
+        // State snapshot refresh with the SAME interrogative_id and question,
+        // but a different command (`echo SECOND`) and candidate rule.
+        let updated_state: SessionStateSnapshot = serde_json::from_value(serde_json::json!({
+            "session_id": "sess-turn-tracker",
+            "active_facet": "default",
+            "pending_interrogatives": [
+                {
+                    "type": "interrogative",
+                    "interrogative_id": "perm-1",
+                    "prompt_id": "prompt-1",
+                    "interrogative_type": "permission",
+                    "question": "Run shell command?",
+                    "permission_tool_call": {
+                        "tool_use_id": "tu-2",
+                        "tool_name": "Bash",
+                        "input": { "command": "echo SECOND" }
+                    },
+                    "permission_candidate_rule": {
+                        "candidate_rule_raw": "Bash(echo SECOND)",
+                        "candidate_rule_resolved_today": "Bash(echo SECOND)",
+                        "keep_targets": ["session"],
+                        "default_target": "session",
+                        "floor_context": {}
+                    }
+                }
+            ]
+        }))
+        .expect("decode updated SessionStateSnapshot");
+
+        let events = reducer.apply_state_snapshot(updated_state.clone(), &[]);
+        let emitted = events.iter().find_map(|event| match event {
+            BridgeEvent::SessionInterrogativesUpdated { interrogatives, .. } => {
+                Some(interrogatives)
+            }
+            _ => None,
+        });
+        let interrogatives =
+            emitted.expect("state snapshot payload change must emit SessionInterrogativesUpdated");
+        assert_eq!(interrogatives.len(), 1);
+        let updated = &interrogatives[0];
+        assert_eq!(updated.id, "perm-1");
+        assert_eq!(
+            updated.registered_at.as_deref(),
+            Some("2026-12-24T15:00:00Z"),
+            "existing registered_at should be preserved across snapshot refresh"
+        );
+        assert_eq!(
+            updated
+                .payload
+                .get("permission_tool_call")
+                .and_then(|v| v.get("input"))
+                .and_then(|v| v.get("command"))
+                .and_then(|v| v.as_str()),
+            Some("echo SECOND")
+        );
+        assert_eq!(
+            updated
+                .payload
+                .get("permission_candidate_rule")
+                .and_then(|v| v.get("candidate_rule_raw"))
+                .and_then(|v| v.as_str()),
+            Some("Bash(echo SECOND)")
+        );
+
+        // Re-applying the identical snapshot should not emit a redundant interrogatives update.
+        let repeat_events = reducer.apply_state_snapshot(updated_state, &[]);
+        assert!(
+            !repeat_events
+                .iter()
+                .any(|event| matches!(event, BridgeEvent::SessionInterrogativesUpdated { .. })),
+            "unchanged snapshot refresh should not emit redundant SessionInterrogativesUpdated"
+        );
+
+        // A late preview record for the same ID must not clobber the full payload or question.
+        let preview = pending_from_preview(
+            "perm-1",
+            "permission",
+            None,
+            Some("2026-12-24T15:05:00Z"),
+        );
+        assert!(
+            !reducer.upsert_interrogative(preview),
+            "preview arriving after full event with registered_at should be a no-op"
+        );
+        assert_eq!(
+            reducer.interrogatives[0]
+                .payload
+                .get("permission_tool_call")
+                .and_then(|v| v.get("input"))
+                .and_then(|v| v.get("command"))
+                .and_then(|v| v.as_str()),
+            Some("echo SECOND")
+        );
     }
 }

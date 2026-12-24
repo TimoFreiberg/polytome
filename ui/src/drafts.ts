@@ -2150,51 +2150,237 @@ function normalizeInterviewKey(rawKey: string): string | null {
   return null;
 }
 
+function canonicalizeFingerprintValue(value: unknown): unknown {
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean"
+  ) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeFingerprintValue(item));
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort()) {
+      const v = value[key];
+      if (v !== undefined) {
+        out[key] = canonicalizeFingerprintValue(v);
+      }
+    }
+    return out;
+  }
+  return value === undefined ? null : String(value);
+}
+
+function nonEmptyFingerprintString(v: unknown): string {
+  return typeof v === "string" && v.length > 0 ? v : "";
+}
+
 export function interviewRequestFingerprint(
   request: PendingInterrogative,
 ): string {
-  const payload = (request.payload ?? {}) as {
-    questions?: InterviewQuestionMeta[];
-    clarification_options?: { label: string; key?: string; id?: string }[];
-    plan_text?: string;
-    title?: string;
-    question?: string;
-    proposed_summary?: string;
-    text?: string;
+  const payload = (
+    isPlainObject(request.payload) ? request.payload : {}
+  ) as {
+    questions?: {
+      id: string;
+      question?: unknown;
+      context?: unknown;
+      mode: "single_select" | "multi_select" | "text";
+      options?: {
+        id: string;
+        label?: unknown;
+        description?: unknown;
+        justification?: unknown;
+      }[];
+      allow_free_text?: boolean;
+    }[];
+    clarification_options?: { label?: unknown; key?: unknown; id?: unknown }[];
+    plan_text?: unknown;
+    plan_path?: unknown;
+    display_path?: unknown;
+    target_facet?: unknown;
+    proposed_file_path?: unknown;
+    title?: unknown;
+    command?: unknown;
+    question?: unknown;
+    proposed_summary?: unknown;
+    text?: unknown;
+    interrogative_type?: unknown;
+    action_labels?: unknown;
+    permission_tool_call?: unknown;
+    permission_candidate_rule?: unknown;
+    permission_classifier_unsure_report?: unknown;
+    extension_context?: unknown;
+    raw_event?: unknown;
+    raw_payload?: unknown;
   };
-  const questions =
-    request.kind === "ask_user_question" && Array.isArray(payload.questions)
-      ? payload.questions.map((q) => ({
-          id: q.id,
-          mode: q.mode,
-          allow_free_text: Boolean(q.allow_free_text),
-          options: (q.options ?? []).map((o) => o.id),
+  const title = nonEmptyFingerprintString(payload.title);
+  const interrogativeType =
+    payload.interrogative_type !== undefined
+      ? canonicalizeFingerprintValue(payload.interrogative_type)
+      : null;
+
+  if (request.kind === "ask_user_question" && Array.isArray(payload.questions)) {
+    const questions = payload.questions.map((q) => ({
+      id: q.id,
+      question: typeof q.question === "string" ? q.question : "",
+      context: typeof q.context === "string" ? q.context : "",
+      mode: q.mode,
+      allow_free_text: Boolean(q.allow_free_text),
+      options: (q.options ?? []).map((o) => ({
+        id: o.id,
+        label: typeof o.label === "string" ? o.label : "",
+        description: typeof o.description === "string" ? o.description : "",
+        justification: typeof o.justification === "string" ? o.justification : "",
+      })),
+    }));
+    return JSON.stringify({
+      kind: request.kind,
+      title,
+      questions,
+    });
+  }
+
+  if (request.kind === "permission") {
+    const prompt =
+      nonEmptyFingerprintString(payload.proposed_summary) ||
+      nonEmptyFingerprintString(payload.question) ||
+      nonEmptyFingerprintString(request.question) ||
+      nonEmptyFingerprintString(payload.text);
+    const hasStructured =
+      Boolean(prompt) ||
+      payload.command !== undefined ||
+      payload.permission_tool_call !== undefined ||
+      payload.permission_candidate_rule !== undefined ||
+      payload.permission_classifier_unsure_report !== undefined;
+    return JSON.stringify({
+      kind: request.kind,
+      title,
+      prompt,
+      command:
+        payload.command !== undefined
+          ? canonicalizeFingerprintValue(payload.command)
+          : null,
+      permission_tool_call:
+        payload.permission_tool_call !== undefined
+          ? canonicalizeFingerprintValue(payload.permission_tool_call)
+          : null,
+      permission_candidate_rule:
+        payload.permission_candidate_rule !== undefined
+          ? canonicalizeFingerprintValue(payload.permission_candidate_rule)
+          : null,
+      permission_classifier_unsure_report:
+        payload.permission_classifier_unsure_report !== undefined
+          ? canonicalizeFingerprintValue(
+              payload.permission_classifier_unsure_report,
+            )
+          : null,
+      fallback_payload: hasStructured
+        ? null
+        : canonicalizeFingerprintValue(request.payload),
+    });
+  }
+
+  if (request.kind === "plan_handoff") {
+    const planText = nonEmptyFingerprintString(payload.plan_text);
+    const prompt =
+      planText ||
+      nonEmptyFingerprintString(payload.proposed_summary) ||
+      nonEmptyFingerprintString(payload.question) ||
+      nonEmptyFingerprintString(request.question) ||
+      nonEmptyFingerprintString(payload.text);
+    return JSON.stringify({
+      kind: request.kind,
+      title,
+      plan_text: planText,
+      prompt,
+      plan_path: nonEmptyFingerprintString(payload.plan_path),
+      display_path: nonEmptyFingerprintString(payload.display_path),
+      target_facet: nonEmptyFingerprintString(payload.target_facet),
+      action_labels:
+        payload.action_labels !== undefined
+          ? canonicalizeFingerprintValue(payload.action_labels)
+          : null,
+    });
+  }
+
+  if (request.kind === "clarification") {
+    const prompt =
+      nonEmptyFingerprintString(payload.proposed_summary) ||
+      nonEmptyFingerprintString(payload.question) ||
+      nonEmptyFingerprintString(request.question) ||
+      nonEmptyFingerprintString(payload.text);
+    const clarificationOptions = Array.isArray(payload.clarification_options)
+      ? payload.clarification_options.map((o) => ({
+          id: typeof o.id === "string" ? o.id : null,
+          key: typeof o.key === "string" ? o.key : null,
+          label: typeof o.label === "string" ? o.label : "",
         }))
       : [];
-  const clarificationOptions =
-    request.kind === "clarification" &&
-    Array.isArray(payload.clarification_options)
-      ? payload.clarification_options.map((o) => o.id ?? o.key ?? o.label)
-      : [];
-  const prompt =
-    questions.length > 0
-      ? ""
-      : (request.kind === "plan_handoff" &&
-        typeof payload.plan_text === "string"
-          ? payload.plan_text
-          : "") ||
-        (typeof payload.proposed_summary === "string"
-          ? payload.proposed_summary
-          : "") ||
-        (typeof payload.question === "string" ? payload.question : "") ||
-        (typeof request.question === "string" ? request.question : "") ||
-        (typeof payload.text === "string" ? payload.text : "") ||
-        "";
+    return JSON.stringify({
+      kind: request.kind,
+      title,
+      prompt,
+      clarification_options: clarificationOptions,
+      extension_context:
+        payload.extension_context !== undefined
+          ? canonicalizeFingerprintValue(payload.extension_context)
+          : null,
+    });
+  }
+
+  if (
+    request.kind === "goal_proposal" ||
+    request.kind === "confirmation" ||
+    request.kind === "capability"
+  ) {
+    const prompt =
+      nonEmptyFingerprintString(payload.proposed_summary) ||
+      nonEmptyFingerprintString(payload.question) ||
+      nonEmptyFingerprintString(request.question) ||
+      nonEmptyFingerprintString(payload.text);
+    return JSON.stringify({
+      kind: request.kind,
+      title,
+      prompt,
+      proposed_file_path: nonEmptyFingerprintString(payload.proposed_file_path),
+      action_labels:
+        payload.action_labels !== undefined
+          ? canonicalizeFingerprintValue(payload.action_labels)
+          : null,
+      extension_context:
+        payload.extension_context !== undefined
+          ? canonicalizeFingerprintValue(payload.extension_context)
+          : null,
+      fallback_payload: prompt
+        ? null
+        : canonicalizeFingerprintValue(request.payload),
+    });
+  }
+
+  // Unknown or unrecognized interrogative kind: never interpret `questions` or
+  // `plan_text`, but capture the full raw payload rendered in the details view.
+  const unknownPrompt =
+    nonEmptyFingerprintString(payload.question) ||
+    nonEmptyFingerprintString(request.question) ||
+    nonEmptyFingerprintString(payload.proposed_summary) ||
+    nonEmptyFingerprintString(payload.text);
+  const rawUnsupported =
+    payload.raw_event !== undefined
+      ? payload.raw_event
+      : payload.raw_payload !== undefined
+        ? payload.raw_payload
+        : request.payload;
   return JSON.stringify({
     kind: request.kind,
-    questions,
-    clarification_options: clarificationOptions,
-    prompt,
+    title,
+    interrogative_type: interrogativeType,
+    prompt: unknownPrompt,
+    unsupported_payload: canonicalizeFingerprintValue(rawUnsupported),
   });
 }
 

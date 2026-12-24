@@ -554,14 +554,21 @@ export function createSessionViewsStore(opts?: {
             if (
               existing &&
               existing.kind === item.kind &&
+              (existing.question ?? null) === (item.question ?? null) &&
+              (existing.prompt_id ?? null) === (item.prompt_id ?? null) &&
+              (existing.subagent_handle ?? null) ===
+                (item.subagent_handle ?? null) &&
+              (existing.registered_at ?? null) ===
+                (item.registered_at ?? null) &&
               JSON.stringify(existing.payload) === JSON.stringify(item.payload)
             ) {
               return existing;
             }
             return {
               ...item,
-              payload:
-                item.payload && typeof item.payload === "object"
+              payload: Array.isArray(item.payload)
+                ? [...item.payload]
+                : item.payload && typeof item.payload === "object"
                   ? { ...(item.payload as Record<string, unknown>) }
                   : item.payload,
             };

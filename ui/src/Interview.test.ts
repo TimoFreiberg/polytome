@@ -164,7 +164,7 @@ describe("Interview draft keying, fingerprinting, and validation (H5, M10, M11)"
     expect(restored.feedback).toBe("preserved feedback");
   });
 
-  it("ignores questions and plan_text on unknown interrogatives during draft init and fingerprinting", () => {
+  it("ignores questions and plan_text semantics on unknown interrogatives while fingerprinting raw payload identity", () => {
     const unknownWithHostileFields: PendingInterrogative = {
       id: "unk-hostile",
       kind: "unknown",
@@ -195,8 +195,138 @@ describe("Interview draft keying, fingerprinting, and validation (H5, M10, M11)"
         question: "Approve custom action?",
       },
     };
-    expect(interviewRequestFingerprint(unknownWithHostileFields)).toBe(
+    // Because Interview renders the raw payload fallback when raw_event/raw_payload
+    // are absent, different raw payloads must produce different fingerprints.
+    expect(interviewRequestFingerprint(unknownWithHostileFields)).not.toBe(
       interviewRequestFingerprint(unknownWithoutSpoof),
+    );
+
+    const unknownRawEventA: PendingInterrogative = {
+      id: "unk-raw",
+      kind: "unknown",
+      question: "Approve custom action?",
+      payload: {
+        interrogative_type: "budget_approval",
+        question: "Approve custom action?",
+        raw_event: { type: "interrogative", amount: 10 },
+      },
+    };
+    const unknownRawEventB: PendingInterrogative = {
+      id: "unk-raw",
+      kind: "unknown",
+      question: "Approve custom action?",
+      payload: {
+        interrogative_type: "budget_approval",
+        question: "Approve custom action?",
+        raw_event: { type: "interrogative", amount: 99 },
+      },
+    };
+    expect(interviewRequestFingerprint(unknownRawEventA)).not.toBe(
+      interviewRequestFingerprint(unknownRawEventB),
+    );
+  });
+
+  it("changes fingerprint when permission command, candidate rule, persistence targets, or wording change", () => {
+    const permBase: PendingInterrogative = {
+      id: "perm-1",
+      kind: "permission",
+      question: "Run shell command?",
+      registered_at: "2026-12-24T15:00:00Z",
+      payload: {
+        question: "Run shell command?",
+        permission_tool_call: {
+          tool_use_id: "tu-1",
+          tool_name: "Bash",
+          input: { command: "echo FIRST", cwd: "/repo" },
+        },
+        permission_candidate_rule: {
+          candidate_rule_raw: "Bash(echo FIRST)",
+          keep_targets: ["session", "project_local"],
+        },
+      },
+    };
+    const fpBase = interviewRequestFingerprint(permBase);
+
+    // Non-consequential metadata (registered_at, object key order) must keep the same fingerprint.
+    const sameSemanticsDifferentOrder: PendingInterrogative = {
+      ...permBase,
+      registered_at: "2026-12-24T15:05:00Z",
+      payload: {
+        question: "Run shell command?",
+        permission_tool_call: {
+          tool_name: "Bash",
+          tool_use_id: "tu-1",
+          input: { cwd: "/repo", command: "echo FIRST" },
+        },
+        permission_candidate_rule: {
+          keep_targets: ["session", "project_local"],
+          candidate_rule_raw: "Bash(echo FIRST)",
+        },
+      },
+    };
+    expect(interviewRequestFingerprint(sameSemanticsDifferentOrder)).toBe(fpBase);
+
+    // Different command under the same id + question must change fingerprint.
+    const changedCommand: PendingInterrogative = {
+      ...permBase,
+      payload: {
+        ...(permBase.payload as Record<string, unknown>),
+        permission_tool_call: {
+          tool_use_id: "tu-1",
+          tool_name: "Bash",
+          input: { command: "echo SECOND", cwd: "/repo" },
+        },
+      },
+    };
+    expect(interviewRequestFingerprint(changedCommand)).not.toBe(fpBase);
+
+    // Different candidate rule or persistence targets must change fingerprint.
+    const changedTargets: PendingInterrogative = {
+      ...permBase,
+      payload: {
+        ...(permBase.payload as Record<string, unknown>),
+        permission_candidate_rule: {
+          candidate_rule_raw: "Bash(echo FIRST)",
+          keep_targets: ["session"],
+        },
+      },
+    };
+    expect(interviewRequestFingerprint(changedTargets)).not.toBe(fpBase);
+
+    // Different classifier report must change fingerprint.
+    const changedClassifier: PendingInterrogative = {
+      ...permBase,
+      payload: {
+        ...(permBase.payload as Record<string, unknown>),
+        permission_classifier_unsure_report: {
+          risk_level: "high",
+          explanation: "Writes outside workspace",
+        },
+      },
+    };
+    expect(interviewRequestFingerprint(changedClassifier)).not.toBe(fpBase);
+
+    // Question/option wording changes on ask_user_question must change fingerprint.
+    const qBase = makeQuestionRequest();
+    const qChangedLabel = makeQuestionRequest({
+      payload: {
+        questions: [
+          {
+            id: "q1",
+            question: "Target environment?",
+            mode: "single_select",
+            allow_free_text: false,
+            options: [
+              { id: "opt-a", label: "Staging (EU)" },
+              { id: "opt-b", label: "Prod" },
+            ],
+          },
+          { id: "q2", question: "Extra notes", mode: "text" },
+        ],
+      },
+    });
+    expect(interviewRequestFingerprint(qChangedLabel)).not.toBe(
+      interviewRequestFingerprint(qBase),
     );
   });
 });
