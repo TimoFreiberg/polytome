@@ -327,7 +327,8 @@ export function busy(x: Session) {
   return isSessionWorking(x) || !!x.waiting;
 }
 /**
- * Only sessions with an active turn (or drafts still launching) need archive confirmation.
+ * Sessions with work at risk (active turn, pending interview, running job/service,
+ * unverified daemon state, or drafts still launching) need archive confirmation.
  * Idle running daemons and local drafts archive immediately.
  */
 export function needsArchiveConfirm(x: Session) {
@@ -335,7 +336,73 @@ export function needsArchiveConfirm(x: Session) {
   return (
     x.turnInFlight === true ||
     isSessionWorking(x) ||
+    !!x.waiting ||
     !!x.requiresArchiveConfirm
+  );
+}
+const UNVERIFIED_RISK_RE = /unverified|inaccessible|shutdown unconfirmed/i;
+export function archiveRiskItems(x: Session): {
+  items: string[];
+  unverified: boolean;
+} {
+  const raw = (x.risk ?? []).map((s) => s.trim()).filter(Boolean);
+  const unverified = raw.some((item) => UNVERIFIED_RISK_RE.test(item));
+  const concrete = raw.filter((item) => !UNVERIFIED_RISK_RE.test(item));
+  if (concrete.length > 0) {
+    return { items: concrete, unverified };
+  }
+  if (unverified) {
+    return { items: [], unverified: true };
+  }
+  const inferred: string[] = [];
+  if (x.turnInFlight === true || isSessionWorking(x)) {
+    inferred.push("active turn");
+  }
+  if (x.waiting) {
+    inferred.push("pending interview");
+  }
+  if (inferred.length > 0) {
+    return { items: inferred, unverified: false };
+  }
+  return { items: [], unverified: !!x.requiresArchiveConfirm };
+}
+export function archiveRiskPopoverText(x: Session): string {
+  const { items, unverified } = archiveRiskItems(x);
+  if (items.length > 0) {
+    const joined = items.join(", ");
+    return unverified
+      ? `Stops ${joined} (state unverified) — confirm?`
+      : `Stops ${joined} — confirm?`;
+  }
+  if (unverified) {
+    return "Daemon state unverified — confirm?";
+  }
+  return "Stops active work — confirm?";
+}
+export function archiveRiskToastText(x: Session, dirtyClause: string): string {
+  const { items, unverified } = archiveRiskItems(x);
+  if (items.length > 0) {
+    const joined = items.join(", ");
+    const unverifiedSuffix = unverified
+      ? " (daemon state could not be verified)"
+      : "";
+    return (
+      `Stop and archive “${x.title}”? This stops ${joined}${unverifiedSuffix}` +
+      (dirtyClause ? ` and discards ${dirtyClause}` : "") +
+      "."
+    );
+  }
+  if (unverified) {
+    return (
+      `Stop and archive “${x.title}”? Daemon state could not be verified; active work may be stopped` +
+      (dirtyClause ? ` and ${dirtyClause} discarded` : "") +
+      "."
+    );
+  }
+  return (
+    `Stop and archive “${x.title}”? This stops active work` +
+    (dirtyClause ? ` and discards ${dirtyClause}` : "") +
+    "."
   );
 }
 export function parseTimestampMs(iso?: string | null): number | undefined {

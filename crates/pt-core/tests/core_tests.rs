@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use pt_bridge::AppMode;
 use pt_core::{Core, CoreOptions};
-use pt_sim::{ScriptedTurn, SimConfig, SimDaemon, SimTerminateBehavior};
+use pt_sim::{ScriptedInterrogative, ScriptedTurn, SimConfig, SimDaemon, SimTerminateBehavior};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -1010,6 +1010,170 @@ async fn archive_rejection_undo_and_stopped_subscribe() {
         .iter()
         .any(|session| session["session_key"] == "local:0simarchive"
             && session["lifecycle"] == "stopped"));
+
+    drop(core);
+}
+
+#[tokio::test]
+async fn archive_requires_confirm_for_job_service_and_interview_only_and_archives_idle_immediately() {
+    let temp = TempDir::new("archive-risk-cases");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    let project_dir = temp.path().join("project");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    let sessions_v1 = data_dir.join("sessions-v1");
+    std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+
+    let job_daemon = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simjobonly")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Job only"),
+    )
+    .await
+    .expect("start job daemon");
+    job_daemon
+        .controller()
+        .add_job("job-1", "shell", "running", "building");
+    job_daemon
+        .write_session_files(&sessions_v1)
+        .expect("write job session files");
+
+    let svc_daemon = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simsvconly")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Service only"),
+    )
+    .await
+    .expect("start service daemon");
+    svc_daemon
+        .controller()
+        .add_job("svc-1", "service", "running", "listening");
+    svc_daemon
+        .write_session_files(&sessions_v1)
+        .expect("write service session files");
+
+    let interview_daemon = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simintonly")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Interview only"),
+    )
+    .await
+    .expect("start interview daemon");
+    interview_daemon
+        .controller()
+        .register_interrogative(ScriptedInterrogative::ask_user_question("Proceed?"));
+    interview_daemon
+        .write_session_files(&sessions_v1)
+        .expect("write interview session files");
+
+    let idle_daemon = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simidle")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Idle daemon"),
+    )
+    .await
+    .expect("start idle daemon");
+    idle_daemon
+        .write_session_files(&sessions_v1)
+        .expect("write idle session files");
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("create core");
+
+    // Unsubscribed background polling should surface requires_double_confirm for job, service,
+    // and interview-only daemons while keeping the genuinely idle daemon clear.
+    wait_until_async(Duration::from_secs(5), || async {
+        let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+        let sessions = boot["sessions"].as_array().expect("sessions");
+        let find = |key: &str| {
+            sessions
+                .iter()
+                .find(|s| s["session_key"] == key)
+                .cloned()
+        };
+        let (Some(job_s), Some(svc_s), Some(int_s), Some(idle_s)) = (
+            find("local:0simjobonly"),
+            find("local:0simsvconly"),
+            find("local:0simintonly"),
+            find("local:0simidle"),
+        ) else {
+            return false;
+        };
+        job_s["archive_risk"]["requires_double_confirm"] == true
+            && svc_s["archive_risk"]["requires_double_confirm"] == true
+            && int_s["archive_risk"]["requires_double_confirm"] == true
+            && idle_s["archive_risk"]["requires_double_confirm"] == false
+            && idle_s["archive_risk"]["at_risk_items"]
+                .as_array()
+                .is_some_and(|items| items.is_empty())
+    })
+    .await;
+
+    for (session_key, expected_fragment) in [
+        ("local:0simjobonly", "running job"),
+        ("local:0simsvconly", "active service"),
+        ("local:0simintonly", "pending interrogative"),
+    ] {
+        let rejected = core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": session_key,
+                "confirmed_active_work": false
+            }))
+            .await;
+        let data = expect_ok(&rejected).clone();
+        assert_eq!(data["accepted"], false, "{session_key}: {data}");
+        assert_eq!(data["reason"], "active_work_unconfirmed", "{session_key}");
+        assert_eq!(
+            data["archive_risk"]["requires_double_confirm"], true,
+            "{session_key}"
+        );
+        let items = data["archive_risk"]["at_risk_items"]
+            .as_array()
+            .expect("risk items");
+        assert!(
+            items
+                .iter()
+                .any(|item| item.as_str().unwrap_or("").contains(expected_fragment)),
+            "{session_key}: expected '{expected_fragment}' in {items:?}"
+        );
+
+        let confirmed = core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": session_key,
+                "confirmed_active_work": true
+            }))
+            .await;
+        assert_eq!(
+            expect_ok(&confirmed)["accepted"],
+            true,
+            "confirmed archive for {session_key}"
+        );
+    }
+
+    // Genuinely idle daemon archives immediately on first call without confirmation.
+    let idle_archived = core
+        .rpc(json!({
+            "type": "archive_session",
+            "session_key": "local:0simidle",
+            "confirmed_active_work": false
+        }))
+        .await;
+    assert_eq!(expect_ok(&idle_archived)["accepted"], true);
+
+    wait_until_async(Duration::from_secs(5), || async {
+        job_daemon.controller().terminated()
+            && svc_daemon.controller().terminated()
+            && interview_daemon.controller().terminated()
+            && idle_daemon.controller().terminated()
+    })
+    .await;
 
     drop(core);
 }

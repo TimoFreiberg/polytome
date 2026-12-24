@@ -936,7 +936,7 @@ test("REQ-029 archive: idle running daemon archives immediately with Undo, activ
   await expect(idleRow).toHaveCount(1);
   expect(undoCalls).toEqual(["u-local:idle"]);
 
-  // 2. An active-turn daemon turns its archive button red + shows inline "Confirm?" popover
+  // 2. An active-turn daemon turns its archive button red + shows inline risk popover
   //    clamped within the viewport, without showing a bottom toast.
   const activeRow = p.locator('[data-session-id="local:active"]');
   const activeArchiveBtn = activeRow.locator(".archive");
@@ -947,9 +947,13 @@ test("REQ-029 archive: idle running daemon archives immediately with Undo, activ
     "data-archive-confirming",
     "true",
   );
+  await expect(activeArchiveBtn).toHaveAttribute(
+    "aria-describedby",
+    "archive-confirm-popover",
+  );
   const confirmPopover = p.locator("[data-archive-confirm-popover]");
   await expect(confirmPopover).toBeVisible();
-  await expect(confirmPopover).toHaveText("Confirm?");
+  await expect(confirmPopover).toHaveText("Stops active turn — confirm?");
   await expect(p.locator(".toast")).toHaveCount(0);
   const popBox = (await confirmPopover.boundingBox())!;
   const vp = p.viewportSize()!;
@@ -959,10 +963,17 @@ test("REQ-029 archive: idle running daemon archives immediately with Undo, activ
   expect(popBox.y + popBox.height).toBeLessThanOrEqual(vp.height);
   expect(archiveCalls.length).toBe(1);
 
+  // Rapid second click within 400 ms must leave the warning armed without dispatching archive.
+  await activeArchiveBtn.click();
+  await expect(confirmPopover).toBeVisible();
+  await expect(activeRow).toHaveCount(1);
+  expect(archiveCalls.length).toBe(1);
+
   // Escape disarms it cleanly.
   await p.keyboard.press("Escape");
   await expect(confirmPopover).toHaveCount(0);
   await expect(activeArchiveBtn).not.toHaveClass(/is-confirming/);
+  await expect(activeArchiveBtn).not.toHaveAttribute("aria-describedby");
 
   // Re-arm and click outside to disarm.
   await activeRow.hover();
@@ -972,10 +983,12 @@ test("REQ-029 archive: idle running daemon archives immediately with Undo, activ
   await expect(confirmPopover).toHaveCount(0);
   await expect(activeArchiveBtn).not.toHaveClass(/is-confirming/);
 
-  // 3. Re-arm and click the red confirm button to immediately remove the row and stop+archive.
+  // 3. Re-arm, wait past the 400 ms guard, and click the red confirm button to immediately
+  //    remove the row and stop+archive.
   await activeRow.hover();
   await activeArchiveBtn.click();
   await expect(confirmPopover).toBeVisible();
+  await p.waitForTimeout(430);
   const activeStart = Date.now();
   await activeArchiveBtn.click();
   await expect(activeRow).toHaveCount(0);

@@ -113,6 +113,8 @@ import {
   type Pane,
   type SshHostInput,
   isSessionWorking,
+  archiveRiskPopoverText,
+  archiveRiskToastText,
   needsArchiveConfirm,
   isScratchProject,
   persist,
@@ -1875,7 +1877,7 @@ export function Shell(p: {
     if (rect.width === 0 && rect.height === 0) return;
     const pop = confirmPopoverEl();
     const popRect = pop?.getBoundingClientRect();
-    const popW = popRect && popRect.width > 0 ? popRect.width : 76;
+    const popW = popRect && popRect.width > 0 ? popRect.width : 220;
     const popH = popRect && popRect.height > 0 ? popRect.height : 26;
     const margin = 8;
     const gap = 6;
@@ -2294,12 +2296,7 @@ export function Shell(p: {
               ? `${dirtyFiles.length} unsaved files`
               : "";
         const message = activeRisk
-          ? "Stop and archive “" +
-            x.title +
-            "”? This stops " +
-            (x.risk?.join(", ") || "active turn") +
-            (dirtyClause ? " and discards " + dirtyClause : "") +
-            "."
+          ? archiveRiskToastText(x, dirtyClause)
           : "Archive “" + x.title + "”? This discards " + dirtyClause + ".";
         note(message, dirtyFiles.length > 0 ? 5000 : 4000);
         arm(x);
@@ -2307,7 +2304,7 @@ export function Shell(p: {
         armedAt = performance.now();
         return;
       }
-      if (!anchorEl && performance.now() - armedAt < 400) return;
+      if (performance.now() - armedAt < 400) return;
     }
     const confirmed = confirm()?.id === x.id;
     clear();
@@ -5037,6 +5034,11 @@ export function Shell(p: {
                                         ? "true"
                                         : undefined
                                     }
+                                    aria-describedby={
+                                      confirm()?.id === x.id && confirmAnchor()
+                                        ? "archive-confirm-popover"
+                                        : undefined
+                                    }
                                     disabled={!!pending()}
                                     title={
                                       confirm()?.id === x.id
@@ -5185,6 +5187,11 @@ export function Shell(p: {
                               }}
                               data-archive-confirming={
                                 confirm()?.id === x.id ? "true" : undefined
+                              }
+                              aria-describedby={
+                                confirm()?.id === x.id && confirmAnchor()
+                                  ? "archive-confirm-popover"
+                                  : undefined
                               }
                               disabled={!!pending()}
                               title={
@@ -5449,26 +5456,31 @@ export function Shell(p: {
           )}
         </Show>
       </div>
-      <Show when={confirm() && confirmAnchor()}>
-        <Portal mount={shellEl}>
-          <div
-            ref={(el) => {
-              setConfirmPopoverEl(el);
-              onCleanup(() =>
-                setConfirmPopoverEl((cur) => (cur === el ? undefined : cur)),
-              );
-            }}
-            class="archive-confirm-popover"
-            data-archive-confirm-popover
-            role="tooltip"
-            style={{
-              left: `${confirmPopoverPos().left}px`,
-              top: `${confirmPopoverPos().top}px`,
-            }}
-          >
-            Confirm?
-          </div>
-        </Portal>
+      <Show when={confirmAnchor() ? confirm() : undefined}>
+        {(armed) => (
+          <Portal mount={shellEl}>
+            <div
+              id="archive-confirm-popover"
+              ref={(el) => {
+                setConfirmPopoverEl(el);
+                onCleanup(() =>
+                  setConfirmPopoverEl((cur) => (cur === el ? undefined : cur)),
+                );
+              }}
+              class="archive-confirm-popover"
+              data-archive-confirm-popover
+              role="tooltip"
+              style={{
+                left: `${confirmPopoverPos().left}px`,
+                top: `${confirmPopoverPos().top}px`,
+              }}
+            >
+              {archiveRiskPopoverText(
+                c.sessions().find((s) => s.id === armed().id) ?? armed(),
+              )}
+            </div>
+          </Portal>
+        )}
       </Show>
       <Show when={alert()}>
         <div role="status" class="toast">

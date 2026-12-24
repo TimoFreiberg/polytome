@@ -3830,7 +3830,7 @@ async fn poll_single_unsubscribed_session(
         ));
     }
     let archive_risk = ArchiveRiskSummary {
-        requires_double_confirm: turn_in_flight,
+        requires_double_confirm: !at_risk_items.is_empty(),
         at_risk_items,
     };
 
@@ -8912,9 +8912,11 @@ async fn probe_runtime_presence(
 }
 
 /// Fast, network-free risk summary for a daemon that is still running.
+/// Derive confirmation risk from cached session summary state.
 ///
-/// Only an active turn (or previously recorded unconfirmed/inaccessible risk) requires
-/// confirmation; an idle running daemon archives immediately without double-confirm.
+/// Any active turn, pending interrogative, running job, active service, or previously
+/// recorded unconfirmed/inaccessible risk requires confirmation; an idle running daemon
+/// with no work at risk archives immediately without double-confirm.
 fn running_daemon_risk(summary: &SessionSummary) -> ArchiveRiskSummary {
     let activity = &summary.activity;
     let mut items = Vec::new();
@@ -8948,8 +8950,7 @@ fn running_daemon_risk(summary: &SessionSummary) -> ArchiveRiskSummary {
                 .cloned(),
         );
     }
-    let requires_double_confirm = activity.turn_in_flight
-        || (summary.archive_risk.requires_double_confirm && !items.is_empty());
+    let requires_double_confirm = !items.is_empty();
     ArchiveRiskSummary {
         requires_double_confirm,
         at_risk_items: items,
@@ -8958,9 +8959,10 @@ fn running_daemon_risk(summary: &SessionSummary) -> ArchiveRiskSummary {
 
 /// Confirmation risk for a daemon that is still running.
 ///
-/// A short live query surfaces whether an active turn is in flight. An idle reachable daemon
+/// A short live query surfaces any work at risk (active turn, pending interrogative,
+/// running job, or active service). An idle reachable daemon with zero work at risk
 /// archives immediately without double-confirm; if the daemon cannot be reached to verify
-/// whether a turn is in flight, require confirmation so active work is never lost silently.
+/// its state, require confirmation so active work is never lost silently.
 async fn archive_risk_now(inner: &Arc<Inner>, runtime: &SessionRuntime) -> ArchiveRiskSummary {
     let can_connect =
         runtime.record.as_ref().and_then(|record| record.port).is_some() && runtime.token.is_some();
@@ -8970,15 +8972,7 @@ async fn archive_risk_now(inner: &Arc<Inner>, runtime: &SessionRuntime) -> Archi
             query_live_archive_risk(&connection.client).await.ok()
         };
         if let Ok(Some(risk)) = tokio::time::timeout(Duration::from_millis(400), live).await {
-            let has_active_turn = risk.at_risk_items.iter().any(|item| item == "active turn");
-            return ArchiveRiskSummary {
-                requires_double_confirm: has_active_turn,
-                at_risk_items: if has_active_turn {
-                    risk.at_risk_items
-                } else {
-                    Vec::new()
-                },
-            };
+            return risk;
         }
     }
     let mut fallback = running_daemon_risk(&runtime.summary);

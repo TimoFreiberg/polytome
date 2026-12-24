@@ -88,8 +88,11 @@ test("active archive rejects rapid repeat, allows deliberate confirmation and un
     p.getByText("Preview server", { exact: true }).first(),
   ).toBeVisible();
   await expect(p.locator("[data-archive-confirm-popover]")).toHaveText(
-    "Confirm?",
+    "Stops active turn — confirm?",
   );
+  await expect(
+    p.locator('[data-session-id="d"] > .archive'),
+  ).toHaveAttribute("aria-describedby", "archive-confirm-popover");
   await p.waitForTimeout(430);
   await press();
   await expect(p.getByText("Preview server", { exact: true })).toHaveCount(0);
@@ -97,15 +100,41 @@ test("active archive rejects rapid repeat, allows deliberate confirmation and un
   await expect(p.locator(".session.chosen")).toContainText("Preview server");
   await expect(p.locator(".session.chosen .spin")).toHaveCount(0);
 });
-test("sidebar archive targets hovered row and changing session disarms", async ({
+test("sidebar archive targets hovered row, rejects rapid double-click, honors waiting interviews, and changing session disarms", async ({
   page: p,
 }) => {
-  await p.getByTitle("Archive Session recovery").click();
+  const recoveryArchive = p.getByTitle("Archive Session recovery");
+  await recoveryArchive.click();
   await expect(p.locator("[data-archive-confirm-popover]")).toHaveText(
-    "Confirm?",
+    "Stops active turn — confirm?",
   );
+  await expect(recoveryArchive).toHaveAttribute(
+    "aria-describedby",
+    "archive-confirm-popover",
+  );
+  // Rapid second click within 400 ms must leave the warning armed without archiving.
+  await recoveryArchive.click();
+  await expect(p.locator("[data-archive-confirm-popover]")).toBeVisible();
+  await expect(
+    p.getByText("Session recovery", { exact: true }).first(),
+  ).toBeVisible();
   await p.getByText("Linux runner").click();
   await expect(p.locator("[data-archive-confirm-popover]")).toHaveCount(0);
+  await expect(recoveryArchive).not.toHaveAttribute("aria-describedby");
+
+  // Waiting/interview session requires confirmation with interview risk warning.
+  const waitingArchive = p.getByTitle("Archive Cache invalidation");
+  await waitingArchive.click();
+  await expect(p.locator("[data-archive-confirm-popover]")).toHaveText(
+    "Stops pending interview — confirm?",
+  );
+  await expect(waitingArchive).toHaveAttribute(
+    "aria-describedby",
+    "archive-confirm-popover",
+  );
+  await p.keyboard.press("Escape");
+  await expect(p.locator("[data-archive-confirm-popover]")).toHaveCount(0);
+
   // An idle running daemon archives immediately on a single click.
   await p.getByTitle("Archive Cold start regression").click();
   await expect(p.getByText("Cold start regression", { exact: true })).toHaveCount(
