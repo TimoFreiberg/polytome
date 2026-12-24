@@ -3912,3 +3912,141 @@ async fn dirty_buffer_and_comment_draft_recovery_rpc_roundtrips_across_restart()
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn get_job_detail_forwards_unknown_wire_diagnostics_to_session_stream() {
+    use axum::{routing::get, Json, Router};
+
+    let tmp = TempDir::new("job-detail-diag");
+    let state_dir = tmp.path().join("state");
+    let data_dir = tmp.path().join("data");
+    let session_id = "job-detail-diag-session";
+    let session_dir = data_dir.join("sessions-v1").join(session_id);
+    std::fs::create_dir_all(&session_dir).expect("create session dir");
+
+    let app = Router::new().route(
+        "/job/{handle}",
+        get(|| async {
+            Json(json!({
+                "handle": "job-root",
+                "tool_name": "subagent_spawn",
+                "kind": "subagent",
+                "status": {
+                    "status": "completed",
+                    "exit_code": 0,
+                    "extra_status": true
+                },
+                "created_at": "2026-12-24T00:00:00Z",
+                "updated_at": "2026-12-24T00:00:05Z",
+                "cwd": "/tmp/work",
+                "extra_root": "unexpected",
+                "children": [
+                    {
+                        "handle": "job-child-1",
+                        "tool_name": "shell_exec",
+                        "kind": "shell",
+                        "status": { "status": "completed", "exit_code": 0 },
+                        "created_at": "2026-12-24T00:00:01Z",
+                        "updated_at": "2026-12-24T00:00:03Z",
+                        "command_line": "echo hi",
+                        "extra_child": 42
+                    }
+                ]
+            }))
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test daemon");
+    let addr = listener.local_addr().expect("local addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cred_path = session_dir.join("credential.json");
+    std::fs::write(
+        &cred_path,
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "kind": "polytoken-daemon-credential",
+            "token": "test-job-detail-token"
+        }))
+        .unwrap(),
+    )
+    .expect("write credential");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cred_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod credential");
+    }
+
+    std::fs::write(
+        session_dir.join("record.json"),
+        serde_json::to_string_pretty(&json!({
+            "session_id": session_id,
+            "pid": std::process::id(),
+            "port": addr.port(),
+            "project_path": tmp.path().to_string_lossy(),
+            "parent_session_id": {"kind": "standalone"},
+            "started_at": "2026-12-24T00:00:00Z",
+            "last_heartbeat_at": "2026-12-24T00:00:00Z",
+            "model": "test-model",
+            "session_title": "Job detail diag test",
+            "credential_file_path": cred_path.to_string_lossy()
+        }))
+        .unwrap(),
+    )
+    .expect("write record");
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("start core");
+    let mut events = core.subscribe();
+    let session_key = format!("local:{session_id}");
+
+    let res = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "get_job_detail",
+                "session_key": session_key,
+                "handle": "job-root"
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(res["job"]["handle"], "job-root");
+    assert_eq!(res["children"][0]["handle"], "job-child-1");
+
+    let diag_event = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(ev) = events.recv().await {
+                if ev["type"] == "session_unknown_wire" && ev["session_key"] == session_key {
+                    return ev;
+                }
+            }
+        }
+    })
+    .await
+    .expect("expected session_unknown_wire event for get_job_detail");
+
+    assert_eq!(diag_event["diagnostic"]["wire_type"], "job_detail");
+    let paths: Vec<String> = diag_event["diagnostic"]["unhandled_field_paths"]
+        .as_array()
+        .expect("unhandled_field_paths array")
+        .iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    assert!(paths.contains(&"extra_root".to_string()), "paths={paths:?}");
+    assert!(
+        paths.contains(&"status.extra_status".to_string()),
+        "paths={paths:?}"
+    );
+    assert!(
+        paths.contains(&"children[0].extra_child".to_string()),
+        "paths={paths:?}"
+    );
+
+    server.abort();
+}

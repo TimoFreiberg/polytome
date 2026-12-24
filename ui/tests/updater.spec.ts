@@ -28,6 +28,7 @@ interface UpdaterMockBridge {
   resolvePendingInstall: (state?: UpdateStatePayload) => void;
   setFailDirtyBufferStoreWrite: (fail: boolean) => void;
   setFailCommitRpc: (fail: boolean) => void;
+  setFailAbortRpc: (fail: boolean) => void;
   getUpdateStateCalls: number;
   checkCalls: number;
   installCalls: number;
@@ -43,11 +44,13 @@ async function setupUpdaterMockBridge(
     holdInstall?: boolean;
     failDirtyBufferStoreWrite?: boolean;
     failCommitRpc?: boolean;
+    failAbortRpc?: boolean;
   },
 ): Promise<UpdaterMockBridge> {
   let revisionCounter = opts?.initialState?.state_revision ?? 1;
   let failDirtyBufferStoreWrite = Boolean(opts?.failDirtyBufferStoreWrite);
   let failCommitRpc = Boolean(opts?.failCommitRpc);
+  let failAbortRpc = Boolean(opts?.failAbortRpc);
   const stamp = (s: UpdateStatePayload): UpdateStatePayload => {
     if (typeof s.state_revision === "number") {
       revisionCounter = Math.max(revisionCounter, s.state_revision);
@@ -104,6 +107,9 @@ async function setupUpdaterMockBridge(
     },
     setFailCommitRpc(fail) {
       failCommitRpc = fail;
+    },
+    setFailAbortRpc(fail) {
+      failAbortRpc = fail;
     },
     getUpdateStateCalls: 0,
     checkCalls: 0,
@@ -213,6 +219,9 @@ async function setupUpdaterMockBridge(
       }
       if (req.type === "abort_update_install") {
         bridge.abortCalls += 1;
+        if (failAbortRpc) {
+          return replyErr("rpc_failed", "Simulated abort RPC failure");
+        }
         state = stamp({
           ...state,
           status: state.target_version ? "available" : "idle",
@@ -757,6 +766,90 @@ test.describe("In-app updater UI", () => {
     await expect.poll(() => bridge.getUpdateStateCalls).toBeGreaterThan(
       getCallsBefore,
     );
+    await expect.poll(() => bridge.commitCalls).toBe(1);
+    await expect(page.locator("[data-updating-overlay]")).toBeVisible();
+  });
+
+  test("failed persistence drain plus failed abort does not loop, releases shell inert lock, and retries only on explicit action or newer revision", async ({
+    page,
+  }) => {
+    const bridge = await setupUpdaterMockBridge(page, {
+      initialState: {
+        state_revision: 1,
+        current_version: "0.1.0",
+        commit_sha: "abc1234",
+        status: "available",
+        target_version: "0.1.9",
+      },
+      failAbortRpc: true,
+    });
+
+    const updateBtn = page.locator("[data-sidebar-update-btn]");
+    await updateBtn.click();
+    await expect.poll(() => bridge.installCalls).toBe(1);
+
+    // Fail persistence writes while download is in flight
+    bridge.setFailDirtyBufferStoreWrite(true);
+    const composer = page.getByRole("combobox", { name: "Message session" });
+    await composer.click();
+    await page.keyboard.type("draft that fails drain while abort also fails");
+
+    // Backend enters ready_to_install (rev 5); drain fails AND abort fails, leaving backend ready_to_install
+    bridge.setUpdateState({
+      state_revision: 5,
+      current_version: "0.1.0",
+      commit_sha: "abc1234",
+      status: "ready_to_install",
+      target_version: "0.1.9",
+      progress_percent: 100,
+    });
+
+    await expect.poll(() => bridge.abortCalls).toBe(1);
+    expect(bridge.commitCalls).toBe(0);
+
+    // Shell must NOT stay inert, overlay must clear, and persistence failure modal must be interactive
+    await expect(page.locator("[data-updating-overlay]")).toHaveCount(0);
+    await expect(page.locator(".shell")).not.toHaveAttribute("inert", "");
+    const modal = page.locator("[data-quit-confirm-modal]");
+    await expect(modal).toBeVisible();
+    await expect(modal).toContainText("Simulated disk full on recovery write");
+
+    // Wait briefly and confirm no automatic retry loop occurred for rev 5
+    await page.waitForTimeout(250);
+    expect(bridge.abortCalls).toBe(1);
+    expect(bridge.commitCalls).toBe(0);
+
+    // Modal controls are interactive (Cancel dismisses modal)
+    await modal.locator("[data-quit-cancel]").click();
+    await expect(modal).toHaveCount(0);
+
+    // Update button surfaces local error and is clickable for explicit retry
+    await expect(updateBtn).toBeEnabled();
+    await expect(updateBtn).toContainText("Update failed · Retry");
+
+    // Explicit user retry while drain & abort still fail runs once without looping
+    await updateBtn.click();
+    await expect.poll(() => bridge.abortCalls).toBe(2);
+    await expect(modal).toBeVisible();
+    await expect(page.locator(".shell")).not.toHaveAttribute("inert", "");
+    await page.waitForTimeout(250);
+    expect(bridge.abortCalls).toBe(2);
+    expect(bridge.commitCalls).toBe(0);
+
+    await modal.locator("[data-quit-cancel]").click();
+    await expect(modal).toHaveCount(0);
+
+    // Once persistence recovers, a newer ready_to_install revision retries and commits cleanly
+    bridge.setFailDirtyBufferStoreWrite(false);
+    bridge.setUpdateState({
+      state_revision: 6,
+      current_version: "0.1.0",
+      commit_sha: "abc1234",
+      status: "ready_to_install",
+      target_version: "0.1.9",
+      progress_percent: 100,
+    });
+
     await expect.poll(() => bridge.commitCalls).toBe(1);
     await expect(page.locator("[data-updating-overlay]")).toBeVisible();
   });

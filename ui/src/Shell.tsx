@@ -3564,8 +3564,19 @@ export function Shell(p: {
     }
   });
 
+  function currentReadyRevision(snap = updateState()): number | null {
+    if (snap?.status !== "ready_to_install") return null;
+    return typeof snap.state_revision === "number" && snap.state_revision > 0
+      ? snap.state_revision
+      : -1;
+  }
+
   async function finalizeReadyUpdateInstall(): Promise<void> {
     if (committingUpdateInstall()) return;
+    const readyRev = currentReadyRevision();
+    if (readyRev !== null) {
+      lastHandledReadyRev = readyRev;
+    }
     setCommittingUpdateInstall(true);
     setLocalUpdateError(null);
 
@@ -3577,7 +3588,10 @@ export function Shell(p: {
 
     if (c.drainPersistenceForExit) {
       try {
-        await c.drainPersistenceForExit({ flushTimeoutMs: 5000 });
+        await c.drainPersistenceForExit({
+          flushTimeoutMs: 5000,
+          retryFailedWrites: true,
+        });
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err ?? "");
         try {
@@ -3585,18 +3599,20 @@ export function Shell(p: {
         } catch {
           // Best-effort abort; still surface the persistence failure cleanly.
         }
-        lastHandledReadyRev = null;
+        const stillReadyRev = currentReadyRevision();
+        lastHandledReadyRev = stillReadyRev;
+        if (stillReadyRev !== null || !isPersistenceQuitError(err)) {
+          setLocalUpdateError(
+            detail || "Failed to save state before installing update.",
+          );
+        }
         setCommittingUpdateInstall(false);
         if (isPersistenceQuitError(err)) {
           quitCoordinator.openPersistenceFailure(
             detail,
             getPersistenceFailureDetails(err),
           );
-          return;
         }
-        setLocalUpdateError(
-          detail || "Failed to save state before installing update.",
-        );
         return;
       }
     }
@@ -3616,9 +3632,7 @@ export function Shell(p: {
             .abortUpdateInstall?.(detail || "Update commit failed")
             .catch(() => null);
         }
-        if (updateState()?.status !== "ready_to_install") {
-          lastHandledReadyRev = null;
-        }
+        lastHandledReadyRev = currentReadyRevision();
         setLocalUpdateError(detail || "Update failed");
       }
     } finally {
@@ -3636,11 +3650,8 @@ export function Shell(p: {
     } else if (st === "ready_to_install") {
       setLocalUpdateStarting(false);
       setLocalUpdateChecking(false);
-      const rev =
-        typeof snap?.state_revision === "number" && snap.state_revision > 0
-          ? snap.state_revision
-          : -1;
-      if (!committingUpdateInstall() && (rev < 0 || lastHandledReadyRev !== rev)) {
+      const rev = currentReadyRevision(snap);
+      if (!committingUpdateInstall() && rev !== null && lastHandledReadyRev !== rev) {
         setLocalUpdateError(null);
         lastHandledReadyRev = rev;
         void finalizeReadyUpdateInstall();
@@ -3714,7 +3725,6 @@ export function Shell(p: {
       return;
     }
     if (updateState()?.status === "ready_to_install") {
-      lastHandledReadyRev = null;
       await finalizeReadyUpdateInstall();
       return;
     }
@@ -3727,7 +3737,10 @@ export function Shell(p: {
 
     if (c.drainPersistenceForExit) {
       try {
-        await c.drainPersistenceForExit({ flushTimeoutMs: 5000 });
+        await c.drainPersistenceForExit({
+          flushTimeoutMs: 5000,
+          retryFailedWrites: true,
+        });
       } catch (err) {
         setLocalUpdateStarting(false);
         const detail = err instanceof Error ? err.message : String(err ?? "");

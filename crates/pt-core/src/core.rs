@@ -7686,12 +7686,18 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             handle,
         } => {
             let connection = connect_session(inner, &session_key).await?;
-            let response = connection
+            let fetched = connection
                 .client
-                .get_job_detail(&handle)
+                .get_job_detail_fetched(&handle)
                 .await
                 .map_err(client_error_to_rpc)?;
-            encode(response)
+            for diagnostic in fetched.diagnostics {
+                inner.emit_event(BridgeEvent::SessionUnknownWire {
+                    session_key: session_key.clone(),
+                    diagnostic,
+                });
+            }
+            encode(fetched.value)
         }
         BridgeRequest::GetJobOutput {
             session_key,
