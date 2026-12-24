@@ -6636,6 +6636,28 @@ mark.diff-find-hit.diff-find-hit-current {
   font-size: calc(11.5px * var(--pt-font-scale, 1));
   outline: none;
 }
+.diff-tree-filter-clear {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--mut);
+  cursor: pointer;
+}
+.diff-tree-filter-clear:hover {
+  color: var(--fg);
+  background: var(--hover);
+}
+.diff-tree-filter-clear svg.lucide {
+  width: 11px;
+  height: 11px;
+}
 .diff-viewed-progress {
   font-size: calc(11px * var(--pt-font-scale, 1));
   padding: 0 2px;
@@ -6692,6 +6714,12 @@ mark.diff-find-hit.diff-find-hit-current {
 .diff-tree-dir-btn:hover {
   background: var(--hover);
   color: var(--fg);
+}
+.diff-tree-dir-btn:focus-visible,
+.diff-file-item-btn:focus-visible {
+  outline: 1px solid color-mix(in srgb, var(--gold) 65%, transparent);
+  outline-offset: -1px;
+  border-radius: 4px;
 }
 .diff-tree-chevron,
 .diff-tree-folder-icon {

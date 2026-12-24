@@ -41,7 +41,18 @@ import type {
   VcsDiffSpec,
 } from "./bridge-contract";
 import { RetainedDiffPreviewView, editKindBadge } from "./Transcript";
-import { displayDiffFilePath, splitDiffDisplayPath } from "./diffHelpers";
+import {
+  computeDiffFileFingerprint,
+  diffReviewStateKey,
+  displayDiffFilePath,
+  findDiffTreeAncestorDirIds,
+  flattenVisibleDiffTree,
+  nextDiffTreeAction,
+  reconcileDiffReviewState,
+  splitDiffDisplayPath,
+  type DiffReviewStateSnapshot,
+  type DiffTreeNode,
+} from "./diffHelpers";
 import {
   resolveTurnScope,
   shouldClearTurnFilterForSpec,
@@ -520,20 +531,26 @@ type GapDescriptor = {
   path: string;
 };
 
-type DiffTreeNode =
-  | {
-      kind: "dir";
-      id: string;
-      name: string;
-      children: DiffTreeNode[];
-      fileCount: number;
-    }
-  | {
-      kind: "file";
-      id: string;
-      name: string;
-      file: DiffFileEntry;
-    };
+const MAX_REVIEW_STATE_ENTRIES = 100;
+const diffReviewStateCache = new Map<
+  string,
+  DiffReviewStateSnapshot<ExpandedGapState>
+>();
+
+function storeDiffReviewSnapshot(
+  key: string,
+  snapshot: DiffReviewStateSnapshot<ExpandedGapState>,
+) {
+  if (diffReviewStateCache.has(key)) {
+    diffReviewStateCache.delete(key);
+  }
+  diffReviewStateCache.set(key, snapshot);
+  while (diffReviewStateCache.size > MAX_REVIEW_STATE_ENTRIES) {
+    const oldest = diffReviewStateCache.keys().next().value;
+    if (oldest === undefined) break;
+    diffReviewStateCache.delete(oldest);
+  }
+}
 
 const DIFF_MODE_STORAGE_KEY = "pt.diff.mode";
 const DIFF_WRAP_STORAGE_KEY = "pt.diff.wrap";
@@ -1126,6 +1143,8 @@ function renderHighlightedLine(
 export function DiffViewer(p: DocumentProps) {
   let rootEl: HTMLDivElement | undefined;
   let scroller: HTMLDivElement | undefined;
+  let fileListEl: HTMLElement | undefined;
+  let treeFilterInputEl: HTMLInputElement | undefined;
   let revInputEl: HTMLInputElement | undefined;
   let fromInputEl: HTMLInputElement | undefined;
   let commentFormEl: HTMLFormElement | undefined;
@@ -1228,12 +1247,22 @@ export function DiffViewer(p: DocumentProps) {
   const [collapsedFiles, setCollapsedFiles] = createSignal<Set<string>>(
     new Set(),
   );
-  const [viewedFiles, setViewedFiles] = createSignal<Set<string>>(new Set());
+  const [viewedFiles, setViewedFiles] = createSignal<Map<string, string>>(
+    new Map(),
+  );
   const [collapsedDirs, setCollapsedDirs] = createSignal<Set<string>>(
     new Set(),
   );
+  const [filterCollapsedDirs, setFilterCollapsedDirs] = createSignal<
+    Set<string>
+  >(new Set());
+  const [focusedTreeKey, setFocusedTreeKey] = createSignal<string | null>(null);
   const [activeHunkIndex, setActiveHunkIndex] = createSignal<number>(-1);
   const [activeFilePath, setActiveFilePath] = createSignal<string | null>(null);
+  let activeReviewStateKey: string | null = null;
+  let activeReviewFingerprints = new Map<string, string>();
+  let activeReviewKnownPaths: string[] = [];
+  let restoringReviewState = false;
 
   // Layout & rendering toggles
   const [preferredMode, setPreferredMode] = createSignal<DiffViewMode>(
@@ -1291,6 +1320,8 @@ export function DiffViewer(p: DocumentProps) {
 
   const fileEls = new Map<string, HTMLElement>();
   const hunkEls = new Map<string, HTMLElement>();
+  const treeItemBtnEls = new Map<string, HTMLButtonElement>();
+  const treeFileRowEls = new Map<string, HTMLElement>();
 
   const scrollKey = () => `${p.view.session_key}\0${p.pane.id}`;
 
@@ -1698,27 +1729,56 @@ export function DiffViewer(p: DocumentProps) {
     setRangeBaseSpec(currentSpec);
   });
 
-  // Reset per-document UI state and auto-collapse lockfiles/generated files when the diff changes.
+  // Restore or reconcile per-comparison review state when the loaded diff changes.
   createEffect(() => {
     const q = diffQuery();
     const res = data();
     const loading = data.loading;
-    const initialCollapsed = new Set<string>();
-    if (res?.ok) {
-      for (const f of res.doc.files) {
-        if (isAutoCollapsedFile(f.path)) {
-          initialCollapsed.add(f.path);
-        }
+
+    if (!loading) {
+      if (res?.ok) {
+        const nextKey = diffReviewStateKey(q.sessionKey, res.workspace, res.spec);
+        const saved = diffReviewStateCache.get(nextKey);
+        const reconciled = reconcileDiffReviewState(
+          res.doc,
+          saved,
+          isAutoCollapsedFile,
+          INITIAL_VISIBLE_FILES,
+        );
+        restoringReviewState = true;
+        batch(() => {
+          setCollapsedFiles(reconciled.collapsedFiles);
+          setViewedFiles(reconciled.viewedFiles);
+          setActiveHunkIndex(reconciled.activeHunkIndex);
+          setActiveFilePath(reconciled.activeFilePath);
+          setExpandedGaps(reconciled.expandedGaps);
+          setVisibleFileLimit(reconciled.visibleFileLimit);
+          setDragState(null);
+          setExternalOpenError("");
+        });
+        restoringReviewState = false;
+        activeReviewStateKey = nextKey;
+        activeReviewFingerprints = reconciled.fileFingerprints;
+        activeReviewKnownPaths = reconciled.snapshot.knownFilePaths;
+        storeDiffReviewSnapshot(nextKey, reconciled.snapshot);
+      } else if (res) {
+        activeReviewStateKey = null;
+        activeReviewFingerprints = new Map();
+        activeReviewKnownPaths = [];
+        restoringReviewState = true;
+        batch(() => {
+          setCollapsedFiles(new Set<string>());
+          setViewedFiles(new Map<string, string>());
+          setActiveHunkIndex(-1);
+          setActiveFilePath(null);
+          setDragState(null);
+          setExpandedGaps({});
+          setVisibleFileLimit(INITIAL_VISIBLE_FILES);
+          setExternalOpenError("");
+        });
+        restoringReviewState = false;
       }
     }
-    setCollapsedFiles(initialCollapsed);
-    setViewedFiles(new Set<string>());
-    setActiveHunkIndex(-1);
-    setActiveFilePath(null);
-    setDragState(null);
-    setExpandedGaps({});
-    setVisibleFileLimit(INITIAL_VISIBLE_FILES);
-    setExternalOpenError("");
 
     const curDraft = untrack(selectionDraft);
     if (curDraft) {
@@ -1739,6 +1799,42 @@ export function DiffViewer(p: DocumentProps) {
         }
       }
     }
+  });
+
+  // Persist per-comparison review progress whenever the user updates it.
+  createEffect(() => {
+    const viewed = viewedFiles();
+    const collapsed = collapsedFiles();
+    const activePath = activeFilePath();
+    const activeHunk = activeHunkIndex();
+    const gaps = expandedGaps();
+    const limit = visibleFileLimit();
+    if (restoringReviewState) return;
+    const key = activeReviewStateKey;
+    if (!key) return;
+    const res = untrack(data);
+    const q = untrack(diffQuery);
+    if (!res?.ok || untrack(() => data.loading)) return;
+    const loadedKey = diffReviewStateKey(q.sessionKey, res.workspace, res.spec);
+    if (loadedKey !== key) return;
+    const viewedRecord: Record<string, string> = {};
+    for (const [k, v] of viewed) {
+      viewedRecord[k] = v;
+    }
+    const fpRecord: Record<string, string> = {};
+    for (const [k, v] of activeReviewFingerprints) {
+      fpRecord[k] = v;
+    }
+    storeDiffReviewSnapshot(key, {
+      viewedFiles: viewedRecord,
+      collapsedFiles: [...collapsed],
+      knownFilePaths: activeReviewKnownPaths,
+      fileFingerprints: fpRecord,
+      activeFilePath: activePath,
+      activeHunkIndex: activeHunk,
+      expandedGaps: gaps,
+      visibleFileLimit: limit,
+    });
   });
 
   // Load CodeMirror / Lezer languages asynchronously for all files in the diff.
@@ -2183,7 +2279,33 @@ export function DiffViewer(p: DocumentProps) {
     );
   });
 
+  const isTreeFiltering = createMemo(() => treeFilter().trim().length > 0);
+  const effectiveCollapsedDirs = createMemo(() =>
+    isTreeFiltering() ? filterCollapsedDirs() : collapsedDirs(),
+  );
+
+  function updateTreeFilter(next: string) {
+    batch(() => {
+      setTreeFilter(next);
+      setFilterCollapsedDirs(new Set<string>());
+    });
+  }
+
   const fileTree = createMemo(() => buildDiffFileTree(sidebarFilteredFiles()));
+  const visibleTreeRows = createMemo(() =>
+    flattenVisibleDiffTree(fileTree(), effectiveCollapsedDirs()),
+  );
+  const rovingTreeKey = createMemo(() => {
+    const rows = visibleTreeRows();
+    if (rows.length === 0) return null;
+    const cur = focusedTreeKey();
+    if (cur && rows.some((r) => r.key === cur)) return cur;
+    const active = activeFilePath();
+    if (active && rows.some((r) => r.key === `file:${active}`)) {
+      return `file:${active}`;
+    }
+    return rows[0]!.key;
+  });
 
   const visibleFiles = createMemo(() => files().slice(0, visibleFileLimit()));
   const remainingFileCount = createMemo(() =>
@@ -2605,23 +2727,133 @@ export function DiffViewer(p: DocumentProps) {
     batch(() => {
       setViewedFiles((prev) => {
         if (prev.has(path) === viewed) return prev;
-        const next = new Set(prev);
-        if (viewed) next.add(path);
-        else next.delete(path);
+        const next = new Map(prev);
+        if (viewed) {
+          const fp =
+            activeReviewFingerprints.get(path) ??
+            (() => {
+              const found = files().find((f) => f.path === path);
+              return found ? computeDiffFileFingerprint(found) : "";
+            })();
+          next.set(path, fp);
+        } else {
+          next.delete(path);
+        }
         return next;
       });
       setFileCollapsed(path, viewed);
     });
   }
 
-  function toggleDirCollapsed(dirId: string) {
-    setCollapsedDirs((prev) => {
+  function setDirCollapsed(dirId: string, collapsed: boolean) {
+    const setter = isTreeFiltering()
+      ? setFilterCollapsedDirs
+      : setCollapsedDirs;
+    setter((prev) => {
+      if (prev.has(dirId) === collapsed) return prev;
       const next = new Set(prev);
-      if (next.has(dirId)) next.delete(dirId);
-      else next.add(dirId);
+      if (collapsed) next.add(dirId);
+      else next.delete(dirId);
       return next;
     });
   }
+
+  function toggleDirCollapsed(dirId: string) {
+    setDirCollapsed(dirId, !effectiveCollapsedDirs().has(dirId));
+  }
+
+  function scrollElementNearestEdge(
+    container: HTMLElement | undefined,
+    target: HTMLElement | undefined,
+    pad = 4,
+  ) {
+    if (!container || !target || !container.isConnected || !target.isConnected) {
+      return;
+    }
+    const cRect = container.getBoundingClientRect();
+    const tRect = target.getBoundingClientRect();
+    if (tRect.height === 0 && tRect.width === 0) return;
+    if (tRect.top < cRect.top + pad) {
+      container.scrollTop = Math.max(
+        0,
+        container.scrollTop - (cRect.top + pad - tRect.top),
+      );
+    } else if (tRect.bottom > cRect.bottom - pad) {
+      const maxScroll = Math.max(
+        0,
+        container.scrollHeight - container.clientHeight,
+      );
+      container.scrollTop = Math.min(
+        maxScroll,
+        container.scrollTop + (tRect.bottom - (cRect.bottom - pad)),
+      );
+    }
+  }
+
+  function focusTreeRow(key: string) {
+    setFocusedTreeKey(key);
+    requestAnimationFrame(() => {
+      const btn = treeItemBtnEls.get(key);
+      if (!btn) return;
+      btn.focus({ preventScroll: true });
+      scrollElementNearestEdge(
+        fileListEl,
+        btn.closest<HTMLElement>("[data-diff-file-item]") ?? btn,
+        4,
+      );
+    });
+  }
+
+  function onDiffTreeKeyDown(ev: KeyboardEvent) {
+    const action = nextDiffTreeAction(
+      visibleTreeRows(),
+      rovingTreeKey(),
+      ev.key,
+    );
+    if (!action) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (action.kind === "focus") {
+      focusTreeRow(action.key);
+    } else if (action.kind === "expand") {
+      setDirCollapsed(action.dirId, false);
+    } else if (action.kind === "collapse") {
+      setDirCollapsed(action.dirId, true);
+    } else if (action.kind === "activate") {
+      if (action.row.kind === "dir") {
+        toggleDirCollapsed(action.row.id);
+      } else {
+        setFocusedTreeKey(action.row.key);
+        jumpToFile(action.row.path);
+      }
+    }
+  }
+
+  // Reveal collapsed ancestors and nearest-edge scroll active file row in sidebar without stealing focus.
+  createEffect(() => {
+    const path = activeFilePath();
+    if (!path || !sidebarOpen()) return;
+    const ancestors = findDiffTreeAncestorDirIds(untrack(fileTree), path);
+    const collapsed = untrack(effectiveCollapsedDirs);
+    let expandedAny = false;
+    for (const dirId of ancestors) {
+      if (collapsed.has(dirId)) {
+        setDirCollapsed(dirId, false);
+        expandedAny = true;
+      }
+    }
+    const scrollRow = () => {
+      const rowEl = treeFileRowEls.get(path);
+      if (rowEl) {
+        scrollElementNearestEdge(fileListEl, rowEl, 4);
+      }
+    };
+    if (expandedAny) {
+      requestAnimationFrame(() => requestAnimationFrame(scrollRow));
+    } else {
+      requestAnimationFrame(scrollRow);
+    }
+  });
 
   function toggleCollapseAll() {
     const list = files();
@@ -3216,7 +3448,10 @@ export function DiffViewer(p: DocumentProps) {
     } else {
       nextIdx = curIdx < 0 ? items.length - 1 : (curIdx - 1 + items.length) % items.length;
     }
-    items[nextIdx]?.focus({ preventScroll: true });
+    const nextEl = items[nextIdx];
+    if (!nextEl) return;
+    nextEl.focus({ preventScroll: true });
+    scrollElementNearestEdge(optionsMenuEl, nextEl, 4);
   }
 
   createEffect(() => {
@@ -3404,6 +3639,11 @@ export function DiffViewer(p: DocumentProps) {
         ev.preventDefault();
         ev.stopPropagation();
         toggleSidebar();
+      } else if (ev.key === "c") {
+        if (isStale() || hunks().length === 0) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        openKeyboardCommentForActiveContext();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -3590,6 +3830,80 @@ export function DiffViewer(p: DocumentProps) {
     if (d.splitCol && splitCol && d.splitCol !== splitCol) return;
     if (d.currentIdx === idx) return;
     setDragState({ ...d, currentIdx: idx, moved: true });
+  }
+
+  function openKeyboardCommentForActiveContext() {
+    const doc = diffDoc();
+    if (!doc || isStale()) return;
+    const hunkList = hunks();
+    if (hunkList.length === 0) return;
+
+    const activePath = activeFilePath();
+    let targetIdx = activeHunkIndex();
+    if (
+      targetIdx < 0 ||
+      targetIdx >= hunkList.length ||
+      (activePath && hunkList[targetIdx]!.filePath !== activePath)
+    ) {
+      if (activePath) {
+        targetIdx = hunkList.findIndex((h) => h.filePath === activePath);
+      }
+      if (targetIdx < 0) targetIdx = 0;
+    }
+    const targetHunk = hunkList[targetIdx];
+    if (!targetHunk) return;
+
+    setActiveHunkIndex(targetIdx);
+    setActiveFilePath(targetHunk.filePath);
+
+    const neededExpand = targetHunk.fileIndex >= visibleFileLimit();
+    if (neededExpand) {
+      setVisibleFileLimit(targetHunk.fileIndex + 1);
+    }
+    const wasCollapsed = isFileCollapsed(targetHunk.filePath);
+    if (wasCollapsed) {
+      setFileCollapsed(targetHunk.filePath, false);
+    }
+
+    const displayHunk = displayFileMap()
+      .get(targetHunk.filePath)
+      ?.hunks.find((h) => h.origHunkIndex === targetHunk.hunkIndex);
+    if (!displayHunk || displayHunk.lines.length === 0) return;
+
+    let lineIdx = displayHunk.lines.findIndex(
+      (l) => l.kind === "add" || l.kind === "del",
+    );
+    if (lineIdx < 0) lineIdx = 0;
+    const line = displayHunk.lines[lineIdx]!;
+    const side: "old" | "new" | "ctx" =
+      line.wsCollapsed ??
+      (line.kind === "del" ? "old" : line.kind === "add" ? "new" : "ctx");
+    const splitCol: "left" | "right" | undefined =
+      effectiveMode() === "split"
+        ? side === "old"
+          ? "left"
+          : "right"
+        : undefined;
+    const draft = buildSelectionDraftFromRange(
+      targetHunk.filePath,
+      doc.spec_label,
+      side,
+      displayHunk.lines,
+      lineIdx,
+      lineIdx,
+      splitCol,
+    );
+    if (!draft) return;
+
+    const openDraft = () => {
+      openSelectionDraft(draft, false);
+      scheduleEnsureCommentFormInView();
+    };
+    if (wasCollapsed || neededExpand) {
+      requestAnimationFrame(() => requestAnimationFrame(openDraft));
+    } else {
+      openDraft();
+    }
   }
 
   function openSelectionDraft(draft: DiffSelectionDraft, allowToggle: boolean) {
@@ -3897,6 +4211,7 @@ export function DiffViewer(p: DocumentProps) {
               <button
                 type="button"
                 class="diff-comment-btn"
+                tabIndex={-1}
                 data-diff-comment-btn
                 disabled={isStale()}
                 title={`Comment or drag to select lines (${meta!.shortLabel})`}
@@ -4160,6 +4475,7 @@ export function DiffViewer(p: DocumentProps) {
                       <button
                         type="button"
                         class="diff-comment-btn"
+                        tabIndex={-1}
                         data-diff-comment-btn
                         disabled={isStale()}
                         title={`Comment or drag to select lines (${shortLabel})`}
@@ -4338,15 +4654,33 @@ export function DiffViewer(p: DocumentProps) {
       <For each={nodes}>
         {(node) => {
           if (node.kind === "dir") {
-            const isDirClosed = () => collapsedDirs().has(node.id);
+            const dirKey = `dir:${node.id}`;
+            const isDirClosed = () => effectiveCollapsedDirs().has(node.id);
+            const isRoving = () => rovingTreeKey() === dirKey;
             return (
               <div class="diff-tree-dir" data-diff-tree-dir={node.id}>
                 <button
+                  ref={(el) => {
+                    treeItemBtnEls.set(dirKey, el);
+                    onCleanup(() => {
+                      if (treeItemBtnEls.get(dirKey) === el) {
+                        treeItemBtnEls.delete(dirKey);
+                      }
+                    });
+                  }}
                   type="button"
+                  role="treeitem"
+                  aria-level={depth + 1}
+                  aria-expanded={!isDirClosed()}
+                  aria-selected={isRoving()}
+                  tabIndex={isRoving() ? 0 : -1}
                   class="diff-tree-dir-btn"
                   style={{ "padding-left": `${6 + depth * 12}px` }}
-                  aria-expanded={!isDirClosed()}
-                  onClick={() => toggleDirCollapsed(node.id)}
+                  onFocus={() => setFocusedTreeKey(dirKey)}
+                  onClick={() => {
+                    setFocusedTreeKey(dirKey);
+                    toggleDirCollapsed(node.id);
+                  }}
                   title={node.id}
                 >
                   <span class="diff-tree-chevron">
@@ -4367,7 +4701,7 @@ export function DiffViewer(p: DocumentProps) {
                   </span>
                 </button>
                 <Show when={!isDirClosed()}>
-                  <div class="diff-tree-children">
+                  <div class="diff-tree-children" role="group">
                     {renderTreeNodes(node.children, depth + 1)}
                   </div>
                 </Show>
@@ -4376,13 +4710,23 @@ export function DiffViewer(p: DocumentProps) {
           }
 
           const f = node.file;
+          const fileKey = `file:${f.path}`;
           const meta = statusMeta(f.status);
           const counts = () => displayCountsForFile(f);
           const label = displayFilePath(f);
           const comments = () => commentCountsByFile().get(f.path) ?? 0;
           const viewed = () => isFileViewed(f.path);
+          const isRoving = () => rovingTreeKey() === fileKey;
           return (
             <div
+              ref={(el) => {
+                treeFileRowEls.set(f.path, el);
+                onCleanup(() => {
+                  if (treeFileRowEls.get(f.path) === el) {
+                    treeFileRowEls.delete(f.path);
+                  }
+                });
+              }}
               class="diff-file-list-item"
               classList={{
                 active: activeFilePath() === f.path,
@@ -4395,9 +4739,25 @@ export function DiffViewer(p: DocumentProps) {
               title={`${meta.label}: ${label}`}
             >
               <button
+                ref={(el) => {
+                  treeItemBtnEls.set(fileKey, el);
+                  onCleanup(() => {
+                    if (treeItemBtnEls.get(fileKey) === el) {
+                      treeItemBtnEls.delete(fileKey);
+                    }
+                  });
+                }}
                 type="button"
+                role="treeitem"
+                aria-level={depth + 1}
+                aria-selected={activeFilePath() === f.path || isRoving()}
+                tabIndex={isRoving() ? 0 : -1}
                 class="diff-file-item-btn"
-                onClick={() => jumpToFile(f.path)}
+                onFocus={() => setFocusedTreeKey(fileKey)}
+                onClick={() => {
+                  setFocusedTreeKey(fileKey);
+                  jumpToFile(f.path);
+                }}
               >
                 <span
                   class={`diff-status ${meta.cls}`}
@@ -5057,7 +5417,7 @@ export function DiffViewer(p: DocumentProps) {
                               e.preventDefault();
                               e.stopPropagation();
                               focusOptionsMenuItem("last");
-                            } else if (e.key === "Escape") {
+                            } else if (e.key === "Escape" || e.key === "Tab") {
                               e.preventDefault();
                               e.stopPropagation();
                               setOptionsOpen(false);
@@ -5203,6 +5563,7 @@ export function DiffViewer(p: DocumentProps) {
                           onClick={() => {
                             toggleCollapseAll();
                             setOptionsOpen(false);
+                            optionsBtnEl?.focus();
                           }}
                         >
                           <span class="diff-options-item-main">
@@ -5243,14 +5604,37 @@ export function DiffViewer(p: DocumentProps) {
                 <div class="diff-tree-search">
                   <Search />
                   <input
+                    ref={treeFilterInputEl}
                     type="text"
                     class="diff-tree-filter-input"
                     data-diff-tree-filter
                     aria-label="Filter changed files"
                     placeholder="Filter files…"
                     value={treeFilter()}
-                    onInput={(ev) => setTreeFilter(ev.currentTarget.value)}
+                    onInput={(ev) => updateTreeFilter(ev.currentTarget.value)}
+                    onKeyDown={(ev) => {
+                      if (ev.key === "Escape" && treeFilter()) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        updateTreeFilter("");
+                      }
+                    }}
                   />
+                  <Show when={treeFilter().length > 0}>
+                    <button
+                      type="button"
+                      class="diff-tree-filter-clear"
+                      data-diff-tree-filter-clear
+                      title="Clear filter"
+                      aria-label="Clear filter"
+                      onClick={() => {
+                        updateTreeFilter("");
+                        treeFilterInputEl?.focus();
+                      }}
+                    >
+                      <X />
+                    </button>
+                  </Show>
                 </div>
                 <Show when={viewedCount() > 0}>
                   <span
@@ -5263,9 +5647,12 @@ export function DiffViewer(p: DocumentProps) {
               </div>
             </Show>
             <nav
+              ref={fileListEl}
               class="diff-file-list"
               data-diff-file-list
+              role="tree"
               aria-label="Changed files"
+              onKeyDown={onDiffTreeKeyDown}
             >
               <Show
                 when={fileTree().length > 0}
