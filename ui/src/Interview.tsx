@@ -37,6 +37,7 @@ import {
 } from "./interviewHelpers";
 import { cycleTab } from "./cycleTab";
 import { isImeEvent, isMacPlatform, pretty } from "./keys";
+import { formatError } from "./formatError";
 
 const focusShortcut = isMacPlatform ? pretty("Alt+Shift+KeyI") : "Alt+Shift+I";
 const advanceShortcut = isMacPlatform ? "⌘⏎" : "⌃⏎";
@@ -541,7 +542,7 @@ export function Interview(p: Props) {
     } catch (e) {
       submittedWithFocus = false;
       wait(false);
-      fail(String(e));
+      fail(formatError(e));
     }
   }
   function next() {

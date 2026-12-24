@@ -33,6 +33,7 @@ import type {
   SearchConversationsResponse,
 } from "./responses";
 import { isUnsupportedRemoteError } from "./ImageViewer";
+import { formatError } from "./formatError";
 import {
   executeCommand,
   isImeEvent,
@@ -528,13 +529,7 @@ export function CommandPalette(props: CommandPaletteProps) {
           setFilesError(null);
           return;
         }
-        const message =
-          err instanceof Error
-            ? err.message
-            : typeof err === "string"
-              ? err
-              : String(err);
-        setFilesError(message || "Unknown error");
+        setFilesError(formatError(err));
       });
   };
 
@@ -552,13 +547,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       .catch((err: unknown) => {
         if (seq !== historySeq || query() !== q) return;
         setHistoryRows([]);
-        const message =
-          err instanceof Error
-            ? err.message
-            : typeof err === "string"
-              ? err
-              : String(err);
-        setHistoryError(message || "Unknown error");
+        setHistoryError(formatError(err));
       });
   };
 
@@ -596,17 +585,11 @@ export function CommandPalette(props: CommandPaletteProps) {
       })
       .catch((err: unknown) => {
         if (seq !== textSeq) return;
-        const message =
-          err instanceof Error
-            ? err.message
-            : typeof err === "string"
-              ? err
-              : String(err);
         batch(() => {
           setTextSearching(false);
           if (textHits().length > 0) setTextHits([]);
           if (textWarnings().length > 0) setTextWarnings([]);
-          setTextError(message || "Unknown error");
+          setTextError(formatError(err));
         });
       });
   };

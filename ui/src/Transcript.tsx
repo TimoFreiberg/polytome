@@ -48,6 +48,7 @@ import {
   type LightboxImage,
 } from "./ImageLightbox";
 import { openExternalUrl } from "./transport";
+import { formatError } from "./formatError";
 import { fileUriPath, linkifyTranscriptElement } from "./links";
 import { decorateFencedCodeBlocks, highlightCodeElement } from "./codeHighlight";
 import { mountMermaidBlock } from "./mermaidBlock";
@@ -2841,7 +2842,7 @@ function TurnView(p: {
                 try {
                   await p.rewind!(p.t().rewind_target_id!);
                 } catch (e) {
-                  fail(String(e));
+                  fail(formatError(e));
                 }
               }}
             >

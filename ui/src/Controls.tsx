@@ -21,6 +21,7 @@ import { binding, isImeEvent, pretty } from "./keys";
 import { hasOpenModal, MODAL_OPENED_EVENT } from "./Modal";
 import { createPointerHoverGuard } from "./pointerHover";
 import { shortcutTitle } from "./Tooltip";
+import { formatError } from "./formatError";
 
 export type SessionPopupKind =
   | ""
@@ -684,7 +685,7 @@ export function SessionFooter(p: {
       }
     } catch (e) {
       if (popupInstanceSeq !== seqAtStart) return;
-      setErr(e instanceof Error ? e.message : String(e));
+      setErr(formatError(e));
     } finally {
       if (busySeq() === seqAtStart) {
         setBusy(null);
