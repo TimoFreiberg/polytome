@@ -158,6 +158,8 @@ pub struct BootstrapSnapshot {
     pub app_mode: AppMode,
     pub polytoken_binary_version: String,
     #[serde(default)]
+    pub backend_incarnation_id: String,
+    #[serde(default)]
     pub client_epoch: u64,
     pub hosts: Vec<HostSummary>,
     pub sessions: Vec<SessionSummary>,

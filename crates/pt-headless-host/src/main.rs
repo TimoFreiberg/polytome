@@ -182,6 +182,104 @@ fn overloaded_rpc_reply(id: u64, priority: bool) -> Value {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct TrackedSubscriptionOwner {
+    client_epoch: u64,
+    generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectionSubscriptionOwner {
+    Tagged(TrackedSubscriptionOwner),
+    Untagged,
+}
+
+impl ConnectionSubscriptionOwner {
+    fn from_req(req: &Value) -> Self {
+        match (
+            req.get("client_epoch").and_then(Value::as_u64),
+            req.get("generation").and_then(Value::as_u64),
+        ) {
+            (Some(client_epoch), Some(generation)) => Self::Tagged(TrackedSubscriptionOwner {
+                client_epoch,
+                generation,
+            }),
+            _ => Self::Untagged,
+        }
+    }
+
+    fn to_unsubscribe_req(self, session_key: &str) -> Value {
+        match self {
+            Self::Tagged(TrackedSubscriptionOwner {
+                client_epoch,
+                generation,
+            }) => json!({
+                "type": "unsubscribe_session",
+                "session_key": session_key,
+                "client_epoch": client_epoch,
+                "generation": generation,
+            }),
+            Self::Untagged => json!({
+                "type": "unsubscribe_session",
+                "session_key": session_key,
+            }),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ConnectionSubscriptions {
+    closed: bool,
+    active: HashMap<String, ConnectionSubscriptionOwner>,
+}
+
+impl ConnectionSubscriptions {
+    fn record_subscribe(&mut self, session_key: String, owner: ConnectionSubscriptionOwner) -> bool {
+        if self.closed {
+            return false;
+        }
+        match (self.active.get(&session_key).copied(), owner) {
+            (
+                Some(ConnectionSubscriptionOwner::Tagged(existing)),
+                ConnectionSubscriptionOwner::Tagged(incoming),
+            ) if incoming < existing => {}
+            (
+                Some(ConnectionSubscriptionOwner::Tagged(_)),
+                ConnectionSubscriptionOwner::Untagged,
+            ) => {}
+            _ => {
+                self.active.insert(session_key, owner);
+            }
+        }
+        true
+    }
+
+    fn remove_if_exact(&mut self, session_key: &str, owner: ConnectionSubscriptionOwner) {
+        if self.active.get(session_key).copied() == Some(owner) {
+            self.active.remove(session_key);
+        }
+    }
+
+    fn record_unsubscribe(&mut self, session_key: &str, owner: ConnectionSubscriptionOwner) {
+        let should_remove = match (self.active.get(session_key).copied(), owner) {
+            (
+                Some(ConnectionSubscriptionOwner::Tagged(existing)),
+                ConnectionSubscriptionOwner::Tagged(incoming),
+            ) => incoming >= existing,
+            (Some(ConnectionSubscriptionOwner::Untagged), _) => true,
+            _ => false,
+        };
+        if should_remove {
+            self.active.remove(session_key);
+        }
+    }
+
+    fn close_and_drain(&mut self) -> Vec<(String, ConnectionSubscriptionOwner)> {
+        self.closed = true;
+        self.active.drain().collect()
+    }
+}
+
 #[derive(Default)]
 struct ConnectionWatches {
     closed: bool,
@@ -261,6 +359,7 @@ async fn bridge_with_rpc<F, Fut>(
     let priority_rpc_sem = Arc::new(Semaphore::new(MAX_PRIORITY_RPCS));
     let rpc_fn = Arc::new(rpc_fn);
     let watches = Arc::new(StdMutex::new(ConnectionWatches::default()));
+    let subscriptions = Arc::new(StdMutex::new(ConnectionSubscriptions::default()));
     let mut rpc_tasks: JoinSet<()> = JoinSet::new();
     let mut watch_start_tasks: JoinSet<()> = JoinSet::new();
     let mut active_streams: HashMap<u64, ActiveStream> = HashMap::new();
@@ -295,7 +394,54 @@ async fn bridge_with_rpc<F, Fut>(
                             let rpc_fn = Arc::clone(&rpc_fn);
                             let tx = rpc_reply_tx.clone();
                             let watches = Arc::clone(&watches);
+                            let subscriptions = Arc::clone(&subscriptions);
                             match rpc_type(&req) {
+                                Some("subscribe_session") => {
+                                    let sub_key = req
+                                        .get("session_key")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned);
+                                    let sub_owner = ConnectionSubscriptionOwner::from_req(&req);
+                                    if let Some(ref key) = sub_key {
+                                        subscriptions
+                                            .lock()
+                                            .expect("connection subscriptions lock")
+                                            .record_subscribe(key.clone(), sub_owner);
+                                    }
+                                    rpc_tasks.spawn(async move {
+                                        let _permit = permit;
+                                        let res = rpc_fn(req).await;
+                                        if let Some(key) = sub_key {
+                                            if res.get("ok") != Some(&Value::Bool(true)) {
+                                                subscriptions
+                                                    .lock()
+                                                    .expect("connection subscriptions lock")
+                                                    .remove_if_exact(&key, sub_owner);
+                                            }
+                                        }
+                                        let _ = tx.send(json!({"id": id, "res": res})).await;
+                                    });
+                                }
+                                Some("unsubscribe_session") => {
+                                    let unsub_key = req
+                                        .get("session_key")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned);
+                                    let unsub_owner = ConnectionSubscriptionOwner::from_req(&req);
+                                    rpc_tasks.spawn(async move {
+                                        let _permit = permit;
+                                        let res = rpc_fn(req).await;
+                                        if let Some(key) = unsub_key {
+                                            if res.get("ok") == Some(&Value::Bool(true)) {
+                                                subscriptions
+                                                    .lock()
+                                                    .expect("connection subscriptions lock")
+                                                    .record_unsubscribe(&key, unsub_owner);
+                                            }
+                                        }
+                                        let _ = tx.send(json!({"id": id, "res": res})).await;
+                                    });
+                                }
                                 Some("fs_watch_start") => {
                                     watch_start_tasks.spawn(async move {
                                         let _permit = permit;
@@ -424,6 +570,14 @@ async fn bridge_with_rpc<F, Fut>(
     for (_, active) in active_streams.drain() {
         streams.unsubscribe(active.hub_id);
         active.task.abort();
+    }
+
+    let owned_subscriptions = subscriptions
+        .lock()
+        .expect("connection subscriptions lock")
+        .close_and_drain();
+    for (session_key, owner) in owned_subscriptions {
+        let _ = rpc_fn(owner.to_unsubscribe_req(&session_key)).await;
     }
 
     let owned_watches = watches
@@ -1284,5 +1438,303 @@ mod tests {
             .await
             .expect("bridge task did not exit")
             .expect("bridge task join");
+    }
+
+    #[tokio::test]
+    async fn disconnect_releases_owned_subscriptions_without_disturbing_newer_connection() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-headless-sub-cleanup-{}",
+            Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&state_dir).expect("create state_dir");
+        std::fs::create_dir_all(&sessions_v1).expect("create sessions-v1");
+        std::fs::create_dir_all(&project_dir).expect("create project");
+        std::fs::write(
+            state_dir.join("sidebar-membership.json"),
+            serde_json::to_string(&json!({
+                "working_order": ["local:0wsdisc01", "local:0wsdisc02", "local:0wsdisc03"],
+                "working_set": ["local:0wsdisc01", "local:0wsdisc02", "local:0wsdisc03"],
+                "archived": {},
+            }))
+            .expect("serialize sidebar membership"),
+        )
+        .expect("write sidebar-membership.json");
+
+        for session_id in ["0wsdisc01", "0wsdisc02", "0wsdisc03"] {
+            let dir = sessions_v1.join(session_id);
+            std::fs::create_dir_all(&dir).expect("create session dir");
+            let session = json!({
+                "version": 2,
+                "session_id": session_id,
+                "project_path": project_dir.to_string_lossy(),
+                "created_at": "2026-01-01T00:00:00Z",
+                "last_activity_at": "2026-01-01T00:00:00Z",
+                "usage_tracking": true,
+                "first_user_activity_at": Value::Null,
+                "last_user_message_preview": "",
+                "initial_model_name": "test-model",
+                "initial_selection": {
+                    "from_model": Value::Null,
+                    "to_model": "test-model",
+                    "reasoning_effort": "medium",
+                    "assignments": {},
+                    "effective_options": {},
+                    "nondefault_explicit": {},
+                    "quarantined": false,
+                    "created_seq": 0,
+                },
+                "initial_facet": { "name": "default" },
+                "harness_type": "simulator",
+                "inferred_title": session_id,
+                "parent_session_id": {"kind": "standalone"},
+            });
+            std::fs::write(
+                dir.join("session.json"),
+                format!("{}\n", serde_json::to_string(&session).expect("serialize")),
+            )
+            .expect("write session.json");
+        }
+
+        let core = Arc::new(
+            Core::with_options(CoreOptions {
+                app_mode: AppMode::HeadlessDev,
+                state_dir_override: Some(state_dir),
+                polytoken_data_dir_override: Some(data_dir),
+                polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+                ..CoreOptions::default()
+            })
+            .await
+            .expect("create shared core"),
+        );
+
+        let (inflight_started_tx, inflight_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let inflight_started_tx = Arc::new(StdMutex::new(Some(inflight_started_tx)));
+
+        // Connection 1 (older epoch).
+        let (in_tx1, in_rx1) = mpsc::channel::<Message>(32);
+        let (out_tx1, mut out_rx1) = mpsc::channel::<Message>(32);
+        let core1 = Arc::clone(&core);
+        let inflight_tx = Arc::clone(&inflight_started_tx);
+        let bridge1 = tokio::spawn(bridge_with_rpc(
+            BridgeSocket::Channel {
+                rx: in_rx1,
+                tx: out_tx1,
+            },
+            core1.subscribe(),
+            core1.streams().clone(),
+            move |req| {
+                let core = Arc::clone(&core1);
+                let inflight_tx = Arc::clone(&inflight_tx);
+                async move {
+                    if req.get("type").and_then(Value::as_str) == Some("subscribe_session")
+                        && req.get("session_key").and_then(Value::as_str) == Some("local:0wsdisc03")
+                    {
+                        if let Some(tx) = inflight_tx.lock().expect("lock").take() {
+                            let _ = tx.send(());
+                        }
+                        // Stay pending so disconnect aborts this in-flight subscribe_session.
+                        std::future::pending::<Value>().await
+                    } else {
+                        core.rpc(req).await
+                    }
+                }
+            },
+        ));
+
+        // Connection 2 (newer epoch) sharing the exact same Core.
+        let (in_tx2, in_rx2) = mpsc::channel::<Message>(32);
+        let (out_tx2, mut out_rx2) = mpsc::channel::<Message>(32);
+        let core2 = Arc::clone(&core);
+        let bridge2 = tokio::spawn(bridge_with_rpc(
+            BridgeSocket::Channel {
+                rx: in_rx2,
+                tx: out_tx2,
+            },
+            core2.subscribe(),
+            core2.streams().clone(),
+            move |req| {
+                let core = Arc::clone(&core2);
+                async move { core.rpc(req).await }
+            },
+        ));
+
+        async fn rpc_roundtrip(
+            tx: &mpsc::Sender<Message>,
+            rx: &mut mpsc::Receiver<Message>,
+            id: u64,
+            req: Value,
+        ) -> Value {
+            tx.send(Message::Text(json!({"id": id, "req": req}).to_string().into()))
+                .await
+                .expect("send rpc");
+            loop {
+                let msg = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                    .await
+                    .expect("timed out waiting for rpc reply")
+                    .expect("channel closed");
+                let Message::Text(text) = msg else {
+                    continue;
+                };
+                let parsed: Value = serde_json::from_str(&text).expect("parse json");
+                if parsed.get("id").and_then(Value::as_u64) == Some(id) {
+                    return parsed["res"].clone();
+                }
+            }
+        }
+
+        let boot1 = rpc_roundtrip(&in_tx1, &mut out_rx1, 1, json!({"type": "get_bootstrap"})).await;
+        assert_eq!(boot1["ok"], json!(true));
+        let epoch1 = boot1["data"]["client_epoch"].as_u64().expect("epoch1");
+
+        let boot2 = rpc_roundtrip(&in_tx2, &mut out_rx2, 1, json!({"type": "get_bootstrap"})).await;
+        assert_eq!(boot2["ok"], json!(true));
+        let epoch2 = boot2["data"]["client_epoch"].as_u64().expect("epoch2");
+        assert!(epoch2 > epoch1);
+
+        // Connection 1 subscribes to 0wsdisc01 and 0wsdisc02.
+        let sub1_a = rpc_roundtrip(
+            &in_tx1,
+            &mut out_rx1,
+            2,
+            json!({
+                "type": "subscribe_session",
+                "session_key": "local:0wsdisc01",
+                "client_epoch": epoch1,
+                "generation": 1,
+            }),
+        )
+        .await;
+        assert_eq!(sub1_a["ok"], json!(true), "sub1_a: {sub1_a}");
+
+        let sub1_b = rpc_roundtrip(
+            &in_tx1,
+            &mut out_rx1,
+            3,
+            json!({
+                "type": "subscribe_session",
+                "session_key": "local:0wsdisc02",
+                "client_epoch": epoch1,
+                "generation": 1,
+            }),
+        )
+        .await;
+        assert_eq!(sub1_b["ok"], json!(true), "sub1_b: {sub1_b}");
+
+        // Connection 1 starts an in-flight subscribe_session for 0wsdisc03.
+        in_tx1
+            .send(Message::Text(
+                json!({
+                    "id": 4,
+                    "req": {
+                        "type": "subscribe_session",
+                        "session_key": "local:0wsdisc03",
+                        "client_epoch": epoch1,
+                        "generation": 1,
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send inflight subscribe");
+        tokio::time::timeout(Duration::from_secs(2), inflight_started_rx)
+            .await
+            .expect("inflight subscribe did not start")
+            .expect("inflight_started_tx dropped");
+
+        // Connection 2 takes over ownership of 0wsdisc02 with newer epoch2.
+        let sub2_b = rpc_roundtrip(
+            &in_tx2,
+            &mut out_rx2,
+            2,
+            json!({
+                "type": "subscribe_session",
+                "session_key": "local:0wsdisc02",
+                "client_epoch": epoch2,
+                "generation": 1,
+            }),
+        )
+        .await;
+        assert_eq!(sub2_b["ok"], json!(true), "sub2_b: {sub2_b}");
+
+        // Disconnect Connection 1.
+        drop(in_tx1);
+        tokio::time::timeout(Duration::from_secs(3), bridge1)
+            .await
+            .expect("bridge1 did not exit on disconnect")
+            .expect("bridge1 join");
+
+        // 1. 0wsdisc01 must be released on the shared Core: retrying (epoch1, 1) is rejected.
+        let retry_a = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": "local:0wsdisc01",
+                "client_epoch": epoch1,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(retry_a["ok"], json!(false));
+        assert_eq!(retry_a["error"]["code"], json!("subscription_cancelled"));
+
+        // 2. 0wsdisc03 (in-flight on disconnect) must also be released on the shared Core.
+        let retry_c = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": "local:0wsdisc03",
+                "client_epoch": epoch1,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(retry_c["ok"], json!(false));
+        assert_eq!(retry_c["error"]["code"], json!("subscription_cancelled"));
+
+        // 3. 0wsdisc02 must NOT have been disturbed by Connection 1's disconnect:
+        // Connection 2's (epoch2, 1) is still Acquired (re-subscribing with the same tuple
+        // succeeds, whereas it would be rejected with subscription_cancelled if released).
+        let verify_b = rpc_roundtrip(
+            &in_tx2,
+            &mut out_rx2,
+            3,
+            json!({
+                "type": "subscribe_session",
+                "session_key": "local:0wsdisc02",
+                "client_epoch": epoch2,
+                "generation": 1,
+            }),
+        )
+        .await;
+        assert_eq!(
+            verify_b["ok"],
+            json!(true),
+            "disconnecting older connection must not release newer connection's subscription: {verify_b}"
+        );
+
+        // 4. Disconnecting Connection 2 now cleanly releases 0wsdisc02.
+        drop(in_tx2);
+        tokio::time::timeout(Duration::from_secs(3), bridge2)
+            .await
+            .expect("bridge2 did not exit on disconnect")
+            .expect("bridge2 join");
+
+        let retry_b_after_conn2 = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": "local:0wsdisc02",
+                "client_epoch": epoch2,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(retry_b_after_conn2["ok"], json!(false));
+        assert_eq!(
+            retry_b_after_conn2["error"]["code"],
+            json!("subscription_cancelled")
+        );
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
