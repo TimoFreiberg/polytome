@@ -26,6 +26,7 @@ import type {
 import { isImeEvent } from "./keys";
 import type { Live } from "./live";
 import { local, persist, type Pane } from "./model";
+import { PANE_FIND_EVENT, matchesPaneFindEvent } from "./paneFind";
 import { closeWorkbenchTabs, normalizeWorkbenchState } from "./RightSidebar";
 import {
   RpcCallError,
@@ -724,10 +725,21 @@ export function TerminalPane(p: {
     const findTarget = paneEl.closest("[data-pane]") ?? paneEl;
     const onPaneFind = (ev: Event) => {
       if (findTarget.hasAttribute("hidden")) return;
+      if (
+        !matchesPaneFindEvent(ev, {
+          paneEl: findTarget,
+          rootEl: paneEl,
+          paneIds: [p.pane.id],
+          sessionKey,
+          matchesFallback: () => true,
+        })
+      ) {
+        return;
+      }
       ev.preventDefault();
       openFind();
     };
-    findTarget.addEventListener("pt-pane-find", onPaneFind);
+    findTarget.addEventListener(PANE_FIND_EVENT, onPaneFind);
     const onPaneKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || isImeEvent(e)) return;
       const isMac = isMacPlatform();
@@ -754,7 +766,7 @@ export function TerminalPane(p: {
       });
     }
     onCleanup(() => {
-      findTarget.removeEventListener("pt-pane-find", onPaneFind);
+      findTarget.removeEventListener(PANE_FIND_EVENT, onPaneFind);
       paneEl.removeEventListener("keydown", onPaneKeyDown, true);
       unsubSearch();
       delete viewportEl.__ptGetTerminalText;

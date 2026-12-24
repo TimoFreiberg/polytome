@@ -143,6 +143,39 @@ async function setupMockBridge(p: Page) {
       if (req.type === "get_vcs_diff") {
         return reply(makeDiffDoc());
       }
+      if (req.type === "fs_read") {
+        const rel = String(req.rel_path ?? "src/r39_demo.ts");
+        const content = 'export function demo() {\n  const spaced = "old only";\n  return spaced;\n}\n';
+        return reply({
+          rel_path: rel,
+          path: rel,
+          content,
+          sha256: "sha-r39",
+          size: content.length,
+          mtime_ms: 1,
+          truncated: false,
+          binary: false,
+        });
+      }
+      if (req.type === "terminal_list") {
+        return reply({ terminals: [] });
+      }
+      if (req.type === "terminal_create") {
+        return reply({
+          terminal_id: "term-r39",
+          cwd: "/tmp/r39-demo",
+          cols: Number(req.cols ?? 80),
+          rows: Number(req.rows ?? 24),
+          stream_name: "terminal:term-r39",
+        });
+      }
+      if (
+        req.type === "terminal_resize" ||
+        req.type === "terminal_write" ||
+        req.type === "terminal_close"
+      ) {
+        return reply({ applied: true });
+      }
       if (req.type === "get_store" || req.type === "get_store_namespace") {
         return reply({ entries: {}, value: null });
       }
@@ -219,6 +252,12 @@ test.describe("R39 DiffViewer unified deletion quote and explicit pane find rout
     await expect(form).toHaveAttribute("data-diff-selection-lines", "2");
     await expect(form.locator("[data-diff-range-badge]")).toContainText("old L2–L3");
 
+    // Both the paired whitespace-collapsed row and the real deletion row must remain highlighted after drag release.
+    await expect(pairedLine).toHaveAttribute("data-diff-selected", "true");
+    await expect(pairedLine).toHaveClass(/diff-line-selected/);
+    await expect(deletedLine).toHaveAttribute("data-diff-selected", "true");
+    await expect(deletedLine).toHaveClass(/diff-line-selected/);
+
     const input = form.locator("textarea");
     await input.click();
     await input.fill("Keep the deleted line in this comment");
@@ -294,6 +333,80 @@ test.describe("R39 DiffViewer unified deletion quote and explicit pane find rout
 
     await expect(page.locator('[data-pane="chat"] [data-find-bar]')).toBeVisible();
     await expect(diffPane.locator("[data-diff-find-bar]")).toHaveCount(0);
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("with CodeEditor or Terminal focused, bubbling { pane: 'chat' } pt-pane-find opens only Transcript find bar", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    await page.setViewportSize({ width: 1440, height: 870 });
+    await setupMockBridge(page);
+    await page.goto("/");
+
+    await expect(page.locator("[data-composer]")).toBeVisible();
+    await page.locator("[data-toggle-drawer]").click();
+    const sidebar = page.locator("[data-right-sidebar]");
+
+    // 1. Open a file in CodeEditor and focus inside it.
+    await page.evaluate((sessionKey) => {
+      window.dispatchEvent(
+        new CustomEvent("pt-open-file", {
+          detail: {
+            session_key: sessionKey,
+            rel_path: "src/r39_demo.ts",
+            pin: true,
+          },
+        }),
+      );
+    }, SESSION_KEY);
+
+    const codePane = sidebar.locator('[data-pane="fs:src/r39_demo.ts"]');
+    const cmContent = codePane.locator(".cm-content");
+    await expect(cmContent).toBeVisible({ timeout: 15_000 });
+    await cmContent.click();
+
+    // Dispatch a bubbling { pane: "chat" } pt-pane-find from inside CodeEditor.
+    await cmContent.evaluate((el) => {
+      el.dispatchEvent(
+        new CustomEvent("pt-pane-find", {
+          bubbles: true,
+          cancelable: true,
+          detail: { pane: "chat" },
+        }),
+      );
+    });
+
+    await expect(page.locator('[data-pane="chat"] [data-find-bar]')).toBeVisible();
+    await expect(codePane.locator(".cm-search")).toHaveCount(0);
+
+    // Close Transcript's find bar before testing TerminalPane.
+    await page.keyboard.press("Escape");
+    await expect(page.locator('[data-pane="chat"] [data-find-bar]')).toHaveCount(0);
+
+    // 2. Open TerminalPane and focus inside it.
+    await sidebar.locator("[data-rs-new-tab]").click();
+    await sidebar.locator('[data-rs-action="terminal"]').click();
+    const termPane = sidebar.locator("[data-terminal-pane]");
+    await expect(termPane).toBeVisible({ timeout: 15_000 });
+    await termPane.click();
+
+    // Dispatch a bubbling { pane: "chat" } pt-pane-find from inside TerminalPane.
+    await termPane.evaluate((el) => {
+      el.dispatchEvent(
+        new CustomEvent("pt-pane-find", {
+          bubbles: true,
+          cancelable: true,
+          detail: { pane: "chat" },
+        }),
+      );
+    });
+
+    await expect(page.locator('[data-pane="chat"] [data-find-bar]')).toBeVisible();
+    await expect(sidebar.locator("[data-terminal-find-bar]")).toHaveCount(0);
 
     expect(pageErrors).toEqual([]);
   });

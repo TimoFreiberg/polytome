@@ -3403,6 +3403,8 @@ function FileViewer(
             <CodeEditor
               hidden={isReadMode()}
               visible={isActive() && !isReadMode()}
+              paneId={p.pane.id}
+              sessionKey={p.view.session_key}
               content={displayedContent()}
               relPath={p.relPath}
               readOnly={false}

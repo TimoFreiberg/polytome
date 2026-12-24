@@ -35,6 +35,7 @@ import {
 import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { defaultKeymap, history, historyKeymap, invertedEffects } from "@codemirror/commands";
 import { tags } from "@lezer/highlight";
+import { PANE_FIND_EVENT, matchesPaneFindEvent } from "./paneFind";
 import {
   getCachedSyntaxLanguage,
   languageKeyForPath,
@@ -51,6 +52,8 @@ export type CodeEditorHandle = {
 export type CodeEditorProps = {
   content: string;
   relPath: string;
+  paneId?: string;
+  sessionKey?: string;
   readOnly?: boolean;
   hidden?: boolean;
   visible?: boolean;
@@ -684,10 +687,22 @@ export function CodeEditor(props: CodeEditorProps) {
     const paneEl = hostEl.closest("[data-pane]");
     const onPaneFind = (ev: Event) => {
       if (!view || props.hidden || props.visible === false) return;
+      if (paneEl?.hasAttribute("hidden")) return;
+      if (
+        !matchesPaneFindEvent(ev, {
+          paneEl,
+          rootEl: hostEl,
+          paneIds: [props.paneId],
+          sessionKey: props.sessionKey,
+          matchesFallback: () => true,
+        })
+      ) {
+        return;
+      }
       ev.preventDefault();
       openSearchPanel(view);
     };
-    paneEl?.addEventListener("pt-pane-find", onPaneFind);
+    paneEl?.addEventListener(PANE_FIND_EVENT, onPaneFind);
 
     onCleanup(() => {
       disposed = true;
@@ -695,7 +710,7 @@ export function CodeEditor(props: CodeEditorProps) {
         cancelAnimationFrame(parseRaf);
         parseRaf = undefined;
       }
-      paneEl?.removeEventListener("pt-pane-find", onPaneFind);
+      paneEl?.removeEventListener(PANE_FIND_EVENT, onPaneFind);
       props.onCleanupView?.();
       view?.destroy();
       view = undefined;

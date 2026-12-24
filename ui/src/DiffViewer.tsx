@@ -3362,8 +3362,8 @@ export function DiffViewer(p: DocumentProps) {
     filePath: string,
     blockId: string,
     idx: number,
+    line: DiffLineEntry,
     lineNum: number | null,
-    side: "old" | "new" | "ctx",
     splitCol?: "left" | "right",
   ): boolean {
     const d = dragState();
@@ -3377,21 +3377,22 @@ export function DiffViewer(p: DocumentProps) {
     if (
       sel &&
       sel.filePath === filePath &&
-      lineNum != null &&
       sel.startLine != null &&
       sel.endLine != null
     ) {
+      let effectiveLineNum: number | null;
       if (splitCol) {
         const wantSide = splitCol === "left" ? "old" : "new";
         if (sel.side !== wantSide) return false;
-      } else if (sel.side === "old" && side === "new") {
-        return false;
-      } else if (sel.side === "new" && side === "old") {
-        return false;
+        effectiveLineNum = lineNum;
+      } else {
+        if (!lineBelongsToSide(line, sel.side)) return false;
+        effectiveLineNum = lineNumForSide(line, sel.side);
       }
+      if (effectiveLineNum == null) return false;
       const lo = Math.min(sel.startLine, sel.endLine);
       const hi = Math.max(sel.startLine, sel.endLine);
-      return lineNum >= lo && lineNum <= hi;
+      return effectiveLineNum >= lo && effectiveLineNum <= hi;
     }
     return false;
   }
@@ -3568,7 +3569,7 @@ export function DiffViewer(p: DocumentProps) {
     const selected = () =>
       line != null &&
       lineIdx >= 0 &&
-      isLineInActiveRange(filePath, blockId, lineIdx, lineNum, side, col);
+      isLineInActiveRange(filePath, blockId, lineIdx, line, lineNum, col);
     const lineMatches = () => {
       if (line == null || lineIdx < 0) return undefined;
       const all = findMatchesByBlockLine().get(`${blockId}\0${lineIdx}`);
@@ -3839,7 +3840,7 @@ export function DiffViewer(p: DocumentProps) {
                   return null;
                 };
                 const selected = () =>
-                  isLineInActiveRange(filePath, blockId, entry.idx, lineNum, side);
+                  isLineInActiveRange(filePath, blockId, entry.idx, l, lineNum);
                 const spans = () => highlighted()[entry.idx] ?? [];
                 const lineMatches = () =>
                   findMatchesByBlockLine().get(`${blockId}\0${entry.idx}`);
