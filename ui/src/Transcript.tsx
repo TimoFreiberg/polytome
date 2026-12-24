@@ -58,6 +58,7 @@ import {
   fmtElapsed,
   formatCompletedTurnSummary,
   formatStepCountLabel,
+  formatUnknownWireSummary,
   isTurnActivityExpanded,
   isTurnActivityVisible,
   resolveTranscriptJumpTarget,
@@ -326,18 +327,15 @@ function sanitizeMarkdownHtml(rawHtml: string): string {
       continue;
     }
     if (SAFE_DATA_IMAGE_RE.test(rawSrc)) {
-      img.className = "md-img";
-      img.setAttribute("data-md-image-ready", "true");
-      img.setAttribute("data-ui-control", "true");
-      img.setAttribute("tabindex", "0");
+      img.className = "md-img md-img-loading";
+      img.setAttribute("data-md-image-state", "loading");
       continue;
     }
     // Local file path or file:// URI — strip src until resolved via HostFs RPC.
     img.removeAttribute("src");
     img.className = "md-img md-img-loading";
     img.setAttribute("data-md-local-image", rawSrc);
-    img.setAttribute("data-ui-control", "true");
-    img.setAttribute("tabindex", "0");
+    img.setAttribute("data-md-image-state", "loading");
   }
 
   const tmp = document.createElement("div");
@@ -660,37 +658,159 @@ function decorateMarkdownBlock(
   });
 
   for (const img of Array.from(
-    blockEl.querySelectorAll<HTMLImageElement>("img[data-md-local-image]"),
+    blockEl.querySelectorAll<HTMLImageElement>("img.md-img"),
   )) {
-    const rawSrc = img.getAttribute("data-md-local-image") ?? "";
-    if (!rawSrc || !opts.loadLocalImage) {
-      img.classList.remove("md-img-loading");
-      img.setAttribute("data-md-image-error", "true");
-      continue;
-    }
-    void opts
-      .loadLocalImage(rawSrc)
-      .then((dataUrl) => {
-        if (!img.isConnected) return;
-        img.classList.remove("md-img-loading");
-        if (dataUrl) {
-          img.src = dataUrl;
-          img.setAttribute("data-md-image-ready", "true");
-        } else {
-          img.setAttribute("data-md-image-error", "true");
-        }
-      })
-      .catch(() => {
-        if (!img.isConnected) return;
-        img.classList.remove("md-img-loading");
-        img.setAttribute("data-md-image-error", "true");
-      });
+    attachMarkdownImageLifecycle(img, opts.loadLocalImage);
   }
 
   if (opts.enableFileLinks) {
     linkifyTranscriptElement(blockEl);
   }
   return { needsHighlight, needsMermaid };
+}
+
+function attachMarkdownImageLifecycle(
+  img: HTMLImageElement,
+  loadLocalImage?: (rawSrc: string) => Promise<string | null>,
+) {
+  const rawLocalSrc = img.getAttribute("data-md-local-image");
+  const originalDataSrc = rawLocalSrc ? null : img.getAttribute("src");
+  const altText = img.getAttribute("alt")?.trim() ?? "";
+  const fileLabel = rawLocalSrc
+    ? rawLocalSrc.replace(/^file:\/\//i, "").split(/[\\/]/).pop()?.trim() || rawLocalSrc
+    : "";
+  const displayName = altText || fileLabel;
+
+  let loadGen = 0;
+
+  const setLoading = () => {
+    img.classList.add("md-img-loading");
+    img.classList.remove("md-img-decoded");
+    img.setAttribute("data-md-image-state", "loading");
+    img.removeAttribute("data-md-image-ready");
+    img.removeAttribute("data-md-image-error");
+    img.removeAttribute("tabindex");
+    img.removeAttribute("data-ui-control");
+  };
+
+  const setDecoded = () => {
+    img.classList.remove("md-img-loading");
+    img.classList.add("md-img-decoded");
+    img.setAttribute("data-md-image-state", "decoded");
+    img.setAttribute("data-md-image-ready", "true");
+    img.removeAttribute("data-md-image-error");
+    img.setAttribute("data-ui-control", "true");
+    img.setAttribute("tabindex", "0");
+  };
+
+  const setFailed = (canRetry: boolean) => {
+    img.classList.remove("md-img-loading", "md-img-decoded");
+    img.setAttribute("data-md-image-state", "failed");
+    img.removeAttribute("data-md-image-ready");
+    img.removeAttribute("tabindex");
+    img.removeAttribute("data-ui-control");
+
+    const placeholder = document.createElement("span");
+    placeholder.className = "md-img-failed";
+    placeholder.setAttribute("data-md-image-state", "failed");
+    placeholder.setAttribute("data-md-image-error", "true");
+    if (rawLocalSrc) {
+      placeholder.setAttribute("data-md-local-image", rawLocalSrc);
+    }
+    placeholder.setAttribute("role", "status");
+
+    const label = document.createElement("span");
+    label.className = "md-img-failed-label";
+    label.textContent = displayName
+      ? `Failed to load image: ${displayName}`
+      : "Failed to load image";
+    placeholder.append(label);
+
+    if (canRetry) {
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "md-img-retry";
+      retryBtn.setAttribute("data-md-image-retry", "true");
+      retryBtn.setAttribute("data-ui-control", "true");
+      retryBtn.textContent = "Retry";
+      retryBtn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!placeholder.isConnected) return;
+        placeholder.replaceWith(img);
+        startLoad();
+      });
+      placeholder.append(retryBtn);
+    }
+
+    img.replaceWith(placeholder);
+  };
+
+  const bindDecode = (gen: number, canRetry: boolean) => {
+    const onLoad = () => {
+      img.removeEventListener("load", onLoad);
+      img.removeEventListener("error", onError);
+      if (gen !== loadGen || !img.isConnected) return;
+      if (img.naturalWidth > 0) {
+        setDecoded();
+      } else {
+        setFailed(canRetry);
+      }
+    };
+    const onError = () => {
+      img.removeEventListener("load", onLoad);
+      img.removeEventListener("error", onError);
+      if (gen !== loadGen || !img.isConnected) return;
+      setFailed(canRetry);
+    };
+    if (img.complete && img.getAttribute("src")) {
+      if (img.naturalWidth > 0) {
+        setDecoded();
+      } else {
+        setFailed(canRetry);
+      }
+      return;
+    }
+    img.addEventListener("load", onLoad, { once: true });
+    img.addEventListener("error", onError, { once: true });
+  };
+
+  const startLoad = () => {
+    const gen = ++loadGen;
+    setLoading();
+    if (rawLocalSrc !== null) {
+      if (!rawLocalSrc || !loadLocalImage) {
+        setFailed(false);
+        return;
+      }
+      img.removeAttribute("src");
+      void loadLocalImage(rawLocalSrc)
+        .then((dataUrl) => {
+          if (gen !== loadGen || !img.isConnected) return;
+          if (!dataUrl) {
+            setFailed(true);
+            return;
+          }
+          img.src = dataUrl;
+          bindDecode(gen, true);
+        })
+        .catch(() => {
+          if (gen !== loadGen || !img.isConnected) return;
+          setFailed(true);
+        });
+      return;
+    }
+    if (!originalDataSrc) {
+      setFailed(false);
+      return;
+    }
+    if (img.getAttribute("src") !== originalDataSrc) {
+      img.src = originalDataSrc;
+    }
+    bindDecode(gen, true);
+  };
+
+  startLoad();
 }
 
 function highlightBlockCodeElements(blockEl: HTMLElement) {
@@ -4612,7 +4732,14 @@ export function Transcript(p: {
                         <summary class="tool-summary">
                           <ChevronRight class="disclosure" />
                           <span class="summary-text">
-                            Unhandled wire message / field
+                            {formatUnknownWireSummary(
+                              (
+                                e() as Extract<
+                                  DisplayEntry,
+                                  { kind: "unknown" }
+                                >
+                              ).item.diagnostic,
+                            )}
                           </span>
                         </summary>
                         <Json

@@ -7,6 +7,7 @@ import {
   createJumpHistoryProgressTracker,
   formatCompletedTurnSummary,
   formatStepCountLabel,
+  formatUnknownWireSummary,
   isTurnActivityExpanded,
   isTurnActivityVisible,
   resolveTranscriptJumpTarget,
@@ -639,5 +640,57 @@ describe("global search passage selection", () => {
         "assistant",
       ),
     ).toBe("answer");
+  });
+});
+
+describe("formatUnknownWireSummary", () => {
+  it("names stream and wire type for unknown variants", () => {
+    expect(
+      formatUnknownWireSummary({
+        stream: "daemon_event",
+        reason: "unknown_variant",
+        wire_type: "future_telemetry_ping_v2",
+        unhandled_field_paths: [],
+      }),
+    ).toBe("Unknown daemon event message: future_telemetry_ping_v2");
+  });
+
+  it("names stream, wire type, and unhandled field paths with truncation", () => {
+    expect(
+      formatUnknownWireSummary({
+        stream: "sync",
+        reason: "unhandled_fields",
+        wire_type: "turn_started",
+        unhandled_field_paths: ["payload.priority"],
+      }),
+    ).toBe("Unhandled sync field on turn_started: payload.priority");
+
+    expect(
+      formatUnknownWireSummary({
+        stream: "history",
+        reason: "unhandled_fields",
+        wire_type: "tool_result",
+        unhandled_field_paths: ["meta.cost", "meta.cache_hit", "meta.tier"],
+      }),
+    ).toBe(
+      "Unhandled history fields on tool_result: meta.cost, meta.cache_hit (+1 more)",
+    );
+  });
+
+  it("formats decode errors and handles missing optional fields gracefully", () => {
+    expect(
+      formatUnknownWireSummary({
+        stream: "http_response",
+        reason: "decode_error",
+        wire_type: "session_list",
+        unhandled_field_paths: [],
+      }),
+    ).toBe("Failed to decode HTTP response message (session_list)");
+
+    expect(
+      formatUnknownWireSummary({
+        reason: "unknown_variant",
+      }),
+    ).toBe("Unknown wire message variant");
   });
 });

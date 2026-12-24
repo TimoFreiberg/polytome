@@ -2,6 +2,7 @@ import type {
   DeterministicActivityGroup,
   TranscriptItem,
   TurnCompletionState,
+  UnknownWireDiagnostic,
 } from "./bridge-contract";
 import type { LoadOlderHistoryStatus } from "./model";
 
@@ -520,4 +521,67 @@ export function computeTurnActivityToggle(
     dismissFindReveal: input.findRevealed,
     clearSearchJumpReveal: input.searchJumpRevealed,
   };
+}
+
+const UNKNOWN_WIRE_STREAM_LABELS: Record<string, string> = {
+  sync: "sync",
+  daemon_event: "daemon event",
+  history: "history",
+  http_response: "HTTP response",
+};
+
+/**
+ * Produce a concise, specific summary for an unknown-wire diagnostic card so
+ * operators can immediately identify the affected stream, wire type, and
+ * unhandled field path(s) without opening the raw JSON disclosure.
+ */
+export function formatUnknownWireSummary(
+  diagnostic: Partial<
+    Pick<
+      UnknownWireDiagnostic,
+      "stream" | "reason" | "wire_type" | "unhandled_field_paths"
+    >
+  >,
+): string {
+  const streamRaw =
+    typeof diagnostic.stream === "string" ? diagnostic.stream.trim() : "";
+  const streamLabel = streamRaw
+    ? (UNKNOWN_WIRE_STREAM_LABELS[streamRaw] ?? streamRaw)
+    : "wire";
+  const wireType =
+    typeof diagnostic.wire_type === "string" ? diagnostic.wire_type.trim() : "";
+  const paths = Array.isArray(diagnostic.unhandled_field_paths)
+    ? diagnostic.unhandled_field_paths
+        .map((p) => (typeof p === "string" ? p.trim() : ""))
+        .filter(Boolean)
+    : [];
+  const fieldsText =
+    paths.length > 2
+      ? `${paths.slice(0, 2).join(", ")} (+${paths.length - 2} more)`
+      : paths.join(", ");
+
+  if (diagnostic.reason === "unhandled_fields") {
+    const noun = paths.length === 1 ? "field" : "fields";
+    const subject = wireType
+      ? `Unhandled ${streamLabel} ${noun} on ${wireType}`
+      : `Unhandled ${streamLabel} ${noun}`;
+    return fieldsText ? `${subject}: ${fieldsText}` : subject;
+  }
+
+  if (diagnostic.reason === "unknown_variant") {
+    return wireType
+      ? `Unknown ${streamLabel} message: ${wireType}`
+      : `Unknown ${streamLabel} message variant`;
+  }
+
+  if (diagnostic.reason === "decode_error") {
+    return wireType
+      ? `Failed to decode ${streamLabel} message (${wireType})`
+      : `Failed to decode ${streamLabel} message`;
+  }
+
+  const parts = [`Unhandled ${streamLabel} diagnostic`];
+  if (wireType) parts.push(wireType);
+  if (fieldsText) parts.push(fieldsText);
+  return parts.join(": ");
 }

@@ -50,10 +50,12 @@ async function setupAuditMock(
     jobs?: unknown[];
     turnInFlight?: boolean;
     rewindError?: string;
+    failFirstImageRead?: boolean;
   },
 ) {
   let emit!: (ev: Record<string, unknown>) => void;
   const fsReadImageCalls: string[] = [];
+  let imageReadAttempts = 0;
 
   await page.routeWebSocket("**/api/bridge*", (ws) => {
     emit = (ev) => ws.send(JSON.stringify({ event: ev }));
@@ -110,6 +112,19 @@ async function setupAuditMock(
         data = { session_key: "local:audit", entries: opts.evidence ?? [] };
       } else if (req.type === "fs_read_image") {
         fsReadImageCalls.push(String(req.rel_path ?? ""));
+        imageReadAttempts += 1;
+        if (opts.failFirstImageRead && imageReadAttempts === 1) {
+          ws.send(
+            JSON.stringify({
+              id,
+              res: {
+                ok: false,
+                error: { code: "not_found", message: "missing" },
+              },
+            }),
+          );
+          return;
+        }
         data = {
           rel_path: String(req.rel_path ?? ""),
           mime: "image/png",
@@ -1435,4 +1450,55 @@ test("GFM mixed and nested task lists preserve bullets, inline flow, and vertica
   expect(metrics.nestedBelowCheckbox).toBe(true);
   expect(metrics.strongSameLine).toBe(true);
   expect(metrics.codeSameLine).toBe(true);
+});
+
+test("failed markdown images render compact retry placeholder and recover on retry", async ({
+  page,
+}) => {
+  const turn = {
+    kind: "turn",
+    turn_id: "t-img-retry",
+    prompt_id: "p-img-retry",
+    user_prompt: { text: "Show broken then recovered image" },
+    pre_answer_prose: [],
+    activity_groups: [],
+    fyi_updates: [],
+    queued_inputs: [],
+    final_answer_markdown: "![Missing chart](assets/missing-chart.png)",
+    completion: { state: "completed", duration_ms: 100 },
+  };
+  const unknownWire = {
+    kind: "unknown_wire",
+    diagnostic: {
+      id: "diag-sync-1",
+      stream: "sync",
+      reason: "unhandled_fields",
+      wire_type: "turn_started",
+      unhandled_field_paths: ["payload.priority"],
+      raw_json: '{"type":"turn_started","payload":{"priority":"high"}}',
+    },
+  };
+  await setupAuditMock(page, {
+    turns: [turn, unknownWire],
+    failFirstImageRead: true,
+  });
+
+  await page.goto("/");
+  await page.locator(".session.row").first().click();
+
+  await expect(
+    page.locator("[data-unknown-wire-card] .summary-text"),
+  ).toHaveText("Unhandled sync field on turn_started: payload.priority");
+
+  const failedBox = page.locator('[data-md-image-state="failed"]');
+  await expect(failedBox).toBeVisible({ timeout: 10_000 });
+  await expect(failedBox).toContainText("Failed to load image: Missing chart");
+  await expect(page.locator("img.md-img")).toHaveCount(0);
+
+  await failedBox.locator("[data-md-image-retry]").click();
+  const decodedImg = page.locator('img.md-img[data-md-image-state="decoded"]');
+  await expect(decodedImg).toBeVisible({ timeout: 10_000 });
+  await expect(decodedImg).toHaveAttribute("tabindex", "0");
+  const cursor = await decodedImg.evaluate((el) => getComputedStyle(el).cursor);
+  expect(cursor).toBe("zoom-in");
 });

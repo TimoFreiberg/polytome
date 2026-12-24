@@ -444,6 +444,28 @@ test("D2: editable CM6, auto-pin, buffer persistence across tab/session switch, 
     await expect(tab).not.toHaveAttribute("data-preview", "true");
     await expect(tab).toHaveAttribute("data-dirty", "true");
     await expect(tab.locator("[data-tab-dirty-dot]")).toBeVisible();
+    // Active dirty tab keeps dirty dot visible until the close button itself is hovered/focused.
+    const activeDirtyOpacity = await tab.evaluate((el) => {
+      const dot = el.querySelector("[data-tab-dirty-dot]")!;
+      const closeSvg = el.querySelector(".rs-tab-close svg")!;
+      return {
+        dot: getComputedStyle(dot).opacity,
+        closeSvg: getComputedStyle(closeSvg).opacity,
+      };
+    });
+    expect(activeDirtyOpacity.dot).toBe("1");
+    expect(activeDirtyOpacity.closeSvg).toBe("0");
+    await tab.locator(".rs-tab-close").hover();
+    const hoveredCloseOpacity = await tab.evaluate((el) => {
+      const dot = el.querySelector("[data-tab-dirty-dot]")!;
+      const closeSvg = el.querySelector(".rs-tab-close svg")!;
+      return {
+        dot: getComputedStyle(dot).opacity,
+        closeSvg: getComputedStyle(closeSvg).opacity,
+      };
+    });
+    expect(hoveredCloseOpacity.dot).toBe("0");
+    expect(hoveredCloseOpacity.closeSvg).toBe("1");
 
     // 2. Buffer persists across tab switch AND session switch.
     await page.locator('[data-tab-id="files"] .rs-tab-btn').click();

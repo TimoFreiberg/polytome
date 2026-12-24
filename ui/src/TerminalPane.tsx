@@ -1046,9 +1046,16 @@ export function TerminalPane(p: {
 
   const openFind = () => {
     setFindOpen(true);
+    const retained = findQuery();
     queueMicrotask(() => {
+      // Fit before re-running search so the find bar's height change doesn't
+      // trigger SearchAddon's delayed 200ms resize re-search after we match.
+      entry.handle.fit();
       findInputEl?.focus({ preventScroll: true });
       findInputEl?.select();
+      if (retained) {
+        runSearch(retained, "next", false);
+      }
     });
   };
 
@@ -1105,6 +1112,27 @@ export function TerminalPane(p: {
     const onPaneKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || isImeEvent(e)) return;
       const isMac = isMacPlatform();
+      if (
+        findOpen() &&
+        !document.querySelector(".modal") &&
+        e.metaKey !== e.ctrlKey &&
+        !e.altKey &&
+        e.code === "KeyG"
+      ) {
+        const inFindBar =
+          e.target instanceof Element &&
+          !!e.target.closest("[data-terminal-find-bar]");
+        // On macOS, preserve Ctrl+G for the PTY when focus is in the terminal viewport.
+        if (e.ctrlKey && !inFindBar && isMac) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (findQuery()) {
+          runSearch(findQuery(), e.shiftKey ? "prev" : "next", false);
+        } else {
+          findInputEl?.focus({ preventScroll: true });
+        }
+        return;
+      }
       // On non-Mac, Ctrl+Shift+F opens terminal find so Ctrl+F still reaches the shell.
       // On Mac, Cmd+F routes through keys.ts ("find") -> pt-pane-find.
       const isFindShortcut =
@@ -1320,6 +1348,14 @@ export function TerminalPane(p: {
           data-terminal-find-bar
           role="search"
           aria-label="Find in terminal"
+          onKeyDown={(e) => {
+            if (e.defaultPrevented || isImeEvent(e)) return;
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              closeFind();
+            }
+          }}
         >
           <input
             ref={findInputEl}
@@ -1338,10 +1374,6 @@ export function TerminalPane(p: {
               if (e.key === "Enter") {
                 e.preventDefault();
                 runSearch(findQuery(), e.shiftKey ? "prev" : "next", false);
-              } else if (e.key === "Escape") {
-                e.preventDefault();
-                e.stopPropagation();
-                closeFind();
               }
             }}
           />

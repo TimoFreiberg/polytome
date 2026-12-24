@@ -180,9 +180,18 @@ test("live stream collapses at completion and surfaces diagnostics", async ({
   emit({
     type: "session_unknown_wire",
     session_key: "local:a",
-    diagnostic: { id: "e", reason: "unknown_variant", raw_json: "{}" },
+    diagnostic: {
+      id: "e",
+      stream: "daemon_event",
+      reason: "unknown_variant",
+      wire_type: "future_event_v2",
+      unhandled_field_paths: [],
+      raw_json: "{}",
+    },
   });
-  await expect(p.getByText("Unhandled wire message / field")).toBeVisible();
+  await expect(
+    p.getByText("Unknown daemon event message: future_event_v2"),
+  ).toBeVisible();
 });
 test("concurrent fleet updates preserve composer and avoid resubscription", async ({
   page: p,

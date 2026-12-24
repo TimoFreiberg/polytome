@@ -525,6 +525,10 @@ const POLYTOME_DEFAULT_DARK_OVERRIDES: &[(&str, &str)] = &[
 ];
 
 const POLYTOME_DEFAULT_LIGHT_OVERRIDES: &[(&str, &str)] = &[
+    ("mut", "#5c5c5c"),
+    ("dim", "#646464"),
+    ("muted-emph", "#5c5c5c"),
+    ("syn-comment", "#646464"),
     ("sel", "#c7ddf7"),
     ("focus-ring", "#2678e4"),
     ("prompt-sel", "#c7ddf7"),
@@ -606,8 +610,8 @@ fn default_light_tokens() -> BTreeMap<String, String> {
         ("box", "#eeeeee"),
         ("status-bg", "#e1e1e1"),
         ("fg", "#1e1e1e"),
-        ("mut", "#787878"),
-        ("dim", "#787878"),
+        ("mut", "#5c5c5c"),
+        ("dim", "#646464"),
         ("line", "#b4b4b4"),
         ("line-focus", "#000000"),
         ("accent", "#0064dc"),
@@ -621,14 +625,14 @@ fn default_light_tokens() -> BTreeMap<String, String> {
         ("prompt-sel", "#c7ddf7"),
         ("link", "#0050c8"),
         ("code-inline", "#820050"),
-        ("muted-emph", "#787878"),
+        ("muted-emph", "#5c5c5c"),
         ("diff-add", "#007800"),
         ("diff-del", "#b40000"),
         ("diff-ctx", "#505050"),
         ("diff-hunk", "#0050b4"),
         ("syn-keyword", "#0000b4"),
         ("syn-string", "#008200"),
-        ("syn-comment", "#828282"),
+        ("syn-comment", "#646464"),
         ("syn-literal", "#c86400"),
         ("syn-type", "#0082b4"),
         ("syn-function", "#825a00"),
@@ -1119,5 +1123,42 @@ exit 1
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn default_light_secondary_text_meets_wcag_aa_contrast_across_light_surfaces() {
+        let resolved = load_themes(None, None);
+        let def = resolved
+            .themes
+            .iter()
+            .find(|t| t.id == "default")
+            .expect("fallback default theme");
+        let surfaces = [
+            ("bg", def.light_tokens.get("bg").expect("light bg").as_str()),
+            ("box", def.light_tokens.get("box").expect("light box").as_str()),
+            (
+                "status-bg",
+                def.light_tokens
+                    .get("status-bg")
+                    .expect("light status-bg")
+                    .as_str(),
+            ),
+        ];
+        for token in ["mut", "dim", "muted-emph", "syn-comment"] {
+            let fg = def
+                .light_tokens
+                .get(token)
+                .unwrap_or_else(|| panic!("missing light token {token}"));
+            for (surface_name, bg) in surfaces {
+                let ratio = contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "light {token} ({fg}) on {surface_name} ({bg}) has contrast {ratio:.2}:1 (< 4.5:1)"
+                );
+            }
+        }
+        // Dark theme secondary ramp stays untouched.
+        assert_eq!(def.dark_tokens.get("mut").map(String::as_str), Some("#afafaf"));
+        assert_eq!(def.dark_tokens.get("dim").map(String::as_str), Some("#9b9b9b"));
     }
 }

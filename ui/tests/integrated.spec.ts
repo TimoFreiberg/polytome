@@ -343,7 +343,7 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     // 6. Unknown wire event surfaces a diagnostic without breaking the session.
     admin("emit_unknown_event");
     await expect(
-      page.getByText("Unhandled wire message / field"),
+      page.getByText("Unknown daemon event message: future_telemetry_ping_v2"),
     ).toBeVisible({ timeout: 10_000 });
     await expect(page.locator("[data-composer]")).toBeVisible();
 

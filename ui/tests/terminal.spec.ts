@@ -1804,6 +1804,21 @@ test("Integrated Terminal polish: cwd label, Clear/Kill/Restart controls, Cmd+F 
   await page.keyboard.press("Escape");
   await expect(page.locator("[data-terminal-find-bar]")).toHaveCount(0);
 
+  // Reopening Terminal Find immediately re-runs the retained query (no stale 0 / 0),
+  // supports Cmd+G / Shift+Cmd+G, and closes on Escape from any find control.
+  await page.keyboard.press("Meta+KeyF");
+  await expect(findInput).toBeVisible();
+  await expect(findInput).toHaveValue("needle");
+  await expect(page.locator("[data-terminal-find-count]")).toContainText("/ 2");
+  const countBeforeG = await page.locator("[data-terminal-find-count]").textContent();
+  await page.keyboard.press("Meta+KeyG");
+  await expect(page.locator("[data-terminal-find-count]")).not.toHaveText(countBeforeG!);
+  await page.keyboard.press("Meta+Shift+KeyG");
+  await expect(page.locator("[data-terminal-find-count]")).toHaveText(countBeforeG!);
+  await page.locator("[data-terminal-find-case]").focus();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("[data-terminal-find-bar]")).toHaveCount(0);
+
   // Non-zero exit keeps tab open & scrollback readable AND releases backend PTY via terminal_close.
   sendFrame!("term-stream-1", { kind: "closed", seq: 2, reason: "exit:137" });
   await expect(pane).toHaveAttribute("data-terminal-status", "exited");

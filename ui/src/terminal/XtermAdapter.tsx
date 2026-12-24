@@ -210,8 +210,16 @@ export function createTerminalHandle(): TerminalHandle {
     const root = themeRootOf(containerEl ?? hostEl);
     const s = getComputedStyle(root);
     const light = root.dataset.variant === "light" || currentLight;
-    const sel = cssVar(s, "--sel") || (light ? "#c7ddf7" : "#2c3d59");
-    const accent = cssVar(s, "--accent", "--gold") || (light ? "#0064dc" : "#78c8ff");
+    const isXtermColor = (v: string) =>
+      /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$|^rgba?\(/i.test(v);
+    const rawSel = cssVar(s, "--sel");
+    const rawAccent = cssVar(s, "--accent", "--gold");
+    const sel = isXtermColor(rawSel) ? rawSel : light ? "#c7ddf7" : "#2c3d59";
+    const accent = isXtermColor(rawAccent)
+      ? rawAccent
+      : light
+        ? "#0064dc"
+        : "#78c8ff";
     return {
       matchBackground: sel,
       matchOverviewRuler: shiftLuminance(sel, light ? -0.18 : 0.25),

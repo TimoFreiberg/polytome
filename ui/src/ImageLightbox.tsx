@@ -31,6 +31,10 @@ export function ImageLightbox(p: {
   const [pan, setPan] = createSignal({ x: 0, y: 0 });
   const [panning, setPanning] = createSignal(false);
   const [checker, setChecker] = createSignal(true);
+  const [decodeState, setDecodeState] = createSignal<
+    "loading" | "decoded" | "failed"
+  >("loading");
+  const [retryNonce, setRetryNonce] = createSignal(0);
 
   onCleanup(() => {
     stopPanListeners?.();
@@ -58,7 +62,16 @@ export function ImageLightbox(p: {
       imgResizeObs = new ResizeObserver(() => measureFitScale());
       imgResizeObs.observe(el);
     }
-    measureFitScale();
+    if (el.complete && el.getAttribute("src")) {
+      if (el.naturalWidth > 0) {
+        setDecodeState("decoded");
+        measureFitScale();
+      } else {
+        setDecodeState("failed");
+      }
+    } else {
+      measureFitScale();
+    }
   };
 
   const getEffectiveScale = (): number => {
@@ -82,9 +95,10 @@ export function ImageLightbox(p: {
   });
 
   const hasMultiple = () => p.images.length > 1;
+  const isDecoded = () => decodeState() === "decoded";
   const currentScale = () => (mode() === "fit" ? (fitScale() ?? 1) : scale());
-  const atMinZoom = () => currentScale() <= MIN_ZOOM + 0.001;
-  const atMaxZoom = () => currentScale() >= MAX_ZOOM - 0.001;
+  const atMinZoom = () => !isDecoded() || currentScale() <= MIN_ZOOM + 0.001;
+  const atMaxZoom = () => !isDecoded() || currentScale() >= MAX_ZOOM - 0.001;
 
   const resetToFit = () => {
     setMode("fit");
@@ -130,6 +144,9 @@ export function ImageLightbox(p: {
 
   createEffect(() => {
     clampedIndex();
+    current()?.src;
+    setDecodeState("loading");
+    setRetryNonce(0);
     resetToFit();
   });
 
@@ -140,7 +157,7 @@ export function ImageLightbox(p: {
   });
 
   const handleImgPointerDown = (e: PointerEvent) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || !isDecoded()) return;
     e.preventDefault();
     e.stopPropagation();
     const startX = e.clientX;
@@ -178,7 +195,7 @@ export function ImageLightbox(p: {
   };
 
   const handleWheel = (e: WheelEvent) => {
-    if (e.deltaY === 0) return;
+    if (e.deltaY === 0 || !isDecoded()) return;
     e.preventDefault();
     e.stopPropagation();
     if (e.deltaY < 0) {
@@ -220,7 +237,7 @@ export function ImageLightbox(p: {
             } else if (e.key === "ArrowRight" && p.images.length > 1) {
               e.preventDefault();
               goNext();
-            } else if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+            } else if (!e.metaKey && !e.ctrlKey && !e.altKey && isDecoded()) {
               if (e.key === "+" || e.key === "=") {
                 e.preventDefault();
                 if (!atMaxZoom()) stepZoom(1);
@@ -277,26 +294,66 @@ export function ImageLightbox(p: {
           <div
             class="image-lightbox-stage"
             data-lightbox-zoom-mode={mode()}
+            data-lightbox-decode-state={decodeState()}
             onWheel={handleWheel}
           >
-            <img
-              ref={attachImgRef}
-              class="image-lightbox-img"
-              classList={{
-                checker: checker(),
-                "cursor-zoom-in": mode() === "fit",
-                "cursor-grab": mode() === "zoom" && !panning(),
-                "cursor-grabbing": panning(),
-              }}
-              data-image-lightbox-img
-              src={img().src}
-              alt={img().alt}
-              draggable={false}
-              style={imgStyle()}
-              onLoad={() => measureFitScale()}
-              onPointerDown={handleImgPointerDown}
-              onClick={(e) => e.stopPropagation()}
-            />
+            <Show
+              when={decodeState() !== "failed"}
+              fallback={
+                <div
+                  class="image-lightbox-error"
+                  data-image-lightbox-error
+                  role="alert"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <span class="image-lightbox-error-title">
+                    Failed to load image
+                    {img().label || img().alt ? `: ${img().label || img().alt}` : ""}
+                  </span>
+                  <button
+                    type="button"
+                    class="image-lightbox-error-retry"
+                    data-image-lightbox-retry
+                    onClick={() => {
+                      setDecodeState("loading");
+                      setRetryNonce((n) => n + 1);
+                    }}
+                  >
+                    Retry
+                  </button>
+                </div>
+              }
+            >
+              <img
+                ref={attachImgRef}
+                class="image-lightbox-img"
+                classList={{
+                  checker: checker(),
+                  "cursor-zoom-in": isDecoded() && mode() === "fit",
+                  "cursor-grab": isDecoded() && mode() === "zoom" && !panning(),
+                  "cursor-grabbing": isDecoded() && panning(),
+                }}
+                data-image-lightbox-img
+                data-retry-nonce={retryNonce()}
+                src={img().src}
+                alt={img().alt}
+                draggable={false}
+                style={imgStyle()}
+                onLoad={() => {
+                  if (imgEl && imgEl.naturalWidth > 0) {
+                    setDecodeState("decoded");
+                    measureFitScale();
+                  } else {
+                    setDecodeState("failed");
+                  }
+                }}
+                onError={() => {
+                  setDecodeState("failed");
+                }}
+                onPointerDown={handleImgPointerDown}
+                onClick={(e) => e.stopPropagation()}
+              />
+            </Show>
           </div>
           <div
             class="image-lightbox-footer"
@@ -338,6 +395,7 @@ export function ImageLightbox(p: {
                 }}
                 data-lightbox-actual
                 title="Actual size (1)"
+                disabled={!isDecoded()}
                 onClick={() => {
                   setScale(1);
                   setPan({ x: 0, y: 0 });
@@ -351,6 +409,7 @@ export function ImageLightbox(p: {
                 classList={{ chosen: mode() === "fit" }}
                 data-lightbox-reset
                 title="Fit to screen (0)"
+                disabled={!isDecoded()}
                 onClick={resetToFit}
               >
                 Fit
