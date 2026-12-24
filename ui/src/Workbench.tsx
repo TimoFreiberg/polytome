@@ -1,3 +1,4 @@
+import { flushAutosave } from "./documentBuffers";
 import {
   For,
   Show,
@@ -772,7 +773,9 @@ export function Workbench(p: {
     }
   }
 
-  function closeTab(tabId: string, opts?: CloseTabOptions) {
+  async function closeTab(tabId: string, opts?: CloseTabOptions) {
+    const pending = flushAutosave(sessionId, tabId);
+    if (pending) await pending;
     const closing = tabs().find((t) => t.id === tabId);
     if (!closing) return;
     if (isTabDirty(sessionId, tabId)) {
@@ -798,7 +801,9 @@ export function Workbench(p: {
     return true;
   }
 
-  function closeTabsBulk(targetIds: string[], preferredActiveId?: string) {
+  async function closeTabsBulk(targetIds: string[], preferredActiveId?: string) {
+    const pending = targetIds.map((id) => flushAutosave(sessionId, id)).filter(Boolean);
+    if (pending.length) await Promise.all(pending);
     if (targetIds.length === 0) return;
     const targetSet = new Set(targetIds);
     const cur = tabs();

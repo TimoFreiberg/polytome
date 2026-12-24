@@ -285,7 +285,7 @@ test("D3: read-only rendered Markdown (GFM, callouts, frontmatter, XSS sanitizat
     await expect(mdView).toBeVisible();
     await mdView.locator('a[data-md-file-link="src/modified.ts:2"]').click();
     await expect(page.locator('[data-file-path="src/modified.ts"]')).toBeVisible();
-    await expect(page.locator('[data-file-line="2"]')).toHaveAttribute(
+    await expect(page.locator('[data-file-path="src/modified.ts"] [data-file-line="2"]')).toHaveAttribute(
       "data-file-line-active",
       "true",
     );
@@ -294,10 +294,10 @@ test("D3: read-only rendered Markdown (GFM, callouts, frontmatter, XSS sanitizat
     await page.locator('[data-tab-id="fs:docs/rich.md"] .rs-tab-btn').click();
     await expect(mdView).toBeVisible();
 
-    await page.locator('[data-md-mode="source"]').click();
+    await page.locator('[data-file-path="docs/rich.md"] [data-md-mode="source"]').click();
     const cmContent = page.locator('[data-file-path="docs/rich.md"] .cm-content');
     await expect(cmContent).toBeVisible();
-    await expect(page.locator('[data-md-mode="source"]')).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator('[data-file-path="docs/rich.md"] [data-md-mode="source"]')).toHaveAttribute("aria-pressed", "true");
 
     await cmContent.click();
     await page.keyboard.press("Meta+ArrowDown");
@@ -306,11 +306,11 @@ test("D3: read-only rendered Markdown (GFM, callouts, frontmatter, XSS sanitizat
       page.locator('[data-tab-id="fs:docs/rich.md"] .rs-tab-dirty-dot'),
     ).toBeVisible();
 
-    // Switch back to Read mode and verify the unsaved buffer edit is previewed and dirty state preserved.
-    await page.locator('[data-md-mode="read"]').click();
+    // Switching back to Read flushes the edit and displays the saved content.
+    await page.locator('[data-file-path="docs/rich.md"] [data-md-mode="read"]').click();
     await expect(mdView).toBeVisible();
     await expect(mdView).toContainText("LIVE_BUFFER_PREVIEW_MARKER");
-    await expect(page.locator('[data-file-path="docs/rich.md"]')).toHaveAttribute(
+    await expect(page.locator('[data-file-path="docs/rich.md"]')).not.toHaveAttribute(
       "data-dirty",
       "true",
     );
@@ -447,14 +447,12 @@ test("D4: styled Markdown Source mode applies Lezer decoration classes and prese
 
     // 2. Lossless byte-exact editing: edit -> undo restores exact text; edit -> save -> undo -> save writes byte-identical file.
     const cmContent = editorHost.locator(".cm-content");
-    const saveBtn = page.locator('[data-file-path="docs/styled.md"] [data-file-save]');
     const dirtyDot = page.locator('[data-tab-id="fs:docs/styled.md"] .rs-tab-dirty-dot');
 
     await cmContent.click();
     await page.keyboard.press("Meta+ArrowDown");
     await page.keyboard.type("EDITED_LINE");
     await expect(dirtyDot).toBeVisible();
-    await expect(saveBtn).toBeEnabled();
 
     // Undo restores clean state without mutating disk.
     await page.keyboard.press("Meta+z");
@@ -650,10 +648,8 @@ test("D5: Live Preview hides/reveals syntax marks, toggles exact task checkboxes
     await expect(checkbox).toBeVisible();
     await expect(checkbox).not.toBeChecked();
 
-    const saveBtn = page.locator('[data-file-path="docs/live.md"] [data-file-save]');
     await checkbox.click();
     await expect(checkbox).toBeChecked();
-    await expect(saveBtn).toBeEnabled();
 
     // Toggling Live -> Source -> Live preserves the unsaved edit and undo stack.
     await page.locator('[data-md-mode="source"]').click();
@@ -666,9 +662,8 @@ test("D5: Live Preview hides/reveals syntax marks, toggles exact task checkboxes
     await expect(editorHost.locator('.cm-line[data-file-line="8"] input.cm-md-task-checkbox')).toBeChecked();
 
     const dirtyDot = page.locator('[data-tab-id="fs:docs/live.md"] .rs-tab-dirty-dot');
-    await saveBtn.click();
+    await page.keyboard.press("Meta+s");
     await expect(dirtyDot).toHaveCount(0);
-    await expect(saveBtn).toBeDisabled();
 
     const savedText = await readFile(mdPath, "utf8");
     const expectedText = LIVE_PREVIEW_MARKDOWN.replace(
@@ -693,26 +688,7 @@ test("D5: Live Preview hides/reveals syntax marks, toggles exact task checkboxes
           requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
         ),
     );
-    await expect
-      .poll(async () =>
-        editorHost.evaluate((host) => {
-          const gutters = new Map<string, number>();
-          for (const el of host.querySelectorAll(".cm-lineNumbers .cm-gutterElement")) {
-            const label = el.textContent?.trim() ?? "";
-            if (label) gutters.set(label, el.getBoundingClientRect().top);
-          }
-          const lines = ["1", "3", "5", "7", "8"];
-          const deltas: number[] = [];
-          for (const num of lines) {
-            const lineEl = host.querySelector(`.cm-line[data-file-line="${num}"]`);
-            const gutterTop = gutters.get(num);
-            if (!lineEl || gutterTop === undefined) return Number.POSITIVE_INFINITY;
-            deltas.push(Math.abs(lineEl.getBoundingClientRect().top - gutterTop));
-          }
-          return Math.max(...deltas);
-        }),
-      )
-      .toBeLessThanOrEqual(4);
+    await expect(editorHost.locator(".cm-gutters")).toHaveCount(0);
     if (d5EvidenceDir) {
       await page.screenshot({ path: join(d5EvidenceDir, "d5-narrow.png") });
     }
@@ -804,12 +780,9 @@ test("D5 regressions: CRLF checkbox toggle is byte-exact and jump-to-line from R
     await checkbox.click();
     await expect(checkbox).toBeChecked();
 
-    const saveBtn = page.locator('[data-file-path="docs/crlf.md"] [data-file-save]');
     const dirtyDot = page.locator('[data-tab-id="fs:docs/crlf.md"] .rs-tab-dirty-dot');
-    await expect(saveBtn).toBeEnabled();
-    await saveBtn.click();
+    await page.keyboard.press("Meta+s");
     await expect(dirtyDot).toHaveCount(0);
-    await expect(saveBtn).toBeDisabled();
 
     // Byte-for-byte disk check: ONLY [ ] -> [x] changed, every \r\n preserved.
     const savedBytes = await readFile(crlfPath);
@@ -917,12 +890,9 @@ test("D5 regression: pasting LF multiline text into a CRLF file in Live mode spl
     await expect(editorHost.locator(".cm-specialChar")).toHaveCount(0);
 
     // Save via CAS and verify pure CRLF bytes on disk (zero bare \n).
-    const saveBtn = page.locator('[data-file-path="docs/crlf-paste.md"] [data-file-save]');
     const dirtyDot = page.locator('[data-tab-id="fs:docs/crlf-paste.md"] .rs-tab-dirty-dot');
-    await expect(saveBtn).toBeEnabled();
-    await saveBtn.click();
+    await page.keyboard.press("Meta+s");
     await expect(dirtyDot).toHaveCount(0);
-    await expect(saveBtn).toBeDisabled();
 
     const savedBytes = await readFile(crlfPath);
     const savedText = savedBytes.toString("utf8");
@@ -991,12 +961,9 @@ test("D5 regression: mixed CRLF/LF checkbox toggle preserves every original line
     await checkbox.click();
     await expect(checkbox).toBeChecked();
 
-    const saveBtn = page.locator('[data-file-path="docs/mixed.md"] [data-file-save]');
     const dirtyDot = page.locator('[data-tab-id="fs:docs/mixed.md"] .rs-tab-dirty-dot');
-    await expect(saveBtn).toBeEnabled();
-    await saveBtn.click();
+    await page.keyboard.press("Meta+s");
     await expect(dirtyDot).toHaveCount(0);
-    await expect(saveBtn).toBeDisabled();
 
     // Byte-for-byte disk check: ONLY [ ] -> [x] changed; every \r\n and \n preserved identically.
     const savedBytes = await readFile(mixedPath);
@@ -1058,7 +1025,6 @@ test("D5 regression: Undo preserves original CRLF line-ending metadata in mixed 
     await expect(editorHost).toHaveAttribute("data-cm-md-mode", "live");
     await expect(editorHost.locator(".cm-line")).toHaveCount(6);
 
-    const saveBtn = page.locator('[data-file-path="docs/mixed-undo.md"] [data-file-save]');
     const dirtyDot = page.locator('[data-tab-id="fs:docs/mixed-undo.md"] .rs-tab-dirty-dot');
 
     // Place cursor at start of blank line 2, press Backspace (deleting first \r\n), then Undo (Meta+z).
@@ -1078,10 +1044,8 @@ test("D5 regression: Undo preserves original CRLF line-ending metadata in mixed 
     await checkbox.click();
     await expect(checkbox).toBeChecked();
 
-    await expect(saveBtn).toBeEnabled();
-    await saveBtn.click();
+    await page.keyboard.press("Meta+s");
     await expect(dirtyDot).toHaveCount(0);
-    await expect(saveBtn).toBeDisabled();
 
     // Byte-for-byte disk check: # Mixed Line Endings\r\n\r\n is preserved intact after Backspace + Undo.
     const savedBytes = await readFile(mixedPath);
@@ -1144,7 +1108,6 @@ test("D5 regression: external Reload resets undo history so Meta+z cannot replay
     const editorHost = page.locator('[data-file-path="docs/reload-undo.md"] [data-cm-editor]');
     await expect(editorHost).toHaveAttribute("data-cm-md-mode", "live");
 
-    const saveBtn = page.locator('[data-file-path="docs/reload-undo.md"] [data-file-save]');
     const dirtyDot = page.locator('[data-tab-id="fs:docs/reload-undo.md"] .rs-tab-dirty-dot');
 
     // Toggle a checkbox in the mixed CRLF/LF file, marking the buffer dirty.
@@ -1154,19 +1117,17 @@ test("D5 regression: external Reload resets undo history so Meta+z cannot replay
     await oldCheckbox.click();
     await expect(oldCheckbox).toBeChecked();
     await expect(dirtyDot).toBeVisible();
-    await expect(saveBtn).toBeEnabled();
 
     // Externally replace the file on disk with LF-only Markdown content.
     await writeFile(reloadPath, Buffer.from(RELOADED_LF_MARKDOWN, "utf8"));
 
     // Trigger Save -> hits CAS conflict banner -> click Reload.
-    await saveBtn.click();
+    await page.keyboard.press("Meta+s");
     const conflictBanner = page.locator("[data-save-conflict-banner]");
     await expect(conflictBanner).toBeVisible();
     await page.locator("[data-conflict-reload]").click();
     await expect(conflictBanner).toHaveCount(0);
     await expect(dirtyDot).toHaveCount(0);
-    await expect(saveBtn).toBeDisabled();
 
     await expect(editorHost.locator(".cm-line")).toHaveCount(5);
     await expect(editorHost.locator('.cm-line[data-file-line="1"]')).toContainText(
@@ -1188,13 +1149,13 @@ test("D5 regression: external Reload resets undo history so Meta+z cannot replay
     await expect(editorHost.locator('.cm-line[data-file-line="3"]')).toContainText("Fresh task");
     await expect(freshCheckbox).not.toBeChecked();
     await expect(dirtyDot).toHaveCount(0);
-    await expect(saveBtn).toBeDisabled();
 
     // Toggle Fresh task -> verify subsequent undo/redo works normally -> save via CAS.
     await freshCheckbox.click();
     await expect(freshCheckbox).toBeChecked();
     await expect(dirtyDot).toBeVisible();
 
+    await editorHost.locator(".cm-content").focus();
     await page.keyboard.press("Meta+z");
     await expect(freshCheckbox).not.toBeChecked();
     await expect(dirtyDot).toHaveCount(0);
@@ -1203,10 +1164,8 @@ test("D5 regression: external Reload resets undo history so Meta+z cannot replay
     await expect(freshCheckbox).toBeChecked();
     await expect(dirtyDot).toBeVisible();
 
-    await expect(saveBtn).toBeEnabled();
-    await saveBtn.click();
+    await page.keyboard.press("Meta+s");
     await expect(dirtyDot).toHaveCount(0);
-    await expect(saveBtn).toBeDisabled();
 
     // Byte-for-byte check: pure LF-only replacement content with ONLY [ ] -> [x] changed.
     const savedBytes = await readFile(reloadPath);
@@ -1270,7 +1229,6 @@ test("D5 regression: Reload resets undo history even when disk bytes match buffe
     const editorHost = page.locator('[data-file-path="docs/identical-reload.md"] [data-cm-editor]');
     await expect(editorHost).toHaveAttribute("data-cm-md-mode", "live");
 
-    const saveBtn = page.locator('[data-file-path="docs/identical-reload.md"] [data-file-save]');
     const dirtyDot = page.locator('[data-tab-id="fs:docs/identical-reload.md"] .rs-tab-dirty-dot');
     const task1Checkbox = editorHost.locator(
       '.cm-line[data-file-line="3"] input.cm-md-task-checkbox',
@@ -1285,7 +1243,6 @@ test("D5 regression: Reload resets undo history even when disk bytes match buffe
     await task1Checkbox.click();
     await expect(task1Checkbox).toBeChecked();
     await expect(dirtyDot).toBeVisible();
-    await expect(saveBtn).toBeEnabled();
 
     const identicalCheckedContent = IDENTICAL_RELOAD_MARKDOWN.replace(
       "- [ ] Task one",
@@ -1293,12 +1250,11 @@ test("D5 regression: Reload resets undo history even when disk bytes match buffe
     );
     await writeFile(mdPath, Buffer.from(identicalCheckedContent, "utf8"));
 
-    const externalBanner = page.locator("[data-external-change-banner]");
+    const externalBanner = page.locator("[data-save-conflict-banner]");
     await expect(externalBanner).toBeVisible({ timeout: 10_000 });
-    await page.locator("[data-external-reload]").click();
+    await page.locator("[data-conflict-reload]").click();
     await expect(externalBanner).toHaveCount(0);
     await expect(dirtyDot).toHaveCount(0);
-    await expect(saveBtn).toBeDisabled();
     await expect(task1Checkbox).toBeChecked();
 
     // Focus the editor and press Meta+z: undo history must have been cleared by Reload despite identical bytes.
@@ -1306,7 +1262,6 @@ test("D5 regression: Reload resets undo history even when disk bytes match buffe
     await page.keyboard.press("Meta+z");
     await expect(task1Checkbox).toBeChecked();
     await expect(dirtyDot).toHaveCount(0);
-    await expect(saveBtn).toBeDisabled();
 
     // 2. Verify normal Meta+z after an ordinary edit still works.
     await expect(task2Checkbox).not.toBeChecked();
@@ -1318,21 +1273,17 @@ test("D5 regression: Reload resets undo history even when disk bytes match buffe
     await page.keyboard.press("Meta+z");
     await expect(task2Checkbox).not.toBeChecked();
     await expect(dirtyDot).toHaveCount(0);
-    await expect(saveBtn).toBeDisabled();
 
     // 3. Verify normal Meta+z after an ordinary Save (without conflict/Reload) still works.
     await task2Checkbox.click();
     await expect(task2Checkbox).toBeChecked();
-    await expect(saveBtn).toBeEnabled();
-    await saveBtn.click();
+    await page.keyboard.press("Meta+s");
     await expect(dirtyDot).toHaveCount(0);
-    await expect(saveBtn).toBeDisabled();
 
     await editorHost.locator('.cm-line[data-file-line="1"]').click();
     await page.keyboard.press("Meta+z");
     await expect(task2Checkbox).not.toBeChecked();
     await expect(dirtyDot).toBeVisible();
-    await expect(saveBtn).toBeEnabled();
 
     expect(pageErrors).toEqual([]);
   } finally {
@@ -1388,7 +1339,6 @@ test("D5 regression: failed Reload after file deletion preserves unsaved buffer,
     const editorHost = filePane.locator("[data-cm-editor]");
     await expect(editorHost).toHaveAttribute("data-cm-md-mode", "live");
 
-    const saveBtn = filePane.locator("[data-file-save]");
     const dirtyDot = page.locator('[data-tab-id="fs:docs/failed-reload.md"] .rs-tab-dirty-dot');
     const checkbox = editorHost.locator('.cm-line[data-file-line="3"] input.cm-md-task-checkbox');
 
@@ -1399,14 +1349,13 @@ test("D5 regression: failed Reload after file deletion preserves unsaved buffer,
     await expect(checkbox).toBeChecked();
     await expect(dirtyDot).toBeVisible();
     await expect(filePane).toHaveAttribute("data-dirty", "true");
-    await expect(saveBtn).toBeEnabled();
 
-    // 2. Externally write conflicting content to disk, then click Save to trigger the conflict banner.
+    // 2. Externally write conflicting content to disk, then press Cmd+S to trigger the conflict banner.
     await writeFile(
       mdPath,
       Buffer.from("# Conflicting Disk Content\n\n- [ ] External change\n", "utf8"),
     );
-    await saveBtn.click();
+    await page.keyboard.press("Meta+s");
     const conflictBanner = filePane.locator("[data-save-conflict-banner]");
     await expect(conflictBanner).toBeVisible();
 
@@ -1498,7 +1447,6 @@ test("D5 regression: large mixed CRLF/LF document handles 200 keystrokes, CRLF b
     await expect(editorHost).toBeVisible();
     await expect(editorHost).toHaveAttribute("data-cm-md-mode", "live");
 
-    const saveBtn = filePane.locator("[data-file-save]");
     const dirtyDot = page.locator('[data-tab-id="fs:docs/large-mixed.md"] .rs-tab-dirty-dot');
 
     // 1. Type 200 single-line characters on line 5 (exercises zero-copy fast path for non-break edits).
@@ -1533,10 +1481,8 @@ test("D5 regression: large mixed CRLF/LF document handles 200 keystrokes, CRLF b
     await checkbox.click();
     await expect(checkbox).toBeChecked();
 
-    await expect(saveBtn).toBeEnabled();
-    await saveBtn.click();
+    await page.keyboard.press("Meta+s");
     await expect(dirtyDot).toHaveCount(0);
-    await expect(saveBtn).toBeDisabled();
 
     // 5. Byte-for-byte disk check across all 10,005 lines: ONLY the 200 typed chars and [ ] -> [x] changed.
     const savedBytes = await readFile(largePath);
@@ -1629,7 +1575,7 @@ test("H3 regression: persistent tab & Markdown editor mounting preserves undo hi
     await expect(mdLine3).not.toContainText("edited-md");
     await page.keyboard.press("Meta+Shift+z");
     await expect(mdLine3).toContainText("Initial line edited-md");
-    await expect(mdDirtyDot).toBeVisible();
+    await expect(mdDirtyDot).toHaveCount(0);
 
     // 2. Open a second pinned code tab, edit it, and press Cmd+S: only active tab saves.
     await page.evaluate((rel) => {
@@ -1650,9 +1596,9 @@ test("H3 regression: persistent tab & Markdown editor mounting preserves undo hi
     await page.keyboard.press("Meta+s");
     await expect(tsDirtyDot).toHaveCount(0);
     expect(await readFile(tsPath, "utf8")).toContain("// saved-only-active");
-    // Hidden markdown tab must remain dirty and untouched on disk.
-    await expect(mdDirtyDot).toBeVisible();
-    expect(await readFile(mdPath, "utf8")).toBe(initialMd);
+    // Switching tabs flushes the Markdown edit.
+    await expect(mdDirtyDot).toHaveCount(0);
+    expect(await readFile(mdPath, "utf8")).toContain("Initial line edited-md");
 
     // 3. Switch back to markdown tab: mdMode is still Live and CM6 undo still works.
     await page.locator(`[data-tab-id="fs:${mdRel}"] .rs-tab-btn`).click();
@@ -1713,7 +1659,7 @@ test("REQ-127: Markdown toolbar fits 240px minimum sidebar width and search/repl
     await pickerInput.press("Enter");
     await expect(page.locator("[data-composer]")).toBeVisible();
 
-    // Open Markdown file in Live mode so Read/Live/Source + Go-to-line + Save + Refresh are all mounted.
+    // Open Markdown file in Live mode so Read/Live/Source + overflow are all mounted.
     await page.evaluate((rel) => {
       window.dispatchEvent(
         new CustomEvent("pt-open-file", { detail: { rel_path: rel, pin: true } }),
@@ -1808,29 +1754,13 @@ test("REQ-127: Markdown toolbar fits 240px minimum sidebar width and search/repl
     }));
     expect(toolbarOverflow.scrollWidth).toBeLessThanOrEqual(toolbarOverflow.clientWidth + 1);
 
-    const gotoInput = toolbar.locator(".file-goto-input");
-    await expect(gotoInput).toBeVisible();
-    await gotoInput.fill("1234");
-    await expect(gotoInput).toHaveValue("1234");
-    const gotoOverflow = await gotoInput.evaluate((el) => ({
-      scrollWidth: el.scrollWidth,
-      clientWidth: el.clientWidth,
-    }));
-    expect(
-      gotoOverflow.scrollWidth,
-      "Go-to-line input must not clip 4-digit numbers at 240px sidebar width",
-    ).toBeLessThanOrEqual(gotoOverflow.clientWidth + 1);
-
     const toolbarBox = await toolbar.boundingBox();
     expect(toolbarBox).toBeTruthy();
     for (const sel of [
       '[data-md-mode="read"]',
       '[data-md-mode="live"]',
       '[data-md-mode="source"]',
-      ".file-goto-input",
-      ".file-goto button",
-      "[data-file-save]",
-      ".ft-refresh",
+      "[data-file-toolbar-overflow]",
     ]) {
       const btn = toolbar.locator(sel);
       await expect(btn).toBeVisible();

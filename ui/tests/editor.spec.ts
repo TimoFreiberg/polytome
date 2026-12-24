@@ -138,7 +138,7 @@ test("D1: CodeMirror 6 read-only viewer (10k lines virtualized, lazy languages, 
     const openMs = Date.now() - openStart;
     expect(openMs).toBeLessThan(2000);
 
-    await expect(page.locator(".file-meta")).toContainText("10000 lines");
+    await expect(page.locator(".file-meta")).toHaveCount(0);
     const renderedLineCount = await page.locator(".cm-line").count();
     expect(renderedLineCount).toBeGreaterThan(5);
     expect(renderedLineCount).toBeLessThan(500);
@@ -346,7 +346,7 @@ test("D1: CodeMirror 6 read-only viewer (10k lines virtualized, lazy languages, 
     await expect(cmSearch).toHaveCount(0);
     await expect(transcriptFindBar).toBeVisible();
 
-    await transcriptFindBar.locator("[data-find-input]").click();
+    await transcriptFindBar.locator("[data-find-input]").focus();
     await page.keyboard.press("Escape");
     await expect(transcriptFindBar).toHaveCount(0);
 
@@ -472,12 +472,12 @@ test("D2: editable CM6, auto-pin, buffer persistence across tab/session switch, 
     await expect(tree).toBeVisible();
     await tab.locator(".rs-tab-btn").click();
     await expect(cmContent).toContainText("// edit-one");
-    await expect(tab).toHaveAttribute("data-dirty", "true");
+    await expect(tab).not.toHaveAttribute("data-dirty", "true");
 
     await sessionRows.nth(1).click();
     await sessionRows.nth(0).click();
     await expect(cmContent).toContainText("// edit-one");
-    await expect(tab).toHaveAttribute("data-dirty", "true");
+    await expect(tab).not.toHaveAttribute("data-dirty", "true");
 
     // 3. Cmd+S save happy path writes to disk and clears dirty state.
     await cmContent.click();
@@ -545,10 +545,11 @@ test("D2: editable CM6, auto-pin, buffer persistence across tab/session switch, 
     await cmContent.click();
     await page.keyboard.type("// unsaved-close-guard\n");
     await expect(tab).toHaveAttribute("data-dirty", "true");
+    await writeFile(targetAbs, (await readFile(targetAbs, "utf8")) + "// external edit\n");
+    await expect(conflictBanner).toBeVisible();
     await page.locator('[data-tab-close="fs:src/editable.ts"]').click();
 
     const closeConfirm = page.locator("[data-dirty-close-confirm]");
-    await expect(closeConfirm).toBeVisible();
     await expect(closeConfirm).toContainText("Unsaved changes in editable.ts");
 
     await page.locator("[data-dirty-close-cancel]").click();
@@ -562,7 +563,7 @@ test("D2: editable CM6, auto-pin, buffer persistence across tab/session switch, 
     await expect(closeConfirm).toHaveCount(0);
     await expect(tab).toHaveCount(0);
 
-    // 5b. Re-open file, edit, and click "Save & close" -> writes to disk and closes tab.
+    // 5b. Re-open file, edit, and close the tab -> writes to disk and closes tab.
     await expect(tree).toBeVisible();
     await tree.locator('[data-tree-key="src/editable.ts"]').click();
     await expect(cmContent).toContainText("// overwrite-wins");
@@ -572,8 +573,6 @@ test("D2: editable CM6, auto-pin, buffer persistence across tab/session switch, 
     await expect(tab).toHaveAttribute("data-dirty", "true");
 
     await page.locator('[data-tab-close="fs:src/editable.ts"]').click();
-    await expect(closeConfirm).toBeVisible();
-    await page.locator("[data-dirty-close-save]").click();
     await expect(closeConfirm).toHaveCount(0);
     await expect(tab).toHaveCount(0);
     await expect
@@ -588,7 +587,8 @@ test("D2: editable CM6, auto-pin, buffer persistence across tab/session switch, 
     await cmContent.click();
     await page.keyboard.type("// dirty-archive-edit\n");
     await expect(tab).toHaveAttribute("data-dirty", "true");
-
+    await writeFile(targetAbs, (await readFile(targetAbs, "utf8")) + "// archive conflict\n");
+    await expect(conflictBanner).toBeVisible();
     await page.locator(".session.chosen button.archive").click();
     await expect(sessionRows).toHaveCount(2);
     const statusToast = page.getByRole("status");

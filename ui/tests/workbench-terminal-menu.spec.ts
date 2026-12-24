@@ -10,6 +10,7 @@ async function setupMockBridge(
   p: Page,
   sessions: Array<Record<string, unknown>>,
   opts?: {
+    diskFull?: boolean;
     files?: Record<string, { content: string; sha256: string }>;
   },
 ): Promise<MockTerminalBridge> {
@@ -98,6 +99,7 @@ async function setupMockBridge(
       }
       if (req.type === "fs_write") {
         const rel = String(req.rel_path ?? "");
+        if (opts?.diskFull) return ws.send(JSON.stringify({ id, res: { ok: false, error: { code: "io_error", message: "Disk full" } } }));
         const content = String(req.content ?? "");
         const nextSha = `sha-saved-${Date.now()}`;
         files[rel] = { content, sha256: nextSha };
@@ -394,6 +396,7 @@ test.describe("Workbench tab-close parity, Terminal IME, and ContextMenu focus",
         },
       ],
       {
+        diskFull: true,
         files: {
           "keep.ts": { content: "export const keep = 1;\n", sha256: "sha-keep" },
           "dirty1.ts": { content: "export const d1 = 1;\n", sha256: "sha-d1" },

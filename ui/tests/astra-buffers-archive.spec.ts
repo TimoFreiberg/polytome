@@ -169,8 +169,6 @@ test.describe("Astra audit: documentBuffers, FileViewer, and archive fixes", () 
     await expect(viewer).toBeVisible();
     await expect(viewer.locator(".cm-content")).toContainText("v0-disk-edit1");
 
-    // Save in recreated FileViewer #2 -> displayed content MUST stay v0-disk-edit1 (not revert to v0-disk).
-    await viewer.locator("[data-file-save]").click();
     await expect.poll(() => writes.length).toBe(1);
     expect(writes[0]).toEqual({
       rel_path: "notes.txt",
@@ -178,13 +176,13 @@ test.describe("Astra audit: documentBuffers, FileViewer, and archive fixes", () 
       expected_sha256: "sha-0",
     });
     await expect(viewer.locator(".cm-content")).toContainText("v0-disk-edit1");
-    await expect(viewer.locator("[data-file-save]")).toBeDisabled();
+    await expect(viewer).not.toHaveAttribute("data-dirty", "true");
 
     // Edit again and save -> next save MUST send expected_sha256: "sha-1".
     await viewer.locator(".cm-content").click();
     await page.keyboard.press("End");
     await page.keyboard.type("-edit2");
-    await viewer.locator("[data-file-save]").click();
+    await page.keyboard.press("Meta+s");
     await expect.poll(() => writes.length).toBe(2);
     expect(writes[1]).toEqual({
       rel_path: "notes.txt",
@@ -296,12 +294,12 @@ test.describe("Astra audit: documentBuffers, FileViewer, and archive fixes", () 
         },
       }),
     );
-    const banner = viewer.locator("[data-external-change-banner]");
+    const banner = viewer.locator("[data-save-conflict-banner]");
     await expect(banner).toBeVisible({ timeout: 5000 });
 
     // Start reload while deferring fs_read.
     holdNextRead = true;
-    await viewer.locator("[data-external-reload]").click();
+    await viewer.locator("[data-conflict-reload]").click();
     await expect.poll(() => heldRead !== null).toBe(true);
 
     // User keeps typing while reload fs_read is in flight.
@@ -316,7 +314,7 @@ test.describe("Astra audit: documentBuffers, FileViewer, and archive fixes", () 
 
     await expect(editor).toContainText("initial-local1-local2");
     await expect(banner).toBeVisible();
-    await expect(viewer.locator("[data-file-save]")).toBeEnabled();
+    await expect(viewer).toHaveAttribute("data-dirty", "true");
     expect(pageErrors).toEqual([]);
   });
 
@@ -391,7 +389,7 @@ test.describe("Astra audit: documentBuffers, FileViewer, and archive fixes", () 
     await page.keyboard.press("End");
     await page.keyboard.type("-dirty");
 
-    await viewer.locator("[data-file-save]").click();
+    await page.keyboard.press("Meta+s");
 
     await expect(viewer.locator("[data-save-error]")).toBeVisible();
     await expect(viewer.locator("[data-save-error]")).toContainText(
@@ -400,7 +398,7 @@ test.describe("Astra audit: documentBuffers, FileViewer, and archive fixes", () 
     await expect(viewer.locator("[data-save-conflict-banner]")).toHaveCount(0);
     await expect(viewer.locator("[data-conflict-overwrite]")).toHaveCount(0);
     await expect(editor).toContainText("disk-v0-dirty");
-    await expect(viewer.locator("[data-file-save]")).toBeEnabled();
+    await expect(viewer).toHaveAttribute("data-dirty", "true");
     expect(pageErrors).toEqual([]);
   });
 
@@ -459,6 +457,7 @@ test.describe("Astra audit: documentBuffers, FileViewer, and archive fixes", () 
             truncated: false,
           });
         }
+        if (req.type === "fs_write") return fail("io_error", "Disk full");
         if (req.type === "archive_session") {
           archiveCalls += 1;
           if (archiveMode === "reject") {
@@ -537,7 +536,7 @@ test.describe("Astra audit: documentBuffers, FileViewer, and archive fixes", () 
     ).toBeVisible();
     await page.locator('aside.sidebar .session[data-session-id="local:s1"]').click();
     await expect(viewer.locator(".cm-content")).toContainText("base-text-unsaved");
-    await expect(viewer.locator("[data-file-save]")).toBeEnabled();
+    await expect(viewer).toHaveAttribute("data-dirty", "true");
 
     // 2) accepted: false -> session returns and dirty buffer survives.
     archiveMode = "not_accepted";
@@ -548,7 +547,7 @@ test.describe("Astra audit: documentBuffers, FileViewer, and archive fixes", () 
     ).toBeVisible();
     await page.locator('aside.sidebar .session[data-session-id="local:s1"]').click();
     await expect(viewer.locator(".cm-content")).toContainText("base-text-unsaved");
-    await expect(viewer.locator("[data-file-save]")).toBeEnabled();
+    await expect(viewer).toHaveAttribute("data-dirty", "true");
 
     // 3) stopping -> restored (stopping token disappears in sessions_updated) -> dirty buffer survives.
     archiveMode = "stopping_then_restore";
@@ -569,7 +568,7 @@ test.describe("Astra audit: documentBuffers, FileViewer, and archive fixes", () 
     ).toBeVisible();
     await page.locator('aside.sidebar .session[data-session-id="local:s1"]').click();
     await expect(viewer.locator(".cm-content")).toContainText("base-text-unsaved");
-    await expect(viewer.locator("[data-file-save]")).toBeEnabled();
+    await expect(viewer).toHaveAttribute("data-dirty", "true");
 
     // 4) Authoritative stopped archive -> dirty buffer IS cleared.
     archiveMode = "stopped";

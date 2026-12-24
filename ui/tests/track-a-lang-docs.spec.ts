@@ -342,7 +342,7 @@ test.describe("Track A: Unified Syntax Registry, Editor Shortcuts, Markdown Read
     expect(pageErrors).toEqual([]);
   });
 
-  test("CodeEditor: Cmd+G / Shift+Cmd+G navigate Find Next/Prev, Ctrl+G opens Go to Line, and single Cmd+S saves once", async ({
+  test("CodeEditor: Cmd+G / Shift+Cmd+G navigate Find Next/Prev, and single Cmd+S saves once", async ({
     page,
   }) => {
     const pageErrors: string[] = [];
@@ -362,10 +362,10 @@ test.describe("Track A: Unified Syntax Registry, Editor Shortcuts, Markdown Read
     const searchInput = cmSearch.locator('input[name="search"]');
     await searchInput.fill("needle match");
 
-    // Return focus to editor content, then press Cmd+G -> must NOT open Go-to-Line popover, must step Find Next.
+    // Return focus to editor content, then press Cmd+G -> step Find Next.
     await viewer.locator(".cm-content").click();
+    await expect(viewer.locator(".cm-searchMatch")).toHaveCount(3);
     await page.keyboard.press("Meta+g");
-    await expect(viewer.locator("[data-file-goto-popover]")).toHaveCount(0);
     await expect(viewer.locator(".cm-searchMatch-selected")).toBeVisible();
 
     const selectedLine1 = await viewer.evaluate(() => {
@@ -389,16 +389,8 @@ test.describe("Track A: Unified Syntax Registry, Editor Shortcuts, Markdown Read
     });
     expect(selectedLineBack).toBe(selectedLine1);
 
-    // Close search panel, then press Ctrl+G -> opens Go-to-Line popover and jumps to line 5.
     await page.keyboard.press("Escape");
     await expect(cmSearch).toHaveCount(0);
-    await page.keyboard.press("Control+g");
-    const gotoPopover = viewer.locator("[data-file-goto-popover]");
-    await expect(gotoPopover).toBeVisible();
-    await viewer.locator("[data-file-goto-input]").fill("5");
-    await viewer.locator("[data-file-goto-input]").press("Enter");
-    await expect(gotoPopover).toHaveCount(0);
-    await expect(viewer.locator('[data-file-line="5"]')).toHaveAttribute("data-file-line-active", "true");
 
     // Edit and press Cmd+S -> single save handler fires exactly ONE fs_write.
     await viewer.locator(".cm-line").first().click();
@@ -532,7 +524,7 @@ test.describe("Track A: Unified Syntax Registry, Editor Shortcuts, Markdown Read
     }));
     expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth + 1);
 
-    // Filename, mode switch, save button, and overflow trigger all remain inside toolbar bounds.
+    // Filename, mode switch, and overflow trigger all remain inside toolbar bounds.
     const toolbarBox = await toolbar.boundingBox();
     expect(toolbarBox).toBeTruthy();
     for (const sel of [
@@ -540,7 +532,6 @@ test.describe("Track A: Unified Syntax Registry, Editor Shortcuts, Markdown Read
       '[data-md-mode="read"]',
       '[data-md-mode="live"]',
       '[data-md-mode="source"]',
-      "[data-file-save]",
       "[data-file-toolbar-overflow]",
     ]) {
       const el = toolbar.locator(sel);
@@ -556,21 +547,13 @@ test.describe("Track A: Unified Syntax Registry, Editor Shortcuts, Markdown Read
     const menu = page.locator("[data-file-toolbar-overflow-menu]");
     await expect(menu).toBeVisible();
     await expect(menu.locator("[data-file-word-wrap]")).toBeVisible();
-    await expect(menu.locator("[data-file-goto-trigger]")).toContainText("⌃G");
     await expect(menu.locator("[data-copy-file-path]")).toBeVisible();
     await expect(menu.locator("[data-open-in-editor]")).toBeVisible();
-    await expect(menu.locator("[data-file-refresh]")).toBeVisible();
 
     // Invoke Open in editor from overflow menu.
     await menu.locator("[data-open-in-editor]").click();
     await expect.poll(() => openInEditorCalls.length).toBe(1);
     expect(openInEditorCalls[0]?.rel_path).toBe(mdPath);
-
-    // Invoke Go to line from overflow menu.
-    await toolbar.locator("[data-file-toolbar-overflow]").click();
-    await page.locator("[data-file-toolbar-overflow-menu] [data-file-goto-trigger]").click();
-    await expect(viewer.locator("[data-file-goto-popover]")).toBeVisible();
-    await page.keyboard.press("Escape");
 
     // Switch to Read mode at 240px: overflow menu exposes Find in document (⌘F).
     await toolbar.locator('[data-md-mode="read"]').click();

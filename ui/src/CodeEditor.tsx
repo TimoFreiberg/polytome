@@ -18,16 +18,12 @@ import {
   type ViewUpdate,
   drawSelection,
   highlightActiveLine,
-  highlightActiveLineGutter,
   highlightSpecialChars,
   keymap,
-  lineNumbers,
 } from "@codemirror/view";
 import {
   HighlightStyle,
   bracketMatching,
-  foldGutter,
-  foldKeymap,
   forceParsing,
   syntaxHighlighting,
   syntaxTreeAvailable,
@@ -153,19 +149,7 @@ const polytokenEditorTheme = EditorView.theme({
   ".cm-scroller": { overflow: "auto", fontFamily: "inherit", lineHeight: "inherit" },
   ".cm-content": { padding: "8px 0", caretColor: "var(--accent)" },
   ".cm-line": { padding: "0 12px 0 8px" },
-  ".cm-gutters": {
-    backgroundColor: "var(--rail)", color: "var(--mut)",
-    borderRight: "1px solid var(--line)", userSelect: "none",
-  },
-  ".cm-lineNumbers .cm-gutterElement": {
-    padding: "0 10px 0 8px", minWidth: "3.2em", fontVariantNumeric: "tabular-nums",
-  },
-  ".cm-foldGutter .cm-gutterElement": { padding: "0 4px", color: "var(--dim)", cursor: "pointer" },
   ".cm-activeLine": { backgroundColor: "color-mix(in srgb, var(--hover) 62%, transparent)" },
-  ".cm-activeLineGutter": {
-    backgroundColor: "color-mix(in srgb, var(--hover) 78%, transparent)",
-    color: "var(--fg)",
-  },
   ".cm-selectionMatch": {
     backgroundColor: "color-mix(in srgb, var(--accent) 20%, transparent)",
     borderRadius: "2px",
@@ -231,10 +215,6 @@ const polytokenEditorTheme = EditorView.theme({
   },
   '.cm-panel.cm-search input[type="checkbox"]': {
     appearance: "auto", width: "12px", height: "12px", margin: "0", accentColor: "var(--accent)",
-  },
-  ".cm-foldPlaceholder": {
-    backgroundColor: "var(--box)", color: "var(--mut)",
-    border: "1px solid var(--line)", borderRadius: "3px", padding: "0 4px",
   },
 });
 
@@ -616,12 +596,9 @@ export function CodeEditor(props: CodeEditorProps) {
           return delta ? [patchLineEndingsEffect.of(delta.inverse)] : [];
         }),
         historyCompartment.of(history()),
-        lineNumbers(),
-        highlightActiveLineGutter(),
         highlightActiveLine(),
         highlightSpecialChars(),
         drawSelection(),
-        foldGutter(),
         bracketMatching(),
         highlightSelectionMatches(),
         wordWrapCompartment.of(props.wordWrap ? EditorView.lineWrapping : []),
@@ -629,10 +606,9 @@ export function CodeEditor(props: CodeEditorProps) {
         keymap.of([
           ...searchKeymap.filter((binding) => {
             const key = binding.key?.toLowerCase();
-            return key !== "mod-f" && key !== "ctrl-f";
+            return key !== "mod-f" && key !== "ctrl-f" && key !== "mod-alt-g";
           }),
           ...historyKeymap,
-          ...foldKeymap,
           ...defaultKeymap,
         ]),
         EditorView.updateListener.of((update) => {

@@ -173,7 +173,8 @@ test.describe("Slice I3: External Open-In & Resilient WS Auto-Reconnect", () => 
     await expect(p.locator("[data-composer]")).toBeVisible();
 
     // Open Files pane from strip/attachments
-    await p.getByRole("button", { name: "Files", exact: true }).click();
+    await p.locator("[data-toggle-drawer]").click();
+    await p.locator('[data-rs-action="files"]').click();
     const row = p.locator('[data-tree-path="main.rs"]');
     await expect(row).toBeVisible();
 
@@ -198,13 +199,9 @@ test.describe("Slice I3: External Open-In & Resilient WS Auto-Reconnect", () => 
         rel_path: "main.rs",
       });
 
-    // Click file row to open FileViewer, open Go-to-Line popover via Control+g, jump to line 3, copy path, and Open in editor
+    // Click file row to open FileViewer, copy path, and Open in editor
     await row.click();
     await expect(p.locator('[data-file-viewer][data-file-path="main.rs"]')).toBeVisible();
-    await p.keyboard.press("Control+g");
-    await expect(p.locator("[data-file-goto-input]")).toBeVisible();
-    await p.locator("[data-file-goto-input]").fill("3");
-    await p.locator("[data-file-goto-input]").press("Enter");
 
     await p.locator("[data-copy-file-path]").click();
     await p.locator("[data-open-in-editor]").first().click();
@@ -220,7 +217,6 @@ test.describe("Slice I3: External Open-In & Resilient WS Auto-Reconnect", () => 
         host_id: "local",
         root: "/tmp/polytoken-gui",
         rel_path: "main.rs",
-        line: 3,
       });
 
     // Open Diff pane -> oversized diff state -> Open in editor + Copy path

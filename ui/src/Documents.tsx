@@ -35,13 +35,11 @@ import {
   Check,
   Code2,
   Copy,
-  CornerDownRight,
   Ellipsis,
   ExternalLink,
   Eye,
   Link2,
   RefreshCw,
-  Save,
   Search,
   Square,
   WrapText,
@@ -65,12 +63,12 @@ import {
 } from "./MarkdownView";
 import {
   ImageViewer,
-  formatFileSize,
   isImageRelPath,
   isUnsupportedRemoteError,
 } from "./ImageViewer";
 import {
   openExternalUrl,
+  RpcCallError,
   subscribeStream,
   type BridgeConnectionState,
   type StreamSubscription,
@@ -87,6 +85,8 @@ import {
   getEditRev,
   getFileBuffer,
   getSavedSnapshot,
+  flushAutosave,
+  scheduleAutosave,
   hasActiveSave,
   hasAnyDirtyBuffers,
   hasPendingWriteContent,
@@ -1756,19 +1756,6 @@ function TodosDoc(p: DocumentProps) {
   );
 }
 
-function countFileLines(content: string): number {
-  if (!content) return 1;
-  let count = 1;
-  const end =
-    content.endsWith("\n") && content.length > 1
-      ? content.length - 1
-      : content.length;
-  for (let i = 0; i < end; i += 1) {
-    if (content.charCodeAt(i) === 10) count += 1;
-  }
-  return count;
-}
-
 function isFileTooLargeError(err: unknown): boolean {
   return String(err ?? "").includes("file_too_large");
 }
@@ -1806,12 +1793,9 @@ function FileViewer(
   );
   const [mdMode, setMdMode] = createSignal<"read" | "live" | "source">("live");
   const [activeLine, setActiveLine] = createSignal<number | null>(null);
-  const [gotoInput, setGotoInput] = createSignal("");
-  const [gotoOpen, setGotoOpen] = createSignal(false);
   const [wordWrap, setWordWrap] = createSignal(
     loadWordWrapPref(isMarkdownRelPath(p.relPath)),
   );
-  const [externalChange, setExternalChange] = createSignal(false);
   const [saveError, setSaveError] = createSignal("");
   const [compareOpen, setCompareOpen] = createSignal(false);
   const [reloadRev, setReloadRev] = createSignal(0);
@@ -1825,8 +1809,6 @@ function FileViewer(
   let toolbarEl: HTMLDivElement | undefined;
   let overflowBtnEl: HTMLButtonElement | undefined;
   let altsToggleEl: HTMLButtonElement | undefined;
-  let gotoPopoverEl: HTMLFormElement | undefined;
-  let gotoInputEl: HTMLInputElement | undefined;
   type FsReadResult = Awaited<
     ReturnType<typeof p.client.call<{ type: "fs_read"; rel_path: string }>>
   >;
@@ -1845,6 +1827,8 @@ function FileViewer(
       latestAdoptedRead = undefined;
     }
   }
+
+  onCleanup(() => syncReadTarget(""));
 
   const isActive = () => (p.active ? p.active() : true);
   const hostId = () => p.client.summary(p.view.session_key)?.host_id ?? "local";
@@ -1885,11 +1869,6 @@ function FileViewer(
     if (isMarkdown() || p.onPreviewArtifact) return w < 440;
     return w < 360;
   };
-  const iconOnlySave = () => {
-    const w = toolbarWidth();
-    if (w <= 0) return false;
-    return isMarkdown() ? w < 310 : w < 260;
-  };
   const hideDirCrumbs = () => {
     const w = toolbarWidth();
     return w > 0 && w < 310;
@@ -1915,42 +1894,8 @@ function FileViewer(
   createEffect(() => {
     if (!isActive()) {
       setAltsOpen(false);
-      setGotoOpen(false);
       setOverflowMenu(null);
     }
-  });
-
-  createEffect(() => {
-    if (isReadMode()) {
-      setGotoOpen(false);
-    }
-  });
-
-  createEffect(() => {
-    if (!gotoOpen()) return;
-    requestAnimationFrame(() => {
-      gotoInputEl?.focus();
-      gotoInputEl?.select();
-    });
-    const onPointerDown = (ev: MouseEvent) => {
-      if (gotoPopoverEl && !gotoPopoverEl.contains(ev.target as Node)) {
-        setGotoOpen(false);
-      }
-    };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        ev.stopPropagation();
-        setGotoOpen(false);
-        editorHandle()?.view.focus();
-      }
-    };
-    window.addEventListener("mousedown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown, true);
-    onCleanup(() => {
-      window.removeEventListener("mousedown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown, true);
-    });
   });
 
   createEffect(() => {
@@ -1968,13 +1913,21 @@ function FileViewer(
           ...fsTarget(p.client, p.view),
           rel_path: p.relPath,
         };
-  const currentTargetKey = () => fsTargetIdentity(requestKey());
+  const currentTargetKey = createMemo(() => fsTargetIdentity(requestKey()));
 
   const bufKey = () => fileStateKey(p.view.session_key, p.pane.id);
   const dirtyKey = () => fileStateKey(p.view.session_key, p.relPath);
   createEffect(() => {
-    const releaseViewer = retainFileViewer(bufKey());
-    onCleanup(releaseViewer);
+    const session = p.view.session_key;
+    const pane = p.pane.id;
+    // Flush the old buffer through its bound helpers before changing files or roots.
+    void currentTargetKey();
+    void p.relPath;
+    const releaseViewer = retainFileViewer(fileStateKey(session, pane));
+    onCleanup(() => {
+      void flushAutosave(session, pane);
+      releaseViewer();
+    });
   });
   const buffer = () => {
     const entry = getFileBuffer(bufKey());
@@ -2164,11 +2117,10 @@ function FileViewer(
         };
       });
     } else {
-      setExternalChange(true);
       updateFileBuffer(key, (cur) => {
         if (!cur.hydrated) return cur;
         const { hydrated: _h, ...rest } = cur;
-        return rest;
+        return { ...rest, conflict: { diskContent: disk.content, currentHash: disk.sha256 } };
       });
     }
   });
@@ -2189,7 +2141,6 @@ function FileViewer(
     latestAdoptedRead = nextRead;
     batch(() => {
       mutate(nextRead);
-      setExternalChange(false);
       setCompareOpen(false);
       setSaveError("");
     });
@@ -2209,11 +2160,6 @@ function FileViewer(
     return data.state === "ready" ? data() : undefined;
   };
   const displayedContent = () => buffer()?.content ?? loadedData()?.content ?? "";
-
-  const lineCount = createMemo(() => {
-    const res = loadedData();
-    return res ? countFileLines(displayedContent()) : 0;
-  });
 
   const conflictDiff = createMemo(() => {
     const conflict = saveConflict();
@@ -2355,6 +2301,7 @@ function FileViewer(
       ...(existing?.conflict ? { conflict: existing.conflict } : {}),
       ...helpers,
     });
+    scheduleAutosave(p.view.session_key, p.pane.id);
     if (dirty) pinThisTab();
   }
 
@@ -2377,12 +2324,30 @@ function FileViewer(
       fallbackBaseSha256: curBuf?.baseSha256 ?? disk?.sha256 ?? null,
       fallbackRelPath: p.relPath,
       fallbackHelpers: helpers,
-      onConflict: () => setExternalChange(false),
       onError: (msg) => setSaveError(msg),
     });
   }
 
+  function flushEditor() {
+    void flushAutosave(p.view.session_key, p.pane.id);
+  }
+
+  // The initial resource read already checks freshness on mount.
+  createEffect((previous: boolean | undefined) => {
+    const active = isActive();
+    if (previous && !active) untrack(flushEditor);
+    if (previous === false && active) checkFreshness();
+    return active;
+  });
+
+  function checkFreshness() {
+    if (untrack(isActive) && untrack(loadedData) && !untrack(isDirty)) {
+      void handleExternalChange();
+    }
+  }
+
   async function handleSave() {
+    if (untrack(saveConflict)) return;
     const key = untrack(bufKey);
     if (!untrack(isDirty) && !hasActiveSave(key)) return;
     const curBuf = untrack(buffer);
@@ -2448,7 +2413,6 @@ function FileViewer(
         batch(() => {
           advanceBaselineTo(preReadSeq);
           mutate(fresh);
-          setExternalChange(false);
           if (curBuf) {
             if (
               !hasActiveSave(key) &&
@@ -2467,7 +2431,7 @@ function FileViewer(
         });
         return;
       }
-      if (untrack(saveConflict)) {
+      if (curBuf?.dirty || curBuf?.conflict) {
         adoptedReadGen = gen;
         updateFileBuffer(key, (entry) => ({
           ...entry,
@@ -2479,18 +2443,14 @@ function FileViewer(
         }));
         return;
       }
-      if (untrack(isDirty)) setExternalChange(true);
-      else {
-        adoptedReadGen = gen;
-        latestAdoptedRead = fresh;
-        batch(() => {
-          advanceBaselineTo(preReadSeq);
-          setExternalChange(false);
-          applyContentPreservingScroll(fresh);
-          setReloadRev((n) => n + 1);
-        });
-      }
-    } catch {
+      adoptedReadGen = gen;
+      latestAdoptedRead = fresh;
+      batch(() => {
+        advanceBaselineTo(preReadSeq);
+        applyContentPreservingScroll(fresh);
+        setReloadRev((n) => n + 1);
+      });
+    } catch (err) {
       if (
         activeReadTarget !== targetId ||
         gen !== readGen ||
@@ -2498,9 +2458,13 @@ function FileViewer(
       ) {
         return;
       }
-      if (untrack(isDirty)) setExternalChange(true);
-      else {
-        setExternalChange(false);
+      if (untrack(isDirty)) {
+        updateFileBuffer(key, (entry) =>
+          err instanceof RpcCallError && err.code === "not_found"
+            ? { ...entry, conflict: { diskContent: "", currentHash: null, deleted: true } }
+            : { ...entry, saveError: formatError(err) },
+        );
+      } else {
         const refetchPromise = Promise.resolve(refetch());
         const refetchGen = readGen;
         void refetchPromise.then((res) => {
@@ -2544,21 +2508,10 @@ function FileViewer(
       const postSnap = untrack(() => savedSnapshot());
       if (postSnap && postSnap.seq > preReadSeq) return;
       if (getEditRev(key) !== startEditRev && untrack(isDirty)) {
-        const curBuf = untrack(buffer);
-        batch(() => {
-          if (curBuf?.conflict) {
-            updateFileBuffer(key, (entry) => ({
-              ...entry,
-              conflict: {
-                diskContent: fresh.content,
-                currentHash: fresh.sha256,
-                deleted: false,
-              },
-            }));
-          } else {
-            setExternalChange(true);
-          }
-        });
+        updateFileBuffer(key, (entry) => ({
+          ...entry,
+          conflict: { diskContent: fresh.content, currentHash: fresh.sha256 },
+        }));
         return;
       }
       adoptedReadGen = gen;
@@ -2567,7 +2520,6 @@ function FileViewer(
         clearFileBuffer(p.view.session_key, p.pane.id);
         advanceBaselineTo(preReadSeq);
         applyContentPreservingScroll(fresh);
-        setExternalChange(false);
         setCompareOpen(false);
         setSaveError("");
         setReloadRev((n) => n + 1);
@@ -2608,6 +2560,9 @@ function FileViewer(
       }
     }
 
+    window.addEventListener("focus", checkFreshness);
+    window.addEventListener("blur", flushEditor);
+    viewerEl?.addEventListener("focusout", flushEditor);
     const onWindowKeyDown = (ev: KeyboardEvent) => {
       if (ev.defaultPrevented || ev.isComposing || !untrack(isActive)) {
         return;
@@ -2629,23 +2584,14 @@ function FileViewer(
         ev.preventDefault();
         ev.stopPropagation();
         void handleSave();
-      } else if (
-        ev.ctrlKey &&
-        !ev.metaKey &&
-        !ev.altKey &&
-        !ev.shiftKey &&
-        ev.key.toLowerCase() === "g" &&
-        !untrack(isReadMode) &&
-        !untrack(isMissingFile)
-      ) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        setGotoOpen(true);
       }
     };
     window.addEventListener("keydown", onWindowKeyDown, true);
     onCleanup(() => {
       ro?.disconnect();
+      window.removeEventListener("focus", checkFreshness);
+      window.removeEventListener("blur", flushEditor);
+      viewerEl?.removeEventListener("focusout", flushEditor);
       window.removeEventListener("keydown", onWindowKeyDown, true);
     });
   });
@@ -2678,9 +2624,6 @@ function FileViewer(
     const shouldCheckFreshness = pendingReconnectCheck;
     pendingReconnectCheck = false;
     clearDeferredSyncTimer();
-    if (!shouldCheckFreshness) {
-      setExternalChange(false);
-    }
     setWatchPaused(false);
     setWatchPauseReason(null);
     if (!req) return;
@@ -2765,14 +2708,13 @@ function FileViewer(
 
   function scrollToLine(line: number) {
     const handle = editorHandle();
-    const total = handle ? handle.view.state.doc.lines : lineCount();
-    if (!handle || total === 0) return;
+    if (!handle) return;
+    const total = handle.view.state.doc.lines;
     const clamped = Math.max(1, Math.min(total, Math.floor(line)));
     const key = scrollKey();
     clearPaneScrollLock(key);
     savedPaneScroll.delete(key);
     setActiveLine(clamped);
-    setGotoInput(String(clamped));
     handle.scrollToLine(clamped);
     requestAnimationFrame(() => {
       if (!handle.scroller.isConnected) return;
@@ -2887,24 +2829,6 @@ function FileViewer(
     return null;
   }
 
-  function submitGoto(e: Event) {
-    e.preventDefault();
-    const n = Number(gotoInput().trim());
-    if (!Number.isFinite(n) || n < 1) return;
-    setGotoOpen(false);
-    setFileJumpLine(p.view.session_key, p.pane.id, n);
-    editorHandle()?.view.focus();
-  }
-
-  function refreshFile() {
-    if (isDirty()) void handleExternalChange();
-    else {
-      void Promise.resolve(refetch()).then((res) => {
-        if (res !== undefined) setReloadRev((n) => n + 1);
-      });
-    }
-  }
-
   function triggerReadFind() {
     const paneEl = viewerEl?.closest("[data-pane]") ?? viewerEl;
     dispatchPaneFindEvent(paneEl ?? window, {
@@ -2927,21 +2851,12 @@ function FileViewer(
       });
     }
     if (!isReadMode()) {
-      items.push(
-        {
-          label: wordWrap() ? "Disable word wrap" : "Enable word wrap",
-          icon: () => <WrapText />,
-          attrs: { "data-file-word-wrap": "" },
-          onSelect: toggleWordWrap,
-        },
-        {
-          label: "Go to line",
-          icon: () => <CornerDownRight />,
-          shortcut: "⌃G",
-          attrs: { "data-file-goto-trigger": "" },
-          onSelect: () => setGotoOpen(true),
-        },
-      );
+      items.push({
+        label: wordWrap() ? "Disable word wrap" : "Enable word wrap",
+        icon: () => <WrapText />,
+        attrs: { "data-file-word-wrap": "" },
+        onSelect: toggleWordWrap,
+      });
     } else {
       items.push({
         label: "Find in document",
@@ -2966,12 +2881,6 @@ function FileViewer(
         title: isRemote() ? "Not available over SSH yet" : "Open in editor",
         attrs: { "data-open-in-editor": "" },
         onSelect: () => void openInExternalEditor(),
-      },
-      {
-        label: "Refresh file",
-        icon: () => <RefreshCw />,
-        attrs: { "data-file-refresh": "" },
-        onSelect: refreshFile,
       },
     );
     return items;
@@ -3082,13 +2991,6 @@ function FileViewer(
               </Show>
             </div>
           </Show>
-          <Show when={!isMissingFile() && loadedData()}>
-            {(res) => (
-              <span class="file-meta muted">
-                {lineCount()} {lineCount() === 1 ? "line" : "lines"} · {formatFileSize(res().size)}
-              </span>
-            )}
-          </Show>
         </div>
         <Show when={!isMissingFile()}>
           <div class="file-actions">
@@ -3143,26 +3045,6 @@ function FileViewer(
                 <span>Preview artifact</span>
               </button>
             </Show>
-            <Show when={!isReadMode() || isDirty()}>
-              <button
-                type="button"
-                class="file-save-btn"
-                classList={{
-                  primary: isDirty(),
-                  "file-save-icon-only": iconOnlySave(),
-                }}
-                data-file-save
-                disabled={!isDirty() || saving()}
-                title="Save file (⌘S)"
-                aria-label={saving() ? "Saving…" : "Save file"}
-                onClick={() => void handleSave()}
-              >
-                <Save />
-                <Show when={!iconOnlySave()}>
-                  <span>{saving() ? "Saving…" : "Save"}</span>
-                </Show>
-              </button>
-            </Show>
             <Show
               when={!compactToolbar()}
               fallback={
@@ -3195,16 +3077,6 @@ function FileViewer(
                 >
                   <WrapText />
                 </button>
-                <button
-                  type="button"
-                  class="file-icon-btn"
-                  data-file-goto-trigger
-                  title="Go to line (⌃G)"
-                  aria-label="Go to line"
-                  onClick={() => setGotoOpen(true)}
-                >
-                  <CornerDownRight />
-                </button>
               </Show>
               <button
                 type="button"
@@ -3229,16 +3101,6 @@ function FileViewer(
               >
                 <ExternalLink />
               </button>
-              <button
-                type="button"
-                class="file-icon-btn ft-refresh"
-                data-file-refresh
-                title="Refresh file"
-                aria-label="Refresh file"
-                onClick={refreshFile}
-              >
-                <RefreshCw />
-              </button>
             </Show>
           </div>
         </Show>
@@ -3255,34 +3117,6 @@ function FileViewer(
             onClose={() => setOverflowMenu(null)}
           />
         )}
-      </Show>
-      <Show when={gotoOpen() && !isReadMode() && !isMissingFile()}>
-        <form
-          ref={gotoPopoverEl}
-          class="file-goto-popover"
-          data-file-goto-popover
-          onSubmit={submitGoto}
-        >
-          <label class="file-goto-label" for={`goto-${p.pane.id}`}>
-            Go to line
-          </label>
-          <input
-            id={`goto-${p.pane.id}`}
-            ref={gotoInputEl}
-            type="number"
-            min="1"
-            max={lineCount() || undefined}
-            class="mono file-goto-input"
-            data-file-goto-input
-            aria-label="Go to line"
-            placeholder={lineCount() ? `1–${lineCount()}` : "Line"}
-            value={gotoInput()}
-            onInput={(e) => setGotoInput(e.currentTarget.value)}
-          />
-          <button type="submit" class="file-goto-submit" title="Jump to line">
-            Go
-          </button>
-        </form>
       </Show>
       <Show
         when={
@@ -3406,13 +3240,6 @@ function FileViewer(
           >
             Refresh
           </button>
-        </div>
-      </Show>
-      <Show when={!isMissingFile() && externalChange() && !saveConflict()}>
-        <div class="file-external-banner" data-external-change-banner role="status">
-          <span class="file-external-msg">Changed on disk</span>
-          <button type="button" class="file-external-btn" data-external-reload onClick={() => void handleExternalReload()}>Reload</button>
-          <button type="button" class="file-external-btn" data-external-keep onClick={() => setExternalChange(false)}>Keep mine</button>
         </div>
       </Show>
       <Show

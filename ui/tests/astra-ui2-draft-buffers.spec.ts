@@ -147,6 +147,7 @@ test.describe("Astra UI2 audit: draft retargeting, promotion, watch ready, refre
         }
         if (req.type === "fs_write") {
           const root = req.project_root || rootA;
+          if (root === rootA && writes.length === 0) return fail("io_error", "Disk full");
           writes.push({
             project_root: root,
             rel_path: req.rel_path,
@@ -215,7 +216,7 @@ test.describe("Astra UI2 audit: draft retargeting, promotion, watch ready, refre
     await viewer.locator(".cm-content").click();
     await page.keyboard.press("End");
     await page.keyboard.type("-edit-B");
-    await viewer.locator("[data-file-save]").click();
+    await viewer.locator(".cm-content").press("Meta+s");
 
     await expect.poll(() => writes.length).toBe(1);
     expect(writes[0]).toEqual({
@@ -232,7 +233,7 @@ test.describe("Astra UI2 audit: draft retargeting, promotion, watch ready, refre
       .locator(`aside.sidebar .session[data-session-id="${draftAId}"]`)
       .click();
     await expect(viewer.locator(".cm-content")).toContainText("from-root-A-edit-A");
-    await viewer.locator("[data-file-save]").click();
+    await viewer.locator(".cm-content").press("Meta+s");
     await expect.poll(() => writes.length).toBe(2);
     expect(writes[1]).toEqual({
       project_root: rootA,
@@ -250,7 +251,7 @@ test.describe("Astra UI2 audit: draft retargeting, promotion, watch ready, refre
     await viewer.locator(".cm-content").click();
     await page.keyboard.press("End");
     await page.keyboard.type("-2");
-    await viewer.locator("[data-file-save]").click();
+    await viewer.locator(".cm-content").press("Meta+s");
 
     await expect.poll(() => writes.length).toBe(3);
     expect(writes[2].project_root).toBe(rootB);
@@ -342,6 +343,9 @@ test.describe("Astra UI2 audit: draft retargeting, promotion, watch ready, refre
           });
         }
         if (req.type === "fs_write") {
+          if (!req.session_key || req.session_key.startsWith("new:")) {
+            return ws.send(JSON.stringify({ id, res: { ok: false, error: { code: "io_error", message: "Disk full" } } }));
+          }
           writes.push({
             session_key: req.session_key,
             project_root: req.project_root,
@@ -402,13 +406,13 @@ test.describe("Astra UI2 audit: draft retargeting, promotion, watch ready, refre
     ).toHaveCount(0);
     await expect(viewer).toBeVisible();
     await expect(viewer.locator(".cm-content")).toContainText("draft-base-unsaved");
-    await expect(viewer.locator("[data-file-save]")).toBeEnabled();
+    await expect(viewer).toHaveAttribute("data-dirty", "true");
 
     // Saving in the promoted session writes the migrated dirty buffer!
-    await viewer.locator("[data-file-save]").click();
+    await viewer.locator(".cm-content").press("Meta+s");
     await expect.poll(() => writes.length).toBe(1);
     expect(writes[0].content).toBe("draft-base-unsaved");
-    await expect(viewer.locator("[data-file-save]")).toBeDisabled();
+    await expect(viewer).not.toHaveAttribute("data-dirty", "true");
     expect(pageErrors).toEqual([]);
   });
 
@@ -590,7 +594,7 @@ test.describe("Astra UI2 audit: draft retargeting, promotion, watch ready, refre
     expect(pageErrors).toEqual([]);
   });
 
-  test("UI2 #6: manual file refresh updates content even after a prior save created a savedSnapshot", async ({
+  test("UI2 #6: window focus updates content even after a prior save created a savedSnapshot", async ({
     page,
   }) => {
     const pageErrors: string[] = [];
@@ -658,15 +662,14 @@ test.describe("Astra UI2 audit: draft retargeting, promotion, watch ready, refre
     await editor.click();
     await page.keyboard.press("End");
     await page.keyboard.type("-saved");
-    await viewer.locator("[data-file-save]").click();
-    await expect(viewer.locator("[data-file-save]")).toBeDisabled();
+    await viewer.locator(".cm-content").press("Meta+s");
+    await expect(viewer).not.toHaveAttribute("data-dirty", "true");
     await expect(editor).toContainText("v0-initial-saved");
 
     // External modification on disk WITHOUT firing watcher.
     files["notes.txt"] = { content: "external-disk-v2", sha256: "sha-ext-2" };
 
-    // Click toolbar Refresh file button -> must adopt external-disk-v2 (not stay overridden by savedSnapshot!).
-    await viewer.locator("[data-file-refresh]").click();
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await expect(editor).toContainText("external-disk-v2");
     await expect(editor).not.toContainText("v0-initial-saved");
     expect(pageErrors).toEqual([]);

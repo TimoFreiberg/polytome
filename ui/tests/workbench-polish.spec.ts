@@ -367,7 +367,7 @@ test.describe("Round-2 workbench polish: floating composer, split resizer, and r
       "dirty2.ts": { content: "export const d2 = 1;\n", sha256: "sha-d2" },
       "dirty3.ts": { content: "export const d3 = 1;\n", sha256: "sha-d3" },
     };
-    let failWritePath: string | null = null;
+    let diskFull = true;
 
     await p.routeWebSocket("**/api/bridge*", (ws) => {
       ws.onMessage((m) => {
@@ -429,7 +429,7 @@ test.describe("Round-2 workbench polish: floating composer, split resizer, and r
           });
         }
         if (req.type === "fs_write") {
-          if (failWritePath === req.rel_path) {
+          if (diskFull) {
             return fail("io_error", "Simulated disk full");
           }
           const nextSha = `sha-saved-${Date.now()}`;
@@ -503,7 +503,6 @@ test.describe("Round-2 workbench polish: floating composer, split resizer, and r
     // 2. Open dirty3.ts and fail save on dirty2.ts -> Close Other Tabs stops on save failure.
     await openFileTab(p, "local:dirty-q", "dirty3.ts", true);
     await makeDirty("dirty3.ts");
-    failWritePath = "dirty2.ts";
 
     await sidebar.locator('[data-tab-id="fs:keep.ts"]').click({ button: "right" });
     await ctxMenu.locator("[data-rs-tab-menu-close-others]").click();
@@ -515,7 +514,7 @@ test.describe("Round-2 workbench polish: floating composer, split resizer, and r
     await expect.poll(tabOrder).toEqual(["fs:keep.ts", "fs:dirty2.ts", "fs:dirty3.ts"]);
 
     // 3. Allow save to succeed -> Close Other Tabs saves and closes both dirty2.ts and dirty3.ts.
-    failWritePath = null;
+    diskFull = false;
     await sidebar.locator('[data-tab-id="fs:keep.ts"]').click({ button: "right" });
     await ctxMenu.locator("[data-rs-tab-menu-close-others]").click();
     await expect(dirtyPrompt).toBeVisible();

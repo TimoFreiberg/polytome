@@ -161,6 +161,8 @@ export interface DocumentBuffersService {
   retainFileViewer: (key: string) => () => void;
   beginFileRead: (key: string) => () => void;
   releaseFileMetadataIfUnused: (sessionKey: string, paneId: string) => boolean;
+  scheduleAutosave: (sessionKey: string, paneId: string) => void;
+  flushAutosave: (sessionKey: string, paneId: string) => Promise<SaveOutcome> | undefined;
   runQueuedSave: (
     sessionKey: string,
     paneId: string,
@@ -719,6 +721,29 @@ export function createDocumentBuffers(
     notifyDirtyCountIfChanged();
   }
 
+  // Only edits arm a timer. Recovery hydration, errors and watcher updates
+  // must never start a write or retry a failed one.
+  const autosaves = new Map<string, ReturnType<typeof setTimeout>>();
+
+  function cancelAutosave(key: string) {
+    clearTimeout(autosaves.get(key));
+    autosaves.delete(key);
+  }
+
+  function scheduleAutosave(sessionKey: string, paneId: string) {
+    const key = fileStateKey(sessionKey, paneId);
+    cancelAutosave(key);
+    const entry = untrack(() => getFileBuffer(key));
+    if (!entry?.dirty || entry.conflict || entry.saveError) return;
+    autosaves.set(key, setTimeout(() => flushAutosave(sessionKey, paneId), 600));
+  }
+
+  function flushAutosave(sessionKey: string, paneId: string) {
+    const key = fileStateKey(sessionKey, paneId);
+    if (!autosaves.has(key)) return activeSaves.get(key)?.promise;
+    return runQueuedSave(sessionKey, paneId);
+  }
+
   function setFileBuffers(
     next:
       | Record<string, FileBufferEntry>
@@ -727,6 +752,10 @@ export function createDocumentBuffers(
         ) => Record<string, FileBufferEntry>),
   ): void {
     setFileBuffersSignal(next);
+    for (const key of autosaves.keys()) {
+      const entry = untrack(() => getFileBuffer(key));
+      if (!entry?.dirty || entry.conflict || entry.saveError) cancelAutosave(key);
+    }
     notifyDirtyCountIfChanged();
   }
 
@@ -1221,8 +1250,12 @@ export function createDocumentBuffers(
     key: string,
     writtenContent: string,
     savedSha256: string,
+    startedConflict: SaveConflictState | undefined,
   ): void {
     const cur = untrack(() => fileBuffers()[key]);
+    // A watcher may have observed a different disk version while the write
+    // acknowledgement was in transit. Keep that conflict and the local edits.
+    if (cur?.conflict && cur.conflict.currentHash !== startedConflict?.currentHash) return;
     if (!cur || cur.content === writtenContent) {
       clearFileBuffer(sessionKey, paneId);
       return;
@@ -1246,6 +1279,8 @@ export function createDocumentBuffers(
     });
     if (updatedEntry) {
       scheduleRecoveryPersist(key, updatedEntry);
+      // Edits made during Overwrite were paused until its hash was accepted.
+      if (startedConflict) scheduleAutosave(sessionKey, paneId);
     }
   }
 
@@ -1255,6 +1290,7 @@ export function createDocumentBuffers(
     opts?: QueuedSaveOpts,
   ): Promise<SaveOutcome> {
     const initialKey = fileStateKey(sessionKey, paneId);
+    cancelAutosave(initialKey);
     const existing = activeSaves.get(initialKey);
     if (existing) {
       existing.saveAgain = true;
@@ -1342,7 +1378,8 @@ export function createDocumentBuffers(
               lastOutcome = "error";
               break;
             }
-            if (!entry.dirty && !entry.conflict && !useExplicitExpected) {
+            if (entry.conflict && !useExplicitExpected) return "conflict";
+            if (!entry.dirty && !useExplicitExpected) {
               clearFileBuffer(curSessionKey, curPaneId);
               lastOutcome = "saved";
               break;
@@ -1428,6 +1465,7 @@ export function createDocumentBuffers(
                 liveKey,
                 writtenContent,
                 res.sha256,
+                entry?.conflict,
               );
             });
             lastOutcome = "saved";
@@ -1483,6 +1521,7 @@ export function createDocumentBuffers(
                     postReadKey,
                     writtenContent,
                     latest.sha256,
+                    entry?.conflict,
                   );
                 });
                 lastOutcome = "saved";
@@ -1693,6 +1732,8 @@ export function createDocumentBuffers(
     retainFileViewer,
     beginFileRead,
     releaseFileMetadataIfUnused,
+    scheduleAutosave,
+    flushAutosave,
     runQueuedSave,
     saveFileBuffer,
     setRecoveryWriter,
@@ -1713,6 +1754,7 @@ export function createDocumentBuffers(
 }
 
 export const documentBuffers = createDocumentBuffers();
+export const { scheduleAutosave, flushAutosave } = documentBuffers;
 
 export const getFileBuffer = documentBuffers.getFileBuffer;
 export const setFileBuffer = documentBuffers.setFileBuffer;

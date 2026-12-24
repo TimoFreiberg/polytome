@@ -1066,10 +1066,9 @@ test("H3 regression: dirty preview guard, reopenClosedTab index fidelity & previ
     await expect(tabB).toHaveAttribute("data-preview", "true");
     await expect(page.locator('.rs-tab[data-preview="true"]')).toHaveCount(1);
 
-    // Save h3-a.ts to clear its dirty flag, then pin a, b, c in known order [a, b, c].
+    // Verify h3-a.ts flushed on switch, then pin a, b, c in known order [a, b, c].
     await tabA.click();
     await expect(viewerA).toBeVisible();
-    await viewerA.locator("[data-file-save]").click();
     await expect(tabA).not.toHaveAttribute("data-dirty", "true");
     await page.evaluate(() => {
       window.dispatchEvent(
@@ -1096,6 +1095,7 @@ test("H3 regression: dirty preview guard, reopenClosedTab index fidelity & previ
 
     await page.locator('[data-tab-close="fs:src/h3-preview.ts"]').click();
     await expect(page.locator(".rs-tab")).toHaveCount(3);
+    await tabB.hover();
     await page.locator('[data-tab-close="fs:src/h3-b.ts"]').click();
     await expect(page.locator(".rs-tab")).toHaveCount(2);
 

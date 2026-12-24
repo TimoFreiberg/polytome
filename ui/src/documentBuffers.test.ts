@@ -20,6 +20,54 @@ function deferred<T>() {
 }
 
 describe("DocumentBuffers service", () => {
+  it("debounces per buffer and cancels pending writes on close or conflict", async () => {
+    vi.useFakeTimers();
+    try {
+      const svc = createDocumentBuffers();
+      const session = "local:s1";
+      const save = vi.fn(async () => ({ rel_path: "a", sha256: "next", size: 2 }));
+      const edit = (pane: string, content: string) => {
+        svc.setFileBuffer(fileStateKey(session, pane), {
+          content, baseSha256: "base", diskContent: "", dirty: true, relPath: pane, save,
+        });
+        svc.scheduleAutosave(session, pane);
+      };
+      edit("a", "1");
+      edit("b", "2");
+      edit("c", "3");
+      await vi.advanceTimersByTimeAsync(500);
+      edit("a", "12");
+      svc.clearFileBuffer(session, "b");
+      svc.updateFileBuffer(fileStateKey(session, "c"), (entry) => ({
+        ...entry, conflict: { diskContent: "external", currentHash: "other" },
+      }));
+      await vi.advanceTimersByTimeAsync(599);
+      expect(save).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(save).toHaveBeenCalledExactlyOnceWith("12", "base");
+      expect(await svc.saveFileBuffer(session, "c")).toBe("conflict");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a watcher conflict if a write acknowledgement arrives late", async () => {
+    const svc = createDocumentBuffers();
+    const key = fileStateKey("local:s1", "fs:a");
+    const write = deferred<{ rel_path: string; sha256: string; size: number }>();
+    svc.setFileBuffer(key, {
+      content: "mine", diskContent: "old", baseSha256: "base", dirty: true,
+      relPath: "a", save: () => write.promise,
+    });
+    const pending = svc.saveFileBuffer("local:s1", "fs:a");
+    const conflict = { diskContent: "external", currentHash: "other" };
+    svc.updateFileBuffer(key, (entry) => ({ ...entry, content: "newer", conflict }));
+    write.resolve({ rel_path: "a", sha256: "saved", size: 4 });
+    await pending;
+    expect(svc.getFileBuffer(key)).toMatchObject({ content: "newer", dirty: true, conflict });
+  });
+
   it("serializes concurrent saves and re-runs once when edits arrive mid-save", async () => {
     const svc = createDocumentBuffers();
     const key = fileStateKey("local:s1", "fs:notes.txt");

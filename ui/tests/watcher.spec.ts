@@ -30,7 +30,7 @@ async function startHost(stateDir: string, dataDir: string) {
   }
 }
 
-test("C3: file watcher auto-reloads clean files preserving scroll, shows dirty banner (Keep mine & Reload), and updates FileTree on create/delete", async ({
+test("C3: file watcher auto-reloads clean files preserving scroll, shows conflict recovery, and updates FileTree on create/delete", async ({
   page,
 }) => {
   test.setTimeout(90_000);
@@ -89,30 +89,28 @@ test("C3: file watcher auto-reloads clean files preserving scroll, shows dirty b
 
     await writeFile(watchedFilePath, makeLines("CLEAN_RELOADED"));
     await expect(viewer).toContainText("CLEAN_RELOADED-40", { timeout: 10_000 });
-    await expect(page.locator("[data-external-change-banner]")).toHaveCount(0);
+    await expect(page.locator("[data-save-conflict-banner]")).toHaveCount(0);
     const scrollAfter = await page.evaluate(() => document.querySelector<HTMLElement>("[data-file-scroller]")?.scrollTop ?? 0);
     expect(Math.abs(scrollAfter - scrollBefore)).toBeLessThan(20);
 
-    // 3. Make a real edit to mark dirty -> external write shows banner without clobbering; test Keep mine & Reload.
+    // 3. Make a real edit to mark dirty -> external write shows banner without clobbering; test Reload.
     await viewer.locator(".cm-line").first().click();
     await page.keyboard.type("// local edit ");
     await expect(viewer).toHaveAttribute("data-dirty", "true");
 
     await writeFile(watchedFilePath, makeLines("DIRTY_EXTERNAL_V1"));
-    const banner = page.locator("[data-external-change-banner]");
+    const banner = page.locator("[data-save-conflict-banner]");
     await expect(banner).toBeVisible({ timeout: 10_000 });
     await expect(banner).toContainText("Changed on disk");
     await expect(viewer).toContainText("CLEAN_RELOADED-40");
     await expect(viewer).not.toContainText("DIRTY_EXTERNAL_V1");
 
-    await page.locator("[data-external-keep]").click();
-    await expect(banner).toHaveCount(0);
     await expect(viewer).toContainText("CLEAN_RELOADED-40");
     await expect(viewer).toHaveAttribute("data-dirty", "true");
 
     await writeFile(watchedFilePath, makeLines("DIRTY_EXTERNAL_V2"));
     await expect(banner).toBeVisible({ timeout: 10_000 });
-    await page.locator("[data-external-reload]").click();
+    await page.locator("[data-conflict-reload]").click();
     await expect(viewer).toContainText("DIRTY_EXTERNAL_V2-40", { timeout: 10_000 });
     await expect(banner).toHaveCount(0);
     await expect(viewer).not.toHaveAttribute("data-dirty", "true");
@@ -337,7 +335,6 @@ test("H1: save concurrency, self-write echo suppression, out-of-order reads, con
   await page.waitForTimeout(450);
   pushWatchEvent?.();
   await page.waitForTimeout(100);
-  await expect(page.locator("[data-external-change-banner]")).toHaveCount(0);
   await expect(page.locator("[data-save-conflict-banner]")).toHaveCount(0);
 
   // Resolve save #1 -> queued save #2 should fire automatically with sha1 and preserve both A- and B- + BOM + CRLF.
@@ -533,15 +530,13 @@ test("H1 regression: saveFileBuffer early-exit cleanup does not wedge subsequent
   const viewer = page.locator('[data-file-path="src/wedge.ts"]');
   await expect(viewer.locator(".cm-content")).toBeVisible();
 
-  // Edit via CodeMirror, close via dirty-close Save & close, then reopen and verify Cmd+S is not wedged.
+  // Edit via CodeMirror, close with a pending autosave, then reopen and verify Cmd+S is not wedged.
   await viewer.locator(".cm-line").first().click();
   await page.keyboard.press("Meta+ArrowLeft");
   await page.keyboard.type("A-");
   await expect(viewer).toHaveAttribute("data-dirty", "true");
 
   await page.locator('[data-tab-close="fs:src/wedge.ts"]').click();
-  await expect(page.locator("[data-dirty-close-confirm]")).toBeVisible();
-  await page.locator("[data-dirty-close-save]").click();
   await expect(viewer).toHaveCount(0);
   await expect.poll(() => bridge.writes.length).toBe(1);
 
@@ -627,10 +622,10 @@ test("H1 regression: external sync is deferred during 400ms active-typing window
   bridge.pushWatchEvent(["src/typing.ts"]);
   await page.waitForTimeout(150);
   expect(bridge.reads.filter((p) => p === "src/typing.ts").length).toBe(readsBefore);
-  await expect(page.locator("[data-external-change-banner]")).toHaveCount(0);
+  await expect(page.locator("[data-save-conflict-banner]")).toHaveCount(0);
 
   // Once the 400ms typing deferral elapses, fs_read fires and surfaces the external-change banner.
-  await expect(page.locator("[data-external-change-banner]")).toBeVisible({ timeout: 3000 });
+  await expect(page.locator("[data-save-conflict-banner]")).toBeVisible({ timeout: 3000 });
   expect(bridge.reads.filter((p) => p === "src/typing.ts").length).toBe(readsBefore + 1);
   expect(pageErrors).toEqual([]);
 });
@@ -753,13 +748,15 @@ test("H1 regression: external revert to earlier saved content is not suppressed 
   bridge.pushWatchEvent(["src/revert.ts"]);
 
   // Must surface external-change banner rather than suppressing as a self-write echo.
-  await expect(page.locator("[data-external-change-banner]")).toBeVisible({ timeout: 3000 });
+  await expect(page.locator("[data-save-conflict-banner]")).toBeVisible({ timeout: 3000 });
 
-  // Saving now must still use "sha-2" (not silently overwritten to "sha-reverted-a").
+  // Ordinary saves stay paused until explicit resolution.
   await page.keyboard.press("Meta+s");
+  await page.waitForTimeout(700);
+  expect(bridge.writes).toHaveLength(2);
+  await page.locator("[data-conflict-overwrite]").click();
   await expect.poll(() => bridge.writes.length).toBe(3);
-  expect(bridge.writes[2].expected_sha256).toBe("sha-2");
-  expect(pageErrors).toEqual([]);
+  expect(bridge.writes[2].expected_sha256).toBe("sha-reverted-a");
 });
 
 test("H1 regression: stale in-flight handleExternalChange read resolving after onSaved does not revert saved content", async ({
@@ -796,6 +793,105 @@ test("H1 regression: stale in-flight handleExternalChange read resolving after o
   await page.waitForTimeout(150);
   await expect(viewer.locator(".cm-line").first()).toHaveText("SAVED_V1");
   await expect(viewer).not.toHaveAttribute("data-dirty", "true");
-  await expect(page.locator("[data-external-change-banner]")).toHaveCount(0);
+  await expect(page.locator("[data-save-conflict-banner]")).toHaveCount(0);
   expect(pageErrors).toEqual([]);
+});
+
+test("Markdown layout after leaving Read mode", async ({ page }) => {
+  const bridge = await mountMockBridge(page, { "notes.md": { content: "# Title\n\nBody\n", sha256: "sha0" } });
+  await bridge.openFile("notes.md");
+  for (const mode of ["live", "source"]) {
+    await page.locator('[data-md-mode="read"]').click();
+    await page.locator(`[data-md-mode="${mode}"]`).click();
+    const host = page.locator("[data-cm-editor]");
+    await expect(host).toBeVisible();
+    await expect(host.locator(".cm-gutters")).toHaveCount(0);
+    await expect(host.locator(".cm-editor")).toHaveCSS("display", "flex");
+    await expect(host.locator(".cm-scroller")).toHaveCSS("display", "flex");
+    await expect(host.locator(".cm-line").first()).toContainText("Title");
+    await expect.poll(() => host.evaluate((el) => {
+      const first = el.querySelector(".cm-line")!.getBoundingClientRect();
+      return Math.abs(first.top - el.getBoundingClientRect().top);
+    })).toBeLessThan(12);
+  }
+});
+
+test("Autosave debounces edits, flushes shortcuts and blur, and waits for retry after I/O errors", async ({ page }) => {
+  const bridge = await mountMockBridge(page, { "a.txt": { content: "base", sha256: "sha0" } });
+  await bridge.openFile("a.txt");
+  const editor = page.locator(".cm-content");
+  await editor.click();
+  await page.keyboard.press("End");
+  await page.keyboard.type("12");
+  await page.waitForTimeout(250);
+  expect(bridge.writes).toHaveLength(0);
+  await page.keyboard.type("3");
+  await expect.poll(() => bridge.writes.length).toBe(1);
+  expect(bridge.writes[0]).toMatchObject({ content: "base123", expected_sha256: "sha0" });
+
+  bridge.setHoldNextWrite(true);
+  await page.keyboard.type("4");
+  await page.keyboard.press("Meta+s");
+  await expect.poll(() => bridge.heldWrites.length, { timeout: 500 }).toBe(1);
+  bridge.heldWrites[0].gate.resolve({ ok: false, code: "io_error", message: "Disk full" });
+  await expect(page.locator("[data-save-error]")).toContainText("Disk full");
+  await page.waitForTimeout(800);
+  expect(bridge.writes).toHaveLength(2);
+  await page.keyboard.press("Control+s");
+  await expect.poll(() => bridge.writes.length).toBe(3);
+  await expect(page.locator("[data-save-error]")).toHaveCount(0);
+  await page.keyboard.type("5");
+  await editor.blur();
+  await expect.poll(() => bridge.writes.length, { timeout: 500 }).toBe(4);
+  expect(bridge.writes[3].content).toBe("base12345");
+});
+
+test("A rejected autosave preserves edits until explicit conflict recovery", async ({ page }) => {
+  const files = { "notes.txt": { content: "base", sha256: "sha0" } };
+  const bridge = await mountMockBridge(page, files);
+  await bridge.openFile("notes.txt");
+  bridge.setHoldNextWrite(true);
+  const editor = page.locator(".cm-content");
+  await editor.click();
+  await page.keyboard.press("End");
+  await page.keyboard.type("-local");
+  await expect.poll(() => bridge.heldWrites.length).toBe(1);
+  files["notes.txt"] = { content: "remote", sha256: "sha-external" };
+  bridge.heldWrites[0].gate.resolve({ ok: false, code: "file_conflict" });
+  const banner = page.locator("[data-save-conflict-banner]");
+  await expect(banner).toBeVisible();
+  await expect(banner.getByRole("button", { name: "Reload" })).toBeVisible();
+  await page.keyboard.type("-more");
+  await page.keyboard.press("Meta+s");
+  await banner.getByRole("button", { name: "Compare" }).click();
+  await expect(page.locator("[data-conflict-compare]")).toContainText("remote");
+  await page.waitForTimeout(750);
+  expect(bridge.writes).toHaveLength(1);
+  await expect(editor).toContainText("base-local-more");
+  await banner.getByRole("button", { name: "Overwrite" }).click();
+  await expect(banner).toHaveCount(0);
+  expect(bridge.writes[1]).toMatchObject({ expected_sha256: "sha-external", content: "base-local-more" });
+  await editor.click();
+  await page.keyboard.type("!");
+  await expect.poll(() => bridge.writes.length).toBe(3);
+  expect(bridge.writes[2].expected_sha256).toBe("sha-2");
+});
+
+test("Clean buffers refresh on tab activation and window focus without watch events", async ({ page }) => {
+  const files = {
+    "a.txt": { content: "initial", sha256: "sha0" },
+    "b.txt": { content: "other", sha256: "sha1" },
+  };
+  const bridge = await mountMockBridge(page, files);
+  await bridge.openFile("a.txt");
+  const editor = page.locator('[data-file-path="a.txt"] .cm-content');
+  await expect(editor).toContainText("initial");
+  await bridge.openFile("b.txt");
+  await expect(editor).toBeHidden();
+  files["a.txt"] = { content: "updated", sha256: "sha2" };
+  await page.locator('[data-tab-id="fs:a.txt"] .rs-tab-btn').click();
+  await expect(editor).toContainText("updated");
+  files["a.txt"] = { content: "latest", sha256: "sha3" };
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(editor).toContainText("latest");
 });

@@ -392,7 +392,7 @@ test.describe("Round-2 audit: FileTree, FileViewer/CodeEditor, MarkdownView & Li
     await expect(notice).toHaveText("Couldn't copy to clipboard");
   });
 
-  test("FileViewer & CodeEditor: breadcrumbs, transient Ctrl+G Go-to-Line, word-wrap toggle, and Deleted on disk banner", async ({
+  test("FileViewer & CodeEditor: breadcrumbs, word-wrap toggle, and Deleted on disk banner", async ({
     page,
   }) => {
     page.on("pageerror", (err) => {
@@ -415,20 +415,6 @@ test.describe("Round-2 audit: FileTree, FileViewer/CodeEditor, MarkdownView & Li
     await expect(viewer.locator('[data-file-crumb-dir="src/deep/nested"]')).toHaveText("nested");
     await expect(viewer.locator("[data-file-crumb-name]")).toHaveText("app.ts");
 
-    // No always-visible Go-to-Line form; Ctrl+G opens transient popover
-    await expect(viewer.locator("[data-file-goto-popover]")).toHaveCount(0);
-    await viewer.locator(".cm-content").click();
-    await page.keyboard.press("Control+g");
-    const popover = viewer.locator("[data-file-goto-popover]");
-    await expect(popover).toBeVisible();
-    await viewer.locator("[data-file-goto-input]").fill("4");
-    await viewer.locator("[data-file-goto-input]").press("Enter");
-    await expect(popover).toHaveCount(0);
-    await expect(viewer.locator('[data-file-line="4"]')).toHaveAttribute(
-      "data-file-line-active",
-      "true",
-    );
-
     // Word wrap toggle reconfigures CM6 lineWrapping
     const wrapBtn = viewer.locator("[data-file-word-wrap]");
     await expect(wrapBtn).toHaveAttribute("aria-pressed", "false");
@@ -440,7 +426,7 @@ test.describe("Round-2 audit: FileTree, FileViewer/CodeEditor, MarkdownView & Li
     // Edit + Save triggers Deleted on disk conflict banner with zero literal "·" separators
     await viewer.locator(".cm-content").click();
     await page.keyboard.type("// edit\n");
-    await viewer.locator("[data-file-save]").click();
+    await page.keyboard.press("Meta+s");
 
     const conflictBanner = viewer.locator("[data-save-conflict-banner]");
     await expect(conflictBanner).toBeVisible();
