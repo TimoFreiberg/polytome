@@ -1430,6 +1430,218 @@ test("REQ-029 archive: dirty-only and cleared-work arms never authorize unwarned
   ]);
 });
 
+test("REQ-029 archive: 1->0->1 job sequence and same-basename dirty file both re-arm with a fresh 400ms guard", async ({
+  page: p,
+}) => {
+  const archiveCalls: Array<{
+    session_key: string;
+    confirmed_active_work: boolean;
+  }> = [];
+  let emit = (_event: unknown) => {};
+  let sessionsList: Array<Record<string, unknown>> = [
+    {
+      ...session,
+      session_key: "local:job-bounce",
+      session_id: "job-bounce",
+      title: "Job Bounce",
+      lifecycle: "live",
+      activity: { active_job_count: 1 },
+      archive_risk: {
+        requires_double_confirm: true,
+        at_risk_items: ["1 running job"],
+      },
+    },
+    {
+      ...session,
+      session_key: "local:same-base",
+      session_id: "same-base",
+      title: "Same Basename",
+      lifecycle: "live",
+      activity: { active_job_count: 0 },
+      archive_risk: {
+        requires_double_confirm: false,
+        at_risk_items: [],
+      },
+    },
+  ];
+  let archivedList: Array<Record<string, unknown>> = [];
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: sessionsList,
+          archived_recent: archivedList,
+          slash_commands: [],
+          hosts: [],
+        };
+      }
+      if (req.type === "subscribe_session") {
+        data = { ...view, session_key: req.session_key };
+      }
+      if (req.type === "archive_session") {
+        archiveCalls.push({
+          session_key: req.session_key,
+          confirmed_active_work: !!req.confirmed_active_work,
+        });
+        const target = sessionsList.find(
+          (s) => s.session_key === req.session_key,
+        );
+        sessionsList = sessionsList.filter(
+          (s) => s.session_key !== req.session_key,
+        );
+        const archivedEntry = {
+          undo_token: "u-" + req.session_key,
+          session_key: req.session_key,
+          host_id: "local",
+          session_id: target?.session_id ?? req.session_key,
+          project_path: "/work/atlas",
+          project_name: "atlas",
+          title: target?.title ?? "",
+          archived_at_ms: Date.now(),
+          stop_outcome: "stopped",
+        };
+        archivedList = [archivedEntry, ...archivedList];
+        data = {
+          accepted: true,
+          archived: archivedEntry,
+          sessions: sessionsList,
+          archived_recent: archivedList,
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await p.evaluate(async () => {
+    const keysMod = "/src/keys.ts";
+    const keys = (await import(keysMod)) as typeof import("../src/keys");
+    keys.rebind("archive", "Alt+KeyA");
+    const bufMod = "/src/documentBuffers.ts";
+    const bufs = (await import(
+      bufMod
+    )) as typeof import("../src/documentBuffers");
+    bufs.setFileDirty("local:job-bounce\0src/plan.ts", true);
+    bufs.setFileDirty("local:same-base\0src/index.ts", true);
+  });
+
+  const toast = p.locator(".toast");
+
+  // 1. Arm with dirty edits + 1 running job, drop to 0 jobs, then return to 1 running job.
+  //    Second press after 400 ms must re-arm with a fresh 400 ms guard instead of sending confirmed_active_work: true.
+  await p.locator('[data-session-id="local:job-bounce"]').click();
+  await p.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await p.keyboard.press("Alt+KeyA");
+  await expect(toast).toContainText(
+    "Stop and archive “Job Bounce”? This stops 1 running job and discards unsaved edits in plan.ts.",
+  );
+  expect(archiveCalls).toHaveLength(0);
+
+  sessionsList = sessionsList.map((s) =>
+    s.session_key === "local:job-bounce"
+      ? {
+          ...s,
+          activity: { active_job_count: 0 },
+          archive_risk: {
+            requires_double_confirm: false,
+            at_risk_items: [],
+          },
+        }
+      : s,
+  );
+  emit({
+    type: "sessions_updated",
+    sessions: sessionsList,
+    archived_recent: archivedList,
+  });
+
+  await p.waitForTimeout(50);
+
+  sessionsList = sessionsList.map((s) =>
+    s.session_key === "local:job-bounce"
+      ? {
+          ...s,
+          activity: { active_job_count: 1 },
+          archive_risk: {
+            requires_double_confirm: true,
+            at_risk_items: ["1 running job"],
+          },
+        }
+      : s,
+  );
+  emit({
+    type: "sessions_updated",
+    sessions: sessionsList,
+    archived_recent: archivedList,
+  });
+
+  await p.waitForTimeout(430);
+  await p.keyboard.press("Alt+KeyA");
+  expect(archiveCalls).toHaveLength(0);
+  await expect(p.locator('[data-session-id="local:job-bounce"]')).toHaveCount(
+    1,
+  );
+  await expect(toast).toContainText(
+    "Stop and archive “Job Bounce”? This stops 1 running job and discards unsaved edits in plan.ts.",
+  );
+
+  // Rapid repeat within 400 ms of the re-arm is still guarded.
+  await p.keyboard.press("Alt+KeyA");
+  expect(archiveCalls).toHaveLength(0);
+
+  // Confirming after 400 ms dispatches with confirmed_active_work: true.
+  await p.waitForTimeout(430);
+  await p.keyboard.press("Alt+KeyA");
+  await expect(p.locator('[data-session-id="local:job-bounce"]')).toHaveCount(
+    0,
+  );
+  expect(archiveCalls).toEqual([
+    { session_key: "local:job-bounce", confirmed_active_work: true },
+  ]);
+
+  // 2. Arm with src/index.ts dirty, then dirty tests/index.ts (same basename) while armed.
+  //    Second press after 400 ms must re-arm with "2 unsaved files" and a fresh 400 ms guard.
+  await p.locator('[data-session-id="local:same-base"]').click();
+  await p.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await p.keyboard.press("Alt+KeyA");
+  await expect(toast).toContainText(
+    "Archive “Same Basename”? This discards unsaved edits in index.ts.",
+  );
+
+  await p.evaluate(async () => {
+    const bufMod = "/src/documentBuffers.ts";
+    const bufs = (await import(
+      bufMod
+    )) as typeof import("../src/documentBuffers");
+    bufs.setFileDirty("local:same-base\0tests/index.ts", true);
+  });
+
+  await p.waitForTimeout(430);
+  await p.keyboard.press("Alt+KeyA");
+  expect(archiveCalls).toHaveLength(1);
+  await expect(p.locator('[data-session-id="local:same-base"]')).toHaveCount(1);
+  await expect(toast).toContainText(
+    "Archive “Same Basename”? This discards 2 unsaved files.",
+  );
+
+  // Rapid repeat within 400 ms of the re-arm is still guarded.
+  await p.keyboard.press("Alt+KeyA");
+  expect(archiveCalls).toHaveLength(1);
+
+  // Confirming after 400 ms dispatches with confirmed_active_work: false.
+  await p.waitForTimeout(430);
+  await p.keyboard.press("Alt+KeyA");
+  await expect(p.locator('[data-session-id="local:same-base"]')).toHaveCount(0);
+  expect(archiveCalls).toEqual([
+    { session_key: "local:job-bounce", confirmed_active_work: true },
+    { session_key: "local:same-base", confirmed_active_work: false },
+  ]);
+});
+
 test("long shell summary clamps to one line with full hover tooltip, chip preview stays scrollable, and contextual footer popups work", async ({
   page: p,
 }) => {

@@ -7,6 +7,7 @@ import {
   hasUnwarnedActiveWork,
   hasUnwarnedArchiveRisk,
   needsArchiveConfirm,
+  revokeArchiveActiveWork,
   snapshotArchiveRisk,
   type Session,
 } from "./model";
@@ -230,5 +231,40 @@ describe("archive risk snapshots and escalation checks", () => {
     expect(hasUnwarnedArchiveRisk(warnedJob, addedDirty)).toBe(true);
     expect(hasUnwarnedActiveWork(warnedJob, clearedWork)).toBe(false);
     expect(hasUnwarnedArchiveRisk(warnedJob, clearedWork)).toBe(false);
+  });
+
+  it("revokes armed active-work permission while keeping dirty-file consent so returning work re-arms", () => {
+    const warned = snapshotArchiveRisk(
+      makeSession({ requiresArchiveConfirm: true, risk: ["1 running job"] }),
+      ["src/plan.ts"],
+    );
+    const revoked = revokeArchiveActiveWork(warned);
+    expect(revoked).toEqual({
+      activeRisk: false,
+      items: [],
+      unverified: false,
+      dirtyFiles: ["src/plan.ts"],
+    });
+
+    const clearedNow = snapshotArchiveRisk(makeSession(), ["src/plan.ts"]);
+    expect(hasUnwarnedActiveWork(revoked, clearedNow)).toBe(false);
+    expect(hasUnwarnedArchiveRisk(revoked, clearedNow)).toBe(false);
+
+    const returningJob = snapshotArchiveRisk(
+      makeSession({ requiresArchiveConfirm: true, risk: ["1 running job"] }),
+      ["src/plan.ts"],
+    );
+    expect(hasUnwarnedActiveWork(revoked, returningJob)).toBe(true);
+    expect(hasUnwarnedArchiveRisk(revoked, returningJob)).toBe(true);
+  });
+
+  it("treats a second dirty file with the same basename as unwarned risk", () => {
+    const warned = snapshotArchiveRisk(makeSession(), ["src/index.ts"]);
+    const secondSameBasename = snapshotArchiveRisk(makeSession(), [
+      "src/index.ts",
+      "tests/index.ts",
+    ]);
+    expect(hasUnwarnedActiveWork(warned, secondSameBasename)).toBe(false);
+    expect(hasUnwarnedArchiveRisk(warned, secondSameBasename)).toBe(true);
   });
 });

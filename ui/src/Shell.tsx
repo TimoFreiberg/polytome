@@ -119,6 +119,7 @@ import {
   hasUnwarnedActiveWork,
   hasUnwarnedArchiveRisk,
   needsArchiveConfirm,
+  revokeArchiveActiveWork,
   snapshotArchiveRisk,
   isScratchProject,
   persist,
@@ -139,6 +140,7 @@ import {
   clearSessionFileBuffers,
   documentBuffers,
   getAllDirtyBuffers,
+  getDirtyFileKeysForSession,
   getDirtyFilesForSession,
   hasSessionDirtyOrSavingBuffers,
 } from "./documentBuffers";
@@ -1904,6 +1906,19 @@ export function Shell(p: {
     setConfirmPopoverPos({ left: Math.round(left), top: Math.round(top) });
   }
   createEffect(() => {
+    const armed = confirm();
+    if (!armed || !armed.risk.activeRisk) return;
+    const live = c.sessions().find((s) => s.id === armed.id);
+    if (!live || needsArchiveConfirm(live)) return;
+    arm((cur) => {
+      if (!cur || cur.id !== armed.id || !cur.risk.activeRisk) return cur;
+      return {
+        ...cur,
+        risk: revokeArchiveActiveWork(cur.risk),
+      };
+    });
+  });
+  createEffect(() => {
     const armedSession = confirm();
     const anchorEl = confirmAnchor();
     confirmPopoverEl();
@@ -2280,8 +2295,8 @@ export function Shell(p: {
       note("Session is still starting — wait a moment before archiving.", 4000);
       return;
     }
-    const dirtyFiles = getDirtyFilesForSession(liveSession.id);
-    const nowRisk = snapshotArchiveRisk(liveSession, dirtyFiles);
+    const dirtyFileKeys = getDirtyFileKeysForSession(liveSession.id);
+    const nowRisk = snapshotArchiveRisk(liveSession, dirtyFileKeys);
     const armed = confirm();
     const isArmed = armed?.id === liveSession.id;
     if (isArmed && performance.now() - armedAt < 400) return;
@@ -2306,9 +2321,13 @@ export function Shell(p: {
         timer = window.setTimeout(clear, 4000);
         return;
       }
+      const dirtyLabel =
+        nowRisk.dirtyFiles.length === 1
+          ? nowRisk.dirtyFiles[0].split("/").at(-1) || nowRisk.dirtyFiles[0]
+          : "";
       const dirtyClause =
         nowRisk.dirtyFiles.length === 1
-          ? `unsaved edits in ${nowRisk.dirtyFiles[0]}`
+          ? `unsaved edits in ${dirtyLabel}`
           : nowRisk.dirtyFiles.length > 1
             ? `${nowRisk.dirtyFiles.length} unsaved files`
             : "";

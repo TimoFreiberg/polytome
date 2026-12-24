@@ -1163,6 +1163,37 @@ describe("DocumentBuffers service", () => {
     expect(sessions).toEqual(["new:draft-sub"]);
     unsub();
   });
+
+  it("distinguishes dirty files with identical basenames while deduplicating normalized paths across registries", () => {
+    const svc = createDocumentBuffers();
+    const session = "local:s1";
+
+    svc.setFileBuffer(fileStateKey(session, "fs:src/index.ts"), {
+      content: "export const a = 1;",
+      baseSha256: "sha-0",
+      diskContent: "",
+      dirty: true,
+      relPath: "src/index.ts",
+    });
+    // Same buffer also marked in dirtyFiles under unprefixed and prefixed keys.
+    svc.setFileDirty(fileStateKey(session, "src/index.ts"), true);
+    svc.setFileDirty(fileStateKey(session, "fs:src/index.ts"), true);
+
+    expect(svc.getDirtyFileKeysForSession(session)).toEqual(["src/index.ts"]);
+    expect(svc.getDirtyFilesForSession(session)).toEqual(["index.ts"]);
+
+    // Dirties a second file with the same basename in another directory.
+    svc.setFileDirty(fileStateKey(session, "fs:tests/index.ts"), true);
+
+    expect(svc.getDirtyFileKeysForSession(session)).toEqual([
+      "src/index.ts",
+      "tests/index.ts",
+    ]);
+    expect(svc.getDirtyFilesForSession(session)).toEqual([
+      "index.ts",
+      "index.ts",
+    ]);
+  });
 });
 
 describe("FileViewer word-wrap preferences", () => {

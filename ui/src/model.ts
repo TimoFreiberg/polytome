@@ -387,6 +387,19 @@ export function snapshotArchiveRisk(
     dirtyFiles: [...dirtyFiles],
   };
 }
+export function revokeArchiveActiveWork(
+  risk: ArchiveRiskSnapshot,
+): ArchiveRiskSnapshot {
+  if (!risk.activeRisk && risk.items.length === 0 && !risk.unverified) {
+    return risk;
+  }
+  return {
+    ...risk,
+    activeRisk: false,
+    items: [],
+    unverified: false,
+  };
+}
 export function hasUnwarnedActiveWork(
   warned: ArchiveRiskSnapshot,
   now: ArchiveRiskSnapshot,

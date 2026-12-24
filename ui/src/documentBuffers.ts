@@ -146,6 +146,7 @@ export interface DocumentBuffersService {
   isFileDirty: (key: string) => boolean;
   setFileDirty: (key: string, dirty: boolean) => void;
   isTabDirty: (sessionKey: string, paneId: string) => boolean;
+  getDirtyFileKeysForSession: (sessionKey: string) => string[];
   getDirtyFilesForSession: (sessionKey: string) => string[];
   hasSessionDirtyOrSavingBuffers: (sessionKey: string) => boolean;
   getAllDirtyBuffers: () => DirtyBufferSummary[];
@@ -874,21 +875,34 @@ export function createDocumentBuffers(
     return false;
   }
 
-  function getDirtyFilesForSession(sessionKey: string): string[] {
+  function normalizeDirtyFileKey(pathOrPaneId: string): string {
+    return pathOrPaneId.replace(/^fs:/, "").replace(/^\.\//, "");
+  }
+
+  function getDirtyFileKeysForSession(sessionKey: string): string[] {
     const prefix = `${sessionKey}\0`;
-    const names = new Set<string>();
+    const keys = new Set<string>();
     for (const [key, entry] of Object.entries(fileBuffers())) {
       if (key.startsWith(prefix) && (entry.dirty || !!entry.conflict)) {
-        names.add(entry.relPath.split("/").at(-1) || entry.relPath);
+        const normalized = normalizeDirtyFileKey(
+          entry.relPath || key.slice(prefix.length),
+        );
+        if (normalized) keys.add(normalized);
       }
     }
     for (const [key, dirty] of Object.entries(dirtyFiles())) {
       if (dirty && key.startsWith(prefix)) {
-        const rest = key.slice(prefix.length).replace(/^fs:/, "");
-        names.add(rest.split("/").at(-1) || rest);
+        const normalized = normalizeDirtyFileKey(key.slice(prefix.length));
+        if (normalized) keys.add(normalized);
       }
     }
-    return [...names];
+    return [...keys];
+  }
+
+  function getDirtyFilesForSession(sessionKey: string): string[] {
+    return getDirtyFileKeysForSession(sessionKey).map(
+      (path) => path.split("/").at(-1) || path,
+    );
   }
 
   function hasSessionDirtyOrSavingBuffers(sessionKey: string): boolean {
@@ -1717,6 +1731,7 @@ export function createDocumentBuffers(
     isFileDirty,
     setFileDirty,
     isTabDirty,
+    getDirtyFileKeysForSession,
     getDirtyFilesForSession,
     hasSessionDirtyOrSavingBuffers,
     getAllDirtyBuffers,
@@ -1769,6 +1784,8 @@ export const hasPendingWriteContent = documentBuffers.hasPendingWriteContent;
 export const isFileDirty = documentBuffers.isFileDirty;
 export const setFileDirty = documentBuffers.setFileDirty;
 export const isTabDirty = documentBuffers.isTabDirty;
+export const getDirtyFileKeysForSession =
+  documentBuffers.getDirtyFileKeysForSession;
 export const getDirtyFilesForSession = documentBuffers.getDirtyFilesForSession;
 export const hasSessionDirtyOrSavingBuffers =
   documentBuffers.hasSessionDirtyOrSavingBuffers;
