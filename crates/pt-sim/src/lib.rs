@@ -106,6 +106,10 @@ pub struct SimConfig {
     pub seeded_turns: Vec<(String, ScriptedTurn)>,
     pub session_starred: bool,
     pub broadcast_capacity: Option<usize>,
+    pub history_page_item_limit: Option<usize>,
+    pub history_page_byte_limit: Option<usize>,
+    pub history_checkpoint_ttl_secs: Option<u64>,
+    pub max_history_checkpoints: Option<usize>,
 }
 
 impl SimConfig {
@@ -160,6 +164,26 @@ impl SimConfig {
 
     pub fn with_broadcast_capacity(mut self, capacity: usize) -> Self {
         self.broadcast_capacity = Some(capacity.max(1));
+        self
+    }
+
+    pub fn with_history_page_item_limit(mut self, limit: usize) -> Self {
+        self.history_page_item_limit = Some(limit.max(1));
+        self
+    }
+
+    pub fn with_history_page_byte_limit(mut self, limit: usize) -> Self {
+        self.history_page_byte_limit = Some(limit.max(1));
+        self
+    }
+
+    pub fn with_history_checkpoint_ttl_secs(mut self, ttl_secs: u64) -> Self {
+        self.history_checkpoint_ttl_secs = Some(ttl_secs);
+        self
+    }
+
+    pub fn with_max_history_checkpoints(mut self, max_checkpoints: usize) -> Self {
+        self.max_history_checkpoints = Some(max_checkpoints.max(1));
         self
     }
 }
@@ -855,9 +879,17 @@ pub enum SimReloadBehavior {
     RawBody { status: u16, body: Value },
 }
 
+const DEFAULT_HISTORY_PAGE_ITEM_LIMIT: usize = 200;
+const DEFAULT_HISTORY_PAGE_BYTE_LIMIT: usize = 1024 * 1024;
+const DEFAULT_HISTORY_CHECKPOINT_TTL_SECS: u64 = 600;
+const DEFAULT_MAX_HISTORY_CHECKPOINTS: usize = 8;
+
 #[derive(Debug, Clone)]
 struct HistoryCheckpoint {
+    id: String,
+    items: Vec<PublicHistoryItemV1>,
     expires_at: String,
+    expires_at_unix: i64,
 }
 
 struct CompanionProcess {
@@ -965,8 +997,14 @@ struct SimState {
     history: Vec<PublicHistoryItemV1>,
     tool_result_meta: HashMap<(u64, String), SimToolResultMeta>,
     next_raw_index: u64,
-    history_checkpoints: HashMap<String, HistoryCheckpoint>,
+    history_checkpoints: VecDeque<HistoryCheckpoint>,
     checkpoint_counter: u64,
+    history_page_item_limit: usize,
+    history_page_byte_limit: usize,
+    history_checkpoint_ttl_secs: u64,
+    max_history_checkpoints: usize,
+    history_token_secret: u128,
+    fail_next_history_continuations: usize,
     todos: Vec<TodoSnapshot>,
     jobs: BTreeMap<String, SimJob>,
     surfaces: Vec<SurfaceSnapshotV1>,
@@ -2014,6 +2052,26 @@ impl SimController {
         st.sync_records.retain(|record| record.revision >= cutoff);
     }
 
+    /// Evicts all active public history checkpoints so in-flight `next_page` tokens
+    /// return HTTP 410 `checkpoint_expired`.
+    pub fn expire_history_checkpoints(&self) {
+        self.shared.state().history_checkpoints.clear();
+    }
+
+    /// Forces the next `count` continuation (`next_page`) history requests to fail with
+    /// HTTP 410 `checkpoint_expired` (evicting active checkpoints on each trigger).
+    pub fn expire_next_history_continuations(&self, count: usize) {
+        self.shared.state().fail_next_history_continuations = count;
+    }
+
+    pub fn set_history_page_item_limit(&self, limit: usize) {
+        self.shared.state().history_page_item_limit = limit.max(1);
+    }
+
+    pub fn set_history_page_byte_limit(&self, limit: usize) {
+        self.shared.state().history_page_byte_limit = limit.max(1);
+    }
+
     pub fn register_plugin(&self, name: &str) {
         let html = sample_plugin_html(name);
         self.register_plugin_with_html(name, html);
@@ -2393,8 +2451,25 @@ impl SimDaemon {
             history: config.history,
             tool_result_meta: HashMap::new(),
             next_raw_index: history_len,
-            history_checkpoints: HashMap::new(),
+            history_checkpoints: VecDeque::new(),
             checkpoint_counter: 0,
+            history_page_item_limit: config
+                .history_page_item_limit
+                .unwrap_or(DEFAULT_HISTORY_PAGE_ITEM_LIMIT)
+                .max(1),
+            history_page_byte_limit: config
+                .history_page_byte_limit
+                .unwrap_or(DEFAULT_HISTORY_PAGE_BYTE_LIMIT)
+                .max(1),
+            history_checkpoint_ttl_secs: config
+                .history_checkpoint_ttl_secs
+                .unwrap_or(DEFAULT_HISTORY_CHECKPOINT_TTL_SECS),
+            max_history_checkpoints: config
+                .max_history_checkpoints
+                .unwrap_or(DEFAULT_MAX_HISTORY_CHECKPOINTS)
+                .max(1),
+            history_token_secret: Uuid::new_v4().as_u128(),
+            fail_next_history_continuations: 0,
             todos: Vec::new(),
             jobs: BTreeMap::new(),
             surfaces: Vec::new(),
@@ -3332,7 +3407,11 @@ fn seed_completed_turn_locked(st: &mut SimState, user_prompt: String, script: &S
     prompt_id
 }
 
-fn projected_history_snapshot(st: &SimState, offset: u64, limit: Option<u64>) -> Value {
+fn projected_history_snapshot(
+    st: &SimState,
+    offset: u64,
+    limit: Option<u64>,
+) -> Result<Value, Response> {
     let mut projected = Vec::new();
     for item in &st.history {
         let prompt_id = item.prompt_id.clone().unwrap_or_default();
@@ -3416,13 +3495,145 @@ fn projected_history_snapshot(st: &SimState, offset: u64, limit: Option<u64>) ->
         }
     }
     let total = projected.len() as u64;
+    if offset > total {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_history_window",
+            format!("offset {offset} exceeds total_projected_items {total}"),
+        ));
+    }
     let start = (offset as usize).min(projected.len());
     let end = limit.map_or(projected.len(), |l| start.saturating_add(l as usize).min(projected.len()));
     let effective_limit = limit.unwrap_or(total);
-    json!({
+    Ok(json!({
         "session_id": st.session_id, "history_revision": st.history.len() as u64,
         "total_projected_items": total, "offset": offset, "limit": effective_limit, "items": &projected[start..end],
-    })
+    }))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SimHistoryPageTokenPayload {
+    checkpoint: String,
+    offset: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SimHistoryPageToken {
+    version: u32,
+    scope: String,
+    session_id: String,
+    expires_at_unix: i64,
+    payload: SimHistoryPageTokenPayload,
+}
+
+fn base64url_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    if bytes.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        let v0 = val(chunk[0])?;
+        let v1 = val(chunk[1])?;
+        let v2 = match chunk.get(2) {
+            Some(&b) => Some(val(b)?),
+            None => None,
+        };
+        let v3 = match chunk.get(3) {
+            Some(&b) => Some(val(b)?),
+            None => None,
+        };
+        out.push(((v0 << 2) | (v1 >> 4)) as u8);
+        if let Some(v2) = v2 {
+            out.push((((v1 & 0x0f) << 4) | (v2 >> 2)) as u8);
+            if let Some(v3) = v3 {
+                out.push((((v2 & 0x03) << 6) | v3) as u8);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn history_token_mac(secret: u128, payload_b64: &str) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ (secret as u64);
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4 ^ ((secret >> 64) as u64);
+    for &b in payload_b64.as_bytes() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= (b as u64).rotate_left(3);
+        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+fn sign_history_page_token(
+    secret: u128,
+    session_id: &str,
+    checkpoint_id: &str,
+    offset: usize,
+    expires_at_unix: i64,
+) -> String {
+    let token = SimHistoryPageToken {
+        version: 1,
+        scope: "history_page".to_string(),
+        session_id: session_id.to_string(),
+        expires_at_unix,
+        payload: SimHistoryPageTokenPayload {
+            checkpoint: checkpoint_id.to_string(),
+            offset,
+        },
+    };
+    let json = serde_json::to_vec(&token).unwrap_or_default();
+    let b64 = base64url_encode(&json);
+    let sig = history_token_mac(secret, &b64);
+    format!("{b64}.{sig}")
+}
+
+fn verify_history_page_token(
+    secret: u128,
+    session_id: &str,
+    raw: &str,
+) -> Option<SimHistoryPageToken> {
+    let (b64, sig) = raw.split_once('.')?;
+    if sig != history_token_mac(secret, b64) {
+        return None;
+    }
+    let bytes = base64url_decode(b64)?;
+    let token: SimHistoryPageToken = serde_json::from_slice(&bytes).ok()?;
+    if token.version != 1 || token.scope != "history_page" || token.session_id != session_id {
+        return None;
+    }
+    Some(token)
 }
 
 async fn get_history(
@@ -3432,73 +3643,123 @@ async fn get_history(
     let mut st = shared.state();
     let explicit_offset = query.offset.unwrap_or(0);
     if query.checkpoint.is_none() {
-        let snapshot = projected_history_snapshot(&st, explicit_offset, query.limit);
-        return json_response(StatusCode::OK, &snapshot);
+        return match projected_history_snapshot(&st, explicit_offset, query.limit) {
+            Ok(snapshot) => json_response(StatusCode::OK, &snapshot),
+            Err(err_resp) => err_resp,
+        };
     }
 
-    let total = st.history.len() as u64;
-    let limit = query.limit.unwrap_or(50).max(1);
+    // Matches real Polytoken 0.10.6: when `checkpoint` is present, `offset` and `limit`
+    // are ignored; only `checkpoint=fresh` or a server-signed `next_page` token is valid.
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    st.history_checkpoints
+        .retain(|cp| cp.expires_at_unix > now_unix);
 
-    let (checkpoint_id, base_offset) = match query.checkpoint.as_deref() {
-        None | Some("") | Some("fresh") => {
-            st.checkpoint_counter += 1;
-            let id = format!("cp-{}", st.checkpoint_counter);
-            let expires_at = now_plus_secs(600);
-            st.history_checkpoints.insert(
-                id.clone(),
-                HistoryCheckpoint {
-                    expires_at: expires_at.clone(),
-                },
-            );
-            (id, explicit_offset)
-        }
-        Some(token) => {
-            if let Some((id, offset_str)) = token.split_once(':') {
-                let parsed = offset_str.parse::<u64>().unwrap_or(0);
-                let expires_at = st
-                    .history_checkpoints
-                    .get(id)
-                    .map(|cp| cp.expires_at.clone())
-                    .unwrap_or_else(|| now_plus_secs(600));
-                st.history_checkpoints
-                    .entry(id.to_string())
-                    .or_insert_with(|| HistoryCheckpoint { expires_at });
-                (id.to_string(), parsed + explicit_offset)
-            } else {
-                let expires_at = st
-                    .history_checkpoints
-                    .get(token)
-                    .map(|cp| cp.expires_at.clone())
-                    .unwrap_or_else(|| now_plus_secs(600));
-                st.history_checkpoints
-                    .entry(token.to_string())
-                    .or_insert_with(|| HistoryCheckpoint { expires_at });
-                (token.to_string(), explicit_offset)
+    let (checkpoint_id, expires_at, expires_at_unix, snapshot_items, start) =
+        match query.checkpoint.as_deref() {
+            Some("fresh") => {
+                st.checkpoint_counter += 1;
+                let id = format!("cp-{}", st.checkpoint_counter);
+                let exp_unix = now_unix + st.history_checkpoint_ttl_secs as i64;
+                let exp_rfc3339 = rfc3339_from_unix_secs(exp_unix);
+                let items = st.history.clone();
+                while st.history_checkpoints.len() >= st.max_history_checkpoints {
+                    st.history_checkpoints.pop_front();
+                }
+                st.history_checkpoints.push_back(HistoryCheckpoint {
+                    id: id.clone(),
+                    items: items.clone(),
+                    expires_at: exp_rfc3339.clone(),
+                    expires_at_unix: exp_unix,
+                });
+                (id, exp_rfc3339, exp_unix, items, 0usize)
             }
-        }
-    };
+            Some(token_str) => {
+                let Some(parsed) =
+                    verify_history_page_token(st.history_token_secret, &st.session_id, token_str)
+                else {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_cursor",
+                        "invalid token or cursor",
+                    );
+                };
+                if st.fail_next_history_continuations > 0 {
+                    st.fail_next_history_continuations -= 1;
+                    st.history_checkpoints.clear();
+                    return error_response(
+                        StatusCode::GONE,
+                        "checkpoint_expired",
+                        "history checkpoint expired",
+                    );
+                }
+                if parsed.expires_at_unix <= now_unix {
+                    return error_response(
+                        StatusCode::GONE,
+                        "checkpoint_expired",
+                        "history checkpoint expired",
+                    );
+                }
+                let Some(cp) = st
+                    .history_checkpoints
+                    .iter()
+                    .find(|cp| cp.id == parsed.payload.checkpoint)
+                else {
+                    return error_response(
+                        StatusCode::GONE,
+                        "checkpoint_expired",
+                        "history checkpoint expired",
+                    );
+                };
+                (
+                    cp.id.clone(),
+                    cp.expires_at.clone(),
+                    cp.expires_at_unix,
+                    cp.items.clone(),
+                    parsed.payload.offset,
+                )
+            }
+            None => unreachable!(),
+        };
 
-    let start = (base_offset as usize).min(st.history.len());
-    let end = start.saturating_add(limit as usize).min(st.history.len());
-    let items = st.history[start..end].to_vec();
+    let total = snapshot_items.len();
+    let start = start.min(total);
+    let item_limit = st.history_page_item_limit.max(1);
+    let byte_limit = st.history_page_byte_limit.max(1);
+    let mut items = Vec::new();
+    let mut bytes_used = 0usize;
+    for item in snapshot_items.iter().skip(start) {
+        if items.len() >= item_limit {
+            break;
+        }
+        let item_bytes = serde_json::to_vec(item).map(|v| v.len()).unwrap_or(0);
+        if !items.is_empty() && bytes_used.saturating_add(item_bytes) > byte_limit {
+            break;
+        }
+        bytes_used = bytes_used.saturating_add(item_bytes);
+        items.push(item.clone());
+    }
     let next_offset = start + items.len();
-    let next_page = if (next_offset as u64) < total {
-        Some(format!("{checkpoint_id}:{next_offset}"))
-    } else {
-        None
-    };
-    let expires_at = st
-        .history_checkpoints
-        .get(&checkpoint_id)
-        .map(|cp| cp.expires_at.clone())
-        .unwrap_or_else(|| now_plus_secs(600));
+    let has_more = next_offset < total;
+    let next_page = has_more.then(|| {
+        sign_history_page_token(
+            st.history_token_secret,
+            &st.session_id,
+            &checkpoint_id,
+            next_offset,
+            expires_at_unix,
+        )
+    });
     let page = PublicHistoryPageV1 {
         checkpoint_id,
         expires_at,
         items,
         next_page,
-        total_items: total,
-        truncated: (next_offset as u64) < total,
+        total_items: total as u64,
+        truncated: has_more,
         unknown_fields: BTreeMap::new(),
     };
     json_response(StatusCode::OK, &page)
@@ -7265,7 +7526,8 @@ mod tests {
             .expect("sync json");
         assert_eq!(sync.interrogatives.len(), 1);
 
-        let page1: Value = auth_get(&client, &handle, "/history?checkpoint=fresh&limit=2")
+        handle.controller().set_history_page_item_limit(2);
+        let page1: Value = auth_get(&client, &handle, "/history?checkpoint=fresh")
             .send()
             .await
             .expect("page1")
@@ -7278,7 +7540,7 @@ mod tests {
         let page2: Value = auth_get(
             &client,
             &handle,
-            &format!("/history?checkpoint={next_page}&limit=2"),
+            &format!("/history?checkpoint={next_page}"),
         )
         .send()
         .await
@@ -7960,6 +8222,94 @@ mod tests {
         );
         assert_eq!(attachments[2]["media_type"], "image/jpeg");
         assert_eq!(attachments[2]["byte_length"], "/9j/4AAQSkZJRg==".len() as u64);
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn history_matches_polytoken_0_10_6_checkpoint_and_projected_semantics() {
+        let mut cfg = SimConfig::new().with_history_page_item_limit(2);
+        for idx in 1..=3 {
+            cfg = cfg.with_seeded_turn(
+                format!("prompt {idx}"),
+                ScriptedTurn::new().with_prose(format!("answer {idx}")),
+            );
+        }
+        let handle = SimDaemon::start(cfg).await.expect("start sim");
+        let client = reqwest::Client::new();
+
+        // 1. checkpoint=fresh ignores offset & limit and returns page 0 with configured item limit.
+        let p1_resp = auth_get(&client, &handle, "/history?checkpoint=fresh&offset=99&limit=1")
+            .send()
+            .await
+            .expect("fresh page");
+        assert_eq!(p1_resp.status(), StatusCode::OK);
+        let p1: PublicHistoryPageV1 = p1_resp.json().await.expect("decode p1");
+        assert_eq!(p1.items.len(), 2);
+        assert_eq!(p1.items[0].raw_index, 0);
+        assert!(p1.truncated);
+        let next_token = p1.next_page.clone().expect("signed next_page token");
+        assert!(next_token.contains('.'));
+
+        // 2. Bare checkpoint_id and synthetic cp:offset tokens are rejected with 400 invalid_cursor.
+        for bad in [
+            format!("/history?checkpoint={}", p1.checkpoint_id),
+            format!("/history?checkpoint={}:2", p1.checkpoint_id),
+            "/history?checkpoint=not-a-valid-token".to_string(),
+        ] {
+            let resp = auth_get(&client, &handle, &bad).send().await.expect("bad cursor");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "for {bad}");
+            let body: Value = resp.json().await.expect("err body");
+            assert_eq!(body["code"], "invalid_cursor", "for {bad}");
+        }
+
+        // 3. Valid signed next_page token paginates cleanly forward.
+        let p2_resp = auth_get(&client, &handle, &format!("/history?checkpoint={next_token}"))
+            .send()
+            .await
+            .expect("page 2");
+        assert_eq!(p2_resp.status(), StatusCode::OK);
+        let p2: PublicHistoryPageV1 = p2_resp.json().await.expect("decode p2");
+        assert_eq!(p2.checkpoint_id, p1.checkpoint_id);
+        assert_eq!(p2.items.len(), 2);
+        assert_eq!(p2.items[0].raw_index, p1.items[1].raw_index + 1);
+
+        // 4. 8-checkpoint FIFO eviction: 8 more fresh checkpoints evict p1's checkpoint -> 410.
+        for _ in 0..8 {
+            let resp = auth_get(&client, &handle, "/history?checkpoint=fresh")
+                .send()
+                .await
+                .expect("fresh");
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        let evicted_resp = auth_get(&client, &handle, &format!("/history?checkpoint={next_token}"))
+            .send()
+            .await
+            .expect("evicted");
+        assert_eq!(evicted_resp.status(), StatusCode::GONE);
+        let evicted_body: Value = evicted_resp.json().await.expect("evicted body");
+        assert_eq!(evicted_body["code"], "checkpoint_expired");
+
+        // 5. Byte-limit page splitting respects history_page_byte_limit.
+        handle.controller().set_history_page_item_limit(200);
+        handle.controller().set_history_page_byte_limit(1);
+        let byte_resp = auth_get(&client, &handle, "/history?checkpoint=fresh")
+            .send()
+            .await
+            .expect("byte limited");
+        assert_eq!(byte_resp.status(), StatusCode::OK);
+        let byte_page: PublicHistoryPageV1 = byte_resp.json().await.expect("decode byte page");
+        assert_eq!(byte_page.items.len(), 1);
+        assert!(byte_page.next_page.is_some());
+
+        // 6. Projected history (no checkpoint) returns 400 on out-of-range offset.
+        let proj_bad = auth_get(&client, &handle, "/history?offset=999&limit=5")
+            .send()
+            .await
+            .expect("projected oob");
+        assert_eq!(proj_bad.status(), StatusCode::BAD_REQUEST);
+        let proj_body: Value = proj_bad.json().await.expect("proj err");
+        assert_eq!(proj_body["code"], "invalid_history_window");
 
         handle.shutdown().await;
     }

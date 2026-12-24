@@ -2342,9 +2342,9 @@ async fn newer_revision_enqueue_is_not_suppressed_by_earlier_removal_of_same_id(
 }
 
 #[tokio::test]
-async fn baseline_history_truncation_surfaces_explicit_notice_and_preserves_ordering() {
-    let mut cfg = SimConfig::new();
-    for idx in 1..=5 {
+async fn baseline_follows_all_pages_to_tail_windows_snapshot_and_loads_older_turns() {
+    let mut cfg = SimConfig::new().with_history_page_item_limit(3);
+    for idx in 1..=8 {
         cfg = cfg.with_seeded_turn(
             format!("prompt {idx}"),
             ScriptedTurn::new().with_prose(format!("answer {idx}")),
@@ -2352,80 +2352,188 @@ async fn baseline_history_truncation_surfaces_explicit_notice_and_preserves_orde
     }
     let handle = pt_sim::SimDaemon::start(cfg).await.expect("sim");
 
-    // 5 seeded turns produce 10 public history items (user + assistant per turn).
-    // Configure a 2-page budget of 2 items per page (4 items max) so baseline loading
-    // hits the cap while `next_page` is still Some(...).
-    let truncated_sub = start_sub(
+    // 8 seeded turns produce 24 public history items across 8 wire pages of 3 items each
+    // (cutting across turn boundaries on the wire). Baseline must follow next_page all the
+    // way to the true tail, reduce once chronologically, and window snapshot materialization
+    // to the newest 3 whole turns.
+    let sub = start_sub(
         &handle,
         SessionSubscriberConfig {
-            max_baseline_history_pages: 2,
-            baseline_history_page_size: 2,
+            snapshot_window_turns: 3,
+            older_history_page_turns: 3,
             ..SessionSubscriberConfig::default()
         },
     )
     .await;
 
-    let trunc = truncated_sub
-        .history_truncation()
-        .expect("exceeding baseline page budget must record truncation");
-    assert_eq!(trunc.loaded_items, 4);
-    assert_eq!(trunc.total_items, Some(10));
-    assert_eq!(trunc.max_pages, 2);
-    assert!(
-        trunc.continuation_token.ends_with(":4"),
-        "expected forward continuation token at offset 4, got {}",
-        trunc.continuation_token
-    );
+    let snap = sub.snapshot();
+    assert!(snap.has_older_history);
+    let token1 = snap
+        .oldest_history_token
+        .clone()
+        .expect("windowed snapshot must expose generation-scoped cursor");
+    assert!(token1.starts_with("w:1:"));
 
-    let snap = truncated_sub.snapshot();
-    // Forward `next_page` must NOT be wired into backward `oldest_history_token`.
-    assert!(!snap.has_older_history);
-    assert_eq!(snap.oldest_history_token, None);
-
-    // Truncation must be surfaced explicitly in the transcript as a SystemNotice marker.
-    let notice = snap
+    let initial_prompts: Vec<&str> = snap
         .transcript
         .iter()
-        .find_map(|item| match item {
-            TranscriptItem::LifecycleMarker(m) if m.id == "history-truncated" => Some(m),
+        .filter_map(|item| match item {
+            TranscriptItem::Turn(t) => t.user_prompt.as_ref().map(|p| p.text.as_str()),
             _ => None,
         })
-        .expect("expected explicit history-truncated SystemNotice marker");
+        .collect();
+    assert_eq!(initial_prompts, vec!["prompt 6", "prompt 7", "prompt 8"]);
+
+    // Page 1 of older history returns whole turns 3, 4, 5 without any daemon call.
+    handle.controller().expire_history_checkpoints();
+    let page1 = sub
+        .subscriber()
+        .load_older_history(&token1, None)
+        .expect("load older page 1");
+    let page1_prompts: Vec<&str> = page1
+        .prepended_items
+        .iter()
+        .filter_map(|item| match item {
+            TranscriptItem::Turn(t) => t.user_prompt.as_ref().map(|p| p.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(page1_prompts, vec!["prompt 3", "prompt 4", "prompt 5"]);
+    assert!(page1.has_older_history);
+    let token2 = page1
+        .oldest_history_token
+        .clone()
+        .expect("more older turns remain");
+
+    // Page 2 returns turns 1, 2 and exhausts older history.
+    let page2 = sub
+        .subscriber()
+        .load_older_history(&token2, None)
+        .expect("load older page 2");
+    let page2_prompts: Vec<&str> = page2
+        .prepended_items
+        .iter()
+        .filter_map(|item| match item {
+            TranscriptItem::Turn(t) => t.user_prompt.as_ref().map(|p| p.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(page2_prompts, vec!["prompt 1", "prompt 2"]);
+    assert!(!page2.has_older_history);
+    assert_eq!(page2.oldest_history_token, None);
+
+    // Resync/rewind increments history_window_gen and invalidates previous cursors.
+    let _ = sub
+        .subscriber()
+        .resync(SnapshotReplaceReason::Rewind)
+        .await
+        .expect("resync");
+    let err = sub
+        .subscriber()
+        .load_older_history(&token1, None)
+        .expect_err("stale cursor from prior generation must be rejected");
+    assert_eq!(err, pt_client::LoadOlderHistoryError::StaleCursor);
+    let post_resync = sub.snapshot();
+    assert!(post_resync.has_older_history);
+    assert!(post_resync
+        .oldest_history_token
+        .as_deref()
+        .is_some_and(|t| t.starts_with("w:2:")));
+
+    sub.shutdown().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn baseline_evicts_oldest_turns_on_memory_cap_preserving_cwd_evidence_and_dedupe() {
+    let mut cfg = SimConfig::new()
+        .with_project_path("/tmp/pt-evict-proj")
+        .with_history_page_item_limit(4);
+    let preview = pt_sim::ScriptedDiffPreview::new("created a.txt", "/tmp/pt-evict-proj/sub/a.txt");
+    cfg = cfg.with_seeded_turn(
+        "prompt 1",
+        ScriptedTurn::new()
+            .with_tool_call(pt_sim::ScriptedToolCall::pushd("sub", "Changed directory"))
+            .with_tool_call(pt_sim::ScriptedToolCall::file_write(
+                "a.txt",
+                "hello",
+                "/tmp/pt-evict-proj/sub/a.txt",
+                preview,
+            ))
+            .with_final_prose("answer 1"),
+    );
+    for idx in 2..=6 {
+        cfg = cfg.with_seeded_turn(
+            format!("prompt {idx}"),
+            ScriptedTurn::new().with_prose(format!("answer {idx}")),
+        );
+    }
+    let handle = pt_sim::SimDaemon::start(cfg).await.expect("sim");
+
+    let subscriber = SessionSubscriber::new(client_for(&handle), metadata_for(&handle))
+        .with_max_retained_turns(3)
+        .with_snapshot_window_turns(2)
+        .with_older_history_page_turns(2);
+    let _ = subscriber
+        .load_baseline(SnapshotReplaceReason::Initial)
+        .await
+        .expect("baseline load");
+
+    assert_eq!(subscriber.evicted_turn_count(), 3);
+    assert!(
+        !subscriber.evidence().is_empty(),
+        "evidence from evicted turns must be preserved"
+    );
+
+    let snap = subscriber.snapshot();
+    assert!(snap.has_older_history);
+    let prompts: Vec<&str> = snap
+        .transcript
+        .iter()
+        .filter_map(|item| match item {
+            TranscriptItem::Turn(t) => t.user_prompt.as_ref().map(|p| p.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts, vec!["prompt 5", "prompt 6"]);
+
+    let token = snap.oldest_history_token.expect("older token");
+    let older = subscriber
+        .load_older_history(&token, None)
+        .expect("load older");
+    assert!(!older.has_older_history);
+    assert_eq!(older.oldest_history_token, None);
+    let notice = older
+        .prepended_items
+        .iter()
+        .find_map(|item| match item {
+            TranscriptItem::LifecycleMarker(m) if m.id == "history-evicted" => Some(m),
+            _ => None,
+        })
+        .expect("expected explicit history-evicted SystemNotice marker");
     assert_eq!(notice.marker_type, pt_bridge::LifecycleMarkerType::SystemNotice);
-    assert!(
-        notice.label.contains("4") && notice.label.contains("10"),
-        "unexpected truncation notice label: {}",
-        notice.label
-    );
-    let detail = notice.detail.as_ref().expect("truncation detail");
-    assert_eq!(detail["kind"], "history_truncated");
-    assert_eq!(detail["loaded_items"], 4);
-    assert_eq!(detail["total_items"], 10);
-    assert_eq!(detail["max_pages"], 2);
-    assert_eq!(detail["continuation_token"], trunc.continuation_token);
+    let detail = notice.detail.as_ref().expect("eviction detail");
+    assert_eq!(detail["kind"], "history_evicted");
+    assert_eq!(detail["evicted_turns"], 3);
+    assert_eq!(detail["max_retained_turns"], 3);
 
-    // Complete baseline within budget must NOT report truncation or emit the notice.
-    let complete_sub = start_sub(
-        &handle,
-        SessionSubscriberConfig {
-            max_baseline_history_pages: 10,
-            baseline_history_page_size: 2,
-            ..SessionSubscriberConfig::default()
-        },
-    )
-    .await;
-    assert_eq!(complete_sub.history_truncation(), None);
-    let complete_snap = complete_sub.snapshot();
-    assert!(
-        !complete_snap.transcript.iter().any(|item| matches!(
-            item,
-            TranscriptItem::LifecycleMarker(m) if m.id == "history-truncated"
-        )),
-        "complete history must not emit a truncation notice"
-    );
+    // Subsequent delta fetch from checkpoint=fresh must deduplicate by raw_index and
+    // never resurrect evicted turns 1..3.
+    let _ = subscriber
+        .fetch_history_delta()
+        .await
+        .expect("delta fetch");
+    let after_delta = subscriber.snapshot();
+    let all_prompts: Vec<&str> = after_delta
+        .transcript
+        .iter()
+        .filter_map(|item| match item {
+            TranscriptItem::Turn(t) => t.user_prompt.as_ref().map(|p| p.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(all_prompts, vec!["prompt 4", "prompt 5", "prompt 6"]);
 
-    truncated_sub.shutdown().await;
-    complete_sub.shutdown().await;
     handle.shutdown().await;
 }
 
@@ -2515,7 +2623,7 @@ async fn incremental_history_delta_stages_pages_and_recovers_after_page_2_failur
                         return;
                     }
 
-                    if target.contains("offset=") && !target.contains("offset=0") {
+                    if target.contains("checkpoint=fresh") {
                         let upstream_url = format!("{sim_base}{target}");
                         if let Ok(upstream_resp) = http
                             .get(upstream_url)
@@ -2525,9 +2633,9 @@ async fn incremental_history_delta_stages_pages_and_recovers_after_page_2_failur
                         {
                             if let Ok(mut page) = upstream_resp.json::<serde_json::Value>().await {
                                 if let Some(items) = page.get("items").and_then(|v| v.as_array()).cloned() {
-                                    if items.len() >= 2 {
-                                        let first = items[..1].to_vec();
-                                        let rest = items[1..].to_vec();
+                                    if items.len() >= 4 {
+                                        let first = items[..3].to_vec();
+                                        let rest = items[3..].to_vec();
                                         let mut page2 = page.clone();
                                         page2["items"] = serde_json::Value::Array(rest);
                                         page2["next_page"] = serde_json::Value::Null;
@@ -2670,7 +2778,6 @@ async fn incremental_history_delta_stages_pages_and_recovers_after_page_2_failur
     );
 
     // Part B: Background subscription recovers via resync when page 2 fails on HistoryAppended.
-    fail_page_2.store(true, Ordering::SeqCst);
     let mut sub = start_subscription(
         client,
         metadata_for(&handle),
@@ -2683,6 +2790,7 @@ async fn incremental_history_delta_stages_pages_and_recovers_after_page_2_failur
     .expect("start subscription");
     let _ = sub.drain_events();
 
+    fail_page_2.store(true, Ordering::SeqCst);
     handle.controller().run_scripted_turn(
         ScriptedTurn::new()
             .with_user_prompt("turn-3 prompt")
@@ -3347,63 +3455,45 @@ async fn live_jobs_refresh_decode_failure_surfaces_diagnostic_retains_jobs_and_r
 }
 
 #[tokio::test]
-async fn incremental_history_catchup_clears_baseline_truncation_metadata_and_notice() {
-    let mut cfg = SimConfig::new();
-    for idx in 1..=5 {
-        cfg = cfg.with_seeded_turn(
-            format!("prompt {idx}"),
-            ScriptedTurn::new().with_prose(format!("answer {idx}")),
+async fn single_flight_delta_fetch_and_history_appended_burst_coalescing() {
+    let cfg = SimConfig::new()
+        .with_history_page_item_limit(2)
+        .with_seeded_turn("prompt 1", ScriptedTurn::new().with_prose("answer 1"));
+    let handle = pt_sim::SimDaemon::start(cfg).await.expect("sim");
+    let sub = start_sub(&handle, SessionSubscriberConfig::default()).await;
+    let subscriber = sub.subscriber().clone();
+
+    for idx in 2..=4 {
+        handle.controller().run_scripted_turn(
+            ScriptedTurn::new()
+                .with_user_prompt(format!("prompt {idx}"))
+                .with_prose(format!("answer {idx}")),
         );
     }
-    let handle = pt_sim::SimDaemon::start(cfg).await.expect("sim");
 
-    // Baseline loads 2 pages of 2 items (4 of 10 items), recording truncation + notice.
-    let subscriber = SessionSubscriber::new(client_for(&handle), metadata_for(&handle))
-        .with_baseline_history_limits(2, 2);
-    let _ = subscriber
-        .load_baseline(SnapshotReplaceReason::Initial)
-        .await
-        .expect("baseline load");
-
-    assert!(subscriber.history_truncation().is_some());
-    assert!(subscriber.snapshot().transcript.iter().any(|item| matches!(
-        item,
-        TranscriptItem::LifecycleMarker(m) if m.id == "history-truncated"
-    )));
-
-    // Incremental history delta fetches remaining items (4..10) and reaches next_page == None.
-    let events = subscriber
-        .fetch_history_delta()
-        .await
-        .expect("incremental catchup should succeed");
-
-    assert!(
-        events.iter().any(|event| matches!(
-            event,
-            BridgeEvent::SessionSnapshotReplaced { .. }
-        )),
-        "clearing the stale history-truncated marker must emit SessionSnapshotReplaced"
+    let (r1, r2) = tokio::join!(
+        subscriber.fetch_history_delta(),
+        subscriber.fetch_history_delta()
     );
-    assert_eq!(
-        subscriber.history_truncation(),
-        None,
-        "catching up to end of history must clear history_truncation"
-    );
+    r1.expect("first single-flight delta fetch");
+    r2.expect("second single-flight delta fetch");
+
     let snap = subscriber.snapshot();
-    assert!(
-        !snap.transcript.iter().any(|item| matches!(
-            item,
-            TranscriptItem::LifecycleMarker(m) if m.id == "history-truncated"
-        )),
-        "catching up to end of history must remove the stale history-truncated notice"
-    );
-    let turn_count = snap
+    let prompts: Vec<&str> = snap
         .transcript
         .iter()
-        .filter(|item| matches!(item, TranscriptItem::Turn(_)))
-        .count();
-    assert_eq!(turn_count, 5, "all 5 turns must be present after catchup");
+        .filter_map(|item| match item {
+            TranscriptItem::Turn(t) => t.user_prompt.as_ref().map(|p| p.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        prompts,
+        vec!["prompt 1", "prompt 2", "prompt 3", "prompt 4"],
+        "all 4 turns must be present without duplication"
+    );
 
+    sub.shutdown().await;
     handle.shutdown().await;
 }
 
@@ -3643,8 +3733,9 @@ async fn history_rewritten_with_malformed_jobs_preserves_resync_and_recovers() {
 
 
 #[tokio::test]
-async fn fetch_history_tail_paginates_across_multiple_pages_from_offset() {
+async fn fetch_history_tail_paginates_across_multiple_pages_and_retries_410() {
     let config = SimConfig::new()
+        .with_history_page_item_limit(2)
         .with_seeded_turn("turn 1", ScriptedTurn::new().with_final_prose("ans 1"))
         .with_seeded_turn("turn 2", ScriptedTurn::new().with_final_prose("ans 2"))
         .with_seeded_turn("turn 3", ScriptedTurn::new().with_final_prose("ans 3"));
@@ -3654,8 +3745,8 @@ async fn fetch_history_tail_paginates_across_multiple_pages_from_offset() {
         pt_client::ZeroizingToken::new(handle.token().to_string()),
     );
 
-    // Fetch full history with page_size=2 to force multiple next_page hops.
-    let full_tail = pt_client::fetch_history_tail(&client, None, 2, 20)
+    // Fetch full history across multiple signed next_page hops (2 items per page).
+    let full_tail = pt_client::fetch_history_tail(&client, 20)
         .await
         .expect("fetch full tail");
     assert!(full_tail.is_complete());
@@ -3663,15 +3754,17 @@ async fn fetch_history_tail_paginates_across_multiple_pages_from_offset() {
     let total = full_tail.item_count() as u64;
     assert_eq!(full_tail.total_items, Some(total));
 
-    // Fetch from numeric offset=3 with page_size=2 -> returns exact suffix items.
-    let suffix_tail = pt_client::fetch_history_tail(&client, Some(3), 2, 20)
+    // Expire the next continuation token with HTTP 410 checkpoint_expired;
+    // fetch_history_tail must restart from checkpoint=fresh and still succeed.
+    handle.controller().expire_next_history_continuations(1);
+    let retried_tail = pt_client::fetch_history_tail(&client, 20)
         .await
-        .expect("fetch suffix tail");
-    assert!(suffix_tail.is_complete());
-    assert_eq!(suffix_tail.item_count() as u64, total - 3);
-    let full_indices: Vec<u64> = full_tail.items().skip(3).map(|i| i.raw_index).collect();
-    let suffix_indices: Vec<u64> = suffix_tail.items().map(|i| i.raw_index).collect();
-    assert_eq!(suffix_indices, full_indices);
+        .expect("fetch should retry from fresh after 410 checkpoint_expired");
+    assert!(retried_tail.is_complete());
+    assert_eq!(retried_tail.item_count() as u64, total);
+    let full_indices: Vec<u64> = full_tail.items().map(|i| i.raw_index).collect();
+    let retried_indices: Vec<u64> = retried_tail.items().map(|i| i.raw_index).collect();
+    assert_eq!(retried_indices, full_indices);
 
     handle.shutdown().await;
 }

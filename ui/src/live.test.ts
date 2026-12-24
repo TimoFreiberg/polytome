@@ -3438,4 +3438,144 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       client.dispose();
     }
   });
+
+  it("Slice 6: loadOlderHistory prepends older turns, returns status, and invalidates stale cursors on snapshot replace", async () => {
+    let emitEvent: ((ev: Record<string, unknown>) => void) | undefined;
+    connectMock.mockImplementationOnce((ev) => {
+      emitEvent = ev as (ev: Record<string, unknown>) => void;
+      return rpcCallMock;
+    });
+
+    const sessionId = "local:sess-older-6";
+    const turnItem = (id: string, text: string) => ({
+      kind: "turn" as const,
+      turn_id: id,
+      user_prompt: { text, attachments: [] },
+      pre_answer_prose: [],
+      activity_groups: [],
+      final_answer_markdown: `ans ${text}`,
+      completion: { state: "completed_collapsed" as const },
+    });
+
+    let resolveSecondOlder!: (v: unknown) => void;
+    let olderCallCount = 0;
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          backend_incarnation_id: "inc-6",
+          client_epoch: 1,
+          sessions: [
+            {
+              session_key: sessionId,
+              host_id: "local",
+              session_id: "sess-older-6",
+              project_path: "/tmp/p",
+              project_name: "p",
+              title: "Long session",
+              starred: false,
+              lifecycle: "live",
+              activity: {
+                turn_in_flight: false,
+                active_job_count: 0,
+                active_service_count: 0,
+                unread_completion: false,
+                unread_error: false,
+              },
+              warm_cache: { status: "unknown_or_cold" },
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "subscribe_session") {
+        return {
+          ...makeSnapshot(sessionId),
+          has_older_history: true,
+          oldest_history_token: "w:1:4",
+          transcript: [turnItem("t5", "p5"), turnItem("t6", "p6")],
+        };
+      }
+      if (req.type === "load_older_history") {
+        olderCallCount += 1;
+        if (olderCallCount === 1) {
+          return {
+            session_key: sessionId,
+            prepended_items: [turnItem("t3", "p3"), turnItem("t4", "p4")],
+            has_older_history: true,
+            oldest_history_token: "w:1:2",
+          };
+        }
+        return await new Promise((resolve) => {
+          resolveSecondOlder = resolve;
+        });
+      }
+      return {};
+    });
+
+    const client = await live();
+    try {
+      const unsub = client.subscribe(sessionId);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // 1. First loadOlderHistory prepends turns 3 & 4 and updates token.
+      const status1 = await client.loadOlderHistory(sessionId);
+      expect(status1).toBe("loaded");
+      expect(
+        client
+          .view(sessionId)
+          ?.transcript.map((i) => (i.kind === "turn" ? i.turn_id : i.kind)),
+      ).toEqual(["t3", "t4", "t5", "t6"]);
+      expect(client.view(sessionId)?.oldest_history_token).toBe("w:1:2");
+
+      // 2. Start a second loadOlderHistory, then simulate a rewind/resync snapshot replacement mid-flight.
+      const inFlight = client.loadOlderHistory(sessionId);
+      await Promise.resolve();
+      emitEvent?.({
+        type: "session_snapshot_replaced",
+        session_key: sessionId,
+        reason: "rewind",
+        snapshot: {
+          ...makeSnapshot(sessionId),
+          has_older_history: false,
+          oldest_history_token: null,
+          transcript: [turnItem("t1-rewound", "rewound")],
+        },
+      });
+      resolveSecondOlder({
+        session_key: sessionId,
+        prepended_items: [turnItem("t1", "p1"), turnItem("t2", "p2")],
+        has_older_history: false,
+        oldest_history_token: null,
+      });
+
+      const status2 = await inFlight;
+      expect(status2).toBe("stale");
+      // The rewound snapshot must NOT be clobbered by the stale response.
+      expect(
+        client
+          .view(sessionId)
+          ?.transcript.map((i) => (i.kind === "turn" ? i.turn_id : i.kind)),
+      ).toEqual(["t1-rewound"]);
+
+      // 3. With has_older_history === false, loadOlderHistory returns "exhausted".
+      expect(await client.loadOlderHistory(sessionId)).toBe("exhausted");
+
+      unsub();
+    } finally {
+      client.dispose();
+    }
+  });
 });

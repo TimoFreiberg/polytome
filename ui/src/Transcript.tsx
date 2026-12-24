@@ -3133,7 +3133,9 @@ export function Transcript(p: {
   subscriptionReady?: boolean;
   hasOlderHistory?: boolean;
   olderHistoryToken?: string | null;
-  onLoadOlderHistory?: () => Promise<void>;
+  onLoadOlderHistory?: () => Promise<
+    "loaded" | "exhausted" | "stale" | "error" | void
+  >;
   evidence?: EvidenceEntry[];
   projectPath?: string;
   readAttachment?: ReadAttachmentFn;
@@ -3637,8 +3639,16 @@ export function Transcript(p: {
         olderLoadInFlightNonce = jump.nonce;
         void p
           .onLoadOlderHistory()
-          .then(() => {
+          .then((status) => {
             if (transcriptDisposed) return;
+            if (
+              status === "exhausted" ||
+              status === "stale" ||
+              status === "error"
+            ) {
+              olderLoadExhaustedNonce = jump.nonce;
+              return;
+            }
             const advanced = olderLoadTracker.completePage(
               snapshot,
               p.olderHistoryToken,

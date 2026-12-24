@@ -44,7 +44,11 @@ pub struct PluginHttpResponse {
     pub body: Vec<u8>,
 }
 
-/// Forward history tail fetched via `checkpoint=fresh` + numeric `offset` and `next_page` tokens.
+/// Maximum number of times public history pagination restarts from `checkpoint=fresh`
+/// after encountering HTTP 410 `checkpoint_expired`.
+pub const MAX_HISTORY_CHECKPOINT_EXPIRED_RETRIES: usize = 3;
+
+/// Public history pages fetched via `checkpoint=fresh` and server-signed `next_page` tokens.
 #[derive(Debug, Clone)]
 pub struct HistoryTail {
     /// Fetched pages in chronological forward order.
@@ -66,57 +70,81 @@ impl HistoryTail {
         self.pages.iter().map(|page| page.value.items.len()).sum()
     }
 
-    /// True when the entire tail through the current end of history was fetched.
+    /// True when the entire history snapshot through the current end was fetched.
     pub fn is_complete(&self) -> bool {
         self.next_page.is_none()
     }
 }
 
-/// Fetch the forward history tail starting at `offset` using `checkpoint=fresh` on the first
-/// page and following `next_page` continuation tokens up to `max_pages`.
-///
-/// Reused by `SessionSubscriber::fetch_history_delta`, the `pt-core` background poller, and
-/// downstream history-tail consumers.
-pub async fn fetch_history_tail(
+/// Fetch public history starting at `start_token` (or `"fresh"` when `None`), following
+/// `next_page` continuation tokens up to `max_pages` and retrying HTTP 410
+/// `checkpoint_expired` from `"fresh"` with bounded retries.
+pub async fn fetch_history_from(
     client: &DaemonClient,
-    offset: Option<u64>,
-    page_size: u64,
+    start_token: Option<&str>,
     max_pages: usize,
 ) -> Result<HistoryTail, ClientError> {
-    let page_size = page_size.max(1);
     let max_pages = max_pages.max(1);
-    let mut pages = Vec::new();
-    let mut next_token: Option<String> = None;
-    let mut total_items = None;
+    let mut expired_retries = 0usize;
+    let mut initial_token = start_token.map(str::to_string);
 
-    for page_index in 0..max_pages {
-        let page = if page_index == 0 {
-            client
-                .get_history(Some("fresh"), offset, Some(page_size))
-                .await?
-        } else {
-            let token = next_token.as_deref().unwrap_or("fresh");
-            client
-                .get_history(Some(token), None, Some(page_size))
-                .await?
-        };
-        total_items = Some(page.value.total_items);
-        let next = page.value.next_page.clone();
-        pages.push(page);
-        match next {
-            Some(token) => next_token = Some(token),
-            None => {
-                next_token = None;
-                break;
+    loop {
+        let mut pages = Vec::new();
+        let mut next_token = initial_token.clone();
+        let mut total_items = None;
+        let mut retry_from_fresh = false;
+
+        for _ in 0..max_pages {
+            let checkpoint = next_token.as_deref().unwrap_or("fresh");
+            match client.get_history(Some(checkpoint), None, None).await {
+                Ok(page) => {
+                    total_items = Some(page.value.total_items);
+                    let next = page.value.next_page.clone();
+                    pages.push(page);
+                    match next {
+                        Some(token) => next_token = Some(token),
+                        None => {
+                            next_token = None;
+                            break;
+                        }
+                    }
+                }
+                Err(ClientError::ResyncRequired { ref reason })
+                    if reason == "checkpoint_expired"
+                        && expired_retries < MAX_HISTORY_CHECKPOINT_EXPIRED_RETRIES =>
+                {
+                    expired_retries += 1;
+                    initial_token = None;
+                    retry_from_fresh = true;
+                    break;
+                }
+                Err(error) => return Err(error),
             }
         }
-    }
 
-    Ok(HistoryTail {
-        pages,
-        total_items,
-        next_page: next_token,
-    })
+        if retry_from_fresh {
+            continue;
+        }
+
+        return Ok(HistoryTail {
+            pages,
+            total_items,
+            next_page: next_token,
+        });
+    }
+}
+
+/// Fetch public history from `checkpoint=fresh` through the current tail by following
+/// `next_page` continuation tokens up to `max_pages` (retrying HTTP 410 `checkpoint_expired`
+/// from `"fresh"` with bounded retries).
+///
+/// Note: Polytoken ignores numeric `offset`/`limit` on checkpointed `/history` requests, so
+/// callers deduplicate by `raw_index`.
+pub async fn fetch_history_tail(
+    client: &DaemonClient,
+    max_pages: usize,
+) -> Result<HistoryTail, ClientError> {
+    fetch_history_from(client, None, max_pages).await
 }
 
 #[derive(Debug, Default)]
@@ -847,15 +875,23 @@ impl DaemonClient {
         self.get_history(Some("fresh"), None, limit).await
     }
 
-    /// Fetch the forward history tail starting at `offset` using `checkpoint=fresh` on the
-    /// first page and following `next_page` continuation tokens up to `max_pages`.
+    /// Fetch public history from `checkpoint=fresh` through the current tail by following
+    /// `next_page` continuation tokens up to `max_pages`.
     pub async fn fetch_history_tail(
         &self,
-        offset: Option<u64>,
-        page_size: u64,
         max_pages: usize,
     ) -> Result<HistoryTail, ClientError> {
-        fetch_history_tail(self, offset, page_size, max_pages).await
+        fetch_history_tail(self, max_pages).await
+    }
+
+    /// Fetch public history starting from `start_token` (or `"fresh"` when `None`),
+    /// following `next_page` continuation tokens up to `max_pages`.
+    pub async fn fetch_history_from(
+        &self,
+        start_token: Option<&str>,
+        max_pages: usize,
+    ) -> Result<HistoryTail, ClientError> {
+        fetch_history_from(self, start_token, max_pages).await
     }
 
     /// Fetch the internal projected history snapshot (`GET /history` without `checkpoint`),

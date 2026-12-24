@@ -745,7 +745,7 @@ export function SessionPane(p: {
                       detail: { session_key },
                     }),
                   );
-                  await c.older(session_key);
+                  return await c.loadOlderHistory(session_key);
                 }}
                 evidence={evidenceEntries()}
                 readAttachment={(artifact_id, offset) =>
@@ -850,7 +850,7 @@ export function SessionPane(p: {
                           detail: { session_key },
                         }),
                       );
-                      void c.older(session_key);
+                      void c.loadOlderHistory(session_key);
                     }}
                   >
                     Load older history

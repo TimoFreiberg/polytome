@@ -84,6 +84,7 @@ import {
   type Client,
   type ClientStoreNamespace,
   type DraftDestination,
+  type LoadOlderHistoryStatus,
   type Pane,
   type Session,
   type SshHostInput,
@@ -190,7 +191,7 @@ export interface Live extends Client {
     },
   ) => void;
   refresh: (id: string) => Promise<void>;
-  older: (id: string) => Promise<void>;
+  loadOlderHistory: (id: string) => Promise<LoadOlderHistoryStatus>;
   subscribe: (id: string) => () => void;
   failure: () => string;
   bridgeState: () => BridgeConnectionState;
@@ -373,7 +374,14 @@ export function createSessionViewsStore(opts?: {
     enforceLru();
   }
 
+  const snapshotGen = new Map<string, number>();
+
+  function generationOf(id: string): number {
+    return snapshotGen.get(id) ?? 0;
+  }
+
   function replace(id: string, snapshot: SessionViewSnapshot) {
+    snapshotGen.set(id, (snapshotGen.get(id) ?? 0) + 1);
     set(id, reconcile(snapshot, { key: null, merge: true }));
     touch(id);
     enforceLru();
@@ -511,7 +519,17 @@ export function createSessionViewsStore(opts?: {
     }
   }
 
-  return { views, set, replace, applyEvent, touch, evict, enforceLru, prune };
+  return {
+    views,
+    set,
+    replace,
+    applyEvent,
+    touch,
+    evict,
+    enforceLru,
+    prune,
+    generationOf,
+  };
 }
 
 export function canonicalProjectPath(path: string): string {
@@ -748,6 +766,10 @@ export async function live(): Promise<Live> {
     historyFailure() ||
     transportFailure();
   const [active, select] = createSignal("");
+  const olderHistoryInFlight = new Map<
+    string,
+    Promise<LoadOlderHistoryStatus>
+  >();
   const viewStore = createSessionViewsStore({
     maxInactiveViews: MAX_INACTIVE_SESSION_VIEWS,
     getActiveId: active,
@@ -3189,45 +3211,63 @@ export async function live(): Promise<Live> {
         curGen,
       );
     },
-    async older(id) {
-      if (id.startsWith("new:")) return;
-      const v = views[id],
-        before_token = v?.oldest_history_token;
-      if (!before_token) return;
-      try {
-        const res = await call({
-          type: "load_older_history",
-          session_key: id,
-          before_token,
-        });
-        if (views[id]?.oldest_history_token !== before_token) return;
-        set(id, "transcript", (t) => [...res.prepended_items, ...t]);
-        set(id, "has_older_history", res.has_older_history);
-        set(id, "oldest_history_token", res.oldest_history_token);
-        setHistoryFailure("");
-      } catch (e) {
-        const msg = String(e);
-        if (bridgeState() !== "connected" || isTransportDisconnectError(e)) {
-          setRecoveryFailure(msg);
-        } else {
-          setHistoryFailure(msg);
+    async loadOlderHistory(id): Promise<LoadOlderHistoryStatus> {
+      if (id.startsWith("new:")) return "exhausted";
+      const v = views[id];
+      const before_token = v?.oldest_history_token;
+      if (!v?.has_older_history || !before_token) return "exhausted";
+      const beforeGen = viewStore.generationOf(id);
+      const flightKey = `${id}\0${beforeGen}\0${before_token}`;
+      const existing = olderHistoryInFlight.get(flightKey);
+      if (existing) return existing;
+      const promise = (async (): Promise<LoadOlderHistoryStatus> => {
+        try {
+          const res = await call({
+            type: "load_older_history",
+            session_key: id,
+            before_token,
+          });
+          if (
+            viewStore.generationOf(id) !== beforeGen ||
+            views[id]?.oldest_history_token !== before_token
+          ) {
+            return "stale";
+          }
+          batch(() => {
+            if (res.prepended_items.length > 0) {
+              set(id, "transcript", (t) => [...res.prepended_items, ...t]);
+            }
+            set(id, "has_older_history", res.has_older_history);
+            set(id, "oldest_history_token", res.oldest_history_token);
+          });
+          setHistoryFailure("");
+          return res.prepended_items.length > 0 ? "loaded" : "exhausted";
+        } catch (e) {
+          const code =
+            typeof e === "object" && e !== null && "code" in e
+              ? String((e as { code?: unknown }).code ?? "")
+              : "";
+          const msg = String(e);
+          if (
+            code === "stale_history_cursor" ||
+            msg.includes("stale_history_cursor") ||
+            viewStore.generationOf(id) !== beforeGen ||
+            views[id]?.oldest_history_token !== before_token
+          ) {
+            return "stale";
+          }
+          if (bridgeState() !== "connected" || isTransportDisconnectError(e)) {
+            setRecoveryFailure(msg);
+          } else {
+            setHistoryFailure(msg);
+          }
+          return "error";
+        } finally {
+          olderHistoryInFlight.delete(flightKey);
         }
-      }
-    },
-    async loadOlder(id) {
-      if (id.startsWith("new:")) return;
-      const v = views[id],
-        before_token = v?.oldest_history_token;
-      if (!before_token) return;
-      const res = await call({
-        type: "load_older_history",
-        session_key: id,
-        before_token,
-      });
-      if (views[id]?.oldest_history_token !== before_token) return;
-      set(id, "transcript", (t) => [...res.prepended_items, ...t]);
-      set(id, "has_older_history", res.has_older_history);
-      set(id, "oldest_history_token", res.oldest_history_token);
+      })();
+      olderHistoryInFlight.set(flightKey, promise);
+      return promise;
     },
     subscribe(id) {
       if (id.startsWith("new:")) {

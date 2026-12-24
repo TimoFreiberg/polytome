@@ -1,12 +1,13 @@
 //! Session baseline loading, dual-stream subscription and automatic resynchronization.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pt_bridge::{
-    BridgeEvent, EvidenceEntry, SessionReloadStatus, SessionSummary, SessionViewSnapshot,
-    SnapshotReplaceReason, UnknownWireDiagnostic,
+    BridgeEvent, EvidenceEntry, LoadOlderHistoryResponse, SessionReloadStatus, SessionSummary,
+    SessionViewSnapshot, SnapshotReplaceReason, UnknownWireDiagnostic,
 };
 use pt_wire::{DaemonEventEnvelope, PublicHistoryBodyV1, SyncRecordKindV1, SyncRecordV1};
 use tokio::sync::{mpsc, watch};
@@ -16,8 +17,9 @@ use crate::activity::SessionActivityMachine;
 use crate::client::{fetch_history_tail, DaemonClient, Fetched};
 use crate::error::ClientError;
 use crate::reducer::{
-    parse_diff_preview_value, BaselineHistoryTruncation, BaselineInput, ProjectedToolResultMeta,
-    SessionMetadata, SessionReducer,
+    parse_diff_preview_value, BaselineHistoryTruncation, BaselineInput, LoadOlderHistoryError,
+    ProjectedToolResultMeta, SessionMetadata, SessionReducer, DEFAULT_MAX_RETAINED_TURNS,
+    DEFAULT_OLDER_HISTORY_PAGE_TURNS, DEFAULT_SNAPSHOT_WINDOW_TURNS,
 };
 use crate::sse::WireFrame;
 
@@ -45,6 +47,8 @@ pub struct SessionSubscriber {
     client: Arc<DaemonClient>,
     metadata: SessionMetadata,
     reducer: Arc<Mutex<SessionReducer>>,
+    delta_fetch_lock: Arc<tokio::sync::Mutex<()>>,
+    delta_fetch_dirty: Arc<AtomicBool>,
     max_baseline_history_pages: usize,
     baseline_history_page_size: u64,
 }
@@ -56,6 +60,8 @@ impl SessionSubscriber {
             client,
             metadata,
             reducer: Arc::new(Mutex::new(reducer)),
+            delta_fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            delta_fetch_dirty: Arc::new(AtomicBool::new(false)),
             max_baseline_history_pages: DEFAULT_MAX_BASELINE_HISTORY_PAGES,
             baseline_history_page_size: DEFAULT_BASELINE_HISTORY_PAGE_SIZE,
         }
@@ -65,6 +71,34 @@ impl SessionSubscriber {
         self.max_baseline_history_pages = max_pages.max(1);
         self.baseline_history_page_size = page_size.max(1);
         self
+    }
+
+    pub fn with_snapshot_window_turns(self, turns: usize) -> Self {
+        self.lock_reducer().set_snapshot_window_turns(turns);
+        self
+    }
+
+    pub fn with_older_history_page_turns(self, turns: usize) -> Self {
+        self.lock_reducer().set_older_history_page_turns(turns);
+        self
+    }
+
+    pub fn with_max_retained_turns(self, turns: usize) -> Self {
+        self.lock_reducer().set_max_retained_turns(turns);
+        self
+    }
+
+    pub fn evicted_turn_count(&self) -> usize {
+        self.lock_reducer().evicted_turn_count()
+    }
+
+    pub fn load_older_history(
+        &self,
+        before_token: &str,
+        max_turns: Option<usize>,
+    ) -> Result<LoadOlderHistoryResponse, LoadOlderHistoryError> {
+        self.lock_reducer()
+            .load_older_history(before_token, max_turns)
     }
 
     pub fn history_truncation(&self) -> Option<BaselineHistoryTruncation> {
@@ -313,12 +347,17 @@ impl SessionSubscriber {
     }
 
     async fn fetch_projected_tool_meta_incremental(&self, start_cursor: u64) -> ProjectedMetaUpdate {
-        let Ok(first_page) = self
+        let first_page = match self
             .client
             .get_projected_history(Some(start_cursor), Some(500))
             .await
-        else {
-            return ProjectedMetaUpdate::Unchanged;
+        {
+            Ok(page) => page,
+            Err(ClientError::Http { status: 400, .. }) if start_cursor > 0 => {
+                let (meta, cursor) = self.fetch_projected_tool_meta_from(0).await;
+                return ProjectedMetaUpdate::Replace { meta, cursor };
+            }
+            Err(_) => return ProjectedMetaUpdate::Unchanged,
         };
 
         // Detect projected-history rewind/compaction/discontinuity and rebuild from offset 0.
@@ -393,39 +432,18 @@ impl SessionSubscriber {
             diagnostics: jobs_diagnostics,
         } = jobs_res?;
 
-        let max_pages = self.max_baseline_history_pages.max(1);
-        let page_size = self.baseline_history_page_size.max(1);
-        let mut history_items = Vec::new();
+        // Follow `next_page` all the way to the true tail (retrying HTTP 410
+        // `checkpoint_expired` from `checkpoint=fresh` with bounded retries).
+        // Memory bounds are enforced on reduced turns in `SessionReducer` while
+        // preserving carried CWD and evidence state.
+        let tail = fetch_history_tail(&self.client, usize::MAX).await?;
+        let mut history_items = Vec::with_capacity(tail.item_count());
         let mut history_diagnostics = Vec::new();
-        let mut history_truncation = None;
-        let mut checkpoint = "fresh".to_string();
-        for page_idx in 0..max_pages {
-            let page = self
-                .client
-                .get_history(Some(checkpoint.as_str()), None, Some(page_size))
-                .await?;
-            let Fetched {
-                value,
-                diagnostics,
-            } = page;
+        for Fetched { value, diagnostics } in tail.pages {
             history_diagnostics.extend(diagnostics);
-            history_items.extend(value.items.iter().cloned());
-            match value.next_page {
-                Some(next) => {
-                    if page_idx + 1 >= max_pages {
-                        history_truncation = Some(BaselineHistoryTruncation {
-                            loaded_items: history_items.len(),
-                            total_items: Some(value.total_items),
-                            max_pages,
-                            continuation_token: next,
-                        });
-                        break;
-                    }
-                    checkpoint = next;
-                }
-                None => break,
-            }
+            history_items.extend(value.items);
         }
+        let history_truncation = None;
 
         let (projected_tool_meta, projected_history_cursor) =
             self.fetch_projected_tool_meta_from(0).await;
@@ -470,48 +488,54 @@ impl SessionSubscriber {
     }
 
     pub async fn fetch_history_delta(&self) -> Result<Vec<BridgeEvent>, ClientError> {
-        let offset = self.known_history_count() as u64;
-        let tail = match fetch_history_tail(&self.client, Some(offset), 500, 100).await {
-            Ok(tail) => tail,
-            Err(error) => {
-                self.lock_reducer().note_history_delta_error(&error);
-                return Err(error);
-            }
-        };
-        let staged_pages = tail.pages;
+        // Single-flight delta fetch: concurrent callers mark dirty and wait for the
+        // active pass, which runs one trailing pass if new appends arrived mid-fetch.
+        self.delta_fetch_dirty.store(true, Ordering::SeqCst);
+        let _guard = self.delta_fetch_lock.lock().await;
+        let mut all_events = Vec::new();
 
-        let has_tool_result = staged_pages.iter().any(|page| {
-            page.value
-                .items
-                .iter()
-                .any(|item| matches!(item.body, PublicHistoryBodyV1::ToolResult(_)))
-        });
-        let projected_update = if has_tool_result {
-            let start_cursor = self.projected_history_cursor();
-            self.fetch_projected_tool_meta_incremental(start_cursor).await
-        } else {
-            ProjectedMetaUpdate::Unchanged
-        };
-
-        let mut reducer = self.lock_reducer();
-        match projected_update {
-            ProjectedMetaUpdate::Unchanged => {}
-            ProjectedMetaUpdate::Merge { meta, cursor } => {
-                if !meta.is_empty() {
-                    reducer.merge_projected_tool_meta(meta);
+        while self.delta_fetch_dirty.swap(false, Ordering::SeqCst) {
+            let tail = match fetch_history_tail(&self.client, usize::MAX).await {
+                Ok(tail) => tail,
+                Err(error) => {
+                    self.lock_reducer().note_history_delta_error(&error);
+                    return Err(error);
                 }
-                reducer.set_projected_history_cursor(cursor);
-            }
-            ProjectedMetaUpdate::Replace { meta, cursor } => {
-                reducer.replace_projected_tool_meta(meta, cursor);
-            }
-        }
+            };
+            let staged_pages = tail.pages;
 
-        let mut events = Vec::new();
-        for Fetched { value, diagnostics } in staged_pages {
-            events.extend(reducer.apply_history_page_incremental(&value, &diagnostics));
+            let has_tool_result = staged_pages.iter().any(|page| {
+                page.value
+                    .items
+                    .iter()
+                    .any(|item| matches!(item.body, PublicHistoryBodyV1::ToolResult(_)))
+            });
+            let projected_update = if has_tool_result {
+                let start_cursor = self.projected_history_cursor();
+                self.fetch_projected_tool_meta_incremental(start_cursor).await
+            } else {
+                ProjectedMetaUpdate::Unchanged
+            };
+
+            let mut reducer = self.lock_reducer();
+            match projected_update {
+                ProjectedMetaUpdate::Unchanged => {}
+                ProjectedMetaUpdate::Merge { meta, cursor } => {
+                    if !meta.is_empty() {
+                        reducer.merge_projected_tool_meta(meta);
+                    }
+                    reducer.set_projected_history_cursor(cursor);
+                }
+                ProjectedMetaUpdate::Replace { meta, cursor } => {
+                    reducer.replace_projected_tool_meta(meta, cursor);
+                }
+            }
+
+            for Fetched { value, diagnostics } in staged_pages {
+                all_events.extend(reducer.apply_history_page_incremental(&value, &diagnostics));
+            }
         }
-        Ok(events)
+        Ok(all_events)
     }
 
     pub fn ingest_sync_record(
@@ -583,6 +607,9 @@ pub struct SessionSubscriberConfig {
     pub initial_activity: Option<SessionActivityMachine>,
     pub max_baseline_history_pages: usize,
     pub baseline_history_page_size: u64,
+    pub snapshot_window_turns: usize,
+    pub older_history_page_turns: usize,
+    pub max_retained_turns: usize,
     pub outbound_event_capacity: usize,
     pub turn_delta_coalesce_interval: Duration,
 }
@@ -597,6 +624,9 @@ impl Default for SessionSubscriberConfig {
             initial_activity: None,
             max_baseline_history_pages: DEFAULT_MAX_BASELINE_HISTORY_PAGES,
             baseline_history_page_size: DEFAULT_BASELINE_HISTORY_PAGE_SIZE,
+            snapshot_window_turns: DEFAULT_SNAPSHOT_WINDOW_TURNS,
+            older_history_page_turns: DEFAULT_OLDER_HISTORY_PAGE_TURNS,
+            max_retained_turns: DEFAULT_MAX_RETAINED_TURNS,
             outbound_event_capacity: DEFAULT_OUTBOUND_EVENT_CAPACITY,
             turn_delta_coalesce_interval: DEFAULT_TURN_DELTA_COALESCE_INTERVAL,
         }
@@ -891,10 +921,14 @@ pub async fn start_subscription(
     config: SessionSubscriberConfig,
 ) -> Result<SessionSubscription, ClientError> {
     let subscriber = Arc::new(
-        SessionSubscriber::new(client, metadata).with_baseline_history_limits(
-            config.max_baseline_history_pages,
-            config.baseline_history_page_size,
-        ),
+        SessionSubscriber::new(client, metadata)
+            .with_baseline_history_limits(
+                config.max_baseline_history_pages,
+                config.baseline_history_page_size,
+            )
+            .with_snapshot_window_turns(config.snapshot_window_turns)
+            .with_older_history_page_turns(config.older_history_page_turns)
+            .with_max_retained_turns(config.max_retained_turns),
     );
     subscriber.set_cache_ttl_ms(config.cache_ttl_ms);
     if !config.initial_evidence.is_empty() {
@@ -1538,6 +1572,8 @@ async fn handle_inbound_message(
     flush_deadline: &mut Option<tokio::time::Instant>,
     sync_task: &mut JoinHandle<()>,
     daemon_task: &mut JoinHandle<()>,
+    inbound_rx: &mut mpsc::Receiver<Inbound>,
+    pending_inbound: &mut VecDeque<Inbound>,
     message: Inbound,
 ) -> bool {
     match message {
@@ -1556,6 +1592,36 @@ async fn handle_inbound_message(
                 }
                 WireFrame::Diagnostic(diagnostic) => {
                     events.extend(subscriber.ingest_unknown_diagnostics(&[diagnostic]));
+                }
+            }
+            // Coalesce bursts of already-buffered SyncFrame records (especially
+            // multiple consecutive HistoryAppended frames) before issuing one
+            // single-flight `fetch_history_delta()` call.
+            if history_appended {
+                while let Ok(next_msg) = inbound_rx.try_recv() {
+                    match next_msg {
+                        Inbound::SyncFrame(next_frame) => match *next_frame {
+                            WireFrame::Decoded(decoded) => {
+                                history_appended |= matches!(
+                                    &decoded.value.record,
+                                    SyncRecordKindV1::HistoryAppended(_)
+                                );
+                                events.extend(subscriber.ingest_sync_record(
+                                    &decoded.value,
+                                    &decoded.diagnostics,
+                                ));
+                            }
+                            WireFrame::Diagnostic(diagnostic) => {
+                                events.extend(
+                                    subscriber.ingest_unknown_diagnostics(&[diagnostic]),
+                                );
+                            }
+                        },
+                        other => {
+                            pending_inbound.push_back(other);
+                            break;
+                        }
+                    }
                 }
             }
             if !forward_events(events_tx, control_rx, stop, pending, events).await {
@@ -1791,6 +1857,7 @@ async fn run_subscription(
     let mut outcome_retry: Option<OutcomeRetryState> = None;
     let mut flush_deadline: Option<tokio::time::Instant> = None;
     let mut pending = PendingControl::default();
+    let mut pending_inbound: VecDeque<Inbound> = VecDeque::new();
     let mut next_refresh_slot: usize = 0;
     sync_outcome_retry(&subscriber, delay, &mut outcome_retry);
 
@@ -1817,7 +1884,28 @@ async fn run_subscription(
         }
 
         if pending.resync.is_none() {
-            if !pending.has_refreshes() {
+            if let Some(message) = pending_inbound.pop_front() {
+                if !handle_inbound_message(
+                    &subscriber,
+                    &events_tx,
+                    &mut control_rx,
+                    &mut stop,
+                    &inbound_tx,
+                    delay,
+                    coalesce_interval,
+                    &mut pending,
+                    &mut flush_deadline,
+                    &mut sync_task,
+                    &mut daemon_task,
+                    &mut inbound_rx,
+                    &mut pending_inbound,
+                    message,
+                )
+                .await
+                {
+                    break;
+                }
+            } else if !pending.has_refreshes() {
                 let step = tokio::select! {
                     biased;
                     _ = stop.cancelled() => break,
@@ -1921,6 +2009,8 @@ async fn run_subscription(
                             &mut flush_deadline,
                             &mut sync_task,
                             &mut daemon_task,
+                            &mut inbound_rx,
+                            &mut pending_inbound,
                             message,
                         )
                         .await
@@ -2034,6 +2124,8 @@ async fn run_subscription(
                                 &mut flush_deadline,
                                 &mut sync_task,
                                 &mut daemon_task,
+                                &mut inbound_rx,
+                                &mut pending_inbound,
                                 message,
                             )
                             .await
@@ -2077,6 +2169,7 @@ async fn run_subscription(
             }
             jobs_retry = None;
             outcome_retry = None;
+            pending_inbound.clear();
             sync_task.abort();
             daemon_task.abort();
             if !do_resync(

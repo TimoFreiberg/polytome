@@ -16,6 +16,8 @@ import type {
   SearchConversationsResponse,
 } from "./responses";
 
+export type LoadOlderHistoryStatus = "loaded" | "exhausted" | "stale" | "error";
+
 export type PaneKind =
   | "conversation"
   | "job"
@@ -155,7 +157,7 @@ export interface Client {
   reconnectHost?: (hostId: string) => Promise<void>;
   view?: (id: string) => SessionViewSnapshot | undefined;
   isSubscriptionReady?: (id: string) => boolean;
-  loadOlder?: (id: string) => Promise<void>;
+  loadOlderHistory?: (id: string) => Promise<LoadOlderHistoryStatus>;
   configWatcherStatus?: () => ConfigWatcherStatus | null;
   storeRecoveryWarnings?: () => StoreRecoveryWarning[];
   configure?: (

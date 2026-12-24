@@ -3069,15 +3069,16 @@ export function Shell(p: {
       }
     }
     let view = c.view?.(x.id);
-    if (view?.has_older_history && view.oldest_history_token && c.loadOlder) {
+    if (
+      view?.has_older_history &&
+      view.oldest_history_token &&
+      c.loadOlderHistory
+    ) {
       for (let page = 0; page < 5; page += 1) {
         view = c.view?.(x.id);
         if (!view?.has_older_history || !view.oldest_history_token) break;
-        try {
-          await c.loadOlder(x.id);
-        } catch {
-          break;
-        }
+        const status = await c.loadOlderHistory(x.id);
+        if (status !== "loaded") break;
       }
       view = c.view?.(x.id);
     }

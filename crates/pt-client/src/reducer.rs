@@ -10,7 +10,8 @@ use pt_bridge::{
     CatalogModelGroupEntry, CatalogNamedEntry, CatalogPluginEntry, ContextUsageGauge,
     DeterministicActivityGroup, DiffPreviewLineSummary, DiffPreviewSummary, EvidenceEntry,
     EvidenceKind, FlaggedFileEntry, HeaderGoalSummary, HostId, InterrogativeKindTag,
-    JobSummary, LifecycleMarkerItem, LifecycleMarkerType, PendingInterrogative, PluginSurfaceEntry,
+    JobSummary, LifecycleMarkerItem, LifecycleMarkerType, LoadOlderHistoryResponse,
+    PendingInterrogative, PluginSurfaceEntry,
     QueuedInputPreview, SessionActivitySummary, SessionAttachedState, SessionCatalogState,
     SessionErrorDomain, SessionHeaderState, SessionKey, SessionLifecycleState,
     SessionReloadStatus, SessionSummary,
@@ -82,6 +83,22 @@ impl SessionMetadata {
 pub struct ProjectedToolResultMeta {
     pub write_target: Option<String>,
     pub diff_preview: Option<DiffPreviewSummary>,
+}
+
+/// Default number of whole turns materialized in `SessionViewSnapshot` on baseline/resync.
+pub const DEFAULT_SNAPSHOT_WINDOW_TURNS: usize = 50;
+
+/// Default number of preceding whole turns materialized per `LoadOlderHistory` page.
+pub const DEFAULT_OLDER_HISTORY_PAGE_TURNS: usize = 50;
+
+/// Default maximum number of reduced turns retained in memory by `SessionReducer`.
+pub const DEFAULT_MAX_RETAINED_TURNS: usize = 2_000;
+
+/// Error returned when `SessionReducer::load_older_history` receives a stale or invalid cursor.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LoadOlderHistoryError {
+    #[error("stale or invalid history cursor")]
+    StaleCursor,
 }
 
 /// Explicit metadata recorded when baseline history loading hits its page cap
@@ -1220,6 +1237,12 @@ pub struct SessionReducer {
     history_seen: HashSet<u64>,
     history_item_count: usize,
     history_truncation: Option<BaselineHistoryTruncation>,
+    history_window_gen: u64,
+    window_start_slot: usize,
+    snapshot_window_turns: usize,
+    older_history_page_turns: usize,
+    max_retained_turns: usize,
+    evicted_turn_count: usize,
     interrogatives: Vec<PendingInterrogative>,
     pending_resync: Option<(String, SnapshotReplaceReason)>,
     state_refresh_requested: bool,
@@ -2295,6 +2318,12 @@ impl SessionReducer {
             history_seen: HashSet::new(),
             history_item_count: 0,
             history_truncation: None,
+            history_window_gen: 0,
+            window_start_slot: 0,
+            snapshot_window_turns: DEFAULT_SNAPSHOT_WINDOW_TURNS,
+            older_history_page_turns: DEFAULT_OLDER_HISTORY_PAGE_TURNS,
+            max_retained_turns: DEFAULT_MAX_RETAINED_TURNS,
+            evicted_turn_count: 0,
             interrogatives: Vec::new(),
             pending_resync: None,
             state_refresh_requested: false,
@@ -2322,6 +2351,26 @@ impl SessionReducer {
 
     pub fn history_truncation(&self) -> Option<&BaselineHistoryTruncation> {
         self.history_truncation.as_ref()
+    }
+
+    pub fn set_snapshot_window_turns(&mut self, turns: usize) {
+        self.snapshot_window_turns = turns.max(1);
+    }
+
+    pub fn set_older_history_page_turns(&mut self, turns: usize) {
+        self.older_history_page_turns = turns.max(1);
+    }
+
+    pub fn set_max_retained_turns(&mut self, turns: usize) {
+        self.max_retained_turns = turns.max(1);
+    }
+
+    pub fn evicted_turn_count(&self) -> usize {
+        self.evicted_turn_count
+    }
+
+    pub fn history_window_gen(&self) -> u64 {
+        self.history_window_gen
     }
 
     pub fn reload_event_seq(&self) -> u64 {
@@ -3203,9 +3252,24 @@ impl SessionReducer {
             .unwrap_or_default()
     }
 
-    pub fn transcript(&self) -> Vec<TranscriptItem> {
-        let mut items = Vec::new();
-        for slot in &self.slots {
+    fn encode_history_cursor(&self, slot_index: usize) -> String {
+        format!("w:{}:{slot_index}", self.history_window_gen)
+    }
+
+    fn decode_history_cursor(token: &str) -> Option<(u64, usize)> {
+        let rest = token.strip_prefix("w:")?;
+        let (gen_str, slot_str) = rest.split_once(':')?;
+        let gen = gen_str.parse::<u64>().ok()?;
+        let slot = slot_str.parse::<usize>().ok()?;
+        Some((gen, slot))
+    }
+
+    fn materialize_slot_range(&self, start: usize, end: usize) -> Vec<TranscriptItem> {
+        let len = self.slots.len();
+        let start = start.min(len);
+        let end = end.min(len).max(start);
+        let mut items = Vec::with_capacity(end - start);
+        for slot in &self.slots[start..end] {
             match slot {
                 TranscriptSlot::Turn(turn_id) => {
                     if let Some(turn) = self.turns.get(turn_id) {
@@ -3229,24 +3293,189 @@ impl SessionReducer {
         items
     }
 
+    fn recompute_tail_window(&mut self) {
+        let mut seen_turns = 0usize;
+        let mut start = 0usize;
+        for (idx, slot) in self.slots.iter().enumerate().rev() {
+            if matches!(slot, TranscriptSlot::Turn(_)) {
+                seen_turns += 1;
+                if seen_turns == self.snapshot_window_turns {
+                    start = idx;
+                    break;
+                }
+            }
+        }
+        if start > 0
+            && !self.slots[..start]
+                .iter()
+                .any(|slot| matches!(slot, TranscriptSlot::Turn(_)))
+        {
+            start = 0;
+        }
+        self.window_start_slot = start;
+    }
+
+    fn enforce_retained_turn_cap(&mut self) -> bool {
+        let total_turns = self
+            .slots
+            .iter()
+            .filter(|slot| matches!(slot, TranscriptSlot::Turn(_)))
+            .count();
+        if total_turns <= self.max_retained_turns {
+            return false;
+        }
+        let to_evict = total_turns - self.max_retained_turns;
+        let had_evicted_marker = matches!(
+            self.slots.first(),
+            Some(TranscriptSlot::Marker(id)) if id == "history-evicted"
+        );
+        let scan_start = usize::from(had_evicted_marker);
+        let mut evicted_so_far = 0usize;
+        let mut cut_end = scan_start;
+        for (idx, slot) in self.slots.iter().enumerate().skip(scan_start) {
+            if matches!(slot, TranscriptSlot::Turn(_)) {
+                evicted_so_far += 1;
+                if evicted_so_far == to_evict {
+                    cut_end = idx + 1;
+                    break;
+                }
+            }
+        }
+        if cut_end <= scan_start {
+            return false;
+        }
+
+        let removed_slots: Vec<TranscriptSlot> = self.slots.drain(scan_start..cut_end).collect();
+        let removed_count = removed_slots.len();
+        for slot in removed_slots {
+            match slot {
+                TranscriptSlot::Turn(turn_id) => {
+                    self.turns.remove(&turn_id);
+                    self.evicted_turn_count += 1;
+                }
+                TranscriptSlot::Marker(marker_id) => {
+                    if marker_id != "history-evicted" {
+                        self.markers.remove(&marker_id);
+                    }
+                }
+                TranscriptSlot::Unknown(_) => {}
+            }
+        }
+
+        let marker = build_history_evicted_marker(self.evicted_turn_count, self.max_retained_turns);
+        self.markers.insert(marker.id.clone(), marker);
+        if !had_evicted_marker {
+            self.slots
+                .insert(0, TranscriptSlot::Marker("history-evicted".to_string()));
+            if self.window_start_slot > 0 {
+                self.window_start_slot = self
+                    .window_start_slot
+                    .saturating_sub(removed_count)
+                    .saturating_add(1)
+                    .min(self.slots.len());
+            }
+        } else if self.window_start_slot > 1 {
+            self.window_start_slot = self
+                .window_start_slot
+                .saturating_sub(removed_count)
+                .max(1)
+                .min(self.slots.len());
+        } else {
+            self.window_start_slot = 0;
+        }
+
+        if self.window_start_slot > 0
+            && !self.slots[..self.window_start_slot]
+                .iter()
+                .any(|slot| matches!(slot, TranscriptSlot::Turn(_)))
+        {
+            self.window_start_slot = 0;
+        }
+        true
+    }
+
+    pub fn transcript(&self) -> Vec<TranscriptItem> {
+        let start = self.window_start_slot.min(self.slots.len());
+        self.materialize_slot_range(start, self.slots.len())
+    }
+
+    pub fn full_transcript(&self) -> Vec<TranscriptItem> {
+        self.materialize_slot_range(0, self.slots.len())
+    }
+
+    pub fn load_older_history(
+        &mut self,
+        before_token: &str,
+        max_turns: Option<usize>,
+    ) -> Result<LoadOlderHistoryResponse, LoadOlderHistoryError> {
+        let Some((gen, cursor_slot)) = Self::decode_history_cursor(before_token) else {
+            return Err(LoadOlderHistoryError::StaleCursor);
+        };
+        if gen != self.history_window_gen {
+            return Err(LoadOlderHistoryError::StaleCursor);
+        }
+        let end = cursor_slot
+            .min(self.window_start_slot)
+            .min(self.slots.len());
+        if end == 0 {
+            self.window_start_slot = 0;
+            return Ok(LoadOlderHistoryResponse {
+                session_key: self.metadata.session_key.clone(),
+                prepended_items: Vec::new(),
+                has_older_history: false,
+                oldest_history_token: None,
+            });
+        }
+
+        let page_turns = max_turns.unwrap_or(self.older_history_page_turns).max(1);
+        let mut seen_turns = 0usize;
+        let mut new_start = 0usize;
+        for idx in (0..end).rev() {
+            if matches!(self.slots[idx], TranscriptSlot::Turn(_)) {
+                seen_turns += 1;
+                if seen_turns == page_turns {
+                    new_start = idx;
+                    break;
+                }
+            }
+        }
+        if new_start > 0
+            && !self.slots[..new_start]
+                .iter()
+                .any(|slot| matches!(slot, TranscriptSlot::Turn(_)))
+        {
+            new_start = 0;
+        }
+
+        let prepended_items = self.materialize_slot_range(new_start, end);
+        self.window_start_slot = new_start;
+        let has_older_history = new_start > 0;
+        let oldest_history_token = has_older_history.then(|| self.encode_history_cursor(new_start));
+        Ok(LoadOlderHistoryResponse {
+            session_key: self.metadata.session_key.clone(),
+            prepended_items,
+            has_older_history,
+            oldest_history_token,
+        })
+    }
+
     pub fn snapshot(&self) -> SessionViewSnapshot {
-        // `/history?checkpoint=...` paginates forward from offset 0, so a forward
-        // `next_page` continuation token is never wired into backward `oldest_history_token`
-        // (doing so would cause `LoadOlderHistory` to prepend newer items at the top).
-        // Baseline truncation is surfaced via `history_truncation()` and an explicit
-        // `SystemNotice` marker at the truncation boundary.
+        let window_start = self.window_start_slot.min(self.slots.len());
+        let has_older_history = window_start > 0;
+        let oldest_history_token =
+            has_older_history.then(|| self.encode_history_cursor(window_start));
         SessionViewSnapshot {
             session_key: self.metadata.session_key.clone(),
             daemon_epoch: self.daemon_epoch.clone(),
             cursor: self.cursor.clone(),
-            has_older_history: false,
-            oldest_history_token: None,
+            has_older_history,
+            oldest_history_token,
             header: self.header(),
             catalog: self.catalog(),
             fyi_updates: self.fyi_updates(),
             queued_inputs: self.queued_inputs(),
             interrogatives: self.interrogatives.clone(),
-            transcript: self.transcript(),
+            transcript: self.materialize_slot_range(window_start, self.slots.len()),
             attached: self.attached(),
         }
     }
@@ -3602,6 +3831,10 @@ impl SessionReducer {
         all_diagnostics.extend(history_diagnostics);
         all_diagnostics.extend(jobs_diagnostics);
         pre_events.extend(self.record_unknown_diagnostics(&all_diagnostics));
+        self.history_window_gen = self.history_window_gen.wrapping_add(1);
+        self.evicted_turn_count = 0;
+        let _ = self.enforce_retained_turn_cap();
+        self.recompute_tail_window();
         let snapshot = self.snapshot();
         pre_events.push(BridgeEvent::SessionSnapshotReplaced {
             session_key: self.metadata.session_key.clone(),
@@ -4235,6 +4468,7 @@ impl SessionReducer {
         if cleared_history_error || self.activity() != before_activity {
             events.extend(self.header_updated_event());
         }
+        let evicted = self.enforce_retained_turn_cap();
         if let Some(trunc) = self.history_truncation.as_mut() {
             match page.next_page.as_ref() {
                 None => {
@@ -4264,6 +4498,19 @@ impl SessionReducer {
                     }
                 }
             }
+        }
+        if evicted
+            && !events
+                .iter()
+                .any(|e| matches!(e, BridgeEvent::SessionSnapshotReplaced { .. }))
+        {
+            events.extend(self.flush_dirty_turns());
+            let snapshot = self.snapshot();
+            events.push(BridgeEvent::SessionSnapshotReplaced {
+                session_key: self.metadata.session_key.clone(),
+                snapshot: Box::new(snapshot),
+                reason: SnapshotReplaceReason::Resync,
+            });
         }
         events
     }
@@ -5561,6 +5808,26 @@ impl SessionReducer {
         let mut events = self.record_unknown_diagnostics(diagnostics);
         events.extend(self.catalog_updated_event());
         events
+    }
+}
+
+fn build_history_evicted_marker(
+    evicted_turns: usize,
+    max_retained_turns: usize,
+) -> LifecycleMarkerItem {
+    let plural = if evicted_turns == 1 { "" } else { "s" };
+    LifecycleMarkerItem {
+        id: "history-evicted".to_string(),
+        marker_type: LifecycleMarkerType::SystemNotice,
+        rewind_target_id: None,
+        label: format!(
+            "Older history evicted ({evicted_turns} turn{plural} omitted to stay within memory limit of {max_retained_turns})"
+        ),
+        detail: Some(serde_json::json!({
+            "kind": "history_evicted",
+            "evicted_turns": evicted_turns,
+            "max_retained_turns": max_retained_turns,
+        })),
     }
 }
 

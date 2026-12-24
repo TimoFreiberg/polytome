@@ -18,7 +18,7 @@ use pt_bridge::{
     CreateOrResumeSessionResponse, DequeueNewestPromptResponse, DequeuedInputPayload,
     ExportSessionFormat, ExportSessionResponse, FsTarget, GoalControlAction, HideWindowResponse,
     HistoricalSessionEntry, HostConnectionState, HostSummary, InterrogativeKindTag,
-    ListHistoricalSessionsResponse, ListProjectsResponse, LoadOlderHistoryResponse,
+    ListHistoricalSessionsResponse, ListProjectsResponse,
     McpControlAction, PartialClientPreferences, PickProjectFolderResponse,
     PreviewNotificationSoundResponse,
     ProjectCandidateEntry, PromptDisposition, ReloadDaemonResponse, RpcEnvelopeResult, RpcError,
@@ -33,7 +33,7 @@ use pt_bridge::{
     WarmCacheStatus,
 };
 use pt_client::{
-    classify_turn_outcome, fetch_history_tail, now_ms, project_subagent_history,
+    classify_turn_outcome, fetch_history_from, now_ms,
     reload_status_from_error, reload_status_from_response, reload_status_reloading,
     reload_status_waiting_for_idle, scan_scratch_artifacts, start_subscription,
     summarize_systemic_failure, ActivityTransition, ClientError, DaemonClient, HistoryTail,
@@ -2676,9 +2676,7 @@ fn apply_polled_activity_snapshot(
                     message: None,
                 });
             let mut next_raw = tracker.last_raw_index;
-            let next_offset = tracker
-                .history_offset
-                .saturating_add(tail.item_count() as u64);
+            let next_offset = initial_offset.saturating_add(tail.item_count() as u64);
             let mut finalized_in_tail = HashSet::new();
             for item in tail.items() {
                 if tracker
@@ -2990,14 +2988,6 @@ async fn poll_single_unsubscribed_session(
     };
 
     let mut last_active_at_ms = runtime.summary.last_active_at_ms;
-    let initial_offset = if !tracker.initialized && tracker.history_offset == 0 {
-        pre_fp
-            .as_ref()
-            .map(|fp| fp.history_total_items.saturating_sub(200))
-            .unwrap_or(0)
-    } else {
-        tracker.history_offset
-    };
     let should_fetch_tail = !tracker.initialized
         || tracker.history_tail_incomplete
         || sync.value.cursor != tracker.last_cursor
@@ -3008,11 +2998,7 @@ async fn poll_single_unsubscribed_session(
             .is_some_and(|fp| fp.history_total_items > tracker.history_offset);
 
     let fetched_tail: Option<Result<HistoryTail, String>> = if should_fetch_tail {
-        let mut current_offset = if !tracker.initialized && initial_offset == 0 {
-            None
-        } else {
-            Some(initial_offset)
-        };
+        let mut next_token: Option<String> = None;
         let mut combined: Option<HistoryTail> = None;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
         let mut fetch_err: Option<String> = None;
@@ -3026,14 +3012,13 @@ async fn poll_single_unsubscribed_session(
             }
             match tokio::time::timeout(
                 remaining,
-                fetch_history_tail(&client, current_offset, 500, 20),
+                fetch_history_from(&client, next_token.as_deref(), 20),
             )
             .await
             {
                 Ok(Ok(mut batch)) => {
                     let fetched_count = batch.item_count() as u64;
-                    let has_more = batch.next_page.is_some();
-                    let next_off = current_offset.unwrap_or(0).saturating_add(fetched_count);
+                    let continuation = batch.next_page.clone();
                     match &mut combined {
                         Some(acc) => {
                             acc.pages.append(&mut batch.pages);
@@ -3042,10 +3027,10 @@ async fn poll_single_unsubscribed_session(
                         }
                         None => combined = Some(batch),
                     }
-                    if !has_more || fetched_count == 0 {
+                    if continuation.is_none() || fetched_count == 0 {
                         break;
                     }
-                    current_offset = Some(next_off);
+                    next_token = continuation;
                 }
                 Ok(Err(err)) => {
                     if combined.is_none() {
@@ -3077,7 +3062,7 @@ async fn poll_single_unsubscribed_session(
         &mut tracker,
         &sync.value,
         &state.value,
-        initial_offset,
+        0,
         tail_ref,
         &mut last_active_at_ms,
     );
@@ -6401,26 +6386,26 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             session_key,
             before_token,
         } => {
-            let connection = connect_session(inner, &session_key).await?;
-            let page = connection
-                .client
-                .get_history(Some(&before_token), None, Some(500))
-                .await
-                .map_err(client_error_to_rpc)?;
-            let raw_values = page
-                .value
-                .items
-                .iter()
-                .filter_map(|item| serde_json::to_value(item).ok())
-                .collect::<Vec<_>>();
-            let projected = project_subagent_history(&session_key, &raw_values);
-            let oldest_history_token = page.value.next_page.clone();
-            encode(LoadOlderHistoryResponse {
-                session_key,
-                prepended_items: projected.items,
-                has_older_history: oldest_history_token.is_some(),
-                oldest_history_token,
-            })
+            let subscriber = inner
+                .subscriptions
+                .lock()
+                .ok()
+                .and_then(|subs| subs.active_subscriber(&session_key))
+                .ok_or_else(|| {
+                    rpc_error(
+                        "not_subscribed",
+                        format!("session {session_key} is not actively subscribed"),
+                    )
+                })?;
+            let response = subscriber
+                .load_older_history(&before_token, None)
+                .map_err(|_| {
+                    rpc_error(
+                        "stale_history_cursor",
+                        "history cursor is stale after session refresh or rewind",
+                    )
+                })?;
+            encode(response)
         }
         BridgeRequest::SendPrompt {
             session_key,
@@ -17435,5 +17420,112 @@ mod tests {
             !tracker.activity.turn_in_flight(),
             "resumed initial scan must not resurrect a previously finalized turn"
         );
+    }
+
+    #[tokio::test]
+    async fn load_older_history_rpc_serves_reduced_turns_without_daemon_calls_and_rejects_stale_cursor() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-older-history-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let session_id = "0older-rpc";
+        let session_key = format!("local:{session_id}");
+        let mut cfg = pt_sim::SimConfig::new()
+            .with_session_id(session_id)
+            .with_project_path(project_dir.to_string_lossy())
+            .with_history_page_item_limit(4);
+        // Seed 55 turns so the default 50-turn snapshot window leaves 5 older turns.
+        for idx in 1..=55 {
+            cfg = cfg.with_seeded_turn(
+                format!("prompt {idx}"),
+                pt_sim::ScriptedTurn::new().with_prose(format!("answer {idx}")),
+            );
+        }
+        let sim = pt_sim::SimDaemon::start(cfg).await.expect("start sim");
+        sim.write_session_files(&sessions_v1)
+            .expect("write session files");
+
+        let core = Core::with_options(CoreOptions {
+            app_mode: AppMode::Desktop,
+            state_dir_override: Some(state_dir),
+            polytoken_data_dir_override: Some(data_dir),
+            polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+            ..CoreOptions::default()
+        })
+        .await
+        .expect("create core");
+
+        let sub_resp = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(sub_resp["ok"], json!(true), "subscribe failed: {sub_resp}");
+        let snapshot: SessionViewSnapshot =
+            serde_json::from_value(sub_resp["data"].clone()).expect("decode snapshot");
+        assert!(snapshot.has_older_history);
+        let token = snapshot
+            .oldest_history_token
+            .clone()
+            .expect("expected local generation-scoped token");
+        let visible_turns = snapshot
+            .transcript
+            .iter()
+            .filter(|i| matches!(i, pt_bridge::TranscriptItem::Turn(_)))
+            .count();
+        assert_eq!(visible_turns, pt_client::DEFAULT_SNAPSHOT_WINDOW_TURNS);
+
+        // Expire all daemon checkpoints to prove LoadOlderHistory makes NO daemon call.
+        sim.controller().expire_history_checkpoints();
+        let older_resp = core
+            .rpc(json!({
+                "type": "load_older_history",
+                "session_key": session_key,
+                "before_token": token,
+            }))
+            .await;
+        assert_eq!(older_resp["ok"], json!(true), "load_older_history failed: {older_resp}");
+        let older: pt_bridge::LoadOlderHistoryResponse =
+            serde_json::from_value(older_resp["data"].clone()).expect("decode older response");
+        let prepended_prompts: Vec<&str> = older
+            .prepended_items
+            .iter()
+            .filter_map(|item| match item {
+                pt_bridge::TranscriptItem::Turn(t) => {
+                    t.user_prompt.as_ref().map(|p| p.text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            prepended_prompts,
+            vec!["prompt 1", "prompt 2", "prompt 3", "prompt 4", "prompt 5"]
+        );
+        assert!(!older.has_older_history);
+        assert_eq!(older.oldest_history_token, None);
+
+        // A stale-generation cursor is rejected with stale_history_cursor.
+        let stale_resp = core
+            .rpc(json!({
+                "type": "load_older_history",
+                "session_key": session_key,
+                "before_token": "w:999:5",
+            }))
+            .await;
+        assert_eq!(stale_resp["ok"], json!(false));
+        assert_eq!(stale_resp["error"]["code"], json!("stale_history_cursor"));
+
+        sim.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
