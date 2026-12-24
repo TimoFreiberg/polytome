@@ -6,6 +6,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -148,6 +150,27 @@ impl AsyncWrite for SystemTunnel {
     }
 }
 
+async fn run_ssh_command(
+    ssh_bin: &std::ffi::OsStr,
+    alias: &str,
+    command: &str,
+) -> Result<SshOutput, FleetError> {
+    validate_ssh_alias(alias)?;
+    let mut cmd = tokio::process::Command::new(ssh_bin);
+    apply_augmented_path(&mut cmd);
+    let output = cmd
+        .args(["-o", "BatchMode=yes", alias, command])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|error| FleetError::Spawn(format!("ssh: {error}")))?;
+    Ok(SshOutput {
+        status: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
 /// Default runner that spawns the system `ssh` client in `BatchMode=yes`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemSshRunner;
@@ -158,21 +181,7 @@ impl SshRunner for SystemSshRunner {
         alias: &'a str,
         command: &'a str,
     ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
-        Box::pin(async move {
-            validate_ssh_alias(alias)?;
-            let mut cmd = tokio::process::Command::new("ssh");
-            apply_augmented_path(&mut cmd);
-            let output = cmd
-                .args(["-o", "BatchMode=yes", alias, command])
-                .output()
-                .await
-                .map_err(|error| FleetError::Spawn(format!("ssh: {error}")))?;
-            Ok(SshOutput {
-                status: output.status.code(),
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            })
-        })
+        Box::pin(async move { run_ssh_command(std::ffi::OsStr::new("ssh"), alias, command).await })
     }
 
     fn run_diff<'a>(&'a self, alias:&'a str, command:&'a str) -> BoxFuture<'a,Result<SshOutput,FleetError>> {
@@ -721,6 +730,10 @@ pub struct LocalTunnel {
     local_addr: SocketAddr,
     shutdown: Option<oneshot::Sender<()>>,
     handle: JoinHandle<()>,
+    #[cfg(test)]
+    tracked_tasks: Arc<AtomicUsize>,
+    #[cfg(test)]
+    reaped_tasks: Arc<AtomicUsize>,
 }
 
 impl LocalTunnel {
@@ -734,6 +747,16 @@ impl LocalTunnel {
 
     pub fn base_url(&self) -> String {
         format!("http://{}", self.local_addr)
+    }
+
+    #[cfg(test)]
+    fn tracked_task_count(&self) -> usize {
+        self.tracked_tasks.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn reaped_task_count(&self) -> usize {
+        self.reaped_tasks.load(Ordering::SeqCst)
     }
 
     pub async fn close(mut self) {
@@ -805,7 +828,7 @@ impl SshHostProvider {
         let sessions_root = format!("{}/sessions-v1", self.data_path().trim_end_matches('/'));
         let mut script = String::new();
         script.push_str("sessions_root=");
-        script.push_str(&shell_quote(&sessions_root));
+        script.push_str(&quote_remote_tilde_path(&sessions_root));
         if let Some(tracked) = tracked_ids {
             let joined = tracked.iter().cloned().collect::<Vec<_>>().join(" ");
             script.push_str("; PT_TRACKED_IDS=");
@@ -832,7 +855,7 @@ impl SshHostProvider {
         let command = format!(
             "PT_CHECK_SESSION={}; rec_file={}; rec=0; [ -f \"$rec_file\" ] && rec=1; pid={}; if [ -z \"$pid\" ] && [ \"$rec\" = 1 ]; then pid=$(sed -n 's/.*\"pid\"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' \"$rec_file\" | head -n 1); fi; pk=0; alive=0; if [ -n \"$pid\" ] && [ \"$pid\" -gt 0 ] 2>/dev/null; then pk=1; kill -0 \"$pid\" 2>/dev/null && alive=1; fi; printf 'PT_CHECK rec=%s pid_known=%s alive=%s\\n' \"$rec\" \"$pk\" \"$alive\"",
             shell_quote(session_id),
-            shell_quote(&record_file),
+            quote_remote_tilde_path(&record_file),
             shell_quote(&pid_seed),
         );
         let result = tokio::time::timeout(
@@ -976,12 +999,34 @@ impl SshHostProvider {
         let runner = self.runner.clone();
         let alias = self.config.alias.clone();
         let attempts = self.tunnel_open_attempts;
+        #[cfg(test)]
+        let tracked_tasks = Arc::new(AtomicUsize::new(0));
+        #[cfg(test)]
+        let reaped_tasks = Arc::new(AtomicUsize::new(0));
+        #[cfg(test)]
+        let tracked_tasks_bg = Arc::clone(&tracked_tasks);
+        #[cfg(test)]
+        let reaped_tasks_bg = Arc::clone(&reaped_tasks);
         let handle = tokio::spawn(async move {
             let mut shutdown = shutdown_rx;
             let mut tasks = JoinSet::new();
             loop {
                 tokio::select! {
                     _ = &mut shutdown => break,
+                    Some(res) = tasks.join_next(), if !tasks.is_empty() => {
+                        #[cfg(test)]
+                        {
+                            tracked_tasks_bg.store(tasks.len(), Ordering::SeqCst);
+                            reaped_tasks_bg.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if let Err(err) = res {
+                            if err.is_panic() {
+                                eprintln!(
+                                    "pt-fleet: ssh tunnel task for {alias}:{remote_port} panicked: {err}"
+                                );
+                            }
+                        }
+                    }
                     accepted = listener.accept() => {
                         let Ok((mut local, _peer)) = accepted else { break; };
                         let runner = runner.clone();
@@ -1000,15 +1045,36 @@ impl SshHostProvider {
                                 }
                             }
                         });
+                        #[cfg(test)]
+                        tracked_tasks_bg.store(tasks.len(), Ordering::SeqCst);
                     }
                 }
             }
+            drop(listener);
             tasks.abort_all();
+            while let Some(res) = tasks.join_next().await {
+                #[cfg(test)]
+                {
+                    tracked_tasks_bg.store(tasks.len(), Ordering::SeqCst);
+                    reaped_tasks_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                if let Err(err) = res {
+                    if err.is_panic() {
+                        eprintln!(
+                            "pt-fleet: ssh tunnel task for {alias}:{remote_port} panicked during shutdown: {err}"
+                        );
+                    }
+                }
+            }
         });
         Ok(LocalTunnel {
             local_addr,
             shutdown: Some(shutdown_tx),
             handle,
+            #[cfg(test)]
+            tracked_tasks,
+            #[cfg(test)]
+            reaped_tasks,
         })
     }
 
@@ -1155,6 +1221,7 @@ fn quote_remote_tilde_path(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
     async fn create_session_fails_loudly_when_remote_output_omits_session_id() {
@@ -1184,5 +1251,286 @@ mod tests {
             }
             other => panic!("expected FleetError::Ssh, got: {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    struct ShellSshRunner {
+        home: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl SshRunner for ShellSshRunner {
+        fn run_command<'a>(
+            &'a self,
+            alias: &'a str,
+            command: &'a str,
+        ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+            Box::pin(async move {
+                validate_ssh_alias(alias)?;
+                let mut cmd = tokio::process::Command::new("/bin/sh");
+                cmd.arg("-c")
+                    .arg(command)
+                    .env("HOME", &self.home)
+                    .kill_on_drop(true);
+                let output = cmd
+                    .output()
+                    .await
+                    .map_err(|error| FleetError::Spawn(format!("sh: {error}")))?;
+                Ok(SshOutput {
+                    status: output.status.code(),
+                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                })
+            })
+        }
+
+        fn open_tunnel<'a>(
+            &'a self,
+            _alias: &'a str,
+            _remote_port: u16,
+        ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+            Box::pin(async { Err(FleetError::Ssh("not implemented".to_string())) })
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn default_tilde_data_path_expands_home_for_discovery_and_presence() {
+        let remote_home = std::env::temp_dir().join(format!(
+            "pt-fleet-tilde home-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let session_dir = remote_home.join(".local/share/polytoken/sessions-v1/sess-tilde");
+        std::fs::create_dir_all(&session_dir).expect("create remote session dir");
+
+        let cred_path = session_dir.join("credential.json");
+        let live_pid = std::process::id();
+
+        std::fs::write(
+            session_dir.join("session.json"),
+            serde_json::to_string(&json!({
+                "version": 2,
+                "session_id": "sess-tilde",
+                "project_path": "/srv/tilde-app",
+                "created_at": "2026-12-14T10:00:00Z",
+                "last_activity_at": "2026-12-14T10:00:00Z",
+                "usage_tracking": true,
+                "first_user_activity_at": Value::Null,
+                "last_user_message_preview": "",
+                "initial_model_name": "test/model",
+                "initial_facet": { "name": "execute" },
+                "harness_type": "mock",
+                "inferred_title": "Tilde session",
+                "parent_session_id": { "kind": "standalone" },
+                "starred": false,
+            }))
+            .unwrap(),
+        )
+        .expect("write session.json");
+        std::fs::write(
+            session_dir.join("record.json"),
+            serde_json::to_string(&json!({
+                "session_id": "sess-tilde",
+                "pid": live_pid,
+                "process_start_token": 1,
+                "port": 4321,
+                "project_path": "/srv/tilde-app",
+                "parent_session_id": { "kind": "standalone" },
+                "started_at": "2026-12-14T10:00:00Z",
+                "last_heartbeat_at": "2026-12-14T10:00:00Z",
+                "model": "test/model",
+                "session_title": "Tilde session",
+                "credential_file_path": cred_path.to_string_lossy(),
+            }))
+            .unwrap(),
+        )
+        .expect("write record.json");
+        std::fs::write(
+            &cred_path,
+            serde_json::to_string(&json!({
+                "version": 1,
+                "kind": "polytoken-daemon-credential",
+                "token": "tok-tilde",
+            }))
+            .unwrap(),
+        )
+        .expect("write credential.json");
+
+        let runner = Arc::new(ShellSshRunner {
+            home: remote_home.clone(),
+        });
+        let provider = SshHostProvider::new(
+            SshHostConfig {
+                alias: "tilde-box".to_string(),
+                data_path: None,
+                polytoken_bin: None,
+            },
+            runner,
+        );
+
+        let discovered = provider
+            .discover_sessions()
+            .await
+            .expect("discover sessions with default ~/.local/share/polytoken");
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].session_id(), "sess-tilde");
+        assert_eq!(
+            discovered[0].summary.lifecycle,
+            pt_bridge::SessionLifecycleState::Live
+        );
+        assert_eq!(discovered[0].port(), Some(4321));
+        assert_eq!(
+            discovered[0].token().map(ZeroizingToken::expose),
+            Some("tok-tilde")
+        );
+
+        let present = provider
+            .check_remote_daemon_presence("sess-tilde", None)
+            .await;
+        assert!(
+            matches!(present, HostDaemonPresence::Present { .. }),
+            "expected Present for live remote record under default ~, got: {present:?}"
+        );
+
+        std::fs::remove_file(session_dir.join("record.json")).expect("remove record.json");
+        let absent = provider
+            .check_remote_daemon_presence("sess-tilde", None)
+            .await;
+        assert!(
+            matches!(absent, HostDaemonPresence::ConfirmedAbsent),
+            "expected ConfirmedAbsent after removing record.json, got: {absent:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&remote_home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_system_ssh_command_kills_child_process() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pt-fleet-ssh-cancel-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let pidfile = dir.join("child.pid");
+        let fake_ssh = dir.join("ssh");
+        let script = format!(
+            "#!/bin/sh\necho $$ > '{tmp}'\nmv '{tmp}' '{pid}'\nexec sleep 60\n",
+            tmp = dir.join("child.pid.tmp").display(),
+            pid = pidfile.display(),
+        );
+        std::fs::write(&fake_ssh, script).expect("write fake ssh");
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake ssh");
+
+        let wait_pid = async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(raw) = std::fs::read_to_string(&pidfile) {
+                    if let Ok(pid) = raw.trim().parse::<i32>() {
+                        if pid > 1 {
+                            return pid;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("timed out waiting for fake ssh pidfile");
+        };
+
+        let child_pid = {
+            let fut = run_ssh_command(fake_ssh.as_os_str(), "cancel-host", "true");
+            tokio::pin!(fut);
+            tokio::select! {
+                res = &mut fut => panic!("blocking fake ssh exited unexpectedly: {res:?}"),
+                pid = wait_pid => pid,
+            }
+            // Dropping `fut` here simulates a caller timeout cancelling `SystemSshRunner::run_command`.
+        };
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let rc = unsafe { libc::kill(child_pid as libc::pid_t, 0) };
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if rc == -1 && err == Some(libc::ESRCH) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "cancelled ssh child pid {child_pid} still alive after drop"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn open_tunnel_reaps_completed_connection_tasks_while_alive() {
+        let backend = TcpListener::bind("127.0.0.1:0").await.expect("bind backend");
+        let backend_port = backend.local_addr().expect("backend addr").port();
+        let backend_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = backend.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = stream.read(&mut buf).await {
+                        if n > 0 {
+                            let _ = stream.write_all(&buf[..n]).await;
+                        }
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let runner = Arc::new(MockSshRunner::new());
+        runner.set_tunnel_port("tunnel-host", 9001, backend_port);
+        let provider = SshHostProvider::new(
+            SshHostConfig {
+                alias: "tunnel-host".to_string(),
+                data_path: None,
+                polytoken_bin: None,
+            },
+            runner,
+        );
+
+        let tunnel = provider.open_tunnel(9001).await.expect("open tunnel");
+        let addr = tunnel.local_addr();
+
+        for i in 0..5 {
+            let mut client = TcpStream::connect(addr).await.expect("connect tunnel");
+            let payload = format!("ping-{i}");
+            client.write_all(payload.as_bytes()).await.expect("write");
+            client.shutdown().await.expect("shutdown write");
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await.expect("read");
+            assert_eq!(reply, payload.as_bytes());
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tunnel.tracked_task_count() > 0 || tunnel.reaped_task_count() < 5 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected completed tunnel tasks to be reaped while tunnel stays alive: tracked={}, reaped={}",
+                tunnel.tracked_task_count(),
+                tunnel.reaped_task_count(),
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(tunnel.tracked_task_count(), 0);
+        assert_eq!(tunnel.reaped_task_count(), 5);
+
+        // Verify the tunnel is still alive and serves new connections after reaping.
+        let mut client = TcpStream::connect(addr).await.expect("reconnect tunnel");
+        client.write_all(b"still-alive").await.expect("write");
+        client.shutdown().await.expect("shutdown write");
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.expect("read");
+        assert_eq!(reply, b"still-alive");
+
+        tunnel.close().await;
+        backend_task.abort();
     }
 }

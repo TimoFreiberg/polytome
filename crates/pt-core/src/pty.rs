@@ -232,6 +232,9 @@ impl PtySession {
             return Err(PtyError::TerminalClosed(self.terminal_id.clone()));
         }
         let mut guard = self.writer.lock().expect("pty writer lock");
+        if !self.alive.load(Ordering::SeqCst) {
+            return Err(PtyError::TerminalClosed(self.terminal_id.clone()));
+        }
         let writer = guard
             .as_mut()
             .ok_or_else(|| PtyError::TerminalClosed(self.terminal_id.clone()))?;
@@ -295,17 +298,37 @@ impl PtySession {
             .and_then(|p| libc::pid_t::try_from(p).ok())
             .filter(|&p| p > 1);
 
+        self.escalate_and_reap(
+            #[cfg(unix)]
+            shell_pid,
+            #[cfg(unix)]
+            pgid,
+        );
+
+        // Reclaim and drop the writer/master only after the child and session members have exited
+        // so a blocked `write()` on the PTY cannot deadlock shutdown escalation.
+        let _ = self.writer.lock().expect("pty writer lock").take();
+        let _ = self.master.lock().expect("pty master lock").take();
+    }
+
+    fn escalate_and_reap(
+        &self,
+        #[cfg(unix)] shell_pid: Option<libc::pid_t>,
+        #[cfg(unix)] pgid: Option<libc::pid_t>,
+    ) {
         let mut reaped = self.try_reap_nonblocking();
 
-        // Phase 1: SIGHUP shell & foreground pgid (if not yet reaped), drop master/writer FDs,
-        // and give the shell a brief grace period to hang up its jobs cleanly.
+        // Phase 1: SIGHUP shell & foreground pgid (if not yet reaped), drop master FD
+        // (and writer FD only if not currently held by a blocked write), and give the
+        // shell a brief grace period to hang up its jobs cleanly.
         #[cfg(unix)]
         if !reaped {
             signal_shell_and_fg(shell_pid, pgid, libc::SIGHUP);
         }
 
-        // Close writer & master FD so the PTY receives HUP and the reader thread unblocks.
-        let _ = self.writer.lock().expect("pty writer lock").take();
+        if let Ok(mut guard) = self.writer.try_lock() {
+            let _ = guard.take();
+        }
         let _ = self.master.lock().expect("pty master lock").take();
 
         let hup_deadline = Instant::now() + HUP_GRACE_PERIOD;
@@ -1357,6 +1380,89 @@ mod tests {
         );
 
         mgr.close(&info.terminal_id).expect("close");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminate_completes_when_write_is_blocked_and_child_ignores_sighup() {
+        let (root, home) = (temp_dir("blocked-write"), temp_dir("blocked-write-home"));
+        let hub = StreamHub::new();
+        let mgr = Arc::new(PtyManager::new(hub.clone()));
+        mgr.set_env_overrides(isolated_env(&home));
+
+        let info = mgr
+            .create("local:sess-blocked", &root, None, Some(80), Some(24))
+            .expect("create pty");
+        let pid = mgr.pid(&info.terminal_id).expect("pty pid");
+        let mut sub = hub.subscribe(info.stream_name.clone());
+
+        // Switch to non-canonical mode (so macOS doesn't drop bytes on line overflow instead of
+        // blocking), ignore SIGHUP, and replace the shell with `sleep 60`, which never reads stdin.
+        mgr.write(
+            &info.terminal_id,
+            b"stty -icanon -echo; trap '' HUP; printf '%s%s\\n' '__BLOCK_' 'READY__'; exec sleep 60\r",
+        )
+        .expect("write setup");
+        read_until(&mut sub, "__BLOCK_READY__").await;
+
+        let write_started = Arc::new(AtomicBool::new(false));
+        let write_finished = Arc::new(AtomicBool::new(false));
+        let write_started_bg = Arc::clone(&write_started);
+        let write_finished_bg = Arc::clone(&write_finished);
+        let mgr_bg = Arc::clone(&mgr);
+        let term_id_bg = info.terminal_id.clone();
+
+        let writer_thread = std::thread::spawn(move || {
+            let payload = vec![b'x'; 256 * 1024];
+            write_started_bg.store(true, Ordering::SeqCst);
+            let res = mgr_bg.write(&term_id_bg, &payload);
+            write_finished_bg.store(true, Ordering::SeqCst);
+            res
+        });
+
+        while !write_started.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Give the writer thread time to fill the PTY input buffer and block in the kernel.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !write_finished.load(Ordering::SeqCst),
+            "expected large write to block on PTY input buffer"
+        );
+
+        let mgr_close = Arc::clone(&mgr);
+        let term_id_close = info.terminal_id.clone();
+        let started_close = Instant::now();
+        let close_res = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || mgr_close.close(&term_id_close)),
+        )
+        .await
+        .expect("terminate must not deadlock on blocked PTY write")
+        .expect("close task join");
+        close_res.expect("close succeeds");
+        assert!(
+            started_close.elapsed() < Duration::from_secs(2),
+            "terminate took too long: {:?}",
+            started_close.elapsed()
+        );
+
+        wait_for_pid_esrch(pid, "blocked-write child").await;
+
+        let write_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || writer_thread.join().expect("join writer")),
+        )
+        .await
+        .expect("blocked writer thread must unblock after child exit")
+        .expect("writer join task");
+        assert!(
+            write_res.is_err(),
+            "blocked write should return error after termination, got: {write_res:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&home);
     }
