@@ -1,0 +1,66 @@
+# Releasing Polytome for macOS
+
+Polytome ships deliberate macOS arm64 releases via GitHub Actions (`.github/workflows/release.yml`) with an in-app Rust-only updater (`tauri-plugin-updater`).
+
+## One-time setup
+
+### 1. Generate the Ed25519 updater signing keypair
+
+```bash
+npx --yes @tauri-apps/cli@2 signer generate -w ~/.polytome-updater.key
+```
+
+1. Enter a strong passphrase when prompted.
+2. Back up `~/.polytome-updater.key` and its passphrase in 1Password, then remove the local private key file once stored in GitHub Actions secrets.
+3. Copy the contents of `~/.polytome-updater.key.pub` into `plugins.updater.pubkey` in `crates/pt-tauri/tauri.conf.json` and commit the public key.
+
+### 2. Create and trust a self-signed macOS code-signing certificate
+
+Using a stable self-signed certificate keeps macOS TCC permissions (Notifications, folder access) intact across in-app updates without requiring an Apple Developer membership:
+
+1. Open **Keychain Access** → **Certificate Assistant** → **Create a Certificate…**.
+2. Set:
+   - **Name**: `Polytome Local Signing` (or your chosen identity string)
+   - **Identity Type**: `Self Signed Root`
+   - **Certificate Type**: `Code Signing`
+3. In Keychain Access (**login** keychain → **My Certificates**), double-click the certificate, expand **Trust**, and set **Code Signing** to **Always Trust**.
+4. Right-click the certificate + private key pair → **Export 2 items…** as `polytome-signing.p12` with a strong export password.
+5. Base64-encode the `.p12` for GitHub Actions:
+   ```bash
+   base64 -i polytome-signing.p12 | pbcopy
+   ```
+6. Back up `polytome-signing.p12` and its password in 1Password, then delete the unencrypted `.p12` from disk.
+
+### 3. Configure GitHub Actions `release` environment secrets
+
+In GitHub → **Settings** → **Environments**, create an environment named `release` (optionally with required reviewers) and add:
+
+| Secret | Value |
+| --- | --- |
+| `MACOS_SIGNING_CERT_P12_BASE64` | Base64-encoded `.p12` signing certificate |
+| `MACOS_SIGNING_CERT_PASSWORD` | Export password for the `.p12` |
+| `APPLE_SIGNING_IDENTITY` | Common name of the certificate (e.g. `Polytome Local Signing`) |
+| `TAURI_SIGNING_PRIVATE_KEY` | Contents of `~/.polytome-updater.key` |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Passphrase for the updater private key |
+
+## Publishing a release
+
+Trigger a deliberate release from the CLI (or the Actions UI):
+
+```bash
+gh workflow run release.yml -f bump=patch
+```
+
+Supported `bump` values: `patch`, `minor`, `major`.
+
+The workflow computes the next monotonic SemVer tag (`v0.1.1`, `v0.1.2`, …), runs Rust and UI tests, builds and signs `Polytome.app`, archives it as `Polytome.app.tar.gz`, signs it with `--app-version`, generates `latest.json`, uploads all assets to a draft GitHub Release, and publishes the release atomically.
+
+## Local updater verification spike
+
+To test self-replacement, foreground relaunch, and TCC permission survival locally before cutting a release:
+
+```bash
+SPIKE_SIGNING_IDENTITY="Polytome Local Signing" ./scripts/spike-macos-updater.sh
+```
+
+(Omit `SPIKE_SIGNING_IDENTITY` to run with ad-hoc signing `-`.)

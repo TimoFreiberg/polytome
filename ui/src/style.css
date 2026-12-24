@@ -625,6 +625,75 @@ small svg.lucide {
   text-decoration: underline;
   background: transparent;
 }
+.sidebar-update-wrap {
+  padding: 0 0 4px;
+  min-width: 0;
+}
+.sidebar-update-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--acc, #78c8ff) 14%, transparent);
+  color: var(--acc, #78c8ff);
+  border: 1px solid color-mix(in srgb, var(--acc, #78c8ff) 32%, transparent);
+  font-weight: 500;
+  min-width: 0;
+}
+.sidebar-update-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--acc, #78c8ff) 22%, transparent);
+}
+.sidebar-update-btn.is-busy {
+  opacity: 0.85;
+  cursor: wait;
+}
+.sidebar-update-btn.is-error {
+  background: color-mix(in srgb, var(--err, #f14c4c) 14%, transparent);
+  color: var(--err, #f14c4c);
+  border-color: color-mix(in srgb, var(--err, #f14c4c) 32%, transparent);
+}
+.updates-meta-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.updates-meta-row {
+  align-items: center;
+  gap: 12px;
+}
+.updates-status-text.is-error {
+  color: var(--err, #f14c4c);
+}
+.updates-actions {
+  gap: 8px;
+  align-items: center;
+}
+.updating-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+  cursor: wait;
+}
+.updating-overlay-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 20px;
+  border-radius: 10px;
+  background: var(--bg, #181818);
+  border: 1px solid var(--line, #2c2c2c);
+  color: var(--fg, #dcdcdc);
+  font-weight: 500;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
 .sidebar-footer {
   gap: 2px;
   min-width: 0;

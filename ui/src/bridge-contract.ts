@@ -1221,7 +1221,37 @@ export type BridgeRequest =
       accelerators: Record<string, string>;
       epoch?: number;
       generation?: number;
+    }
+  | {
+      type: "get_update_state";
+    }
+  | {
+      type: "check_for_update";
+    }
+  | {
+      type: "install_update";
     };
+
+export type UpdateStatus =
+  | "disabled"
+  | "idle"
+  | "checking"
+  | "available"
+  | "downloading"
+  | "installing"
+  | "error";
+
+export interface UpdateStateSnapshot {
+  current_version: string;
+  commit_sha?: string | null;
+  status: UpdateStatus;
+  disabled_reason?: string | null;
+  target_version?: string | null;
+  progress_percent?: number | null;
+  downloaded_bytes?: number | null;
+  total_bytes?: number | null;
+  error?: string | null;
+}
 
 export type BridgeEvent =
   | { type: "hosts_updated"; hosts: HostSummary[] }
@@ -1298,6 +1328,10 @@ export type BridgeEvent =
       active: boolean;
       config_path?: string | null;
       error?: string | null;
+    }
+  | {
+      type: "update_state_changed";
+      state: UpdateStateSnapshot;
     }
   | { type: "bridge_lagged" };
 

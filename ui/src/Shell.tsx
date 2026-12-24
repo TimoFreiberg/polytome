@@ -31,6 +31,7 @@ import {
   PanelLeft,
   ArrowLeft,
   ArrowRight,
+  ArrowUpCircle,
   Ellipsis,
   WifiOff,
   RotateCw,
@@ -132,7 +133,7 @@ import {
   getDirtyFilesForSession,
   hasSessionDirtyOrSavingBuffers,
 } from "./documentBuffers";
-import { createQuitCoordinator } from "./quitCoordinator";
+import { createQuitCoordinator, isPersistenceQuitError } from "./quitCoordinator";
 import { Workbench, type StripActions } from "./Workbench";
 import { CommandPalette, type PaletteExtraAction } from "./CommandPalette";
 import {
@@ -316,7 +317,12 @@ const fallbackThemes: ThemeOption[] = [
   { id: "default", title: "Polytoken Default", source: "polytoken_builtin", tokens: {} },
 ];
 
-type SettingsTabId = "Appearance" | "Notifications" | "Shortcuts" | "SSH Hosts";
+type SettingsTabId =
+  | "Appearance"
+  | "Notifications"
+  | "Shortcuts"
+  | "SSH Hosts"
+  | "Updates";
 function settingsTabDomId(tabId: string): string {
   return `settings-tab-${tabId.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
 }
@@ -329,6 +335,7 @@ const SETTINGS_TABS: ReadonlyArray<{
   { id: "Notifications", label: "Notifications", icon: () => <Bell /> },
   { id: "Shortcuts", label: "Shortcuts", icon: () => <Keyboard /> },
   { id: "SSH Hosts", label: "SSH Hosts", icon: () => <Server /> },
+  { id: "Updates", label: "Updates", icon: () => <ArrowUpCircle /> },
 ];
 const COMMAND_CATEGORIES: readonly CommandCategory[] = [
   "Navigation",
@@ -1839,7 +1846,8 @@ export function Shell(p: {
     modal() === "Appearance" ||
     modal() === "Notifications" ||
     modal() === "Shortcuts" ||
-    modal() === "SSH Hosts";
+    modal() === "SSH Hosts" ||
+    modal() === "Updates";
   function dialog(t = "", restoreFocus = true) {
     if (t === "Search sessions") {
       stashTerminalSelectionForPalette(current()?.id);
@@ -3442,6 +3450,113 @@ export function Shell(p: {
     },
     onNotifyError: (message) => note(message, 8000),
   });
+
+  const updateState = () => c.updateState?.() ?? null;
+  const [localUpdateStarting, setLocalUpdateStarting] = createSignal(false);
+  const [localUpdateError, setLocalUpdateError] = createSignal<string | null>(
+    null,
+  );
+  const [localUpdateChecking, setLocalUpdateChecking] = createSignal(false);
+
+  createEffect(() => {
+    const st = updateState()?.status;
+    if (st === "downloading" || st === "installing") {
+      setLocalUpdateStarting(false);
+      setLocalUpdateError(null);
+      setLocalUpdateChecking(false);
+    } else if (st === "error") {
+      setLocalUpdateStarting(false);
+      setLocalUpdateChecking(false);
+    } else if (st === "available" || st === "idle") {
+      setLocalUpdateError(null);
+      setLocalUpdateChecking(false);
+    }
+  });
+
+  const effectiveUpdateStatus = createMemo(() => {
+    const st = updateState()?.status;
+    if (st === "installing") return "installing" as const;
+    if (localUpdateStarting() || st === "downloading") {
+      return "downloading" as const;
+    }
+    if (localUpdateError() !== null || st === "error") {
+      return "error" as const;
+    }
+    if (localUpdateChecking() || st === "checking") {
+      return "checking" as const;
+    }
+    return st ?? ("disabled" as const);
+  });
+
+  const showSidebarUpdateButton = createMemo(() => {
+    const st = effectiveUpdateStatus();
+    if (st === "available" || st === "downloading" || st === "installing") {
+      return true;
+    }
+    if (st === "error") {
+      return Boolean(
+        localUpdateError() !== null || updateState()?.target_version,
+      );
+    }
+    return false;
+  });
+
+  async function triggerCheckForUpdate(): Promise<void> {
+    const st = effectiveUpdateStatus();
+    if (st === "disabled" || st === "downloading" || st === "installing") {
+      return;
+    }
+    setLocalUpdateError(null);
+    setLocalUpdateChecking(true);
+    try {
+      await c.checkForUpdate?.();
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err ?? "");
+      setLocalUpdateError(detail || "Failed to check for updates.");
+    } finally {
+      setLocalUpdateChecking(false);
+    }
+  }
+
+  async function startInstallUpdate(): Promise<void> {
+    const st = effectiveUpdateStatus();
+    if (st === "disabled" || st === "downloading" || st === "installing") {
+      return;
+    }
+    // Immediate local visual feedback before any async flush or RPC resolves.
+    setLocalUpdateError(null);
+    setLocalUpdateStarting(true);
+
+    flushPendingDraftWrites();
+    documentBuffers.flushPendingRecoveryWrites();
+
+    if (c.drainPersistenceForExit) {
+      try {
+        await c.drainPersistenceForExit({ flushTimeoutMs: 5000 });
+      } catch (err) {
+        setLocalUpdateStarting(false);
+        const detail = err instanceof Error ? err.message : String(err ?? "");
+        if (isPersistenceQuitError(err)) {
+          quitCoordinator.openPersistenceFailure(detail);
+          return;
+        }
+        setLocalUpdateError(detail || "Failed to save state before updating.");
+        return;
+      }
+    }
+
+    try {
+      const snap = await c.installUpdate?.();
+      setLocalUpdateStarting(false);
+      if (snap?.status === "error") {
+        setLocalUpdateError(snap.error ?? "Update failed");
+      }
+    } catch (err) {
+      setLocalUpdateStarting(false);
+      const detail = err instanceof Error ? err.message : String(err ?? "");
+      setLocalUpdateError(detail || "Update failed");
+    }
+  }
   createEffect(() => {
     const count = getAllDirtyBuffers().length;
     quitCoordinator.syncDirtyCount(count);
@@ -3557,6 +3672,13 @@ export function Shell(p: {
         void quitCoordinator.requestQuit(eventProbeGen);
         return;
       }
+      if (action === "checkForUpdates") {
+        dialog("Updates");
+        if (updateState()?.status !== "disabled") {
+          void triggerCheckForUpdate();
+        }
+        return;
+      }
       const isZoomAction =
         action === "zoomIn" || action === "zoomOut" || action === "zoomReset";
       if (isRecordingShortcut()) return;
@@ -3606,6 +3728,12 @@ export function Shell(p: {
       },
       openAppearance: () => {
         dialog("Appearance");
+      },
+      checkForUpdates: () => {
+        dialog("Updates");
+        if (updateState()?.status !== "disabled") {
+          void triggerCheckForUpdate();
+        }
       },
       zoomIn: () => {
         applyFontSizePx(fontSizePx() + 1);
@@ -4739,6 +4867,65 @@ export function Shell(p: {
               </div>
             )}
           </Show>
+          <Show when={showSidebarUpdateButton()}>
+            {(() => {
+              const st = () => effectiveUpdateStatus();
+              const snap = () => updateState();
+              const pct = () => snap()?.progress_percent;
+              const target = () => snap()?.target_version;
+              const isBusy = () =>
+                st() === "downloading" || st() === "installing";
+              const isError = () => st() === "error";
+              const label = () => {
+                if (st() === "installing") return "Installing…";
+                if (st() === "downloading") {
+                  const p = pct();
+                  return typeof p === "number"
+                    ? `Downloading… ${p}%`
+                    : "Downloading…";
+                }
+                if (isError()) return "Update failed · Retry";
+                return "Update available";
+              };
+              const tooltip = () => {
+                if (isError()) {
+                  return localUpdateError() || snap()?.error || "Update failed";
+                }
+                if (target()) return `Update available (${target()})`;
+                return label();
+              };
+              return (
+                <div class="sidebar-update-wrap">
+                  <button
+                    type="button"
+                    class="sidebar-update-btn"
+                    classList={{
+                      "is-busy": isBusy(),
+                      "is-error": isError(),
+                    }}
+                    data-sidebar-update-btn
+                    data-update-status={st()}
+                    title={tooltip()}
+                    aria-label={label()}
+                    disabled={isBusy()}
+                    onClick={() => void startInstallUpdate()}
+                  >
+                    <Show
+                      when={isBusy()}
+                      fallback={
+                        <Show when={isError()} fallback={<ArrowUpCircle />}>
+                          <CircleAlert />
+                        </Show>
+                      }
+                    >
+                      <LoaderCircle class="spin" />
+                    </Show>
+                    <span class="truncate">{label()}</span>
+                  </button>
+                </div>
+              );
+            })()}
+          </Show>
           <div class="row sidebar-footer">
             <button title="Settings" aria-label="Settings" onClick={() => dialog("Appearance")}>
               <Settings />
@@ -5447,6 +5634,107 @@ export function Shell(p: {
                       </div>
                       <HostForm />
                     </div>
+                  </Show>
+                  <Show when={modal() === "Updates"}>
+                    {(() => {
+                      const st = () => effectiveUpdateStatus();
+                      const snap = () => updateState();
+                      const pct = () => snap()?.progress_percent;
+                      const isDisabled = () => st() === "disabled";
+                      const isBusy = () =>
+                        st() === "checking" ||
+                        st() === "downloading" ||
+                        st() === "installing";
+                      const canInstall = () =>
+                        st() === "available" ||
+                        (st() === "error" &&
+                          Boolean(
+                            localUpdateError() !== null ||
+                              snap()?.target_version,
+                          ));
+                      const statusText = () => {
+                        switch (st()) {
+                          case "disabled":
+                            return `Disabled (${snap()?.disabled_reason || "development build"})`;
+                          case "idle":
+                            return "Up to date";
+                          case "checking":
+                            return "Checking…";
+                          case "available":
+                            return snap()?.target_version
+                              ? `Update available (${snap()!.target_version})`
+                              : "Update available";
+                          case "downloading":
+                            return typeof pct() === "number"
+                              ? `Downloading… ${pct()}%`
+                              : "Downloading…";
+                          case "installing":
+                            return "Installing…";
+                          case "error":
+                            return (
+                              localUpdateError() ||
+                              snap()?.error ||
+                              "Update failed"
+                            );
+                        }
+                      };
+                      return (
+                        <div class="settings-panel-group" data-updates-panel>
+                          <h3 class="settings-group-head">App Updates</h3>
+                          <div class="updates-meta-list">
+                            <div class="row updates-meta-row">
+                              <small class="muted fill">Version</small>
+                              <code data-update-version>
+                                {snap()?.current_version ?? "0.1.0"}
+                              </code>
+                            </div>
+                            <div class="row updates-meta-row">
+                              <small class="muted fill">Commit</small>
+                              <code data-update-commit>
+                                {snap()?.commit_sha ?? "dev"}
+                              </code>
+                            </div>
+                            <div class="row updates-meta-row">
+                              <small class="muted fill">Status</small>
+                              <span
+                                class="updates-status-text"
+                                classList={{ "is-error": st() === "error" }}
+                                data-update-status-text
+                              >
+                                {statusText()}
+                              </span>
+                            </div>
+                          </div>
+                          <div class="row updates-actions">
+                            <button
+                              type="button"
+                              data-update-check-btn
+                              disabled={isDisabled() || isBusy()}
+                              onClick={() => void triggerCheckForUpdate()}
+                            >
+                              <RotateCw
+                                classList={{ spin: st() === "checking" }}
+                              />
+                              <span>Check for updates</span>
+                            </button>
+                            <Show when={canInstall()}>
+                              <button
+                                type="button"
+                                class="primary"
+                                data-update-install-btn
+                                disabled={
+                                  st() === "downloading" ||
+                                  st() === "installing"
+                                }
+                                onClick={() => void startInstallUpdate()}
+                              >
+                                {st() === "error" ? "Retry" : "Install update"}
+                              </button>
+                            </Show>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </Show>
                 </div>
               </div>
@@ -6325,6 +6613,20 @@ export function Shell(p: {
             cursor: "wait",
           }}
         />
+      </Show>
+      <Show when={updateState()?.status === "installing"}>
+        <div
+          class="overlay updating-overlay"
+          data-updating-overlay
+          aria-busy="true"
+          role="status"
+          aria-live="polite"
+        >
+          <div class="updating-overlay-card">
+            <LoaderCircle class="spin" />
+            <span>Updating Polytome…</span>
+          </div>
+        </div>
       </Show>
       <TooltipHost mount={() => shellEl} />
     </div>

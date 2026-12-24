@@ -71,6 +71,7 @@ export interface QuitCoordinator {
   saveAllAndQuit: () => Promise<void>;
   discardAndQuit: () => Promise<void>;
   cancelQuit: () => void;
+  openPersistenceFailure: (detail: string) => void;
   dispose: () => void;
 }
 
@@ -454,6 +455,15 @@ export function createQuitCoordinator(
     setPhase("idle");
   }
 
+  function openPersistenceFailure(detail: string): void {
+    if (disposed) return;
+    const dirtyCount = deps.buffers.getAllDirtyBuffers().length;
+    if (deps.buffers.hasAnyDirtyBuffers() || dirtyCount > 0) {
+      scheduleDirtyBufferSync(Math.max(dirtyCount, 1), true);
+    }
+    openDecisionPrompt(detail, true);
+  }
+
   function shouldPreventUnload(): boolean {
     if (allowUnloadWithoutPrompt) return false;
     return (
@@ -485,6 +495,7 @@ export function createQuitCoordinator(
     saveAllAndQuit,
     discardAndQuit,
     cancelQuit,
+    openPersistenceFailure,
     dispose,
   };
 }

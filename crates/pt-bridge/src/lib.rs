@@ -2058,6 +2058,41 @@ pub enum BridgeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         generation: Option<u64>,
     },
+    GetUpdateState,
+    CheckForUpdate,
+    InstallUpdate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateStatus {
+    Disabled,
+    Idle,
+    Checking,
+    Available,
+    Downloading,
+    Installing,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStateSnapshot {
+    pub current_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    pub status: UpdateStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloaded_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2171,6 +2206,9 @@ pub enum BridgeEvent {
         config_path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    UpdateStateChanged {
+        state: UpdateStateSnapshot,
     },
     BridgeLagged,
 }
@@ -3554,5 +3592,77 @@ mod tests {
         let resp: ExportSessionResponse =
             serde_json::from_value(resp_json.clone()).expect("decodes ExportSessionResponse");
         assert_eq!(serde_json::to_value(&resp).expect("encodes"), resp_json);
+    }
+
+    #[test]
+    fn updater_requests_and_events_roundtrip() {
+        for (req, expected) in [
+            (
+                BridgeRequest::GetUpdateState,
+                json!({ "type": "get_update_state" }),
+            ),
+            (
+                BridgeRequest::CheckForUpdate,
+                json!({ "type": "check_for_update" }),
+            ),
+            (
+                BridgeRequest::InstallUpdate,
+                json!({ "type": "install_update" }),
+            ),
+        ] {
+            let encoded = serde_json::to_value(&req).expect("encodes updater request");
+            assert_eq!(encoded, expected);
+            let decoded: BridgeRequest =
+                serde_json::from_value(expected).expect("decodes updater request");
+            assert_eq!(decoded, req);
+        }
+
+        let snapshot = UpdateStateSnapshot {
+            current_version: "0.1.0".to_string(),
+            commit_sha: Some("abc1234".to_string()),
+            status: UpdateStatus::Downloading,
+            disabled_reason: None,
+            target_version: Some("0.1.1".to_string()),
+            progress_percent: Some(42),
+            downloaded_bytes: Some(420_000),
+            total_bytes: Some(1_000_000),
+            error: None,
+        };
+        let event = BridgeEvent::UpdateStateChanged {
+            state: snapshot.clone(),
+        };
+        let expected_event = json!({
+            "type": "update_state_changed",
+            "state": {
+                "current_version": "0.1.0",
+                "commit_sha": "abc1234",
+                "status": "downloading",
+                "target_version": "0.1.1",
+                "progress_percent": 42,
+                "downloaded_bytes": 420_000,
+                "total_bytes": 1_000_000
+            }
+        });
+        let encoded_event = serde_json::to_value(&event).expect("encodes update_state_changed");
+        assert_eq!(encoded_event, expected_event);
+        let decoded_event: BridgeEvent =
+            serde_json::from_value(expected_event).expect("decodes update_state_changed");
+        assert_eq!(decoded_event, event);
+
+        for (status, wire) in [
+            (UpdateStatus::Disabled, "disabled"),
+            (UpdateStatus::Idle, "idle"),
+            (UpdateStatus::Checking, "checking"),
+            (UpdateStatus::Available, "available"),
+            (UpdateStatus::Downloading, "downloading"),
+            (UpdateStatus::Installing, "installing"),
+            (UpdateStatus::Error, "error"),
+        ] {
+            assert_eq!(serde_json::to_value(status).unwrap(), json!(wire));
+            assert_eq!(
+                serde_json::from_value::<UpdateStatus>(json!(wire)).unwrap(),
+                status
+            );
+        }
     }
 }

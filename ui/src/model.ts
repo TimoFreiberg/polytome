@@ -9,6 +9,7 @@ import type {
   SessionViewSnapshot,
   StoreRecoveryWarning,
   ThemeCatalogEntry,
+  UpdateStateSnapshot,
 } from "./bridge-contract";
 import type { BridgeConnectionState } from "./transport";
 import type {
@@ -133,6 +134,14 @@ export interface Client {
     retryFailedWrites?: boolean;
     onPersistenceDrained?: () => void;
   }) => Promise<void>;
+  drainPersistenceForExit?: (opts?: {
+    flushTimeoutMs?: number;
+    retryFailedWrites?: boolean;
+  }) => Promise<void>;
+  updateState?: () => UpdateStateSnapshot | null;
+  getUpdateState?: () => Promise<UpdateStateSnapshot>;
+  checkForUpdate?: () => Promise<UpdateStateSnapshot>;
+  installUpdate?: () => Promise<UpdateStateSnapshot>;
   hideWindow?: () => Promise<void>;
   syncMenuAccelerators?: (accelerators: Record<string, string>) => Promise<void>;
   rename?: (id: string, title: string) => Promise<void>;

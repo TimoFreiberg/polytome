@@ -1,0 +1,197 @@
+name: Release macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "SemVer bump to apply"
+        required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+  # Optional: uncomment to enable automatic builds on main or nightly schedules.
+  # push:
+  #   branches: [main]
+  # schedule:
+  #   - cron: "0 4 * * *"
+
+concurrency:
+  group: release-macos
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos-arm64:
+    runs-on: macos-15
+    environment: release
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next monotonic SemVer
+        id: version
+        env:
+          BUMP: ${{ inputs.bump || 'patch' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NEXT_VERSION="$(python3 - "$BUMP" <<'PY'
+          import re, subprocess, sys
+
+          bump = sys.argv[1]
+          tags_out = subprocess.check_output(["git", "tag", "--list", "v*"]).decode()
+          versions = []
+          for line in tags_out.splitlines():
+              m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", line.strip())
+              if m:
+                  versions.append(tuple(int(x) for x in m.groups()))
+
+          if not versions:
+              major, minor, patch = (0, 1, 0)
+          else:
+              major, minor, patch = max(versions)
+
+          if bump == "major":
+              major, minor, patch = major + 1, 0, 0
+          elif bump == "minor":
+              minor, patch = minor + 1, 0
+          else:
+              patch += 1
+
+          print(f"{major}.{minor}.{patch}")
+          PY
+          )"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          echo "version=$NEXT_VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$NEXT_VERSION" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "Next release: v$NEXT_VERSION ($SHORT_SHA)"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install UI dependencies
+        run: pnpm --dir ui install --frozen-lockfile
+
+      - name: Run Rust and UI tests
+        run: |
+          cargo test -p pt-bridge -p pt-core
+          pnpm --dir ui check
+          pnpm --dir ui test:unit
+
+      - name: Import macOS signing certificate into temporary keychain
+        env:
+          CERT_P12_BASE64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/polytome-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          CERT_PATH="$RUNNER_TEMP/polytome-cert.p12"
+
+          echo "$CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          rm -f "$CERT_PATH"
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+
+      - name: Build and sign Polytome.app
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          POLYTOME_GIT_SHA: ${{ steps.version.outputs.short_sha }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          ./scripts/build-macos-app.sh
+          codesign --verify --deep --strict target/release/bundle/macos/Polytome.app
+
+      - name: Archive and sign updater bundle
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          SHORT_SHA: ${{ steps.version.outputs.short_sha }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          DIST_DIR="$RUNNER_TEMP/release-dist"
+          mkdir -p "$DIST_DIR"
+
+          # Archive Polytome.app directly (NOT ./Polytome.app) because tauri-plugin-updater
+          # strips the first path component on extraction.
+          COPYFILE_DISABLE=1 tar -czf "$DIST_DIR/Polytome.app.tar.gz" \
+            -C target/release/bundle/macos \
+            Polytome.app
+
+          npx --yes @tauri-apps/cli@2 signer sign \
+            --app-version "$VERSION" \
+            "$DIST_DIR/Polytome.app.tar.gz"
+
+          SIG="$(cat "$DIST_DIR/Polytome.app.tar.gz.sig")"
+          PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/Polytome.app.tar.gz"
+
+          python3 - "$DIST_DIR/latest.json" "$VERSION" "$SHORT_SHA" "$PUB_DATE" "$SIG" "$DOWNLOAD_URL" <<'PY'
+          import json, sys
+
+          out_path, version, sha, pub_date, sig, url = sys.argv[1:7]
+          payload = {
+              "version": version,
+              "notes": f"Polytome v{version} (commit {sha})",
+              "pub_date": pub_date,
+              "platforms": {
+                  "darwin-aarch64": {
+                      "signature": sig.strip(),
+                      "url": url,
+                  }
+              },
+          }
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(payload, f, indent=2)
+              f.write("\n")
+          PY
+          echo "DIST_DIR=$DIST_DIR" >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release atomically
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SHORT_SHA: ${{ steps.version.outputs.short_sha }}
+        run: |
+          gh release create "$TAG" \
+            --draft \
+            --target "${{ github.sha }}" \
+            --title "Polytome $TAG" \
+            --notes "Polytome $TAG (commit \`$SHORT_SHA\`)" \
+            "$DIST_DIR/Polytome.app.tar.gz" \
+            "$DIST_DIR/Polytome.app.tar.gz.sig" \
+            "$DIST_DIR/latest.json"
+
+          gh release edit "$TAG" --draft=false
+
+      - name: Clean up temporary signing keychain
+        if: always()
+        run: |
+          if [[ -n "${KEYCHAIN_PATH:-}" && -f "$KEYCHAIN_PATH" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi

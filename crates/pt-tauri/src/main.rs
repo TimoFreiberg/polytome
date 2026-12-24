@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "macos")]
 mod macos_notifications;
+mod updater;
 
 use pt_core::{
     Core, CoreOptions, QuitFallbackChoice, QuitFallbackOutcome, QuitProbeStart, StreamFrame,
@@ -10,9 +11,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_os = "macos")]
-use std::sync::{OnceLock, Weak};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tauri::{
     ipc::Channel,
     menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu},
@@ -269,6 +268,11 @@ struct CustomMenuItemSpec {
 // from keys.ts via the sync_menu_accelerators RPC (and cleared while recording
 // a shortcut in Settings -> Shortcuts so AppKit never hijacks key capture).
 const CUSTOM_MENU_ITEMS: &[CustomMenuItemSpec] = &[
+    CustomMenuItemSpec {
+        id: "checkForUpdates",
+        label: "Check for Updates…",
+        accelerator: None,
+    },
     CustomMenuItemSpec {
         id: "openAppearance",
         label: "Settings…",
@@ -600,6 +604,7 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
     // Explicit macOS application menu omitting File -> Print (Cmd+P) and Window -> Close (Cmd+W)
     // so Cmd+P stays free for Project Picker and Cmd+W closes the active tab or transcript.
     // Custom items start without hardcoded accelerators and sync live bindings from keys.ts.
+    let check_for_updates = custom_menu_item(app, "checkForUpdates")?;
     let settings = custom_menu_item(app, "openAppearance")?;
     let app_menu = Submenu::with_items(
         app,
@@ -607,6 +612,7 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
         true,
         &[
             &PredefinedMenuItem::about(app, Some("About Polytome"), None)?,
+            &check_for_updates,
             &PredefinedMenuItem::separator(app)?,
             &settings,
             &PredefinedMenuItem::separator(app)?,
@@ -1139,16 +1145,34 @@ fn wire_macos_notification_activation(
     })
 }
 
+fn commit_update_restart_state(
+    is_quitting: &AtomicBool,
+    relaunch_bundle_path: &Mutex<Option<PathBuf>>,
+    core: Option<&Core>,
+    bundle_path: PathBuf,
+) {
+    if let Ok(mut slot) = relaunch_bundle_path.lock() {
+        *slot = Some(bundle_path);
+    }
+    is_quitting.store(true, Ordering::SeqCst);
+    if let Some(core) = core {
+        core.mark_quitting();
+    }
+}
+
 fn main() {
     if let Some(code) = pt_core::maybe_run_env_probe_cli() {
         std::process::exit(code);
     }
     let is_quitting = Arc::new(AtomicBool::new(false));
     let is_quitting_for_setup = Arc::clone(&is_quitting);
+    let relaunch_bundle_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let relaunch_bundle_path_for_setup = Arc::clone(&relaunch_bundle_path);
     let fallback_dialog_open = Arc::new(AtomicBool::new(false));
     let unresponsive_quit_arm = Arc::new(UnresponsiveQuitArm::new());
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .menu(build_app_menu)
         .on_menu_event(|app, event| {
             let core = app.try_state::<Arc<Core>>();
@@ -1163,6 +1187,7 @@ fn main() {
         ])
         .setup(move |app| {
             let mut options = CoreOptions::default();
+            let core_slot: Arc<OnceLock<Weak<Core>>> = Arc::new(OnceLock::new());
             {
                 let quit_handle = app.handle().clone();
                 let quitting_flag = Arc::clone(&is_quitting_for_setup);
@@ -1170,6 +1195,43 @@ fn main() {
                     quitting_flag.store(true, Ordering::SeqCst);
                     quit_handle.exit(0);
                 }));
+            }
+            let updater_service = {
+                let core_slot_emit = Arc::clone(&core_slot);
+                let core_slot_restart = Arc::clone(&core_slot);
+                let quitting_flag = Arc::clone(&is_quitting_for_setup);
+                let relaunch_slot = Arc::clone(&relaunch_bundle_path_for_setup);
+                let restart_handle = app.handle().clone();
+                updater::UpdaterService::new(
+                    app.handle().clone(),
+                    Arc::new(move |state| {
+                        if let Some(core) = core_slot_emit.get().and_then(Weak::upgrade) {
+                            core.emit_update_state_changed(state);
+                        }
+                    }),
+                    Arc::new(move |bundle_path| {
+                        let core = core_slot_restart.get().and_then(Weak::upgrade);
+                        commit_update_restart_state(
+                            &quitting_flag,
+                            &relaunch_slot,
+                            core.as_deref(),
+                            bundle_path,
+                        );
+                        restart_handle.exit(0);
+                    }),
+                )
+            };
+            {
+                let svc = Arc::clone(&updater_service);
+                options.on_get_update_state = Some(Arc::new(move || svc.get_state()));
+            }
+            {
+                let svc = Arc::clone(&updater_service);
+                options.on_check_for_update = Some(Arc::new(move || svc.check_for_update()));
+            }
+            {
+                let svc = Arc::clone(&updater_service);
+                options.on_install_update = Some(Arc::new(move || svc.install_update()));
             }
             {
                 let hide_handle = app.handle().clone();
@@ -1205,8 +1267,6 @@ fn main() {
                     }));
             }
             #[cfg(target_os = "macos")]
-            let core_slot: Arc<OnceLock<Weak<Core>>> = Arc::new(OnceLock::new());
-            #[cfg(target_os = "macos")]
             {
                 let handle = app.handle().clone();
                 options.on_badge_count_change = Some(Arc::new(move |count: usize| {
@@ -1234,10 +1294,9 @@ fn main() {
                     Some(Arc::new(move |sound| preview_bridge.preview_sound(&sound)));
             }
             let core = Arc::new(tauri::async_runtime::block_on(Core::with_options(options))?);
-            #[cfg(target_os = "macos")]
-            {
-                let _ = core_slot.set(Arc::downgrade(&core));
-            }
+            let _ = core_slot.set(Arc::downgrade(&core));
+            app.manage(Arc::clone(&updater_service));
+            updater_service.start_background_checks();
             let mut rx = core.subscribe();
             app.manage(Arc::clone(&core));
             let win_cfg = app
@@ -1389,6 +1448,13 @@ fn main() {
                 if let Some(core) = app_handle.try_state::<Arc<Core>>() {
                     core.mark_quitting();
                     core.close_all_terminals();
+                }
+                if let Some(bundle_path) = relaunch_bundle_path
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take())
+                {
+                    let _ = updater::spawn_relaunch_app(&bundle_path);
                 }
             }
             _ => {}
@@ -2645,5 +2711,31 @@ mod tests {
         super::save_window_geometry(&path, &clamped_extreme);
         assert_eq!(super::load_window_geometry(&path), Some(clamped_extreme));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn check_for_updates_menu_item_and_update_commit_restart_state() {
+        assert_eq!(
+            super::menu_action_for_id("checkForUpdates"),
+            Some("checkForUpdates")
+        );
+
+        let is_quitting = std::sync::atomic::AtomicBool::new(false);
+        let relaunch_slot: std::sync::Mutex<Option<std::path::PathBuf>> =
+            std::sync::Mutex::new(None);
+        assert!(!is_quitting.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(relaunch_slot.lock().unwrap().is_none());
+
+        super::commit_update_restart_state(
+            &is_quitting,
+            &relaunch_slot,
+            None,
+            std::path::PathBuf::from("/Applications/Polytome.app"),
+        );
+        assert!(is_quitting.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            relaunch_slot.lock().unwrap().as_deref(),
+            Some(std::path::Path::new("/Applications/Polytome.app"))
+        );
     }
 }

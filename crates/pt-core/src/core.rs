@@ -29,8 +29,8 @@ use pt_bridge::{
     SessionSearchEntry,
     SessionSearchEntryKind, SessionSummary, SessionViewSnapshot, ShowDesktopNotificationResponse,
     SnapshotReplaceReason, SshHostConfig, StoreRecoveryWarning, TerminalListResponse,
-    UndoArchiveSessionResponse, UnsubscribeSessionResponse, WaitingInterrogativeSummary,
-    WarmCacheStatus,
+    UndoArchiveSessionResponse, UnsubscribeSessionResponse, UpdateStateSnapshot, UpdateStatus,
+    WaitingInterrogativeSummary, WarmCacheStatus,
 };
 use pt_client::{
     classify_turn_outcome, now_ms,
@@ -137,6 +137,11 @@ struct QuitState {
 pub type ConfirmQuitHandler = Arc<dyn Fn() + Send + Sync>;
 pub type SyncMenuAcceleratorsHandler =
     Arc<dyn Fn(u64, u64, std::collections::BTreeMap<String, String>) + Send + Sync>;
+pub type GetUpdateStateHandler = Arc<dyn Fn() -> UpdateStateSnapshot + Send + Sync>;
+pub type CheckForUpdateHandler =
+    Arc<dyn Fn() -> Result<UpdateStateSnapshot, RpcError> + Send + Sync>;
+pub type InstallUpdateHandler =
+    Arc<dyn Fn() -> Result<UpdateStateSnapshot, RpcError> + Send + Sync>;
 
 /// Options controlling how [`Core`] locates state, data and the Polytoken binary.
 #[derive(Clone)]
@@ -155,6 +160,9 @@ pub struct CoreOptions {
     pub on_badge_count_change: Option<BadgeCountHandler>,
     pub on_confirm_quit: Option<ConfirmQuitHandler>,
     pub on_sync_menu_accelerators: Option<SyncMenuAcceleratorsHandler>,
+    pub on_get_update_state: Option<GetUpdateStateHandler>,
+    pub on_check_for_update: Option<CheckForUpdateHandler>,
+    pub on_install_update: Option<InstallUpdateHandler>,
 }
 
 impl std::fmt::Debug for CoreOptions {
@@ -198,6 +206,9 @@ impl std::fmt::Debug for CoreOptions {
                 "on_sync_menu_accelerators",
                 &self.on_sync_menu_accelerators.is_some(),
             )
+            .field("on_get_update_state", &self.on_get_update_state.is_some())
+            .field("on_check_for_update", &self.on_check_for_update.is_some())
+            .field("on_install_update", &self.on_install_update.is_some())
             .finish()
     }
 }
@@ -219,6 +230,9 @@ impl Default for CoreOptions {
             on_badge_count_change: None,
             on_confirm_quit: None,
             on_sync_menu_accelerators: None,
+            on_get_update_state: None,
+            on_check_for_update: None,
+            on_install_update: None,
         }
     }
 }
@@ -499,6 +513,9 @@ impl Core {
             on_badge_count_change: options.on_badge_count_change,
             on_confirm_quit: options.on_confirm_quit,
             on_sync_menu_accelerators: options.on_sync_menu_accelerators,
+            on_get_update_state: options.on_get_update_state,
+            on_check_for_update: options.on_check_for_update,
+            on_install_update: options.on_install_update,
             backend_incarnation_id: uuid::Uuid::new_v4().to_string(),
             next_client_epoch: AtomicU64::new(0),
             next_ssh_prefs_gen: AtomicU64::new(0),
@@ -708,6 +725,12 @@ impl Core {
             state.active_probe = None;
             state.unresponsive_quit_armed_until = None;
         }
+    }
+
+    /// Broadcasts an updater state change to all subscribed UI clients.
+    pub fn emit_update_state_changed(&self, state: UpdateStateSnapshot) {
+        self.inner
+            .emit_event(BridgeEvent::UpdateStateChanged { state });
     }
 
     /// Returns whether a native quit fallback dialog is currently open.
@@ -976,6 +999,9 @@ pub(crate) struct Inner {
     on_badge_count_change: Option<BadgeCountHandler>,
     on_confirm_quit: Option<ConfirmQuitHandler>,
     on_sync_menu_accelerators: Option<SyncMenuAcceleratorsHandler>,
+    on_get_update_state: Option<GetUpdateStateHandler>,
+    on_check_for_update: Option<CheckForUpdateHandler>,
+    on_install_update: Option<InstallUpdateHandler>,
     backend_incarnation_id: String,
     next_client_epoch: AtomicU64,
     next_ssh_prefs_gen: AtomicU64,
@@ -8279,6 +8305,57 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             }
             encode(AckResponse::default())
         }
+        BridgeRequest::GetUpdateState => {
+            let snapshot = if let Some(handler) = inner.on_get_update_state.clone() {
+                tokio::task::spawn_blocking(move || handler())
+                    .await
+                    .unwrap_or_else(|_| default_disabled_update_state())
+            } else {
+                default_disabled_update_state()
+            };
+            encode(snapshot)
+        }
+        BridgeRequest::CheckForUpdate => {
+            let snapshot = if let Some(handler) = inner.on_check_for_update.clone() {
+                tokio::task::spawn_blocking(move || handler())
+                    .await
+                    .map_err(|_| rpc_error("internal_error", "update check task failed"))??
+            } else {
+                default_disabled_update_state()
+            };
+            encode(snapshot)
+        }
+        BridgeRequest::InstallUpdate => {
+            let snapshot = if let Some(handler) = inner.on_install_update.clone() {
+                tokio::task::spawn_blocking(move || handler())
+                    .await
+                    .map_err(|_| rpc_error("internal_error", "update install task failed"))??
+            } else {
+                return Err(rpc_error(
+                    "updater_disabled",
+                    "Updates are not available in this build.",
+                ));
+            };
+            encode(snapshot)
+        }
+    }
+}
+
+fn default_disabled_update_state() -> UpdateStateSnapshot {
+    let commit_sha = option_env!("POLYTOME_GIT_SHA")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    UpdateStateSnapshot {
+        current_version: env!("CARGO_PKG_VERSION").to_string(),
+        commit_sha,
+        status: UpdateStatus::Disabled,
+        disabled_reason: Some("development build".to_string()),
+        target_version: None,
+        progress_percent: None,
+        downloaded_bytes: None,
+        total_bytes: None,
+        error: None,
     }
 }
 
@@ -19690,6 +19767,130 @@ mod tests {
         );
 
         sim.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn updater_rpcs_default_to_disabled_without_handlers() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-updater-default-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let core = Core::with_options(CoreOptions {
+            state_dir_override: Some(tmp.join("state")),
+            polytoken_data_dir_override: Some(tmp.join("data")),
+            polytoken_config_dir_override: Some(tmp.join("config")),
+            ..CoreOptions::default()
+        })
+        .await
+        .expect("core init");
+
+        let state_res = core.rpc(json!({ "type": "get_update_state" })).await;
+        assert_eq!(state_res["ok"], json!(true));
+        let snap: UpdateStateSnapshot =
+            serde_json::from_value(state_res["data"].clone()).expect("decode state");
+        assert_eq!(snap.status, UpdateStatus::Disabled);
+        assert_eq!(snap.current_version, env!("CARGO_PKG_VERSION"));
+
+        let check_res = core.rpc(json!({ "type": "check_for_update" })).await;
+        assert_eq!(check_res["ok"], json!(true));
+        let check_snap: UpdateStateSnapshot =
+            serde_json::from_value(check_res["data"].clone()).expect("decode check");
+        assert_eq!(check_snap.status, UpdateStatus::Disabled);
+
+        let install_res = core.rpc(json!({ "type": "install_update" })).await;
+        assert_eq!(install_res["ok"], json!(false));
+        assert_eq!(install_res["error"]["code"], json!("updater_disabled"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn updater_rpcs_route_callbacks_and_forward_events() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-updater-callbacks-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let shared_state = Arc::new(StdMutex::new(UpdateStateSnapshot {
+            current_version: "0.1.0".to_string(),
+            commit_sha: Some("deadbee".to_string()),
+            status: UpdateStatus::Idle,
+            disabled_reason: None,
+            target_version: None,
+            progress_percent: None,
+            downloaded_bytes: None,
+            total_bytes: None,
+            error: None,
+        }));
+
+        let get_state = Arc::clone(&shared_state);
+        let check_state = Arc::clone(&shared_state);
+        let install_state = Arc::clone(&shared_state);
+        let core = Core::with_options(CoreOptions {
+            state_dir_override: Some(tmp.join("state")),
+            polytoken_data_dir_override: Some(tmp.join("data")),
+            polytoken_config_dir_override: Some(tmp.join("config")),
+            on_get_update_state: Some(Arc::new(move || get_state.lock().unwrap().clone())),
+            on_check_for_update: Some(Arc::new(move || {
+                let mut s = check_state.lock().unwrap();
+                s.status = UpdateStatus::Available;
+                s.target_version = Some("0.1.1".to_string());
+                Ok(s.clone())
+            })),
+            on_install_update: Some(Arc::new(move || {
+                let mut s = install_state.lock().unwrap();
+                s.status = UpdateStatus::Error;
+                s.error = Some("network timeout".to_string());
+                Ok(s.clone())
+            })),
+            ..CoreOptions::default()
+        })
+        .await
+        .expect("core init");
+
+        let mut rx = core.subscribe();
+
+        let res = core.rpc(json!({ "type": "get_update_state" })).await;
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["data"]["status"], json!("idle"));
+        assert_eq!(res["data"]["commit_sha"], json!("deadbee"));
+
+        let res = core.rpc(json!({ "type": "check_for_update" })).await;
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["data"]["status"], json!("available"));
+        assert_eq!(res["data"]["target_version"], json!("0.1.1"));
+
+        let res = core.rpc(json!({ "type": "install_update" })).await;
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["data"]["status"], json!("error"));
+        assert_eq!(res["data"]["error"], json!("network timeout"));
+
+        let emitted = UpdateStateSnapshot {
+            current_version: "0.1.0".to_string(),
+            commit_sha: Some("deadbee".to_string()),
+            status: UpdateStatus::Downloading,
+            disabled_reason: None,
+            target_version: Some("0.1.1".to_string()),
+            progress_percent: Some(55),
+            downloaded_bytes: Some(550),
+            total_bytes: Some(1000),
+            error: None,
+        };
+        core.emit_update_state_changed(emitted.clone());
+
+        let event = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let val = rx.recv().await.expect("recv event");
+                if val["type"] == json!("update_state_changed") {
+                    return val;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for update_state_changed");
+        assert_eq!(event["state"]["status"], json!("downloading"));
+        assert_eq!(event["state"]["progress_percent"], json!(55));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

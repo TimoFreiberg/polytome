@@ -116,6 +116,7 @@ export const BUILTIN_COMMANDS = [
     when: requiresSession,
   },
   { id: "openAppearance", title: "Appearance & theme", category: "General", keywords: "preferences settings colors dark light", defaultKeys: [`${primaryMod}+Comma`] },
+  { id: "checkForUpdates", title: "Check for updates", category: "General", keywords: "update upgrade version release", defaultKeys: [] },
   { id: "shortcuts", title: "Keyboard shortcuts", category: "General", defaultKeys: [`${primaryMod}+Slash`] },
   { id: "zoomIn", title: "Increase font size", category: "General", defaultKeys: [`${primaryMod}+Equal`, `${primaryMod}+Shift+Equal`, `${primaryMod}+NumpadAdd`] },
   { id: "zoomOut", title: "Decrease font size", category: "General", defaultKeys: [`${primaryMod}+Minus`, `${primaryMod}+NumpadSubtract`] },

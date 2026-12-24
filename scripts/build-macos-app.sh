@@ -12,24 +12,48 @@ elif [[ -n "${1:-}" ]]; then
   exit 1
 fi
 
+APP_VERSION="${APP_VERSION:-${POLYTOME_VERSION:-0.1.0}}"
+APP_DISPLAY_NAME="${APP_DISPLAY_NAME:-Polytome}"
+APP_NAME="${APP_NAME:-${APP_DISPLAY_NAME}.app}"
+APP_BUNDLE_ID="${APP_BUNDLE_ID:-dev.timo.polytoken-gui}"
+GIT_SHA="${POLYTOME_GIT_SHA:-$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo "")}"
+SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY:-${CODESIGN_IDENTITY:--}}"
+
+# Merge injected version (and optional bundle identifier / updater overrides) into TAURI_CONFIG
+# so `tauri-plugin-updater` compares against the exact built version.
+MERGED_TAURI_CONFIG="$(python3 - "$APP_VERSION" "$APP_BUNDLE_ID" "${TAURI_CONFIG:-}" <<'PY'
+import json, sys
+
+version, bundle_id, existing = sys.argv[1], sys.argv[2], sys.argv[3]
+cfg = json.loads(existing) if existing.strip() else {}
+cfg["version"] = version
+if bundle_id and bundle_id != "dev.timo.polytoken-gui":
+    cfg["identifier"] = bundle_id
+print(json.dumps(cfg))
+PY
+)"
+
+export POLYTOME_GIT_SHA="$GIT_SHA"
+export TAURI_CONFIG="$MERGED_TAURI_CONFIG"
+
 if [[ "$FAST" -eq 1 ]]; then
+  export POLYTOME_DISABLE_UPDATER="${POLYTOME_DISABLE_UPDATER:-1}"
   echo "==> Building SolidJS frontend bundle (fast)..."
   pnpm --dir "$ROOT/ui" run build:fast
 
-  echo "==> Building fast-app Rust binary (pt-tauri)..."
+  echo "==> Building fast-app Rust binary (pt-tauri, version $APP_VERSION, sha ${GIT_SHA:-none})..."
   CARGO_TARGET_DIR="$TARGET_DIR" cargo build --profile fast-app -p pt-tauri
   TAURI_BIN="$TARGET_DIR/fast-app/pt-tauri"
 else
   echo "==> Building SolidJS frontend bundle..."
   pnpm --dir "$ROOT/ui" build
 
-  echo "==> Building release Rust binary (pt-tauri)..."
+  echo "==> Building release Rust binary (pt-tauri, version $APP_VERSION, sha ${GIT_SHA:-none})..."
   CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release -p pt-tauri
   TAURI_BIN="$TARGET_DIR/release/pt-tauri"
 fi
 
-APP_NAME="Polytome.app"
-BUNDLE_DIR="$TARGET_DIR/release/bundle/macos/$APP_NAME"
+BUNDLE_DIR="${BUNDLE_OUTPUT_DIR:-$TARGET_DIR/release/bundle/macos}/$APP_NAME"
 rm -rf "$BUNDLE_DIR"
 mkdir -p "$BUNDLE_DIR/Contents/MacOS" "$BUNDLE_DIR/Contents/Resources"
 
@@ -56,7 +80,7 @@ if [[ -f "$ICON_SRC" ]] && command -v sips >/dev/null 2>&1 && command -v iconuti
   fi
 fi
 
-cat > "$BUNDLE_DIR/Contents/Info.plist" << 'PLIST'
+cat > "$BUNDLE_DIR/Contents/Info.plist" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -64,23 +88,23 @@ cat > "$BUNDLE_DIR/Contents/Info.plist" << 'PLIST'
   <key>CFBundleDevelopmentRegion</key>
   <string>English</string>
   <key>CFBundleDisplayName</key>
-  <string>Polytome</string>
+  <string>${APP_DISPLAY_NAME}</string>
   <key>CFBundleExecutable</key>
   <string>pt-tauri</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>dev.timo.polytoken-gui</string>
+  <string>${APP_BUNDLE_ID}</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>Polytome</string>
+  <string>${APP_DISPLAY_NAME}</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>0.1.0</string>
+  <string>${APP_VERSION}</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
@@ -89,8 +113,14 @@ cat > "$BUNDLE_DIR/Contents/Info.plist" << 'PLIST'
 </plist>
 PLIST
 
-if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$BUNDLE_DIR" >/dev/null 2>&1 || true
+if [[ "$FAST" -eq 1 ]]; then
+  if command -v codesign >/dev/null 2>&1; then
+    codesign --force --deep --sign "$SIGNING_IDENTITY" "$BUNDLE_DIR" >/dev/null 2>&1 || true
+  fi
+else
+  echo "==> Signing macOS app bundle with identity: $SIGNING_IDENTITY"
+  codesign --force --deep --sign "$SIGNING_IDENTITY" "$BUNDLE_DIR"
+  codesign --verify --deep --strict "$BUNDLE_DIR"
 fi
 
-echo "==> Built macOS app bundle: $BUNDLE_DIR"
+echo "==> Built macOS app bundle: $BUNDLE_DIR (v${APP_VERSION}, sha ${GIT_SHA:-none})"

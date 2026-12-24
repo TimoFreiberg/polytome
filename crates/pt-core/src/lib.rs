@@ -16,10 +16,12 @@ pub mod watcher;
 
 pub use config_watch::ConfigWatcherStatus;
 pub use core::{
-    Core, CoreOptions, DesktopNotificationRequest, QuitFallbackChoice, QuitFallbackOutcome,
-    QuitProbeStart,
+    CheckForUpdateHandler, Core, CoreOptions, DesktopNotificationRequest, GetUpdateStateHandler,
+    InstallUpdateHandler, QuitFallbackChoice, QuitFallbackOutcome, QuitProbeStart,
 };
-pub use pt_bridge::{AppMode, BridgeEvent, StreamFrame};
+pub use pt_bridge::{
+    AppMode, BridgeEvent, RpcError, StreamFrame, UpdateStateSnapshot, UpdateStatus,
+};
 pub use pt_fleet::{maybe_run_env_probe_cli, resolve_polytoken_config_root};
 pub use pty::{PtyError, PtyManager};
 pub use stream_hub::{PushStats, StreamHub, StreamSubscription, DEFAULT_STREAM_CAPACITY};

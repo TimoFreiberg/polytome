@@ -22,6 +22,7 @@ import type {
   SessionSummary,
   SessionViewSnapshot,
   TranscriptItem,
+  UpdateStateSnapshot,
 } from "./bridge-contract";
 
 export type TurnContentOrderItem =
@@ -438,6 +439,9 @@ export interface BridgeResponseMap {
   confirm_quit: AckResponse;
   hide_window: { hidden: boolean };
   sync_menu_accelerators: AckResponse;
+  get_update_state: UpdateStateSnapshot;
+  check_for_update: UpdateStateSnapshot;
+  install_update: UpdateStateSnapshot;
 }
 
 export type BridgeResponseFor<R extends { type: keyof BridgeResponseMap }> =

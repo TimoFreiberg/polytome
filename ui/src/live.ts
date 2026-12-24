@@ -12,6 +12,7 @@ import type {
   ArchivedSessionEntry,
   StoreRecoveryWarning,
   TranscriptItem,
+  UpdateStateSnapshot,
 } from "./bridge-contract";
 import type { ArchiveSessionResponse } from "./responses";
 import {
@@ -1458,6 +1459,8 @@ export async function live(): Promise<Live> {
   const [storeRecoveryWarnings, setStoreRecoveryWarnings] = createSignal<
     StoreRecoveryWarning[]
   >([]);
+  const [updateState, setUpdateState] =
+    createSignal<UpdateStateSnapshot | null>(null);
   let hostsEventEpoch = 0;
   let configWatcherEventEpoch = 0;
   const inFlightSnapshotBuffers = new Map<
@@ -1920,6 +1923,10 @@ export async function live(): Promise<Live> {
       });
       return;
     }
+    if (e.type === "update_state_changed") {
+      setUpdateState(e.state);
+      return;
+    }
     if (e.type === "sessions_updated") {
       fleetEventEpoch += 1;
       const fleet = reconcileFleetUpdate(
@@ -2309,6 +2316,13 @@ export async function live(): Promise<Live> {
     rawPutStoreEntry("dirty_buffers", key, snapshot),
   );
   hydrateDirtyBuffers(boot.client_store?.dirty_buffers);
+  void call({ type: "get_update_state" })
+    .then((snap) => {
+      if (!disposed && snap && typeof snap.status === "string") {
+        setUpdateState(snap);
+      }
+    })
+    .catch(() => {});
   const putStore: Live["putStore"] = (namespace, key, value) =>
     enqueueStoreWrite(namespace, key, value);
   const savePrefs: Live["savePrefs"] = async (patch) => {
@@ -3148,6 +3162,140 @@ export async function live(): Promise<Live> {
         type: "ack_quit_probe",
         ...(probeGen !== undefined ? { probe_gen: probeGen } : {}),
       });
+    },
+    drainPersistenceForExit: async (opts) => {
+      const timeoutMs = opts?.flushTimeoutMs ?? 5000;
+      flushPendingDraftWrites();
+      flushPendingRecoveryWrites();
+      if (opts?.retryFailedWrites) {
+        const prefPatch: Record<string, unknown> = {};
+        let hasPrefPatch = false;
+        let sshHostsRetry: { hosts: SshHostInput[]; writeId?: number } | null =
+          null;
+        for (const [k, failed] of prefWriteFailures) {
+          if (pendingPrefWrites.has(k)) continue;
+          if (failed.kind === "ssh_hosts") {
+            sshHostsRetry = { hosts: failed.hosts, writeId: failed.writeId };
+          } else {
+            prefPatch[k] = failed.value;
+            hasPrefPatch = true;
+          }
+        }
+        if (hasPrefPatch) {
+          void savePrefs(
+            prefPatch as Partial<ClientStoreSnapshot["preferences"]>,
+          ).catch(() => {});
+        }
+        if (sshHostsRetry !== null) {
+          void configureSshHosts(sshHostsRetry.hosts, {
+            writeId: sshHostsRetry.writeId,
+          }).catch(() => {});
+        }
+        for (const [queueKey, failed] of storeWriteFailures) {
+          if (latestStoreWriteSeq.get(queueKey) !== failed.seq) continue;
+          void enqueueStoreWrite(
+            failed.namespace,
+            failed.key,
+            failed.value,
+          ).catch(() => {});
+        }
+        void retryAllFailedDraftWrites();
+        void retryFailedRecoveryWrites();
+      }
+      const deadline = Date.now() + timeoutMs;
+      while (true) {
+        flushPendingDraftWrites();
+        flushPendingRecoveryWrites();
+        const pending: Promise<void>[] = [
+          prefWriteTail,
+          ...storeWriteTails.values(),
+          ...getPendingDraftWritePromises(),
+          ...getPendingRecoveryWritePromises(),
+        ];
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          const err = new Error(
+            "Timed out waiting for pending settings, drafts, and recovery writes to finish.",
+          );
+          err.name = "PersistenceQuitError";
+          throw err;
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeoutPromise = new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), remaining);
+        });
+        const settled = await Promise.race([
+          Promise.all(pending).then(() => "drained" as const),
+          timeoutPromise,
+        ]);
+        if (timer !== undefined) clearTimeout(timer);
+        if (settled === "timeout") {
+          const err = new Error(
+            "Timed out waiting for pending settings, drafts, and recovery writes to finish.",
+          );
+          err.name = "PersistenceQuitError";
+          throw err;
+        }
+        flushPendingDraftWrites();
+        flushPendingRecoveryWrites();
+        const nextPending: Promise<void>[] = [
+          prefWriteTail,
+          ...storeWriteTails.values(),
+          ...getPendingDraftWritePromises(),
+          ...getPendingRecoveryWritePromises(),
+        ];
+        if (
+          nextPending.length === pending.length &&
+          nextPending.every((p, idx) => p === pending[idx])
+        ) {
+          break;
+        }
+      }
+      const draftFailures = getAllDraftWriteFailures();
+      const recoveryFailures = getRecoveryWriteFailures();
+      if (
+        prefWriteFailures.size > 0 ||
+        storeWriteFailures.size > 0 ||
+        draftFailures.length > 0 ||
+        recoveryFailures.length > 0
+      ) {
+        const reasons = [
+          ...[...prefWriteFailures.values()].map((f) => f.error),
+          ...[...storeWriteFailures.values()].map((f) => f.error),
+          ...draftFailures.map((f) => f.error),
+          ...recoveryFailures.map((f) => f.error),
+        ];
+        const first = reasons[0] ?? "Persistence failed";
+        const extra =
+          reasons.length > 1 ? ` (+${reasons.length - 1} more)` : "";
+        const err = new Error(
+          `Failed to save settings, drafts, or editor recovery state before quitting: ${first}${extra}`,
+        );
+        err.name = "PersistenceQuitError";
+        throw err;
+      }
+    },
+    updateState,
+    getUpdateState: async () => {
+      const snap = await call({ type: "get_update_state" });
+      if (!disposed && snap && typeof snap.status === "string") {
+        setUpdateState(snap);
+      }
+      return snap;
+    },
+    checkForUpdate: async () => {
+      const snap = await call({ type: "check_for_update" });
+      if (!disposed && snap && typeof snap.status === "string") {
+        setUpdateState(snap);
+      }
+      return snap;
+    },
+    installUpdate: async () => {
+      const snap = await call({ type: "install_update" });
+      if (!disposed && snap && typeof snap.status === "string") {
+        setUpdateState(snap);
+      }
+      return snap;
     },
     confirmQuit: async (opts) => {
       const ignorePersistence = Boolean(opts?.ignorePersistenceFailures);
