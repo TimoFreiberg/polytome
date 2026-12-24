@@ -24,6 +24,8 @@ use crate::sse::WireFrame;
 pub const DEFAULT_MAX_BASELINE_HISTORY_PAGES: usize = 100;
 pub const DEFAULT_BASELINE_HISTORY_PAGE_SIZE: u64 = 500;
 pub const DEFAULT_INBOUND_SSE_CAPACITY: usize = 512;
+pub const DEFAULT_OUTBOUND_EVENT_CAPACITY: usize = 256;
+pub const DEFAULT_TURN_DELTA_COALESCE_INTERVAL: Duration = Duration::from_millis(24);
 
 enum ProjectedMetaUpdate {
     Unchanged,
@@ -113,6 +115,14 @@ impl SessionSubscriber {
 
     pub fn summary(&self) -> SessionSummary {
         self.lock_reducer().summary()
+    }
+
+    pub fn has_dirty_turns(&self) -> bool {
+        self.lock_reducer().has_dirty_turns()
+    }
+
+    pub fn flush_dirty_turns(&self) -> Vec<BridgeEvent> {
+        self.lock_reducer().flush_dirty_turns()
     }
 
     pub fn activity_machine(&self) -> SessionActivityMachine {
@@ -568,6 +578,8 @@ pub struct SessionSubscriberConfig {
     pub initial_reload_status: Option<SessionReloadStatus>,
     pub max_baseline_history_pages: usize,
     pub baseline_history_page_size: u64,
+    pub outbound_event_capacity: usize,
+    pub turn_delta_coalesce_interval: Duration,
 }
 
 impl Default for SessionSubscriberConfig {
@@ -579,6 +591,8 @@ impl Default for SessionSubscriberConfig {
             initial_reload_status: None,
             max_baseline_history_pages: DEFAULT_MAX_BASELINE_HISTORY_PAGES,
             baseline_history_page_size: DEFAULT_BASELINE_HISTORY_PAGE_SIZE,
+            outbound_event_capacity: DEFAULT_OUTBOUND_EVENT_CAPACITY,
+            turn_delta_coalesce_interval: DEFAULT_TURN_DELTA_COALESCE_INTERVAL,
         }
     }
 }
@@ -598,7 +612,7 @@ enum Inbound {
 /// Background dual-stream subscription (`/events?after=` + `/events`) with auto-resync.
 pub struct SessionSubscription {
     subscriber: Arc<SessionSubscriber>,
-    events: mpsc::UnboundedReceiver<BridgeEvent>,
+    events: mpsc::Receiver<BridgeEvent>,
     control: mpsc::UnboundedSender<SubscriptionControl>,
     task: JoinHandle<()>,
 }
@@ -668,8 +682,12 @@ impl SessionSubscription {
         let _ = self.control.send(SubscriptionControl::Resync(reason));
     }
 
-    pub async fn shutdown(mut self) {
+    pub fn request_stop(&self) {
         let _ = self.control.send(SubscriptionControl::Stop);
+    }
+
+    pub async fn shutdown(mut self) {
+        self.request_stop();
         let _ = (&mut self.task).await;
     }
 }
@@ -699,12 +717,26 @@ pub async fn start_subscription(
     if config.initial_reload_status.is_some() {
         subscriber.seed_reload_status(config.initial_reload_status);
     }
-    let (events_tx, events_rx) = mpsc::unbounded_channel();
+    let outbound_capacity = config.outbound_event_capacity.max(1);
+    let (events_tx, events_rx) = mpsc::channel(outbound_capacity);
     let baseline_events = subscriber
         .load_baseline(SnapshotReplaceReason::Initial)
         .await?;
+    let mut initial_events = Vec::new();
+    let mut overflow = false;
     for event in baseline_events {
-        let _ = events_tx.send(event);
+        if overflow {
+            initial_events.push(event);
+            continue;
+        }
+        match events_tx.try_send(event) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(event)) => {
+                overflow = true;
+                initial_events.push(event);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => break,
+        }
     }
     let sync_stream = subscriber
         .client
@@ -713,11 +745,14 @@ pub async fn start_subscription(
     let daemon_stream = subscriber.client.open_daemon_event_stream().await?;
     let (control_tx, control_rx) = mpsc::unbounded_channel();
     let delay = Duration::from_millis(config.reconnect_delay_ms.max(1));
+    let coalesce_interval = config.turn_delta_coalesce_interval;
     let task = tokio::spawn(run_subscription(
         subscriber.clone(),
         events_tx,
         control_rx,
         delay,
+        coalesce_interval,
+        initial_events,
         sync_stream,
         daemon_stream,
     ));
@@ -729,16 +764,61 @@ pub async fn start_subscription(
     })
 }
 
-fn forward(
-    events_tx: &mpsc::UnboundedSender<BridgeEvent>,
+/// Forward events onto the bounded outbound channel with backpressure, never dropping
+/// events and never blocking `SubscriptionControl::Stop`.
+async fn forward_events(
+    events_tx: &mpsc::Sender<BridgeEvent>,
+    control_rx: &mut mpsc::UnboundedReceiver<SubscriptionControl>,
+    pending_resync: &mut Option<SnapshotReplaceReason>,
     events: Vec<BridgeEvent>,
 ) -> bool {
     for event in events {
-        if events_tx.send(event).is_err() {
-            return false;
-        }
+        let permit = loop {
+            tokio::select! {
+                biased;
+                control = control_rx.recv() => match control {
+                    None | Some(SubscriptionControl::Stop) => return false,
+                    Some(SubscriptionControl::Resync(reason)) => {
+                        *pending_resync = Some(match pending_resync.take() {
+                            Some(existing) => merge_resync_reason(existing, reason),
+                            None => reason,
+                        });
+                    }
+                },
+                permit = events_tx.reserve() => match permit {
+                    Ok(permit) => break permit,
+                    Err(_) => return false,
+                }
+            }
+        };
+        permit.send(event);
     }
     true
+}
+
+fn arm_flush_deadline(
+    subscriber: &SessionSubscriber,
+    coalesce_interval: Duration,
+    flush_deadline: &mut Option<tokio::time::Instant>,
+) {
+    if subscriber.has_dirty_turns() {
+        if flush_deadline.is_none() {
+            *flush_deadline = Some(tokio::time::Instant::now() + coalesce_interval);
+        }
+    } else {
+        *flush_deadline = None;
+    }
+}
+
+fn flush_dirty_best_effort(
+    subscriber: &SessionSubscriber,
+    events_tx: &mpsc::Sender<BridgeEvent>,
+) {
+    for event in subscriber.flush_dirty_turns() {
+        if events_tx.try_send(event).is_err() {
+            break;
+        }
+    }
 }
 
 fn spawn_readers(
@@ -915,7 +995,8 @@ fn sync_outcome_retry(
 
 async fn handle_pending_outcome_retry(
     subscriber: &Arc<SessionSubscriber>,
-    events_tx: &mpsc::UnboundedSender<BridgeEvent>,
+    events_tx: &mpsc::Sender<BridgeEvent>,
+    control_rx: &mut mpsc::UnboundedReceiver<SubscriptionControl>,
     delay: Duration,
     attempt: u32,
     outcome_retry: &mut Option<OutcomeRetryState>,
@@ -927,7 +1008,7 @@ async fn handle_pending_outcome_retry(
     }
     match subscriber.fetch_history_delta().await {
         Ok(events) => {
-            if !forward(events_tx, events) {
+            if !forward_events(events_tx, control_rx, resync_reason, events).await {
                 return false;
             }
             if !subscriber.is_outcome_pending() {
@@ -947,7 +1028,7 @@ async fn handle_pending_outcome_retry(
         Err(error) => {
             *outcome_retry = None;
             let diag_events = subscriber.record_history_delta_error(&error);
-            if !forward(events_tx, diag_events) {
+            if !forward_events(events_tx, control_rx, resync_reason, diag_events).await {
                 return false;
             }
             *resync_reason = Some(SnapshotReplaceReason::Resync);
@@ -963,7 +1044,8 @@ fn is_transient_jobs_error(error: &ClientError) -> bool {
 
 async fn handle_jobs_refresh(
     subscriber: &Arc<SessionSubscriber>,
-    events_tx: &mpsc::UnboundedSender<BridgeEvent>,
+    events_tx: &mpsc::Sender<BridgeEvent>,
+    control_rx: &mut mpsc::UnboundedReceiver<SubscriptionControl>,
     delay: Duration,
     attempt: u32,
     jobs_retry: &mut Option<JobsRetryState>,
@@ -972,11 +1054,11 @@ async fn handle_jobs_refresh(
     match subscriber.refresh_jobs().await {
         Ok(events) => {
             *jobs_retry = None;
-            forward(events_tx, events)
+            forward_events(events_tx, control_rx, resync_reason, events).await
         }
         Err(error) => {
             let diag_events = subscriber.record_jobs_refresh_error(&error);
-            if !forward(events_tx, diag_events) {
+            if !forward_events(events_tx, control_rx, resync_reason, diag_events).await {
                 return false;
             }
             if matches!(error, ClientError::ResyncRequired { .. }) {
@@ -1013,7 +1095,7 @@ fn merge_resync_reason(
 
 async fn do_resync(
     subscriber: &Arc<SessionSubscriber>,
-    events_tx: &mpsc::UnboundedSender<BridgeEvent>,
+    events_tx: &mpsc::Sender<BridgeEvent>,
     control_rx: &mut mpsc::UnboundedReceiver<SubscriptionControl>,
     inbound_rx: &mut mpsc::Receiver<Inbound>,
     mut reason: SnapshotReplaceReason,
@@ -1023,14 +1105,20 @@ async fn do_resync(
     let max_delay = Duration::from_secs(2);
     let mut current_delay = base_delay;
     let mut last_decode_error: Option<String> = None;
+    let mut deferred_resync: Option<SnapshotReplaceReason> = None;
     loop {
         if events_tx.is_closed() {
             return false;
         }
         match subscriber.load_baseline(reason).await {
             Ok(events) => {
-                if !forward(events_tx, events) {
+                if !forward_events(events_tx, control_rx, &mut deferred_resync, events).await {
                     return false;
+                }
+                if let Some(next_reason) = deferred_resync.take() {
+                    reason = merge_resync_reason(reason, next_reason);
+                    current_delay = base_delay;
+                    continue;
                 }
                 break;
             }
@@ -1039,12 +1127,18 @@ async fn do_resync(
                 let diag_events = subscriber.record_resync_decode_error_for(&error, reason);
                 if last_decode_error.as_deref() != Some(err_text.as_str()) {
                     last_decode_error = Some(err_text);
-                    if !forward(events_tx, diag_events) {
+                    if !forward_events(events_tx, control_rx, &mut deferred_resync, diag_events)
+                        .await
+                    {
                         return false;
+                    }
+                    if let Some(next_reason) = deferred_resync.take() {
+                        reason = merge_resync_reason(reason, next_reason);
+                        current_delay = base_delay;
                     }
                 }
                 tokio::select! {
-                    _ = events_tx.closed() => return false,
+                    biased;
                     control = control_rx.recv() => match control {
                         None | Some(SubscriptionControl::Stop) => return false,
                         Some(SubscriptionControl::Resync(next_reason)) => {
@@ -1052,6 +1146,7 @@ async fn do_resync(
                             current_delay = base_delay;
                         }
                     },
+                    _ = events_tx.closed() => return false,
                     _ = tokio::time::sleep(current_delay) => {
                         current_delay = (current_delay * 2).min(max_delay);
                     }
@@ -1059,7 +1154,7 @@ async fn do_resync(
             }
             Err(_) => {
                 tokio::select! {
-                    _ = events_tx.closed() => return false,
+                    biased;
                     control = control_rx.recv() => match control {
                         None | Some(SubscriptionControl::Stop) => return false,
                         Some(SubscriptionControl::Resync(next_reason)) => {
@@ -1067,6 +1162,7 @@ async fn do_resync(
                             current_delay = base_delay;
                         }
                     },
+                    _ = events_tx.closed() => return false,
                     _ = tokio::time::sleep(current_delay) => {
                         current_delay = (current_delay * 2).min(max_delay);
                     }
@@ -1078,11 +1174,14 @@ async fn do_resync(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_subscription(
     subscriber: Arc<SessionSubscriber>,
-    events_tx: mpsc::UnboundedSender<BridgeEvent>,
+    events_tx: mpsc::Sender<BridgeEvent>,
     mut control_rx: mpsc::UnboundedReceiver<SubscriptionControl>,
     delay: Duration,
+    coalesce_interval: Duration,
+    initial_events: Vec<BridgeEvent>,
     sync_stream: crate::sse::SyncEventStream,
     daemon_stream: crate::sse::DaemonEventStream,
 ) {
@@ -1101,220 +1200,318 @@ async fn run_subscription(
     ));
     let mut jobs_retry: Option<JobsRetryState> = None;
     let mut outcome_retry: Option<OutcomeRetryState> = None;
+    let mut flush_deadline: Option<tokio::time::Instant> = None;
+    let mut pending_resync: Option<SnapshotReplaceReason> = None;
     sync_outcome_retry(&subscriber, delay, &mut outcome_retry);
 
+    if !initial_events.is_empty()
+        && !forward_events(&events_tx, &mut control_rx, &mut pending_resync, initial_events).await
+    {
+        sync_task.abort();
+        daemon_task.abort();
+        return;
+    }
+
     loop {
-        let mut resync_reason: Option<SnapshotReplaceReason> = None;
-        tokio::select! {
-            control = control_rx.recv() => match control {
-                None | Some(SubscriptionControl::Stop) => {
-                    sync_task.abort();
-                    daemon_task.abort();
-                    break;
-                }
-                Some(SubscriptionControl::Resync(reason)) => {
-                    resync_reason = Some(reason);
-                }
-            },
-            _ = async {
-                match jobs_retry.as_ref() {
-                    Some(state) => tokio::time::sleep_until(state.deadline).await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
-                if let Some(state) = jobs_retry.take() {
-                    if !handle_jobs_refresh(
-                        &subscriber,
-                        &events_tx,
-                        delay,
-                        state.attempt,
-                        &mut jobs_retry,
-                        &mut resync_reason,
-                    )
-                    .await
+        let mut resync_reason: Option<SnapshotReplaceReason> = pending_resync.take();
+        if resync_reason.is_none() {
+            tokio::select! {
+                biased;
+                control = control_rx.recv() => match control {
+                    None | Some(SubscriptionControl::Stop) => {
+                        sync_task.abort();
+                        daemon_task.abort();
+                        flush_dirty_best_effort(&subscriber, &events_tx);
+                        break;
+                    }
+                    Some(SubscriptionControl::Resync(reason)) => {
+                        resync_reason = Some(reason);
+                    }
+                },
+                _ = async {
+                    match flush_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    flush_deadline = None;
+                    let dirty_events = subscriber.flush_dirty_turns();
+                    if !forward_events(&events_tx, &mut control_rx, &mut resync_reason, dirty_events)
+                        .await
                     {
                         break;
                     }
-                }
-            },
-            _ = async {
-                match outcome_retry.as_ref() {
-                    Some(OutcomeRetryState::Scheduled { deadline, .. }) => {
-                        tokio::time::sleep_until(*deadline).await
+                },
+                _ = async {
+                    match jobs_retry.as_ref() {
+                        Some(state) => tokio::time::sleep_until(state.deadline).await,
+                        None => std::future::pending::<()>().await,
                     }
-                    Some(OutcomeRetryState::Exhausted) | None => {
-                        std::future::pending::<()>().await
+                } => {
+                    if let Some(state) = jobs_retry.take() {
+                        if !handle_jobs_refresh(
+                            &subscriber,
+                            &events_tx,
+                            &mut control_rx,
+                            delay,
+                            state.attempt,
+                            &mut jobs_retry,
+                            &mut resync_reason,
+                        )
+                        .await
+                        {
+                            break;
+                        }
                     }
-                }
-            } => {
-                if let Some(OutcomeRetryState::Scheduled { attempt, .. }) = outcome_retry.take() {
-                    if !handle_pending_outcome_retry(
-                        &subscriber,
-                        &events_tx,
-                        delay,
-                        attempt,
-                        &mut outcome_retry,
-                        &mut resync_reason,
-                    )
-                    .await
-                    {
+                },
+                _ = async {
+                    match outcome_retry.as_ref() {
+                        Some(OutcomeRetryState::Scheduled { deadline, .. }) => {
+                            tokio::time::sleep_until(*deadline).await
+                        }
+                        Some(OutcomeRetryState::Exhausted) | None => {
+                            std::future::pending::<()>().await
+                        }
+                    }
+                } => {
+                    if let Some(OutcomeRetryState::Scheduled { attempt, .. }) = outcome_retry.take() {
+                        if !handle_pending_outcome_retry(
+                            &subscriber,
+                            &events_tx,
+                            &mut control_rx,
+                            delay,
+                            attempt,
+                            &mut outcome_retry,
+                            &mut resync_reason,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                },
+                message = inbound_rx.recv() => match message {
+                    None => {
+                        sync_task.abort();
+                        daemon_task.abort();
+                        flush_dirty_best_effort(&subscriber, &events_tx);
                         break;
                     }
-                }
-            },
-            message = inbound_rx.recv() => match message {
-                None => {
-                    sync_task.abort();
-                    daemon_task.abort();
-                    break;
-                }
-                Some(Inbound::SyncFrame(frame)) => {
-                    let mut events = Vec::new();
-                    let mut history_appended = false;
-                    match *frame {
-                        WireFrame::Decoded(decoded) => {
-                            history_appended = matches!(
-                                &decoded.value.record,
-                                SyncRecordKindV1::HistoryAppended(_)
-                            );
-                            events.extend(subscriber.ingest_sync_record(
+                    Some(Inbound::SyncFrame(frame)) => {
+                        let mut events = Vec::new();
+                        let mut history_appended = false;
+                        match *frame {
+                            WireFrame::Decoded(decoded) => {
+                                history_appended = matches!(
+                                    &decoded.value.record,
+                                    SyncRecordKindV1::HistoryAppended(_)
+                                );
+                                events.extend(subscriber.ingest_sync_record(
+                                    &decoded.value,
+                                    &decoded.diagnostics,
+                                ));
+                            }
+                            WireFrame::Diagnostic(diagnostic) => {
+                                events.extend(
+                                    subscriber.ingest_unknown_diagnostics(&[diagnostic]),
+                                );
+                            }
+                        }
+                        if !forward_events(&events_tx, &mut control_rx, &mut resync_reason, events)
+                            .await
+                        {
+                            break;
+                        }
+                        if history_appended {
+                            match subscriber.fetch_history_delta().await {
+                                Ok(events) => {
+                                    if !forward_events(
+                                        &events_tx,
+                                        &mut control_rx,
+                                        &mut resync_reason,
+                                        events,
+                                    )
+                                    .await
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(error) => {
+                                    let diag_events = subscriber.record_history_delta_error(&error);
+                                    if !forward_events(
+                                        &events_tx,
+                                        &mut control_rx,
+                                        &mut resync_reason,
+                                        diag_events,
+                                    )
+                                    .await
+                                    {
+                                        break;
+                                    }
+                                    resync_reason = Some(SnapshotReplaceReason::Resync);
+                                }
+                            }
+                        }
+                        if subscriber.take_state_refresh_request() {
+                            if let Ok(events) = subscriber.refresh_state().await {
+                                if !forward_events(
+                                    &events_tx,
+                                    &mut control_rx,
+                                    &mut resync_reason,
+                                    events,
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        if subscriber.take_jobs_refresh_request() {
+                            if !handle_jobs_refresh(
+                                &subscriber,
+                                &events_tx,
+                                &mut control_rx,
+                                delay,
+                                0,
+                                &mut jobs_retry,
+                                &mut resync_reason,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                        if subscriber.take_catalog_refresh_request() {
+                            if let Ok(events) = subscriber.refresh_catalog().await {
+                                if !forward_events(
+                                    &events_tx,
+                                    &mut control_rx,
+                                    &mut resync_reason,
+                                    events,
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Some(Inbound::DaemonFrame(frame)) => {
+                        let events = match *frame {
+                            WireFrame::Decoded(decoded) => subscriber.ingest_daemon_event(
                                 &decoded.value,
                                 &decoded.diagnostics,
+                            ),
+                            WireFrame::Diagnostic(diagnostic) => {
+                                subscriber.ingest_unknown_diagnostics(&[diagnostic])
+                            }
+                        };
+                        if !forward_events(&events_tx, &mut control_rx, &mut resync_reason, events)
+                            .await
+                        {
+                            break;
+                        }
+                        if subscriber.take_state_refresh_request() {
+                            if let Ok(events) = subscriber.refresh_state().await {
+                                if !forward_events(
+                                    &events_tx,
+                                    &mut control_rx,
+                                    &mut resync_reason,
+                                    events,
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        if subscriber.take_jobs_refresh_request() {
+                            if !handle_jobs_refresh(
+                                &subscriber,
+                                &events_tx,
+                                &mut control_rx,
+                                delay,
+                                0,
+                                &mut jobs_retry,
+                                &mut resync_reason,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                        if subscriber.take_catalog_refresh_request() {
+                            if let Ok(events) = subscriber.refresh_catalog().await {
+                                if !forward_events(
+                                    &events_tx,
+                                    &mut control_rx,
+                                    &mut resync_reason,
+                                    events,
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Some(Inbound::SyncDisconnected { resync }) => {
+                        sync_task.abort();
+                        if resync {
+                            resync_reason = Some(SnapshotReplaceReason::Resync);
+                        } else {
+                            tokio::time::sleep(delay).await;
+                            sync_task = tokio::spawn(sync_reader_loop(
+                                subscriber.clone(),
+                                inbound_tx.clone(),
+                                delay,
+                                None,
                             ));
                         }
-                        WireFrame::Diagnostic(diagnostic) => {
-                            events.extend(
-                                subscriber.ingest_unknown_diagnostics(&[diagnostic]),
-                            );
-                        }
                     }
-                    if !forward(&events_tx, events) {
-                        break;
-                    }
-                    if history_appended {
-                        match subscriber.fetch_history_delta().await {
-                            Ok(events) => {
-                                if !forward(&events_tx, events) {
-                                    break;
-                                }
-                            }
-                            Err(error) => {
-                                let diag_events = subscriber.record_history_delta_error(&error);
-                                if !forward(&events_tx, diag_events) {
-                                    break;
-                                }
-                                resync_reason = Some(SnapshotReplaceReason::Resync);
-                            }
-                        }
-                    }
-                    if subscriber.take_state_refresh_request() {
-                        if let Ok(events) = subscriber.refresh_state().await {
-                            if !forward(&events_tx, events) {
-                                break;
-                            }
-                        }
-                    }
-                    if subscriber.take_jobs_refresh_request() {
-                        if !handle_jobs_refresh(
-                            &subscriber,
-                            &events_tx,
-                            delay,
-                            0,
-                            &mut jobs_retry,
-                            &mut resync_reason,
-                        )
-                        .await
+                    Some(Inbound::DaemonDisconnected) => {
+                        daemon_task.abort();
+                        let events = subscriber.on_daemon_disconnected();
+                        if !forward_events(&events_tx, &mut control_rx, &mut resync_reason, events)
+                            .await
                         {
                             break;
                         }
-                    }
-                    if subscriber.take_catalog_refresh_request() {
-                        if let Ok(events) = subscriber.refresh_catalog().await {
-                            if !forward(&events_tx, events) {
-                                break;
-                            }
-                        }
-                    }
-                }
-                Some(Inbound::DaemonFrame(frame)) => {
-                    let events = match *frame {
-                        WireFrame::Decoded(decoded) => subscriber.ingest_daemon_event(
-                            &decoded.value,
-                            &decoded.diagnostics,
-                        ),
-                        WireFrame::Diagnostic(diagnostic) => {
-                            subscriber.ingest_unknown_diagnostics(&[diagnostic])
-                        }
-                    };
-                    if !forward(&events_tx, events) {
-                        break;
-                    }
-                    if subscriber.take_state_refresh_request() {
-                        if let Ok(events) = subscriber.refresh_state().await {
-                            if !forward(&events_tx, events) {
-                                break;
-                            }
-                        }
-                    }
-                    if subscriber.take_jobs_refresh_request() {
-                        if !handle_jobs_refresh(
-                            &subscriber,
-                            &events_tx,
-                            delay,
-                            0,
-                            &mut jobs_retry,
-                            &mut resync_reason,
-                        )
-                        .await
-                        {
-                            break;
-                        }
-                    }
-                    if subscriber.take_catalog_refresh_request() {
-                        if let Ok(events) = subscriber.refresh_catalog().await {
-                            if !forward(&events_tx, events) {
-                                break;
-                            }
-                        }
-                    }
-                }
-                Some(Inbound::SyncDisconnected { resync }) => {
-                    sync_task.abort();
-                    if resync {
-                        resync_reason = Some(SnapshotReplaceReason::Resync);
-                    } else {
                         tokio::time::sleep(delay).await;
-                        sync_task = tokio::spawn(sync_reader_loop(
+                        daemon_task = tokio::spawn(daemon_reader_loop(
                             subscriber.clone(),
                             inbound_tx.clone(),
                             delay,
                             None,
                         ));
                     }
-                }
-                Some(Inbound::DaemonDisconnected) => {
-                    daemon_task.abort();
-                    let events = subscriber.on_daemon_disconnected();
-                    if !forward(&events_tx, events) {
-                        break;
-                    }
-                    tokio::time::sleep(delay).await;
-                    daemon_task = tokio::spawn(daemon_reader_loop(
-                        subscriber.clone(),
-                        inbound_tx.clone(),
-                        delay,
-                        None,
-                    ));
-                }
-            },
+                },
+            }
         }
+
+        arm_flush_deadline(&subscriber, coalesce_interval, &mut flush_deadline);
 
         if resync_reason.is_none() {
             if let Some((_, reason)) = subscriber.take_resync_request() {
                 resync_reason = Some(reason);
             }
         }
-        if let Some(reason) = resync_reason {
+        if let Some(mut reason) = resync_reason {
+            flush_deadline = None;
+            let pre_resync_events = subscriber.flush_dirty_turns();
+            if !forward_events(
+                &events_tx,
+                &mut control_rx,
+                &mut pending_resync,
+                pre_resync_events,
+            )
+            .await
+            {
+                break;
+            }
+            if let Some(extra) = pending_resync.take() {
+                reason = merge_resync_reason(reason, extra);
+            }
             jobs_retry = None;
             outcome_retry = None;
             sync_task.abort();
@@ -1337,4 +1534,7 @@ async fn run_subscription(
         }
         sync_outcome_retry(&subscriber, delay, &mut outcome_retry);
     }
+
+    sync_task.abort();
+    daemon_task.abort();
 }

@@ -3774,3 +3774,475 @@ async fn subscribed_pending_outcome_retries_history_without_further_sse_frames()
     sub.shutdown().await;
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn upstream_coalescing_reducer_updates_state_immediately_and_flushes_dirty_turns_before_barriers(
+) {
+    let handle = start_sim("0simcoalescered").await;
+    let client = client_for(&handle);
+    let mut reducer = pt_client::SessionReducer::new(metadata_for(&handle));
+    let load_input = |m_seq: u64, a_seq: u64| {
+        let client = client.clone();
+        async move {
+            pt_client::BaselineInput {
+                sync: client.get_sync().await.expect("sync"),
+                state: client.get_state().await.expect("state"),
+                daemon_state: client.get_daemon_state().await.expect("daemon_state"),
+                history_items: Vec::new(),
+                history_diagnostics: Vec::new(),
+                history_truncation: None,
+                projected_tool_meta: Default::default(),
+                jobs: Vec::new(),
+                jobs_diagnostics: Vec::new(),
+                permission_monitor: None,
+                notification_autodrain: None,
+                monitor_seq_before: m_seq,
+                autodrain_seq_before: a_seq,
+            }
+        }
+    };
+    let (m_seq, a_seq) = reducer.setting_event_seqs();
+    let initial =
+        reducer.replace_baseline(load_input(m_seq, a_seq).await, SnapshotReplaceReason::Initial);
+    assert!(matches!(
+        initial.as_slice(),
+        [BridgeEvent::SessionSnapshotReplaced { .. }]
+    ));
+
+    let make_delta = |seq: u64, prompt_id: &str, text: &str| pt_wire::DaemonEventEnvelope {
+        seq: Some(seq),
+        emitted_at: "2026-12-24T09:00:00Z".to_string(),
+        session_id: handle.session_id().to_string(),
+        event: serde_json::from_value(json!({
+            "type": "content_block_delta",
+            "prompt_id": prompt_id,
+            "block_index": 0,
+            "delta": { "type": "text", "text": text }
+        }))
+        .expect("delta event"),
+        unknown_fields: BTreeMap::new(),
+    };
+
+    // 1. Rapid burst across two turns: state updates immediately, zero eager SessionTurnDeltas.
+    for i in 0..10 {
+        let evs = reducer.apply_daemon_event(&make_delta(i + 1, "turn-a", &format!("a{i}-")), &[]);
+        assert!(
+            evs.is_empty(),
+            "streaming delta must defer materialization, got {evs:?}"
+        );
+    }
+    let evs_b = reducer.apply_daemon_event(&make_delta(11, "turn-b", "b0"), &[]);
+    assert!(evs_b.is_empty());
+    assert!(reducer.has_dirty_turns());
+
+    // State is updated immediately even before flush.
+    let turn_prose = |turn: &pt_bridge::TranscriptTurn| -> String {
+        turn.final_answer_markdown
+            .clone()
+            .unwrap_or_else(|| turn.pre_answer_prose.join(""))
+    };
+    let snap = reducer.snapshot();
+    let turn_a = snap
+        .transcript
+        .iter()
+        .find_map(|item| match item {
+            TranscriptItem::Turn(t) if t.turn_id == "turn-a" => Some(t),
+            _ => None,
+        })
+        .expect("turn-a in snapshot");
+    assert_eq!(turn_prose(turn_a), "a0-a1-a2-a3-a4-a5-a6-a7-a8-a9-");
+
+    // Flushing materializes dirty turns once each in insertion order.
+    let flushed = reducer.flush_dirty_turns();
+    assert_eq!(flushed.len(), 2);
+    assert!(matches!(
+        &flushed[0],
+        BridgeEvent::SessionTurnDelta { turn, .. } if turn.turn_id == "turn-a"
+    ));
+    assert!(matches!(
+        &flushed[1],
+        BridgeEvent::SessionTurnDelta { turn, .. } if turn.turn_id == "turn-b"
+    ));
+    assert!(!reducer.has_dirty_turns());
+
+    // 2. Ordering-sensitive barrier (SessionHeaderUpdated) flushes dirty turn strictly before itself.
+    assert!(reducer
+        .apply_daemon_event(&make_delta(12, "turn-a", "more"), &[])
+        .is_empty());
+    let title_env = pt_wire::DaemonEventEnvelope {
+        seq: Some(13),
+        emitted_at: "2026-12-24T09:00:01Z".to_string(),
+        session_id: handle.session_id().to_string(),
+        event: serde_json::from_value(json!({
+            "type": "session_title_changed",
+            "source": "user",
+            "title": "Barrier Title",
+            "title_applied": true
+        }))
+        .expect("title event"),
+        unknown_fields: BTreeMap::new(),
+    };
+    let barrier_events = reducer.apply_daemon_event(&title_env, &[]);
+    assert_eq!(barrier_events.len(), 2);
+    assert!(matches!(
+        &barrier_events[0],
+        BridgeEvent::SessionTurnDelta { turn, .. }
+            if turn.turn_id == "turn-a" && turn_prose(turn).ends_with("more")
+    ));
+    assert!(matches!(
+        &barrier_events[1],
+        BridgeEvent::SessionHeaderUpdated { header, .. } if header.title == "Barrier Title"
+    ));
+    assert!(!reducer.has_dirty_turns());
+
+    // 3. Turn outcome flushes pending dirty turn BEFORE the outcome delta.
+    assert!(reducer
+        .apply_daemon_event(&make_delta(14, "turn-a", "!"), &[])
+        .is_empty());
+    let outcome_env = pt_wire::DaemonEventEnvelope {
+        seq: Some(15),
+        emitted_at: "2026-12-24T09:00:02Z".to_string(),
+        session_id: handle.session_id().to_string(),
+        event: serde_json::from_value(json!({
+            "type": "turn_outcome_v1",
+            "prompt_id": "turn-a",
+            "outcome": "completed",
+            "ended_at": "2026-12-24T09:00:02Z"
+        }))
+        .expect("outcome event"),
+        unknown_fields: BTreeMap::new(),
+    };
+    let outcome_events = reducer.apply_daemon_event(&outcome_env, &[]);
+    assert_eq!(outcome_events.len(), 2);
+    assert!(matches!(
+        &outcome_events[0],
+        BridgeEvent::SessionTurnDelta { turn, .. }
+            if turn.turn_id == "turn-a"
+                && matches!(turn.completion, TurnCompletionState::InProgress { .. })
+    ));
+    assert!(matches!(
+        &outcome_events[1],
+        BridgeEvent::SessionTurnDelta { turn, .. }
+            if turn.turn_id == "turn-a"
+                && matches!(turn.completion, TurnCompletionState::CompletedCollapsed { .. })
+    ));
+
+    // 4. Snapshot replacement flushes pending dirty turns BEFORE SessionSnapshotReplaced.
+    assert!(reducer
+        .apply_daemon_event(&make_delta(16, "turn-b", "-tail"), &[])
+        .is_empty());
+    let (m_seq, a_seq) = reducer.setting_event_seqs();
+    let resync_events =
+        reducer.replace_baseline(load_input(m_seq, a_seq).await, SnapshotReplaceReason::Resync);
+    assert_eq!(resync_events.len(), 2);
+    assert!(matches!(
+        &resync_events[0],
+        BridgeEvent::SessionTurnDelta { turn, .. }
+            if turn.turn_id == "turn-b" && turn_prose(turn) == "b0-tail"
+    ));
+    assert!(matches!(
+        &resync_events[1],
+        BridgeEvent::SessionSnapshotReplaced {
+            reason: SnapshotReplaceReason::Resync,
+            ..
+        }
+    ));
+    assert!(!reducer.has_dirty_turns());
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn upstream_coalescing_subscription_burst_coalesces_on_tick_and_flushes_before_barriers_and_shutdown(
+) {
+    let handle = start_sim("0simcoalescesub").await;
+    let config = SessionSubscriberConfig {
+        turn_delta_coalesce_interval: Duration::from_millis(80),
+        ..SessionSubscriberConfig::default()
+    };
+    let mut sub = start_sub(&handle, config).await;
+    let controller = handle.controller();
+
+    // Drain initial SessionSnapshotReplaced.
+    let initial = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
+        .await
+        .expect("initial event")
+        .expect("event present");
+    assert!(matches!(
+        initial,
+        BridgeEvent::SessionSnapshotReplaced { .. }
+    ));
+
+    // 1. Burst of 25 deltas coalesces into a single SessionTurnDelta on the flush tick.
+    let mut expected_text = String::new();
+    for i in 0..25 {
+        let chunk = format!("t{i} ");
+        expected_text.push_str(&chunk);
+        controller.emit_daemon_event(
+            serde_json::from_value(json!({
+                "type": "content_block_delta",
+                "prompt_id": "turn-burst",
+                "block_index": 0,
+                "delta": { "type": "text", "text": chunk }
+            }))
+            .expect("delta"),
+        );
+    }
+
+    // Reducer state updates immediately before the 80ms tick fires.
+    let turn_prose = |turn: &pt_bridge::TranscriptTurn| -> String {
+        turn.final_answer_markdown
+            .clone()
+            .unwrap_or_else(|| turn.pre_answer_prose.join(""))
+    };
+    let state_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let text = sub.snapshot().transcript.into_iter().find_map(|item| match item {
+            TranscriptItem::Turn(t) if t.turn_id == "turn-burst" => Some(turn_prose(&t)),
+            _ => None,
+        });
+        if text.as_deref() == Some(expected_text.as_str()) {
+            break;
+        }
+        assert!(
+            Instant::now() < state_deadline,
+            "timed out waiting for immediate reducer state update"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let coalesced = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
+        .await
+        .expect("tick flush")
+        .expect("delta event");
+    match coalesced {
+        BridgeEvent::SessionTurnDelta { turn, .. } => {
+            assert_eq!(turn.turn_id, "turn-burst");
+            assert_eq!(turn_prose(&turn), expected_text);
+        }
+        other => panic!("expected coalesced SessionTurnDelta, got {other:?}"),
+    }
+    assert!(
+        sub.try_recv().is_none(),
+        "25 rapid deltas must coalesce into a single SessionTurnDelta"
+    );
+
+    // 2. Ordering-sensitive event flushes pending dirty turn immediately before itself.
+    for i in 0..5 {
+        controller.emit_daemon_event(
+            serde_json::from_value(json!({
+                "type": "content_block_delta",
+                "prompt_id": "turn-burst",
+                "block_index": 0,
+                "delta": { "type": "text", "text": format!("b{i}") }
+            }))
+            .expect("delta"),
+        );
+    }
+    controller.emit_daemon_event(
+        serde_json::from_value(json!({
+            "type": "session_title_changed",
+            "source": "user",
+            "title": "Ordered Title",
+            "title_applied": true
+        }))
+        .expect("title"),
+    );
+
+    let ev1 = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
+        .await
+        .expect("flushed delta")
+        .expect("event");
+    let ev2 = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
+        .await
+        .expect("header event")
+        .expect("event");
+    assert!(matches!(
+        ev1,
+        BridgeEvent::SessionTurnDelta { turn, .. }
+            if turn.turn_id == "turn-burst" && turn_prose(&turn).ends_with("b0b1b2b3b4")
+    ));
+    assert!(matches!(
+        ev2,
+        BridgeEvent::SessionHeaderUpdated { header, .. } if header.title == "Ordered Title"
+    ));
+
+    // 3. Resync flushes pending dirty turn immediately BEFORE SessionSnapshotReplaced.
+    controller.emit_daemon_event(
+        serde_json::from_value(json!({
+            "type": "content_block_delta",
+            "prompt_id": "turn-resync",
+            "block_index": 0,
+            "delta": { "type": "text", "text": "before-resync" }
+        }))
+        .expect("delta"),
+    );
+    let dirty_deadline = Instant::now() + Duration::from_secs(2);
+    while !sub.subscriber().has_dirty_turns() {
+        assert!(Instant::now() < dirty_deadline, "timed out waiting for dirty turn");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    sub.request_resync(SnapshotReplaceReason::Resync);
+
+    let r1 = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
+        .await
+        .expect("pre-resync delta")
+        .expect("event");
+    let r2 = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
+        .await
+        .expect("snapshot replaced")
+        .expect("event");
+    assert!(matches!(
+        r1,
+        BridgeEvent::SessionTurnDelta { turn, .. }
+            if turn.turn_id == "turn-resync" && turn_prose(&turn) == "before-resync"
+    ));
+    assert!(matches!(
+        r2,
+        BridgeEvent::SessionSnapshotReplaced {
+            reason: SnapshotReplaceReason::Resync,
+            ..
+        }
+    ));
+
+    sub.shutdown().await;
+
+    // 4. Shutdown / stop flushes pending dirty turn immediately before closing the stream
+    //    (using a 10s coalesce interval so only stop-triggered flushing can emit the delta).
+    let stop_config = SessionSubscriberConfig {
+        turn_delta_coalesce_interval: Duration::from_secs(10),
+        ..SessionSubscriberConfig::default()
+    };
+    let mut stop_sub = start_sub(&handle, stop_config).await;
+    let stop_initial = tokio::time::timeout(Duration::from_secs(2), stop_sub.next_event())
+        .await
+        .expect("initial event for stop_sub")
+        .expect("event present");
+    assert!(matches!(
+        stop_initial,
+        BridgeEvent::SessionSnapshotReplaced { .. }
+    ));
+
+    controller.emit_daemon_event(
+        serde_json::from_value(json!({
+            "type": "content_block_delta",
+            "prompt_id": "turn-stop",
+            "block_index": 0,
+            "delta": { "type": "text", "text": "before-stop" }
+        }))
+        .expect("delta"),
+    );
+    let stop_dirty_deadline = Instant::now() + Duration::from_secs(2);
+    while !stop_sub.subscriber().has_dirty_turns() {
+        assert!(
+            Instant::now() < stop_dirty_deadline,
+            "timed out waiting for turn-stop dirty state"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    stop_sub.request_stop();
+
+    let mut remaining = Vec::new();
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), stop_sub.next_event())
+        .await
+        .expect("drain on stop")
+    {
+        remaining.push(ev);
+    }
+    assert!(
+        remaining.iter().any(|ev| matches!(
+            ev,
+            BridgeEvent::SessionTurnDelta { turn, .. }
+                if turn.turn_id == "turn-stop" && turn_prose(turn) == "before-stop"
+        )),
+        "expected pending dirty turn to flush on stop, got {remaining:?}"
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn bounded_outbound_queue_applies_backpressure_without_dropping_non_delta_events() {
+    let handle = start_sim("0simbackpressure").await;
+    let config = SessionSubscriberConfig {
+        outbound_event_capacity: 2,
+        ..SessionSubscriberConfig::default()
+    };
+    let mut sub = start_sub(&handle, config).await;
+    let controller = handle.controller();
+
+    // Consumer is paused while we emit 12 non-delta events (> capacity 2).
+    for i in 0..12 {
+        controller.emit_daemon_event(
+            serde_json::from_value(json!({
+                "type": "session_title_changed",
+                "source": "user",
+                "title": format!("Title {i}"),
+                "title_applied": true
+            }))
+            .expect("title"),
+        );
+    }
+
+    // Give the subscriber task time to fill the capacity-2 outbound channel and wait on backpressure.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Drain initial snapshot + all 12 header updates; NONE may be dropped.
+    let initial = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
+        .await
+        .expect("initial snapshot")
+        .expect("event");
+    assert!(matches!(
+        initial,
+        BridgeEvent::SessionSnapshotReplaced { .. }
+    ));
+
+    let mut titles = Vec::new();
+    while titles.len() < 12 {
+        let ev = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
+            .await
+            .expect("header event under backpressure")
+            .expect("event");
+        if let BridgeEvent::SessionHeaderUpdated { header, .. } = ev {
+            titles.push(header.title);
+        }
+    }
+    let expected: Vec<String> = (0..12).map(|i| format!("Title {i}")).collect();
+    assert_eq!(titles, expected);
+
+    sub.shutdown().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn bounded_outbound_queue_never_blocks_stop_when_consumer_is_stalled() {
+    let handle = start_sim("0simstopstalled").await;
+    let config = SessionSubscriberConfig {
+        outbound_event_capacity: 2,
+        ..SessionSubscriberConfig::default()
+    };
+    let sub = start_sub(&handle, config).await;
+    let controller = handle.controller();
+
+    // Never read from `sub` (stalled consumer). Emit far more events than capacity 2 so
+    // `forward_events` is blocked awaiting `events_tx.reserve()`.
+    for i in 0..20 {
+        controller.emit_daemon_event(
+            serde_json::from_value(json!({
+                "type": "session_title_changed",
+                "source": "user",
+                "title": format!("Stalled {i}"),
+                "title_applied": true
+            }))
+            .expect("title"),
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Shutdown MUST complete immediately even though the outbound channel is completely full.
+    tokio::time::timeout(Duration::from_millis(500), sub.shutdown())
+        .await
+        .expect("shutdown must not block when outbound channel is full");
+
+    handle.shutdown().await;
+}

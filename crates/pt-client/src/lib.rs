@@ -37,6 +37,7 @@ pub use sse::{DaemonEventStream, SyncEventStream, WireFrame};
 pub use subscriber::{
     start_subscription, SessionSubscriber, SessionSubscriberConfig, SessionSubscription,
     DEFAULT_BASELINE_HISTORY_PAGE_SIZE, DEFAULT_INBOUND_SSE_CAPACITY,
-    DEFAULT_MAX_BASELINE_HISTORY_PAGES,
+    DEFAULT_MAX_BASELINE_HISTORY_PAGES, DEFAULT_OUTBOUND_EVENT_CAPACITY,
+    DEFAULT_TURN_DELTA_COALESCE_INTERVAL,
 };
 pub use token::ZeroizingToken;

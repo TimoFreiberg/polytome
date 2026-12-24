@@ -1212,6 +1212,7 @@ pub struct SessionReducer {
     last_history_delta_error: Option<String>,
     slots: Vec<TranscriptSlot>,
     turns: HashMap<String, TurnTracker>,
+    dirty_turns: Vec<String>,
     markers: HashMap<String, LifecycleMarkerItem>,
     unknown_order: Vec<String>,
     unknown_by_id: HashMap<String, UnknownWireDiagnostic>,
@@ -2285,6 +2286,7 @@ impl SessionReducer {
             last_history_delta_error: None,
             slots: Vec::new(),
             turns: HashMap::new(),
+            dirty_turns: Vec::new(),
             markers: HashMap::new(),
             unknown_order: Vec::new(),
             unknown_by_id: HashMap::new(),
@@ -3323,6 +3325,9 @@ impl SessionReducer {
             if self.unknown_by_id.contains_key(&diagnostic.id) {
                 continue;
             }
+            if events.is_empty() {
+                events.extend(self.flush_dirty_turns());
+            }
             self.unknown_by_id
                 .insert(diagnostic.id.clone(), diagnostic.clone());
             self.unknown_order.push(diagnostic.id.clone());
@@ -3348,6 +3353,7 @@ impl SessionReducer {
         input: BaselineInput,
         reason: SnapshotReplaceReason,
     ) -> Vec<BridgeEvent> {
+        let mut pre_events = self.flush_dirty_turns();
         let BaselineInput {
             sync,
             state,
@@ -3549,14 +3555,14 @@ impl SessionReducer {
         all_diagnostics.extend(catalog_diags);
         all_diagnostics.extend(history_diagnostics);
         all_diagnostics.extend(jobs_diagnostics);
-        let mut events = self.record_unknown_diagnostics(&all_diagnostics);
+        pre_events.extend(self.record_unknown_diagnostics(&all_diagnostics));
         let snapshot = self.snapshot();
-        events.push(BridgeEvent::SessionSnapshotReplaced {
+        pre_events.push(BridgeEvent::SessionSnapshotReplaced {
             session_key: self.metadata.session_key.clone(),
             snapshot: Box::new(snapshot),
             reason,
         });
-        events
+        pre_events
     }
 
     fn build_baseline_interrogatives(
@@ -3634,6 +3640,28 @@ impl SessionReducer {
             .expect("turn was just inserted")
     }
 
+    fn mark_turn_dirty(&mut self, turn_id: &str) {
+        if !self.dirty_turns.iter().any(|id| id == turn_id) {
+            self.dirty_turns.push(turn_id.to_string());
+        }
+    }
+
+    pub fn has_dirty_turns(&self) -> bool {
+        !self.dirty_turns.is_empty()
+    }
+
+    pub fn flush_dirty_turns(&mut self) -> Vec<BridgeEvent> {
+        if self.dirty_turns.is_empty() {
+            return Vec::new();
+        }
+        let dirty = std::mem::take(&mut self.dirty_turns);
+        let mut events = Vec::with_capacity(dirty.len());
+        for turn_id in dirty {
+            events.extend(self.turn_delta_events(&turn_id));
+        }
+        events
+    }
+
     fn turn_delta_events(&self, turn_id: &str) -> Vec<BridgeEvent> {
         let Some(turn) = self.turns.get(turn_id) else {
             return Vec::new();
@@ -3646,11 +3674,13 @@ impl SessionReducer {
         }]
     }
 
-    fn queue_updated_events(&self) -> Vec<BridgeEvent> {
-        vec![BridgeEvent::SessionQueueUpdated {
+    fn queue_updated_events(&mut self) -> Vec<BridgeEvent> {
+        let mut events = self.flush_dirty_turns();
+        events.push(BridgeEvent::SessionQueueUpdated {
             session_key: self.metadata.session_key.clone(),
             queued_inputs: self.queued_inputs(),
-        }]
+        });
+        events
     }
 
     fn current_queue_revision(&self) -> u64 {
@@ -3732,32 +3762,40 @@ impl SessionReducer {
         }
     }
 
-    fn header_updated_event(&self) -> Vec<BridgeEvent> {
-        vec![BridgeEvent::SessionHeaderUpdated {
+    fn header_updated_event(&mut self) -> Vec<BridgeEvent> {
+        let mut events = self.flush_dirty_turns();
+        events.push(BridgeEvent::SessionHeaderUpdated {
             session_key: self.metadata.session_key.clone(),
             header: self.header(),
-        }]
+        });
+        events
     }
 
-    fn attached_updated_event(&self) -> Vec<BridgeEvent> {
-        vec![BridgeEvent::SessionAttachedUpdated {
+    fn attached_updated_event(&mut self) -> Vec<BridgeEvent> {
+        let mut events = self.flush_dirty_turns();
+        events.push(BridgeEvent::SessionAttachedUpdated {
             session_key: self.metadata.session_key.clone(),
             attached: self.attached(),
-        }]
+        });
+        events
     }
 
-    fn catalog_updated_event(&self) -> Vec<BridgeEvent> {
-        vec![BridgeEvent::SessionCatalogUpdated {
+    fn catalog_updated_event(&mut self) -> Vec<BridgeEvent> {
+        let mut events = self.flush_dirty_turns();
+        events.push(BridgeEvent::SessionCatalogUpdated {
             session_key: self.metadata.session_key.clone(),
             catalog: self.catalog(),
-        }]
+        });
+        events
     }
 
-    fn interrogatives_updated_event(&self) -> Vec<BridgeEvent> {
-        vec![BridgeEvent::SessionInterrogativesUpdated {
+    fn interrogatives_updated_event(&mut self) -> Vec<BridgeEvent> {
+        let mut events = self.flush_dirty_turns();
+        events.push(BridgeEvent::SessionInterrogativesUpdated {
             session_key: self.metadata.session_key.clone(),
             interrogatives: self.interrogatives.clone(),
-        }]
+        });
+        events
     }
 
     fn upsert_interrogative(&mut self, incoming: PendingInterrogative) -> bool {
@@ -3806,10 +3844,12 @@ impl SessionReducer {
         self.markers.insert(id.clone(), marker.clone());
         self.slots.push(TranscriptSlot::Marker(id));
         if emit {
-            vec![BridgeEvent::SessionTranscriptAppended {
+            let mut events = self.flush_dirty_turns();
+            events.push(BridgeEvent::SessionTranscriptAppended {
                 session_key: self.metadata.session_key.clone(),
                 items: vec![TranscriptItem::LifecycleMarker(marker)],
-            }]
+            });
+            events
         } else {
             Vec::new()
         }
@@ -3879,15 +3919,12 @@ impl SessionReducer {
                 turn.prompt_id = Some(turn_id.clone());
                 turn.user_prompt = Some(user_prompt);
                 if emit {
-                    let mut events = Vec::new();
                     for id in prior_finalized {
-                        events.extend(self.turn_delta_events(&id));
+                        self.mark_turn_dirty(&id);
                     }
-                    events.extend(self.turn_delta_events(&turn_id));
-                    events
-                } else {
-                    Vec::new()
+                    self.mark_turn_dirty(&turn_id);
                 }
+                Vec::new()
             }
             PublicHistoryBodyV1::AssistantMessage(body) => {
                 let turn_id = item
@@ -3925,10 +3962,9 @@ impl SessionReducer {
                     }
                 }
                 if emit {
-                    self.turn_delta_events(&turn_id)
-                } else {
-                    Vec::new()
+                    self.mark_turn_dirty(&turn_id);
                 }
+                Vec::new()
             }
             PublicHistoryBodyV1::ToolResult(body) => {
                 let turn_id = item
@@ -3978,12 +4014,16 @@ impl SessionReducer {
                     }
                 }
                 if emit {
-                    self.turn_delta_events(&turn_id)
-                } else {
-                    Vec::new()
+                    self.mark_turn_dirty(&turn_id);
                 }
+                Vec::new()
             }
             PublicHistoryBodyV1::TurnOutcomeV1(body) => {
+                let mut events = if emit {
+                    self.flush_dirty_turns()
+                } else {
+                    Vec::new()
+                };
                 let turn_id = body.prompt_id.clone();
                 let ended_ms = parse_rfc3339_ms(&body.ended_at).or(emitted_ms);
                 let start_hint = parse_uuid_v7_ms(&turn_id);
@@ -4006,7 +4046,8 @@ impl SessionReducer {
                         turn_id: turn_id.clone(),
                         outcome: classify_turn_outcome(&body.outcome, None),
                     });
-                    self.turn_delta_events(&turn_id)
+                    events.extend(self.turn_delta_events(&turn_id));
+                    events
                 } else {
                     Vec::new()
                 }
@@ -4135,6 +4176,7 @@ impl SessionReducer {
                         !matches!(slot, TranscriptSlot::Marker(id) if id == "history-truncated")
                     });
                     if removed {
+                        events.extend(self.flush_dirty_turns());
                         let snapshot = self.snapshot();
                         events.push(BridgeEvent::SessionSnapshotReplaced {
                             session_key: self.metadata.session_key.clone(),
@@ -4204,14 +4246,14 @@ impl SessionReducer {
                     self.remove_queued_items(std::slice::from_ref(&body.prompt_id), rev);
                 }
                 for id in self.finalize_inactive_turns(Some(&body.prompt_id)) {
-                    events.extend(self.turn_delta_events(&id));
+                    self.mark_turn_dirty(&id);
                 }
                 let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
                 turn.mark_observed_from_start();
                 turn.prompt_id = Some(body.prompt_id.clone());
                 turn.touch_activity(Some(emitted_ms));
                 turn.reopen_if_inferred(emitted_ms, None);
-                events.extend(self.turn_delta_events(&body.prompt_id));
+                self.mark_turn_dirty(&body.prompt_id);
             }
             SyncRecordKindV1::PromptQueued(body) => {
                 let item = body.item.clone().unwrap_or_else(|| pt_wire::PublicQueuedInputV1 {
@@ -4276,7 +4318,7 @@ impl SessionReducer {
             }
             SyncRecordKindV1::TurnStarted(body) => {
                 for id in self.finalize_inactive_turns(Some(&body.prompt_id)) {
-                    events.extend(self.turn_delta_events(&id));
+                    self.mark_turn_dirty(&id);
                 }
                 if let Some(sync) = self.sync.as_mut() {
                     sync.turn = Some(pt_wire::PublicTurnStateV1 {
@@ -4304,7 +4346,7 @@ impl SessionReducer {
                     .apply(ActivityTransition::TurnStarted {
                         turn_id: body.prompt_id.clone(),
                     });
-                events.extend(self.turn_delta_events(&body.prompt_id));
+                self.mark_turn_dirty(&body.prompt_id);
             }
             SyncRecordKindV1::TurnPhaseChanged(body) => {
                 if let Some(sync) = self.sync.as_mut() {
@@ -4323,7 +4365,7 @@ impl SessionReducer {
                 if !turn.has_outcome {
                     turn.set_phase(body.phase.clone());
                 }
-                events.extend(self.turn_delta_events(&body.prompt_id));
+                self.mark_turn_dirty(&body.prompt_id);
             }
             SyncRecordKindV1::RetryScheduled(body) => {
                 if let Some(prompt_id) = &body.prompt_id {
@@ -4332,7 +4374,7 @@ impl SessionReducer {
                     if !turn.has_outcome {
                         turn.set_phase(format!("retrying ({}/{})", body.attempt, body.max_retries));
                     }
-                    events.extend(self.turn_delta_events(prompt_id));
+                    self.mark_turn_dirty(prompt_id);
                 }
             }
             SyncRecordKindV1::TurnCancelRequested(body) => {
@@ -4342,10 +4384,11 @@ impl SessionReducer {
                     if !turn.has_outcome {
                         turn.set_phase("cancelling");
                     }
-                    events.extend(self.turn_delta_events(prompt_id));
+                    self.mark_turn_dirty(prompt_id);
                 }
             }
             SyncRecordKindV1::TurnCompleted(body) => {
+                events.extend(self.flush_dirty_turns());
                 let mut completed_now = false;
                 {
                     let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
@@ -4384,6 +4427,7 @@ impl SessionReducer {
                 events.extend(self.turn_delta_events(&body.prompt_id));
             }
             SyncRecordKindV1::TurnFailed(body) => {
+                events.extend(self.flush_dirty_turns());
                 let last_error;
                 {
                     let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
@@ -4582,7 +4626,7 @@ impl SessionReducer {
                         .apply(ActivityTransition::TurnStarted {
                             turn_id: event.prompt_id.clone(),
                         });
-                    events.extend(self.turn_delta_events(&event.prompt_id));
+                    self.mark_turn_dirty(&event.prompt_id);
                 }
             }
             DaemonEvent::ContentBlockStart(event) => {
@@ -4604,7 +4648,7 @@ impl SessionReducer {
                             turn.prompt_id = Some(event.prompt_id.clone());
                             let changed = turn.append_text_delta(event.block_index, &payload.text);
                             if changed {
-                                events.extend(self.turn_delta_events(&event.prompt_id));
+                                self.mark_turn_dirty(&event.prompt_id);
                             }
                         }
                         BlockDeltaPayload::Thinking(payload)
@@ -4615,7 +4659,7 @@ impl SessionReducer {
                             let changed =
                                 turn.append_thinking_delta(event.block_index, &payload.text);
                             if changed {
-                                events.extend(self.turn_delta_events(&event.prompt_id));
+                                self.mark_turn_dirty(&event.prompt_id);
                             }
                         }
                         _ => {}
@@ -4633,7 +4677,7 @@ impl SessionReducer {
             DaemonEvent::ToolCall(event) => {
                 if event.subagent_handle.is_none() {
                     self.apply_tool_call_event(event, event_ms);
-                    events.extend(self.turn_delta_events(&event.prompt_id));
+                    self.mark_turn_dirty(&event.prompt_id);
                 }
                 let (turn_index, evidence_prompt_id) =
                     if let Some(handle) = event.subagent_handle.as_deref() {
@@ -4656,7 +4700,7 @@ impl SessionReducer {
             DaemonEvent::ToolResult(event) => {
                 if event.subagent_handle.is_none() {
                     self.apply_tool_result_event(event);
-                    events.extend(self.turn_delta_events(&event.prompt_id));
+                    self.mark_turn_dirty(&event.prompt_id);
                 }
                 let diff_preview = event
                     .content_full
@@ -4684,6 +4728,7 @@ impl SessionReducer {
                 }
             }
             DaemonEvent::TurnOutcomeV1(event) => {
+                events.extend(self.flush_dirty_turns());
                 let ended_ms = parse_rfc3339_ms(&event.ended_at).unwrap_or(event_ms);
                 let completed = is_completed_outcome(&event.outcome);
                 {
@@ -4726,7 +4771,7 @@ impl SessionReducer {
                             && matches!(turn.completion, TurnCompletionState::InProgress { .. })
                             && turn.on_retry_wait()
                         {
-                            events.extend(self.turn_delta_events(&event.prompt_id));
+                            self.mark_turn_dirty(&event.prompt_id);
                         }
                     }
                 }
@@ -4739,9 +4784,11 @@ impl SessionReducer {
             DaemonEvent::SessionIdle(_) => {
                 self.activity_machine
                     .apply(ActivityTransition::TurnDisappearedWithoutOutcome);
+                events.extend(self.flush_dirty_turns());
             }
             DaemonEvent::TurnCancelled(event) => {
                 if event.subagent_handle.is_none() {
+                    events.extend(self.flush_dirty_turns());
                     {
                         let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
                         turn.clear_active_thinking();
@@ -4773,6 +4820,7 @@ impl SessionReducer {
             }
             DaemonEvent::HarnessError(event) => {
                 if event.subagent_handle.is_none() {
+                    events.extend(self.flush_dirty_turns());
                     {
                         let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
                         turn.clear_active_thinking();
@@ -4855,6 +4903,7 @@ impl SessionReducer {
                     let turn_id = (!event.prompt_id.is_empty()).then(|| event.prompt_id.clone());
                     self.activity_machine
                         .apply(ActivityTransition::TurnError { turn_id, message });
+                    events.extend(self.flush_dirty_turns());
                 }
             }
             DaemonEvent::Interrogative(_) | DaemonEvent::AskUserQuestion(_) => {
@@ -5056,6 +5105,7 @@ impl SessionReducer {
                     if let Some(ev) = self.set_reload_status(Some(
                         reload_status_from_unknown_event("reload_queued", keys),
                     )) {
+                        events.extend(self.flush_dirty_turns());
                         events.push(ev);
                     }
                 } else if let Some(ev) = self.set_reload_status(Some(
@@ -5063,6 +5113,7 @@ impl SessionReducer {
                         "Reload queued; waiting for the current turn or active work to finish.",
                     ),
                 )) {
+                    events.extend(self.flush_dirty_turns());
                     events.push(ev);
                 }
             }
@@ -5098,6 +5149,7 @@ impl SessionReducer {
                             self.state_refresh_requested = true;
                         }
                         if let Some(ev) = self.set_reload_status(next_status) {
+                            events.extend(self.flush_dirty_turns());
                             events.push(ev);
                         }
                     }
@@ -5111,6 +5163,7 @@ impl SessionReducer {
                         events.extend(self.record_unknown_diagnostics(std::slice::from_ref(&diag)));
                         let next_status = reload_status_from_error(&err);
                         if let Some(ev) = self.set_reload_status(Some(next_status)) {
+                            events.extend(self.flush_dirty_turns());
                             events.push(ev);
                         }
                     }
@@ -5136,17 +5189,16 @@ impl SessionReducer {
                 })
             })
             .collect();
-        let mut events = Vec::new();
         for turn_id in active_turn_ids {
             let changed = self
                 .turns
                 .get_mut(&turn_id)
                 .is_some_and(|turn| turn.on_stream_discontinuity());
             if changed {
-                events.extend(self.turn_delta_events(&turn_id));
+                self.mark_turn_dirty(&turn_id);
             }
         }
-        events
+        self.flush_dirty_turns()
     }
 
     fn apply_tool_call_event(&mut self, event: &ToolCallDaemonEvent, event_ms: i64) {
