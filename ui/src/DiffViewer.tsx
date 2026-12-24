@@ -55,6 +55,7 @@ import { CommentEditor } from "./CommentEditor";
 import {
   addReference,
   buildDiffReferenceLabels,
+  diffComparisonScopeKey,
   formatDiffLineRange,
   getSessionReferences,
   reanchorDiffReferences,
@@ -105,13 +106,19 @@ type EffectiveDiffMode = "unified" | "split";
 type BuiltinDiffPresetId = "working_copy" | "parent_to_wc" | "trunk_to_wc";
 type DiffPresetId = BuiltinDiffPresetId | "custom" | "custom_range";
 type DiffFetchResult =
-  | { ok: true; doc: VcsDiffDocument; workspace: string | null }
+  | {
+      ok: true;
+      doc: VcsDiffDocument;
+      workspace: string | null;
+      spec: VcsDiffSpec;
+    }
   | {
       ok: false;
       error: string;
       errorCode: string | null;
       tooLarge: { bytes: number; limitBytes: number } | null;
       workspace: string | null;
+      spec: VcsDiffSpec;
     };
 
 export interface DiffFilterRequest {
@@ -1328,7 +1335,7 @@ export function DiffViewer(p: DocumentProps) {
           spec: q.spec,
           workspace: q.workspace,
         });
-        return { ok: true, doc, workspace: reqWorkspace };
+        return { ok: true, doc, workspace: reqWorkspace, spec: q.spec };
       } catch (err) {
         if (q.workspace) {
           void refreshWorkspaces();
@@ -1337,6 +1344,7 @@ export function DiffViewer(p: DocumentProps) {
           ok: false,
           ...parseDiffFetchError(err),
           workspace: reqWorkspace,
+          spec: q.spec,
         };
       }
     },
@@ -1345,6 +1353,8 @@ export function DiffViewer(p: DocumentProps) {
   const loadedWorkspace = createMemo<string | null>(
     () => data()?.workspace ?? null,
   );
+
+  const loadedSpec = createMemo<VcsDiffSpec | null>(() => data()?.spec ?? null);
 
   const requestedWorkspace = createMemo<string | null>(
     () => workspace() || null,
@@ -2935,6 +2945,7 @@ export function DiffViewer(p: DocumentProps) {
       doc,
       loadedWorkspace(),
       extraByFile,
+      loadedSpec() ? diffComparisonScopeKey(loadedSpec()!) : null,
     );
   });
 
@@ -3550,6 +3561,9 @@ export function DiffViewer(p: DocumentProps) {
       startLine: draft.startLine,
       endLine: draft.endLine,
       revLabel: draft.revLabel,
+      comparisonScope: loadedSpec()
+        ? diffComparisonScopeKey(loadedSpec()!)
+        : null,
       workspace: ws,
       resolvedFromCommit: doc.resolved_from_commit ?? null,
       resolvedToCommit: doc.resolved_to_commit ?? null,

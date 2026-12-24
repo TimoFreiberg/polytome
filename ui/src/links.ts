@@ -123,16 +123,23 @@ function makeExternalLinkElement(url: string, content: Node | string): HTMLAncho
   return a;
 }
 
-function trimUrlTrailing(raw: string): { url: string; trailing: string } {
+export function trimUrlTrailing(raw: string): { url: string; trailing: string } {
+  let openCount = 0;
+  let closeCount = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === "(") openCount += 1;
+    else if (ch === ")") closeCount += 1;
+  }
+
   let end = raw.length;
   while (end > 0) {
     const ch = raw[end - 1];
     if (/[.,;:!?'"`>\]}]/.test(ch)) {
       end -= 1;
     } else if (ch === ")") {
-      const openCount = (raw.slice(0, end).match(/\(/g) ?? []).length;
-      const closeCount = (raw.slice(0, end).match(/\)/g) ?? []).length;
       if (closeCount > openCount) {
+        closeCount -= 1;
         end -= 1;
       } else {
         break;

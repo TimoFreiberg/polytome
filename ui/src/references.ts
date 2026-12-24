@@ -1,5 +1,5 @@
 import { createSignal } from "solid-js";
-import type { VcsDiffDocument } from "./bridge-contract";
+import type { VcsDiffDocument, VcsDiffSpec } from "./bridge-contract";
 import { local, persist } from "./model";
 
 export type ReferenceSourceKind = "diff" | "file" | "artifact" | "transcript";
@@ -10,6 +10,7 @@ export interface DiffAnchor {
   startLine: number | null;
   endLine: number | null;
   revLabel: string;
+  comparisonScope?: string | null;
   workspace?: string | null;
   resolvedFromCommit?: string | null;
   resolvedToCommit?: string | null;
@@ -556,11 +557,66 @@ export function reanchorDiffAnchor(
   };
 }
 
+export function diffComparisonScopeKey(spec: VcsDiffSpec): string {
+  switch (spec.kind) {
+    case "working_copy":
+      return "working_copy";
+    case "branch":
+      return "branch";
+    case "revision":
+      return `revision:${spec.rev.trim()}`;
+    case "range":
+      return `range:${spec.from.trim()}..${spec.to.trim()}`;
+  }
+}
+
+export function isSameDiffComparisonScope(
+  anchor: DiffAnchor,
+  doc: VcsDiffDocument,
+  docScope?: string | null,
+): boolean {
+  const normalizedDocScope = docScope?.trim() || null;
+  const normalizedAnchorScope = anchor.comparisonScope?.trim() || null;
+
+  if (normalizedAnchorScope && normalizedDocScope) {
+    if (normalizedAnchorScope !== normalizedDocScope) return false;
+  } else {
+    const anchorLabel = (anchor.revLabel || "").trim();
+    const docLabel = (doc.spec_label || "").trim();
+    if (!anchorLabel || !docLabel || anchorLabel !== docLabel) return false;
+  }
+
+  const isFloatingLiveScope =
+    Boolean(doc.live_tree || doc.live_side) ||
+    normalizedDocScope === "working_copy" ||
+    normalizedDocScope === "branch";
+
+  if (!isFloatingLiveScope) {
+    if (
+      anchor.resolvedFromCommit &&
+      doc.resolved_from_commit &&
+      anchor.resolvedFromCommit !== doc.resolved_from_commit
+    ) {
+      return false;
+    }
+    if (
+      anchor.resolvedToCommit &&
+      doc.resolved_to_commit &&
+      anchor.resolvedToCommit !== doc.resolved_to_commit
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export function reanchorDiffReferences(
   sessionKey: string,
   doc: VcsDiffDocument,
   workspace: string | null,
   extraLinesByFile?: Record<string, DiffLineInput[]>,
+  comparisonScope?: string | null,
 ): void {
   const existing = ensureHydrated(sessionKey);
   if (existing.length === 0) return;
@@ -569,6 +625,9 @@ export function reanchorDiffReferences(
   const next = existing.map((item) => {
     if (item.source !== "diff" || !item.diff) return item;
     if ((item.diff.workspace ?? null) !== (workspace ?? null)) return item;
+    if (!isSameDiffComparisonScope(item.diff, doc, comparisonScope ?? null)) {
+      return item;
+    }
 
     const result = reanchorDiffAnchor(item.diff, doc, extraLinesByFile);
     const nextFrom = doc.resolved_from_commit ?? item.diff.resolvedFromCommit ?? null;

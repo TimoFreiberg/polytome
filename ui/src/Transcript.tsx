@@ -75,6 +75,130 @@ export interface TranscriptJumpTarget {
   readonly nonce: number;
 }
 
+export interface JumpableTurnEntry {
+  readonly turnIndex: number;
+  readonly turn: Pick<
+    Extract<TranscriptItem, { kind: "turn" }>,
+    | "turn_id"
+    | "prompt_id"
+    | "user_prompt"
+    | "final_answer_markdown"
+    | "pre_answer_prose"
+  >;
+}
+
+const MAX_JUMP_HISTORY_PAGES = 200;
+
+function matchesTranscriptJumpSnippet(
+  entry: JumpableTurnEntry,
+  needle: string,
+): boolean {
+  const prompt = entry.turn.user_prompt?.text?.toLowerCase() ?? "";
+  const answer = entry.turn.final_answer_markdown?.toLowerCase() ?? "";
+  const prose = entry.turn.pre_answer_prose.join("\n").toLowerCase();
+  return (
+    prompt.includes(needle) ||
+    answer.includes(needle) ||
+    prose.includes(needle)
+  );
+}
+
+export function resolveTranscriptJumpTarget<T extends JumpableTurnEntry>(
+  entries: readonly T[],
+  jump: Pick<TranscriptJumpTarget, "turnIndex" | "promptId" | "matchedText">,
+  hasOlderHistory: boolean,
+): T | undefined {
+  if (jump.promptId) {
+    return entries.find(
+      (e) =>
+        e.turn.prompt_id === jump.promptId ||
+        e.turn.turn_id === jump.promptId,
+    );
+  }
+
+  const needle = jump.matchedText?.trim().toLowerCase() || "";
+
+  if (!hasOlderHistory) {
+    const byIndex = entries.find((e) => e.turnIndex === jump.turnIndex);
+    if (byIndex) return byIndex;
+    if (needle) {
+      return entries.find((e) => matchesTranscriptJumpSnippet(e, needle));
+    }
+    return undefined;
+  }
+
+  // Older history exists, so loaded window index 0 is not conversation turn 0.
+  // Only accept a match verified by snippet text until full history is loaded.
+  if (needle) {
+    return entries.find((e) => matchesTranscriptJumpSnippet(e, needle));
+  }
+  return undefined;
+}
+
+function transcriptItemProgressKey(item: TranscriptItem | undefined): string {
+  if (!item) return "";
+  if (item.kind === "turn") return `turn:${item.turn_id}`;
+  if (item.kind === "lifecycle_marker") return `marker:${item.id}`;
+  return `unknown:${item.diagnostic.id}`;
+}
+
+export interface JumpHistoryPageSnapshot {
+  readonly token: string | null | undefined;
+  readonly itemsLen: number;
+  readonly firstItemKey: string;
+}
+
+export function createJumpHistoryProgressTracker(
+  maxPages = MAX_JUMP_HISTORY_PAGES,
+) {
+  const visitedTokens = new Set<string>();
+  let pagesLoaded = 0;
+
+  return {
+    beginPage(
+      token: string | null | undefined,
+      items: readonly TranscriptItem[],
+    ): JumpHistoryPageSnapshot | null {
+      if (pagesLoaded >= maxPages) return null;
+      if (token !== undefined && token !== null) {
+        if (visitedTokens.has(token)) return null;
+        visitedTokens.add(token);
+      }
+      return {
+        token,
+        itemsLen: items.length,
+        firstItemKey: transcriptItemProgressKey(items[0]),
+      };
+    },
+    completePage(
+      snapshot: JumpHistoryPageSnapshot,
+      nextToken: string | null | undefined,
+      nextHasOlder: boolean,
+      nextItems: readonly TranscriptItem[],
+    ): boolean {
+      pagesLoaded += 1;
+      if (!nextHasOlder) return true;
+      if (pagesLoaded >= maxPages) return false;
+      if (snapshot.token !== undefined || nextToken !== undefined) {
+        if (nextToken === snapshot.token) return false;
+        if (
+          nextToken !== undefined &&
+          nextToken !== null &&
+          visitedTokens.has(nextToken)
+        ) {
+          return false;
+        }
+        return true;
+      }
+      const nextFirstKey = transcriptItemProgressKey(nextItems[0]);
+      return (
+        nextItems.length > snapshot.itemsLen ||
+        nextFirstKey !== snapshot.firstItemKey
+      );
+    },
+  };
+}
+
 const [pendingTranscriptJump, setPendingTranscriptJump] =
   createSignal<TranscriptJumpTarget | null>(null);
 
@@ -3101,6 +3225,7 @@ export function Transcript(p: {
   items: TranscriptItem[];
   subscriptionReady?: boolean;
   hasOlderHistory?: boolean;
+  olderHistoryToken?: string | null;
   onLoadOlderHistory?: () => Promise<void>;
   evidence?: EvidenceEntry[];
   projectPath?: string;
@@ -3538,6 +3663,8 @@ export function Transcript(p: {
   const [jumpHistoryTick, setJumpHistoryTick] = createSignal(0);
   let olderLoadInFlightNonce: number | null = null;
   let olderLoadExhaustedNonce: number | null = null;
+  let olderLoadTrackerNonce: number | null = null;
+  let olderLoadTracker = createJumpHistoryProgressTracker();
   let transcriptDisposed = false;
   onCleanup(() => {
     transcriptDisposed = true;
@@ -3549,36 +3676,21 @@ export function Transcript(p: {
     if (!jump || !p.sessionKey || jump.sessionKey !== p.sessionKey) return;
     if (p.subscriptionReady === false) return;
 
+    if (olderLoadTrackerNonce !== jump.nonce) {
+      olderLoadTrackerNonce = jump.nonce;
+      olderLoadTracker = createJumpHistoryProgressTracker();
+    }
+
     const entries = Array.from(entryIndex().map.values()).filter(
       (entry): entry is Extract<DisplayEntry, { kind: "turn" }> =>
         entry.kind === "turn",
     );
 
-    const hasPromptId = Boolean(jump.promptId);
-    let target: Extract<DisplayEntry, { kind: "turn" }> | undefined;
-
-    if (hasPromptId) {
-      target = entries.find(
-        (e) =>
-          e.turn.prompt_id === jump.promptId ||
-          e.turn.turn_id === jump.promptId,
-      );
-    } else {
-      target = entries.find((e) => e.turnIndex === jump.turnIndex);
-      if (!target && jump.matchedText) {
-        const needle = jump.matchedText.toLowerCase();
-        target = entries.find((e) => {
-          const prompt = e.turn.user_prompt?.text?.toLowerCase() ?? "";
-          const answer = e.turn.final_answer_markdown?.toLowerCase() ?? "";
-          const prose = e.turn.pre_answer_prose.join("\n").toLowerCase();
-          return (
-            prompt.includes(needle) ||
-            answer.includes(needle) ||
-            prose.includes(needle)
-          );
-        });
-      }
-    }
+    const target = resolveTranscriptJumpTarget(
+      entries,
+      jump,
+      Boolean(p.hasOlderHistory),
+    );
 
     if (!target) {
       if (
@@ -3587,16 +3699,29 @@ export function Transcript(p: {
         olderLoadExhaustedNonce !== jump.nonce
       ) {
         if (olderLoadInFlightNonce === jump.nonce) return;
-        const prevCount = entries.length;
+        const snapshot = olderLoadTracker.beginPage(
+          p.olderHistoryToken,
+          p.items,
+        );
+        if (!snapshot) {
+          olderLoadExhaustedNonce = jump.nonce;
+          setPendingTranscriptJump((cur) =>
+            cur?.nonce === jump.nonce ? null : cur,
+          );
+          return;
+        }
         olderLoadInFlightNonce = jump.nonce;
         void p
           .onLoadOlderHistory()
           .then(() => {
             if (transcriptDisposed) return;
-            const nextCount = Array.from(entryIndex().map.values()).filter(
-              (entry) => entry.kind === "turn",
-            ).length;
-            if (nextCount <= prevCount) {
+            const advanced = olderLoadTracker.completePage(
+              snapshot,
+              p.olderHistoryToken,
+              Boolean(p.hasOlderHistory),
+              p.items,
+            );
+            if (!advanced) {
               olderLoadExhaustedNonce = jump.nonce;
             }
           })
@@ -3616,13 +3741,6 @@ export function Transcript(p: {
         return;
       }
 
-      if (!hasPromptId && entries.length > 0) {
-        target =
-          entries[Math.min(Math.max(0, jump.turnIndex), entries.length - 1)];
-      }
-    }
-
-    if (!target) {
       setPendingTranscriptJump((cur) =>
         cur?.nonce === jump.nonce ? null : cur,
       );

@@ -617,12 +617,12 @@ export function CommandPalette(props: CommandPaletteProps) {
     setHistoryError(null);
     void fetcher(q)
       .then((rows) => {
-        if (seq !== historySeq) return;
+        if (seq !== historySeq || query() !== q) return;
         setHistoryRows(rows);
         setHistoryError(null);
       })
       .catch((err: unknown) => {
-        if (seq !== historySeq) return;
+        if (seq !== historySeq || query() !== q) return;
         setHistoryRows([]);
         const message =
           err instanceof Error
@@ -738,6 +738,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       setQuery(value);
     });
     if (props.fetchHistory) {
+      historySeq += 1;
       setHistoryError(null);
       if (historyTimer !== undefined) window.clearTimeout(historyTimer);
       historyTimer = window.setTimeout(() => fetchHistoryFor(value), 90);

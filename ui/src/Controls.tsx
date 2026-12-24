@@ -485,6 +485,11 @@ export function SessionFooter(p: {
   createEffect(() => {
     key();
     setTitle(h().title);
+  });
+
+  createEffect(() => {
+    key();
+    void h().starred;
     setStarredOverride(null);
   });
 
@@ -1500,7 +1505,10 @@ export function SessionFooter(p: {
                           session_key: key(),
                         })) as { starred?: boolean } | undefined;
                         if (popupInstanceSeq === seqAtStart) {
-                          setStarredOverride(!!result?.starred);
+                          const nextStarred = !!result?.starred;
+                          setStarredOverride(
+                            h().starred === nextStarred ? null : nextStarred,
+                          );
                         }
                       } catch (e) {
                         if (popupInstanceSeq === seqAtStart) {

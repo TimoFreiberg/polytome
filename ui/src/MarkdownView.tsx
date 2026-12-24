@@ -42,6 +42,119 @@ const ALLOWED_ATTR = [
 const ALLOWED_URI_REGEXP =
   /^(?:https?:\/\/[^\s]+|(?!(?:javascript|vbscript|data|file|blob|about)\s*:)(?:[^:\s]+(?::\d+(?::\d+)?)?(?:#[^\s]*)?|#[^\s]*))$/i;
 
+export const MAX_MARKDOWN_IMAGE_CONCURRENCY = 4;
+
+export interface PendingMarkdownImage {
+  img: Pick<HTMLImageElement, "isConnected" | "setAttribute" | "src">;
+  primaryPath: string;
+  fallbackPath: string | null;
+}
+
+export interface MarkdownImageRpcResult {
+  mime?: string | null;
+  data_base64?: string | null;
+}
+
+export async function loadMarkdownImages(
+  pendingImages: readonly PendingMarkdownImage[],
+  readImage: (relPath: string) => Promise<MarkdownImageRpcResult>,
+  isCurrent: () => boolean,
+  maxConcurrency = MAX_MARKDOWN_IMAGE_CONCURRENCY,
+): Promise<void> {
+  if (pendingImages.length === 0 || !isCurrent()) return;
+
+  // Group DOM elements that share identical primary/fallback resolution so we
+  // only resolve each distinct path pair once per render pass.
+  const groups = new Map<
+    string,
+    {
+      primaryPath: string;
+      fallbackPath: string | null;
+      imgs: PendingMarkdownImage["img"][];
+    }
+  >();
+  for (const item of pendingImages) {
+    const key = `${item.primaryPath}\0${item.fallbackPath ?? ""}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        primaryPath: item.primaryPath,
+        fallbackPath: item.fallbackPath,
+        imgs: [],
+      };
+      groups.set(key, group);
+    }
+    group.imgs.push(item.img);
+  }
+
+  // Deduplicate individual canonical image paths across both primary and
+  // fallback lookups, sharing in-flight promises and resolved results.
+  const pathCache = new Map<string, Promise<string | null>>();
+  const fetchCanonicalPath = (candidate: string): Promise<string | null> => {
+    const cached = pathCache.get(candidate);
+    if (cached) return cached;
+    const promise = (async () => {
+      if (!isCurrent()) return null;
+      try {
+        const res = await readImage(candidate);
+        if (res?.mime && /^image\//i.test(res.mime) && res.data_base64) {
+          return `data:${res.mime};base64,${res.data_base64}`;
+        }
+      } catch {
+        // Treat read errors as missing so fallback candidates can be tried.
+      }
+      return null;
+    })();
+    pathCache.set(candidate, promise);
+    return promise;
+  };
+
+  const groupList = Array.from(groups.values());
+  let nextIndex = 0;
+  const workerCount = Math.max(1, Math.min(maxConcurrency, groupList.length));
+
+  const runWorker = async () => {
+    while (isCurrent()) {
+      const idx = nextIndex;
+      if (idx >= groupList.length) return;
+      nextIndex += 1;
+
+      const group = groupList[idx]!;
+      if (!group.imgs.some((img) => img.isConnected)) continue;
+
+      const paths = group.fallbackPath
+        ? [group.primaryPath, group.fallbackPath]
+        : [group.primaryPath];
+
+      let loadedPath: string | null = null;
+      let loadedDataUrl: string | null = null;
+      for (const candidate of paths) {
+        if (!isCurrent()) return;
+        const dataUrl = await fetchCanonicalPath(candidate);
+        if (!isCurrent()) return;
+        if (dataUrl) {
+          loadedPath = candidate;
+          loadedDataUrl = dataUrl;
+          break;
+        }
+      }
+
+      if (!isCurrent()) return;
+      for (const img of group.imgs) {
+        if (!img.isConnected) continue;
+        if (loadedPath && loadedDataUrl) {
+          img.setAttribute("data-md-image-loaded", loadedPath);
+          img.src = loadedDataUrl;
+        } else {
+          img.setAttribute("data-md-image-error", "true");
+        }
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+}
+
 export function isMarkdownRelPath(relPath: string): boolean {
   const clean = relPath.split(/[?#]/)[0] ?? "";
   const dot = clean.lastIndexOf(".");
@@ -535,23 +648,12 @@ export function MarkdownView(p: MarkdownViewProps) {
     });
     setRenderVersion((n) => n + 1);
 
-    for (const item of pendingImages) {
-      void (async () => {
-        const paths = item.fallbackPath ? [item.primaryPath, item.fallbackPath] : [item.primaryPath];
-        for (const candidate of paths) {
-          try {
-            const res = await p.client.call({ type: "fs_read_image", ...target, rel_path: candidate });
-            if (seq !== renderSeq || !item.img.isConnected) return;
-            if (res.mime && /^image\//i.test(res.mime) && res.data_base64) {
-              item.img.setAttribute("data-md-image-loaded", candidate);
-              item.img.src = `data:${res.mime};base64,${res.data_base64}`;
-              return;
-            }
-          } catch { /* try fallback */ }
-        }
-        if (seq === renderSeq && item.img.isConnected) item.img.setAttribute("data-md-image-error", "true");
-      })();
-    }
+    void loadMarkdownImages(
+      pendingImages,
+      (rel_path) =>
+        p.client.call({ type: "fs_read_image", ...target, rel_path }),
+      () => seq === renderSeq,
+    );
   });
 
   onCleanup(() => {
