@@ -257,6 +257,10 @@ pub struct DaemonCatalogModelV1 {
 impl WireStrict for DaemonCatalogModelV1 {
     fn collect_issues(&self, prefix: &str, collector: &mut WireIssueCollector) {
         collector.record_unknown_fields(prefix, &self.unknown_fields);
+        self.reasoning_capability.collect_issues(
+            &join_field_path(prefix, "reasoning_capability"),
+            collector,
+        );
     }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -272,6 +276,8 @@ pub struct AvailableModelEntry {
 impl WireStrict for AvailableModelEntry {
     fn collect_issues(&self, prefix: &str, collector: &mut WireIssueCollector) {
         collector.record_unknown_fields(prefix, &self.unknown_fields);
+        self.reasoning
+            .collect_issues(&join_field_path(prefix, "reasoning"), collector);
     }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -615,17 +621,156 @@ pub enum ToolResultContent {
     Image { image: ToolResultImage },
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum WireModelReasoningCapability {
-    NoReasoning {},
+    NoReasoning {
+        #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
+        extra: BTreeMap<String, Value>,
+    },
     Effort {
         can_disable: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_level: Option<String>,
         effort_set: String,
         levels: Vec<String>,
+        #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
+        extra: BTreeMap<String, Value>,
     },
     Thinking {
         can_disable: bool,
+        #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
+        extra: BTreeMap<String, Value>,
     },
+}
+
+impl WireStrict for WireModelReasoningCapability {
+    fn collect_issues(&self, prefix: &str, collector: &mut WireIssueCollector) {
+        let extra = match self {
+            Self::NoReasoning { extra }
+            | Self::Effort { extra, .. }
+            | Self::Thinking { extra, .. } => extra,
+        };
+        collector.record_unknown_fields(prefix, extra);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::{
+        decode_strict, DaemonCatalogV1, SessionStateSnapshot, UnknownWireReason,
+        WireModelReasoningCapability, WireStreamKind,
+    };
+
+    #[test]
+    fn unknown_reasoning_fields_in_session_state_and_catalog_load_cleanly_with_redacted_diagnostics() {
+        // 1. SessionStateSnapshot with unknown fields inside `available_models[0].reasoning`
+        let state_raw = json!({
+            "active_facet": "default",
+            "available_models": [
+                {
+                    "name": "claude-opus-4-7",
+                    "label": "Claude Opus 4.7",
+                    "reasoning": {
+                        "type": "effort",
+                        "can_disable": true,
+                        "default_level": "medium",
+                        "effort_set": "standard",
+                        "levels": ["low", "medium", "high"],
+                        "adaptive_budget": {
+                            "max_tokens": 32000,
+                            "secret_token": "sk-reasoning-secret-123"
+                        }
+                    }
+                },
+                {
+                    "name": "claude-sonnet-4-6",
+                    "label": "Claude Sonnet 4.6",
+                    "reasoning": {
+                        "type": "thinking",
+                        "can_disable": false,
+                        "future_flag": true
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        let state_decoded =
+            decode_strict::<SessionStateSnapshot>(WireStreamKind::HttpResponse, &state_raw)
+                .expect("session state snapshot must load despite unknown reasoning fields");
+
+        assert_eq!(state_decoded.value.available_models.len(), 2);
+        assert!(matches!(
+            &state_decoded.value.available_models[0].reasoning,
+            WireModelReasoningCapability::Effort {
+                can_disable: true,
+                levels,
+                extra,
+                ..
+            } if levels == &vec!["low", "medium", "high"] && extra.contains_key("adaptive_budget")
+        ));
+        assert_eq!(state_decoded.diagnostics.len(), 1);
+        let state_diag = &state_decoded.diagnostics[0];
+        assert_eq!(state_diag.reason, UnknownWireReason::UnhandledFields);
+        assert!(state_diag
+            .unhandled_field_paths
+            .contains(&"available_models[0].reasoning.adaptive_budget".to_string()));
+        assert!(state_diag
+            .unhandled_field_paths
+            .contains(&"available_models[0].reasoning.adaptive_budget.max_tokens".to_string()));
+        assert!(state_diag
+            .unhandled_field_paths
+            .contains(&"available_models[0].reasoning.adaptive_budget.secret_token".to_string()));
+        assert!(state_diag
+            .unhandled_field_paths
+            .contains(&"available_models[1].reasoning.future_flag".to_string()));
+        assert!(
+            !state_diag.raw_json.contains("sk-reasoning-secret-123"),
+            "diagnostic must redact secret values: {}",
+            state_diag.raw_json
+        );
+
+        // 2. DaemonCatalogV1 with unknown fields inside `models[0].reasoning_capability`
+        let catalog_raw = json!({
+            "version": 1,
+            "daemon_epoch": "epoch-1",
+            "catalog_revision": "rev-1",
+            "models": [
+                {
+                    "name": "gpt-5",
+                    "label": "GPT-5",
+                    "provider": "openai",
+                    "api_type": "responses",
+                    "reasoning_capability": {
+                        "type": "no_reasoning",
+                        "future_mode": "auto",
+                        "api_key_hint": "sk-catalog-secret-456"
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        let catalog_decoded =
+            decode_strict::<DaemonCatalogV1>(WireStreamKind::HttpResponse, &catalog_raw)
+                .expect("daemon catalog must load despite unknown reasoning_capability fields");
+
+        assert_eq!(catalog_decoded.value.models.len(), 1);
+        assert_eq!(catalog_decoded.diagnostics.len(), 1);
+        let cat_diag = &catalog_decoded.diagnostics[0];
+        assert_eq!(cat_diag.reason, UnknownWireReason::UnhandledFields);
+        assert!(cat_diag
+            .unhandled_field_paths
+            .contains(&"models[0].reasoning_capability.future_mode".to_string()));
+        assert!(cat_diag
+            .unhandled_field_paths
+            .contains(&"models[0].reasoning_capability.api_key_hint".to_string()));
+        assert!(
+            !cat_diag.raw_json.contains("sk-catalog-secret-456"),
+            "diagnostic must redact secret values: {}",
+            cat_diag.raw_json
+        );
+    }
 }

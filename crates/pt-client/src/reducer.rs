@@ -5916,8 +5916,8 @@ fn catalog_model_entry(name: &str, capability: Option<&pt_wire::WireModelReasoni
     let (reasoning_efforts, default_reasoning, can_disable) = match capability {
         Some(Effort { levels, default_level, can_disable, .. }) =>
             (Some(levels.clone()), default_level.clone(), Some(*can_disable)),
-        Some(Thinking { can_disable }) => (None, None, Some(*can_disable)),
-        Some(NoReasoning {}) | None => (None, None, None),
+        Some(Thinking { can_disable, .. }) => (None, None, Some(*can_disable)),
+        Some(NoReasoning { .. }) | None => (None, None, None),
     };
     CatalogModelEntry {
         locator: name.to_string(),

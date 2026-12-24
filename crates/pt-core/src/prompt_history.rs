@@ -206,9 +206,13 @@ impl PromptHistoryStore {
         struct WorkerGuard<'a> {
             pending: &'a Mutex<HistoryWriteScheduler>,
             in_flight_key: Option<String>,
+            decremented: bool,
         }
         impl Drop for WorkerGuard<'_> {
             fn drop(&mut self) {
+                if self.decremented && self.in_flight_key.is_none() {
+                    return;
+                }
                 let mut scheduler = self.pending.lock().expect("history queue");
                 if let Some(key) = self.in_flight_key.take() {
                     let requeue = if let Some(queue) = scheduler.projects.get_mut(&key) {
@@ -229,36 +233,29 @@ impl PromptHistoryStore {
                         scheduler.ready.push_back(key);
                     }
                 }
-                scheduler.active_workers = scheduler.active_workers.saturating_sub(1);
+                if !self.decremented {
+                    scheduler.active_workers = scheduler.active_workers.saturating_sub(1);
+                    self.decremented = true;
+                }
             }
         }
 
         let mut guard = WorkerGuard {
             pending: &self.pending,
             in_flight_key: None,
+            decremented: false,
         };
 
         loop {
             let next = {
                 let mut scheduler = self.pending.lock().expect("history queue");
-                let mut picked = None;
-                while let Some(key) = scheduler.ready.pop_front() {
-                    let mut remove_empty = false;
-                    if let Some(queue) = scheduler.projects.get_mut(&key) {
-                        queue.queued_ready = false;
-                        if !queue.in_flight {
-                            if let Some((project, text)) = queue.entries.pop_front() {
-                                queue.in_flight = true;
-                                picked = Some((key, project, text));
-                                break;
-                            } else {
-                                remove_empty = true;
-                            }
-                        }
-                    }
-                    if remove_empty {
-                        scheduler.projects.remove(&key);
-                    }
+                let picked = Self::pop_next_ready_locked(&mut scheduler);
+                if picked.is_none() {
+                    // Release our worker slot atomically with observing the empty queue so
+                    // concurrent `record_accepted` calls cannot observe all slots occupied
+                    // and skip spawning a replacement worker.
+                    scheduler.active_workers = scheduler.active_workers.saturating_sub(1);
+                    guard.decremented = true;
                 }
                 picked
             };
@@ -301,6 +298,29 @@ impl PromptHistoryStore {
                 }
             }
         }
+    }
+
+    fn pop_next_ready_locked(
+        scheduler: &mut HistoryWriteScheduler,
+    ) -> Option<(String, PathBuf, String)> {
+        while let Some(key) = scheduler.ready.pop_front() {
+            let mut remove_empty = false;
+            if let Some(queue) = scheduler.projects.get_mut(&key) {
+                queue.queued_ready = false;
+                if !queue.in_flight {
+                    if let Some((project, text)) = queue.entries.pop_front() {
+                        queue.in_flight = true;
+                        return Some((key, project, text));
+                    } else {
+                        remove_empty = true;
+                    }
+                }
+            }
+            if remove_empty {
+                scheduler.projects.remove(&key);
+            }
+        }
+        None
     }
 
     /// Append a prompt entry using lock + re-read + merge + atomic sibling temp-file rename.
@@ -1025,6 +1045,116 @@ mod tests {
                 (PromptHistoryKind::Prompt, "prompt-5"),
             ]
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn worker_slot_released_atomically_on_empty_queue_and_reused_while_others_stall() {
+        let root = temp_dir("worker-slot-reuse");
+        let store = PromptHistoryStore::new(Some(root.join("prompt_history")));
+
+        // Hold advisory locks on MAX_CONCURRENT_HISTORY_WORKERS - 1 projects so
+        // 7 of the 8 worker slots are genuinely stalled inside `append()`.
+        let stalled_count = MAX_CONCURRENT_HISTORY_WORKERS - 1;
+        let mut held_locks = Vec::with_capacity(stalled_count);
+        let mut stalled_projects = Vec::with_capacity(stalled_count);
+        for i in 0..stalled_count {
+            let project = root.join(format!("stalled-{i}"));
+            fs::create_dir_all(&project).unwrap();
+            let file_path = store.history_file_path(&project).unwrap();
+            let parent = file_path.parent().unwrap();
+            fs::create_dir_all(parent).unwrap();
+            let lock_file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(parent.join(PROMPT_HISTORY_LOCK_NAME))
+                .unwrap();
+            lock_file.lock().unwrap();
+            held_locks.push(lock_file);
+            stalled_projects.push(project);
+        }
+
+        for (i, project) in stalled_projects.iter().enumerate() {
+            store.record_accepted(project.clone(), format!("stalled-prompt-{i}"));
+        }
+
+        // Wait until all 7 workers have picked up their stalled projects.
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            {
+                let sched = store.pending.lock().unwrap();
+                if sched.active_workers == stalled_count && sched.ready.is_empty() {
+                    break;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "timed out waiting for stalled workers to occupy slots"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // Deterministically verify that an 8th worker observing an empty queue
+        // decrements `active_workers` back to 7 without double-decrementing on Drop.
+        {
+            let mut sched = store.pending.lock().unwrap();
+            sched.active_workers = MAX_CONCURRENT_HISTORY_WORKERS;
+        }
+        store.run_history_worker();
+        {
+            let sched = store.pending.lock().unwrap();
+            assert_eq!(
+                sched.active_workers, stalled_count,
+                "empty-queue exit must decrement active_workers exactly once"
+            );
+        }
+
+        // Rapidly enqueue prompts for an unlocked project across repeated single-slot
+        // exit/respawn cycles while the other 7 workers remain stalled. None may stall.
+        let fast_project = root.join("fast-project");
+        fs::create_dir_all(&fast_project).unwrap();
+        let rounds = 20;
+        for i in 0..rounds {
+            let prompt = format!("fast-prompt-{i}");
+            store.record_accepted(fast_project.clone(), prompt.clone());
+            let round_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let hist = store.read(&fast_project);
+                if hist.entries.last().map(String::as_str) == Some(prompt.as_str()) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < round_deadline,
+                    "prompt {i} stalled (lost wakeup) while {stalled_count} other workers were blocked"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        // Release the 7 stalled locks and confirm all stalled projects drain cleanly.
+        drop(held_locks);
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if !store.pending.lock().unwrap().has_pending_work() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < drain_deadline,
+                "stalled projects did not drain after releasing locks"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        for (i, project) in stalled_projects.iter().enumerate() {
+            assert_eq!(
+                store.read(project).entries,
+                vec![format!("stalled-prompt-{i}")]
+            );
+        }
+        assert_eq!(store.read(&fast_project).entries.len(), rounds);
 
         let _ = fs::remove_dir_all(&root);
     }

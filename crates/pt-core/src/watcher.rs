@@ -319,6 +319,12 @@ enum PathStep {
     Normal(OsString),
 }
 
+fn push_front_steps(queue: &mut VecDeque<PathStep>, steps: Vec<PathStep>) {
+    for step in steps.into_iter().rev() {
+        queue.push_front(step);
+    }
+}
+
 fn push_front_components(queue: &mut VecDeque<PathStep>, path: &Path) -> Result<(), ()> {
     let mut steps = Vec::new();
     for comp in path.components() {
@@ -329,10 +335,43 @@ fn push_front_components(queue: &mut VecDeque<PathStep>, path: &Path) -> Result<
             Component::RootDir | Component::Prefix(_) => return Err(()),
         }
     }
-    for step in steps.into_iter().rev() {
-        queue.push_front(step);
-    }
+    push_front_steps(queue, steps);
     Ok(())
+}
+
+/// Normalize an absolute symlink target to the earliest ancestor prefix that
+/// canonicalizes inside `canon_root`, returning `(canonical_prefix, tail_steps)`
+/// so all remaining path components are walked through the component queue.
+fn normalize_absolute_target(canon_root: &Path, target: &Path) -> Option<(PathBuf, Vec<PathStep>)> {
+    let collect_tail = |tail_comps: &[Component<'_>]| -> Option<Vec<PathStep>> {
+        let mut steps = Vec::new();
+        for comp in tail_comps {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => steps.push(PathStep::Parent),
+                Component::Normal(part) => steps.push(PathStep::Normal(part.to_os_string())),
+                Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        Some(steps)
+    };
+
+    if let Ok(tail) = target.strip_prefix(canon_root) {
+        let tail_comps: Vec<Component<'_>> = tail.components().collect();
+        return collect_tail(&tail_comps).map(|steps| (canon_root.to_path_buf(), steps));
+    }
+
+    let comps: Vec<Component<'_>> = target.components().collect();
+    let mut candidate = PathBuf::new();
+    for (idx, comp) in comps.iter().enumerate() {
+        candidate.push(comp.as_os_str());
+        if let Ok(canon) = std::fs::canonicalize(&candidate) {
+            if canon.starts_with(canon_root) {
+                return collect_tail(&comps[idx + 1..]).map(|steps| (canon, steps));
+            }
+        }
+    }
+    None
 }
 
 fn resolve_scope(canon_root: &Path, paths: &[String], refreshing: bool) -> Result<ResolvedScope, WatcherError> {
@@ -414,24 +453,11 @@ fn resolve_scope(canon_root: &Path, paths: &[String], refreshing: bool) -> Resul
                 };
 
                 if target.is_absolute() {
-                    if let Ok(tail) = target.strip_prefix(canon_root) {
-                        prefix = canon_root.to_path_buf();
-                        if push_front_components(&mut queue, tail).is_err() {
-                            if refreshing {
-                                watched_files.insert(rel_str);
-                                continue 'paths;
-                            }
-                            return Err(WatcherError::PathOutsideRoot(rel_str));
-                        }
-                    } else if let Some(canon_parent) = target
-                        .parent()
-                        .and_then(|p| std::fs::canonicalize(p).ok())
-                        .filter(|p| p.starts_with(canon_root))
+                    if let Some((canon_prefix, tail_steps)) =
+                        normalize_absolute_target(canon_root, &target)
                     {
-                        prefix = canon_parent;
-                        if let Some(name) = target.file_name() {
-                            queue.push_front(PathStep::Normal(name.to_os_string()));
-                        }
+                        prefix = canon_prefix;
+                        push_front_steps(&mut queue, tail_steps);
                     } else if refreshing {
                         watched_files.insert(rel_str);
                         continue 'paths;
@@ -1262,5 +1288,95 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_symlink_chain_via_alt_root_watches_intermediate_link_and_refreshes_scope() {
+        use std::os::unix::fs::symlink;
+
+        let base = temp_dir("abs-symlink-chain");
+        let project = base.join("project");
+        let alt_dir = base.join("alt");
+        std::fs::create_dir_all(project.join("one")).unwrap();
+        std::fs::create_dir_all(project.join("two")).unwrap();
+        std::fs::create_dir_all(&alt_dir).unwrap();
+        std::fs::write(project.join("one/file"), "v1").unwrap();
+        std::fs::write(project.join("two/file"), "v2").unwrap();
+
+        let canon_root = canonicalize_root(&project).unwrap();
+        // `/alt/project` -> `canon_root`
+        let alt_project = alt_dir.join("project");
+        symlink(&canon_root, &alt_project).unwrap();
+        // `mid` -> `one` (intermediate symlink inside project)
+        let mid = canon_root.join("mid");
+        symlink("one", &mid).unwrap();
+        // `alias` -> `/alt/project/mid/file` (absolute target not lexically under canon_root)
+        let alias = canon_root.join("alias");
+        symlink(alt_project.join("mid/file"), &alias).unwrap();
+
+        let resolved = resolve_scope(&canon_root, &["alias".to_string()], false).unwrap();
+        assert!(
+            resolved.links.contains(&mid),
+            "intermediate symlink `mid` must be registered in links"
+        );
+        assert!(
+            resolved.aliases.get(&mid).is_some_and(|a| a.contains("alias")),
+            "intermediate symlink `mid` must be aliased to `alias`"
+        );
+        assert!(resolved.os_dirs.contains(&canon_root));
+        assert!(resolved.os_dirs.contains(&canon_root.join("one")));
+
+        // Verify via a live WatchScope backend that replacing `mid -> two` triggers
+        // `scope.refresh()` in `handle_event`, updating both `os_dirs` and `aliases`.
+        let mgr = FsWatcherManager::new(StreamHub::new());
+        let watch = mgr.start("local", &project, &["alias".into()]).unwrap();
+
+        std::fs::remove_file(&mid).unwrap();
+        symlink("two", &mid).unwrap();
+
+        let mut pending = BTreeMap::new();
+        let mut rescan = false;
+        {
+            let watches = mgr.watches.lock().unwrap();
+            let scope = &watches[&watch.watch_id].scope;
+            handle_event(
+                Event {
+                    kind: EventKind::Create(notify::event::CreateKind::Any),
+                    paths: vec![mid.clone()],
+                    attrs: Default::default(),
+                },
+                scope,
+                &mut pending,
+                &mut rescan,
+            );
+            assert!(!rescan);
+            assert_eq!(pending.get("alias"), Some(&FsWatchEventKind::Created));
+
+            let guard = scope.lock().unwrap();
+            assert!(
+                guard
+                    .aliases
+                    .get(&canon_root.join("two/file"))
+                    .is_some_and(|a| a.contains("alias")),
+                "scope refresh after replacing `mid` must remap `alias` to `two/file`"
+            );
+            assert!(
+                guard.links.contains(&mid),
+                "`mid` must remain tracked in links after scope refresh"
+            );
+            assert!(
+                guard
+                    .backend
+                    .as_ref()
+                    .unwrap()
+                    .os_dirs
+                    .contains(&canon_root.join("two")),
+                "scope refresh must update OS watches to include `two`"
+            );
+        }
+        mgr.stop_all();
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

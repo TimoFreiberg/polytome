@@ -3188,7 +3188,7 @@ async fn get_state(State(shared): State<Arc<SimShared>>) -> Response {
         available_models: st.models_catalog.iter().map(|model| pt_wire::AvailableModelEntry {
             label: model.label.clone(),
             name: model.name.clone(),
-            reasoning: model.reasoning_capability.clone().unwrap_or(pt_wire::WireModelReasoningCapability::NoReasoning {}),
+            reasoning: model.reasoning_capability.clone().unwrap_or(pt_wire::WireModelReasoningCapability::NoReasoning { extra: BTreeMap::new() }),
             recommend_autonomous_mode: None,
             unknown_fields: BTreeMap::new(),
         }).collect(),
