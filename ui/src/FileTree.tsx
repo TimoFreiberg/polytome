@@ -475,7 +475,8 @@ export function FileTree(p: {
 
   async function fetchVcsStatus() {
     const info = untrack(targetSig);
-    if (p.client.isDraft(p.view.session_key) || remoteUnsupported()) {
+    const sessionKey = p.view.session_key;
+    if (p.client.isDraft(sessionKey) || remoteUnsupported()) {
       vcsStatusCache.delete(info.sig);
       setVcsStatusByPath({});
       setVcsStatusError("");
@@ -485,9 +486,9 @@ export function FileTree(p: {
     try {
       const res = await p.client.call({
         type: "get_vcs_status",
-        session_key: p.view.session_key,
+        session_key: sessionKey,
       });
-      if (seq !== vcsSeq) return;
+      if (seq !== vcsSeq || info.sig !== untrack(targetSig).sig) return;
       const next: Record<string, VcsBadgeCode> = {};
       for (const f of res?.files ?? []) {
         const rawStatus = String(f.status ?? "").toLowerCase();
@@ -505,11 +506,10 @@ export function FileTree(p: {
       setVcsStatusByPath(next);
       setVcsStatusError("");
     } catch (err) {
-      if (seq === vcsSeq) {
-        vcsStatusCache.delete(info.sig);
-        setVcsStatusByPath({});
-        setVcsStatusError(formatActionError("VCS status unavailable", err));
-      }
+      if (seq !== vcsSeq || info.sig !== untrack(targetSig).sig) return;
+      vcsStatusCache.delete(info.sig);
+      setVcsStatusByPath({});
+      setVcsStatusError(formatActionError("VCS status unavailable", err));
     }
   }
 
@@ -642,6 +642,7 @@ export function FileTree(p: {
     setDirErrors({});
     if (!preserveExpanded) {
       clearVcsRefreshTimer();
+      vcsSeq += 1;
       vcsPending = false;
       setEntriesByDir({});
       setExpanded(nextExpanded);

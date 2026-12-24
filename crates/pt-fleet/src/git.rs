@@ -200,6 +200,7 @@ struct IsolatedLiveTree {
     tmp_index: PathBuf,
     attr_config: std::ffi::OsString,
     excludes_config: Option<std::ffi::OsString>,
+    env_overrides: Vec<(String, String)>,
     wc_live_tree: String,
 }
 
@@ -213,6 +214,9 @@ impl IsolatedLiveTree {
         let mut cmd = tokio::process::Command::new(git_bin);
         apply_augmented_path(&mut cmd);
         clear_inherited_git_env(&mut cmd);
+        for (k, v) in &self.env_overrides {
+            cmd.env(k, v);
+        }
         cmd.arg("-c")
             .arg("core.hooksPath=/dev/null")
             .arg("-c")
@@ -318,6 +322,7 @@ async fn prepare_isolated_live_tree(
         tmp_index,
         attr_config,
         excludes_config,
+        env_overrides: env_overrides.to_vec(),
         wc_live_tree: String::new(),
     };
     let run_git = |isolated: &IsolatedLiveTree, git_args: &[&str]| {
@@ -1526,6 +1531,85 @@ mod tests {
         assert_eq!(
             by_path.get("src/untracked.rs"),
             Some(&VcsFileStatus::Untracked)
+        );
+    }
+
+    #[test]
+    fn isolated_live_tree_build_git_cmd_applies_env_overrides_without_clobbering_isolation() {
+        let temp = TempDiffDir::new().expect("temp dir");
+        let temp_git_dir = temp.path().join("gitdir");
+        let tmp_index = temp.path().join("index");
+        let repo_path = temp.path().join("repo");
+        let fake_home = temp.path().join("fake-home");
+        let fake_xdg = temp.path().join("fake-xdg");
+        let isolated = IsolatedLiveTree {
+            temp,
+            temp_git_dir: temp_git_dir.clone(),
+            tmp_index: tmp_index.clone(),
+            attr_config: std::ffi::OsString::from("core.attributesFile=/dev/null"),
+            excludes_config: None,
+            env_overrides: vec![
+                ("HOME".into(), fake_home.to_string_lossy().into_owned()),
+                (
+                    "XDG_CONFIG_HOME".into(),
+                    fake_xdg.to_string_lossy().into_owned(),
+                ),
+                (
+                    "GIT_CONFIG_GLOBAL".into(),
+                    "/should/be/overridden/by/isolation".into(),
+                ),
+            ],
+            wc_live_tree: String::new(),
+        };
+
+        let cmd = isolated.build_git_cmd(Path::new("git"), &repo_path, &["status"]);
+        let envs: std::collections::HashMap<&std::ffi::OsStr, Option<&std::ffi::OsStr>> =
+            cmd.as_std().get_envs().collect();
+
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("HOME")).copied().flatten(),
+            Some(fake_home.as_os_str()),
+            "build_git_cmd must forward HOME from env_overrides"
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("XDG_CONFIG_HOME"))
+                .copied()
+                .flatten(),
+            Some(fake_xdg.as_os_str()),
+            "build_git_cmd must forward XDG_CONFIG_HOME from env_overrides"
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_DIR")).copied().flatten(),
+            Some(temp_git_dir.as_os_str()),
+            "build_git_cmd must keep GIT_DIR isolated"
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_WORK_TREE"))
+                .copied()
+                .flatten(),
+            Some(repo_path.as_os_str()),
+            "build_git_cmd must keep GIT_WORK_TREE isolated"
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_INDEX_FILE"))
+                .copied()
+                .flatten(),
+            Some(tmp_index.as_os_str()),
+            "build_git_cmd must keep GIT_INDEX_FILE isolated"
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_CONFIG_GLOBAL"))
+                .copied()
+                .flatten(),
+            Some(std::ffi::OsStr::new("/dev/null")),
+            "build_git_cmd must keep GIT_CONFIG_GLOBAL=/dev/null even when env_overrides sets it"
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_CONFIG_NOSYSTEM"))
+                .copied()
+                .flatten(),
+            Some(std::ffi::OsStr::new("1")),
+            "build_git_cmd must keep GIT_CONFIG_NOSYSTEM=1"
         );
     }
 }

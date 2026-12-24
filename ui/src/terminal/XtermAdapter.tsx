@@ -228,9 +228,11 @@ export function createTerminalHandle(): TerminalHandle {
 
   term.attachCustomKeyEventHandler((ev) => {
     if (ev.type === "keypress") {
-      if (isImeEvent(ev)) {
+      if (ev.isComposing || ev.key === "Process") {
         // Reject composing keypress events so xterm's _keyPress() cannot
         // independently emit PTY bytes after keydown was suppressed.
+        // Do not check keyCode === 229 here: on keypress, 229 is printable
+        // U+00E5 ('å'), not the keydown IME sentinel.
         return false;
       }
       return true;

@@ -162,32 +162,40 @@ test.describe("R22 regressions: XtermAdapter composing keypress guard and FileTr
     await page.waitForTimeout(150);
     expect(writtenChunks).toEqual([]);
 
-    // Sanity check: non-composing keydown + keypress emits PTY bytes normally.
+    // Sanity check: non-composing keydown + keypress emits PTY bytes normally,
+    // including printable 'å' whose keypress keyCode/charCode is 229 (U+00E5).
     await textarea.evaluate((el) => {
-      const kd = new KeyboardEvent("keydown", {
-        key: "x",
-        code: "KeyX",
-        isComposing: false,
-        bubbles: true,
-        cancelable: true,
-      });
-      Object.defineProperty(kd, "keyCode", { value: 88 });
-      Object.defineProperty(kd, "which", { value: 88 });
-      el.dispatchEvent(kd);
+      const printableSequences = [
+        { key: "x", code: "KeyX", kdKeyCode: 88, kpKeyCode: 120, charCode: 120 },
+        { key: "å", code: "BracketLeft", kdKeyCode: 219, kpKeyCode: 229, charCode: 229 },
+      ];
+      for (const spec of printableSequences) {
+        const kd = new KeyboardEvent("keydown", {
+          key: spec.key,
+          code: spec.code,
+          isComposing: false,
+          bubbles: true,
+          cancelable: true,
+        });
+        Object.defineProperty(kd, "keyCode", { value: spec.kdKeyCode });
+        Object.defineProperty(kd, "which", { value: spec.kdKeyCode });
+        el.dispatchEvent(kd);
 
-      const kp = new KeyboardEvent("keypress", {
-        key: "x",
-        code: "KeyX",
-        isComposing: false,
-        bubbles: true,
-        cancelable: true,
-      });
-      Object.defineProperty(kp, "keyCode", { value: 120 });
-      Object.defineProperty(kp, "charCode", { value: 120 });
-      Object.defineProperty(kp, "which", { value: 120 });
-      el.dispatchEvent(kp);
+        const kp = new KeyboardEvent("keypress", {
+          key: spec.key,
+          code: spec.code,
+          isComposing: false,
+          bubbles: true,
+          cancelable: true,
+        });
+        Object.defineProperty(kp, "keyCode", { value: spec.kpKeyCode });
+        Object.defineProperty(kp, "charCode", { value: spec.charCode });
+        Object.defineProperty(kp, "which", { value: spec.kpKeyCode });
+        el.dispatchEvent(kp);
+      }
     });
     await expect.poll(() => writtenChunks.join("")).toContain("x");
+    await expect.poll(() => writtenChunks.join("")).toContain("å");
   });
 
   test("FileTree invalidates stale cached badges, surfaces [data-ft-vcs-status-error] on get_vcs_status error, and clears on retry", async ({
@@ -310,5 +318,149 @@ test.describe("R22 regressions: XtermAdapter composing keypress guard and FileTr
     await expect.poll(() => vcsCalls).toBeGreaterThan(callsBeforeRetry);
     await expect(page.locator("[data-ft-vcs-status-error]")).toHaveCount(0);
     await expect(appRow.locator('[data-ft-vcs-status="A"]')).toHaveText("A");
+  });
+
+  test("FileTree ignores stale in-flight get_vcs_status response/error after switching targets", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+
+    type PendingVcs = {
+      sessionKey: string;
+      reply: (data: unknown) => void;
+      fail: (code: string, message: string) => void;
+    };
+    const pendingA: PendingVcs[] = [];
+    const pendingB: PendingVcs[] = [];
+    let holdSessionAVcs = false;
+    let holdSessionBVcs = false;
+
+    await page.routeWebSocket("**/api/bridge*", (ws) => {
+      ws.onMessage((raw) => {
+        const parsed = JSON.parse(String(raw));
+        if (parsed.stream_sub) return;
+        const { id, req } = parsed;
+        if (!req || typeof req.type !== "string") return;
+        const reply = (data: unknown = { applied: true }) =>
+          ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+        const fail = (code: string, message: string) =>
+          ws.send(JSON.stringify({ id, res: { ok: false, error: { code, message } } }));
+
+        if (req.type === "get_bootstrap") {
+          return reply({
+            sessions: [
+              makeSessionSummary("ft24-a", "FileTree R24 A", "/repo/r24-a"),
+              makeSessionSummary("ft24-b", "FileTree R24 B", "/repo/r24-b"),
+            ],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+          });
+        }
+        if (req.type === "subscribe_session") {
+          if (req.session_key === "local:ft24-b") {
+            return reply(makeView("local:ft24-b", "FileTree R24 B", "/repo/r24-b"));
+          }
+          return reply(makeView("local:ft24-a", "FileTree R24 A", "/repo/r24-a"));
+        }
+        if (req.type === "session_evidence") {
+          return reply({ entries: [] });
+        }
+        if (req.type === "fs_watch_start") {
+          return reply({ watch_id: "w-ft24", stream_name: "fs:watch:w-ft24" });
+        }
+        if (req.type === "fs_watch_update" || req.type === "fs_watch_stop") {
+          return reply({ applied: true });
+        }
+        if (req.type === "get_vcs_status") {
+          if (req.session_key === "local:ft24-a" && holdSessionAVcs) {
+            pendingA.push({ sessionKey: req.session_key, reply, fail });
+            return;
+          }
+          if (req.session_key === "local:ft24-b" && holdSessionBVcs) {
+            pendingB.push({ sessionKey: req.session_key, reply, fail });
+            return;
+          }
+          if (req.session_key === "local:ft24-b") {
+            return reply({ files: [{ path: "src/app.ts", status: "modified" }] });
+          }
+          return reply({ files: [{ path: "src/app.ts", status: "deleted" }] });
+        }
+        if (req.type === "fs_list") {
+          const rel = req.rel_path ?? "";
+          if (rel === "") {
+            return reply({
+              entries: [{ name: "src", rel_path: "src", kind: "dir", size: 0 }],
+            });
+          }
+          if (rel === "src") {
+            return reply({
+              entries: [{ name: "app.ts", rel_path: "src/app.ts", kind: "file", size: 12 }],
+            });
+          }
+          return reply({ entries: [] });
+        }
+        return reply();
+      });
+    });
+
+    await page.goto("/?pt_token=test");
+    await expect(page.getByText("Answer for FileTree R24 A.")).toBeVisible();
+
+    await page.keyboard.press("Meta+Shift+KeyE");
+    await expect(page.locator("[data-file-tree]")).toBeVisible();
+    await page.locator('[data-tree-path="src"]').click();
+    const appRow = page.locator('[data-tree-path="src/app.ts"]');
+    await expect(appRow.locator('[data-ft-vcs-status="D"]')).toHaveText("D");
+
+    // Visit session B once so its right sidebar, directory expansion & cached Modified badge are established.
+    await page.getByText("FileTree R24 B").first().click();
+    await expect(page.getByText("Answer for FileTree R24 B.")).toBeVisible();
+    await page.keyboard.press("Meta+Shift+KeyE");
+    await expect(page.locator("[data-file-tree]")).toBeVisible();
+    await page.locator('[data-tree-path="src"]').click();
+    await expect(appRow.locator('[data-ft-vcs-status="M"]')).toHaveText("M");
+
+    // Switch back to session A with get_vcs_status held in-flight, then switch to session B
+    // (also holding B's queued refresh) before A's request settles.
+    holdSessionAVcs = true;
+    holdSessionBVcs = true;
+    await page.getByText("FileTree R24 A").first().click();
+    await expect(page.getByText("Answer for FileTree R24 A.")).toBeVisible();
+    await expect.poll(() => pendingA.length).toBe(1);
+
+    await page.getByText("FileTree R24 B").first().click();
+    await expect(page.getByText("Answer for FileTree R24 B.")).toBeVisible();
+    await expect(appRow.locator('[data-ft-vcs-status="M"]')).toHaveText("M");
+
+    // Reject session A's stale in-flight request while B's queued refresh is still pending:
+    // session B's cached "M" badge must NOT be clobbered and no error banner may appear.
+    pendingA.shift()!.fail("vcs_error", "stale session A error");
+    await expect.poll(() => pendingB.length).toBe(1);
+    await page.waitForTimeout(100);
+    await expect(page.locator("[data-ft-vcs-status-error]")).toHaveCount(0);
+    await expect(appRow.locator('[data-ft-vcs-status="M"]')).toHaveText("M");
+    pendingB.shift()!.reply({ files: [{ path: "src/app.ts", status: "modified" }] });
+    await expect(appRow.locator('[data-ft-vcs-status="M"]')).toHaveText("M");
+
+    // Repeat with a stale in-flight success from session A (status: "deleted") while B's
+    // queued refresh is still pending: session B must not be clobbered with A's "D" badge.
+    await page.getByText("FileTree R24 A").first().click();
+    await expect(page.getByText("Answer for FileTree R24 A.")).toBeVisible();
+    await expect.poll(() => pendingA.length).toBe(1);
+
+    await page.getByText("FileTree R24 B").first().click();
+    await expect(page.getByText("Answer for FileTree R24 B.")).toBeVisible();
+    await expect(appRow.locator('[data-ft-vcs-status="M"]')).toHaveText("M");
+
+    pendingA.shift()!.reply({ files: [{ path: "src/app.ts", status: "deleted" }] });
+    await expect.poll(() => pendingB.length).toBe(1);
+    await page.waitForTimeout(100);
+    await expect(page.locator("[data-ft-vcs-status-error]")).toHaveCount(0);
+    await expect(appRow.locator('[data-ft-vcs-status="M"]')).toHaveText("M");
+    pendingB.shift()!.reply({ files: [{ path: "src/app.ts", status: "modified" }] });
+    await expect(appRow.locator('[data-ft-vcs-status="M"]')).toHaveText("M");
   });
 });
