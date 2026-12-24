@@ -756,14 +756,18 @@ pub(crate) async fn local_live(
     Ok(doc)
 }
 
-pub(crate) async fn live_file(
+pub(crate) async fn live_file_lines(
     repo: &Repo<'_>,
     tree: &str,
     seed: &str,
     path: &str,
-) -> Result<String, FleetError> {
+    start_line: u32,
+    end_line: u32,
+) -> Result<pt_bridge::VcsFileLinesResponse, FleetError> {
     if repo.remote.is_some() {
-        return repo.shell(REMOTE_LIVE, &[seed, tree, path], false).await;
+        return repo
+            .shell_lines(REMOTE_LIVE, &[seed, tree, path], path.to_string(), start_line, end_line)
+            .await;
     }
     let dir = TREES
         .lock()
@@ -775,13 +779,18 @@ pub(crate) async fn live_file(
         .ok_or_else(|| {
             FleetError::InvalidArgument("Snapshot expired. Refresh the diff.".into())
         })?;
-    repo.git(&[
-        "--git-dir",
-        dir.path().join("gitdir").to_str().unwrap(),
-        "cat-file",
-        "blob",
-        &format!("{tree}:{path}"),
-    ])
+    repo.git_lines(
+        &[
+            "--git-dir",
+            dir.path().join("gitdir").to_str().unwrap(),
+            "cat-file",
+            "blob",
+            &format!("{tree}:{path}"),
+        ],
+        path.to_string(),
+        start_line,
+        end_line,
+    )
     .await
 }
 

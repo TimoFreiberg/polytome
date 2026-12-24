@@ -613,6 +613,69 @@ pub(crate) async fn run_diff(
     Ok(std::process::Output{status,stdout:preview.bytes(),stderr:stderr_task.await.unwrap_or_default()})
 }
 
+pub(crate) async fn run_stream<F>(
+    command: &mut tokio::process::Command,
+    label: &str,
+    mut on_chunk: F,
+) -> Result<(Option<i32>, Vec<u8>), FleetError>
+where
+    F: FnMut(&[u8]) -> Result<(), FleetError>,
+{
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = command
+        .spawn()
+        .map_err(|error| FleetError::Spawn(format!("{label}: {error}")))?;
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| FleetError::Spawn(format!("{label}: stdout pipe unavailable")))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| FleetError::Spawn(format!("{label}: stderr pipe unavailable")))?;
+
+    let stderr_task = tokio::spawn(async move {
+        let mut stderr = Vec::new();
+        let mut chunk = vec![0u8; 8192];
+        loop {
+            match stderr_pipe.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if stderr.len() < MAX_DIFF_STDERR_BYTES {
+                        let remaining = MAX_DIFF_STDERR_BYTES - stderr.len();
+                        stderr.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        stderr
+    });
+
+    let mut chunk = vec![0u8; 32768];
+    loop {
+        let n = stdout_pipe.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if let Err(err) = on_chunk(&chunk[..n]) {
+            let _ = child.kill().await;
+            stderr_task.abort();
+            return Err(err);
+        }
+    }
+    let status = child.wait().await?;
+    Ok((status.code(), stderr_task.await.unwrap_or_default()))
+}
+
 fn revset_references_working_copy(expr: &str) -> bool {
     let mut chars = expr.chars().peekable();
     let mut quote: Option<char> = None;

@@ -3313,11 +3313,20 @@ async fn live_jobs_refresh_decode_failure_surfaces_diagnostic_retains_jobs_and_r
         if let Ok(Some(event)) =
             tokio::time::timeout(Duration::from_millis(200), sub.next_event()).await
         {
-            if let BridgeEvent::SessionAttachedUpdated { attached, .. } = event {
-                if attached.jobs.iter().any(|j| j.handle == "job-third") {
+            match event {
+                BridgeEvent::SessionAttachedUpdated { attached, .. }
+                    if attached.jobs.iter().any(|j| j.handle == "job-third") =>
+                {
                     recovered = true;
                     break;
                 }
+                BridgeEvent::SessionSnapshotReplaced { snapshot, .. }
+                    if snapshot.attached.jobs.iter().any(|j| j.handle == "job-third") =>
+                {
+                    recovered = true;
+                    break;
+                }
+                _ => {}
             }
         }
     }
@@ -3390,5 +3399,239 @@ async fn incremental_history_catchup_clears_baseline_truncation_metadata_and_not
         .count();
     assert_eq!(turn_count, 5, "all 5 turns must be present after catchup");
 
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn history_rewritten_with_malformed_jobs_preserves_resync_and_recovers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let cfg = SimConfig::new()
+        .with_seeded_turn(
+            "turn 1 kept",
+            ScriptedTurn::new().with_prose("answer 1 kept"),
+        )
+        .with_seeded_turn(
+            "turn 2 rewound",
+            ScriptedTurn::new().with_prose("answer 2 rewound"),
+        );
+    let handle = pt_sim::SimDaemon::start(cfg).await.expect("sim");
+
+    let sim_addr = handle.base_url().trim_start_matches("http://").to_string();
+    let sim_base = handle.base_url().to_string();
+    let sim_token = handle.token().to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let proxy_addr = listener.local_addr().expect("proxy addr");
+
+    // 0 = forward to sim, 1 = return malformed /jobs JSON
+    let jobs_mode = Arc::new(AtomicUsize::new(0));
+    let jobs_mode_srv = jobs_mode.clone();
+
+    let proxy_task = tokio::spawn(async move {
+        let http = reqwest::Client::new();
+        loop {
+            let Ok((mut client_stream, _)) = listener.accept().await else {
+                break;
+            };
+            let sim_addr = sim_addr.clone();
+            let sim_base = sim_base.clone();
+            let sim_token = sim_token.clone();
+            let jobs_mode = jobs_mode_srv.clone();
+            let http = http.clone();
+            tokio::spawn(async move {
+                let mut header_buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while header_buf.len() < 16384 {
+                    match client_stream.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            header_buf.push(byte[0]);
+                            if header_buf.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_head = String::from_utf8_lossy(&header_buf);
+                let first_line = req_head.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /jobs ") {
+                    let body = if jobs_mode.load(Ordering::SeqCst) == 1 {
+                        r#"[{"handle":"job-broken","status":123}]"#.to_string()
+                    } else {
+                        match http
+                            .get(format!("{sim_base}/jobs"))
+                            .bearer_auth(&sim_token)
+                            .send()
+                            .await
+                        {
+                            Ok(resp) => resp.text().await.unwrap_or_else(|_| "[]".to_string()),
+                            Err(_) => return,
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = client_stream.write_all(resp.as_bytes()).await;
+                    let _ = client_stream.shutdown().await;
+                    return;
+                }
+
+                let is_sse = first_line.starts_with("GET /events");
+                let outbound_head = if is_sse {
+                    header_buf
+                } else {
+                    let mut patched = req_head.trim_end_matches("\r\n\r\n").to_string();
+                    patched.push_str("\r\nConnection: close\r\n\r\n");
+                    patched.into_bytes()
+                };
+                let Ok(mut upstream) = TcpStream::connect(&sim_addr).await else {
+                    return;
+                };
+                if upstream.write_all(&outbound_head).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+            });
+        }
+    });
+
+    let client = Arc::new(DaemonClient::new(
+        format!("http://{proxy_addr}"),
+        ZeroizingToken::new(handle.token()),
+    ));
+    let mut sub = start_subscription(
+        client.clone(),
+        metadata_for(&handle),
+        SessionSubscriberConfig {
+            reconnect_delay_ms: 25,
+            ..SessionSubscriberConfig::default()
+        },
+    )
+    .await
+    .expect("start subscription");
+    let _ = sub.drain_events();
+
+    let initial_turns: Vec<String> = sub
+        .snapshot()
+        .transcript
+        .iter()
+        .filter_map(|item| match item {
+            TranscriptItem::Turn(t) => t.user_prompt.as_ref().map(|p| p.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(initial_turns, vec!["turn 1 kept", "turn 2 rewound"]);
+
+    // Fetch current history and prepare the rewound history (keep only turn 1's 2 items).
+    let full_history = client_for(&handle)
+        .get_history(Some("fresh"), None, Some(100))
+        .await
+        .expect("fetch history");
+    assert!(full_history.value.items.len() >= 4);
+    let rewound_history = full_history.value.items[..2].to_vec();
+
+    // Break /jobs so the resync triggered by HistoryRewritten fails with ClientError::Decode.
+    jobs_mode.store(1, Ordering::SeqCst);
+    let controller = handle.controller();
+    controller.set_history(rewound_history);
+    controller.emit_sync_record(SyncRecordKindV1::HistoryRewritten(
+        HistoryRewrittenSyncRecord {
+            reason: "rewind".to_string(),
+            unknown_fields: BTreeMap::new(),
+        },
+    ));
+    // Also emit an incremental post-rewind sync record while /jobs is still malformed.
+    controller.emit_sync_record(SyncRecordKindV1::PromptAccepted(
+        pt_wire::PromptAcceptedSyncRecord {
+            prompt_id: "post-rewind-incremental".to_string(),
+            unknown_fields: BTreeMap::new(),
+        },
+    ));
+
+    // Wait for resync decode error to be surfaced.
+    let err_deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_resync_decode_err = false;
+    while Instant::now() < err_deadline && !saw_resync_decode_err {
+        if let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(200), sub.next_event()).await
+        {
+            if matches!(event, BridgeEvent::SessionHeaderUpdated { .. })
+                && sub
+                    .summary()
+                    .activity
+                    .discreet_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("resync decode failed"))
+            {
+                saw_resync_decode_err = true;
+            }
+        }
+    }
+    assert!(
+        saw_resync_decode_err,
+        "failed rewind resync must surface resync decode diagnostic"
+    );
+
+    // Wait briefly to confirm incremental post-rewind events are NOT applied on top of stale state.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let stale_turns: Vec<String> = sub
+        .snapshot()
+        .transcript
+        .iter()
+        .filter_map(|item| match item {
+            TranscriptItem::Turn(t) => t.user_prompt.as_ref().map(|p| p.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stale_turns,
+        vec!["turn 1 kept", "turn 2 rewound"],
+        "previous snapshot must be retained untouched without applying incremental post-rewind events on top"
+    );
+
+    // Restore valid /jobs -> bounded backoff retry must install the post-rewind baseline.
+    jobs_mode.store(0, Ordering::SeqCst);
+    let recover_deadline = Instant::now() + Duration::from_secs(5);
+    let mut recovered_rewind = false;
+    while Instant::now() < recover_deadline {
+        if let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(200), sub.next_event()).await
+        {
+            if let BridgeEvent::SessionSnapshotReplaced {
+                reason: SnapshotReplaceReason::Rewind,
+                ..
+            } = event
+            {
+                recovered_rewind = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        recovered_rewind,
+        "subscription must install post-rewind baseline once /jobs recovers"
+    );
+
+    let final_turns: Vec<String> = sub
+        .snapshot()
+        .transcript
+        .iter()
+        .filter_map(|item| match item {
+            TranscriptItem::Turn(t) => t.user_prompt.as_ref().map(|p| p.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        final_turns,
+        vec!["turn 1 kept"],
+        "post-rewind transcript must replace stale pre-rewind turns"
+    );
+
+    sub.shutdown().await;
+    proxy_task.abort();
     handle.shutdown().await;
 }

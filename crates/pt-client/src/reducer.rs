@@ -2449,8 +2449,25 @@ impl SessionReducer {
         &mut self,
         error: &crate::error::ClientError,
     ) -> Vec<BridgeEvent> {
+        self.record_resync_decode_error_for(error, SnapshotReplaceReason::Resync)
+    }
+
+    pub fn record_resync_decode_error_for(
+        &mut self,
+        error: &crate::error::ClientError,
+        reason: SnapshotReplaceReason,
+    ) -> Vec<BridgeEvent> {
         let message = error.to_string();
-        self.pending_resync = None;
+        match &mut self.pending_resync {
+            Some((_, existing_reason)) => {
+                if reason == SnapshotReplaceReason::Rewind {
+                    *existing_reason = SnapshotReplaceReason::Rewind;
+                }
+            }
+            None => {
+                self.pending_resync = Some(("resync_decode_failed".to_string(), reason));
+            }
+        }
         self.last_error = Some(format!("resync decode failed: {message}"));
         let wire_type = if message.contains("GET /jobs") {
             "jobs"
@@ -4088,14 +4105,25 @@ impl SessionReducer {
         record: &SyncRecordV1,
         diagnostics: &[UnknownWireDiagnostic],
     ) -> Vec<BridgeEvent> {
-        self.cursor = record.revision.clone();
-        let emitted_ms = parse_rfc3339_ms(&record.emitted_at).unwrap_or_else(now_ms);
         let mut events = self.record_unknown_diagnostics(diagnostics);
         if matches!(&record.record, SyncRecordKindV1::Unknown(_)) && diagnostics.is_empty() {
             if let SyncRecordKindV1::Unknown(variant) = &record.record {
                 events.extend(self.record_unknown_diagnostics(std::slice::from_ref(&variant.diagnostic)));
             }
         }
+        if self.pending_resync.is_some() {
+            if let SyncRecordKindV1::HistoryRewritten(body) = &record.record {
+                self.invalidate_projected_history_cursor();
+                if body.reason == "rewind" {
+                    if let Some((_, existing_reason)) = &mut self.pending_resync {
+                        *existing_reason = SnapshotReplaceReason::Rewind;
+                    }
+                }
+            }
+            return events;
+        }
+        self.cursor = record.revision.clone();
+        let emitted_ms = parse_rfc3339_ms(&record.emitted_at).unwrap_or_else(now_ms);
         match &record.record {
             SyncRecordKindV1::EpochStarted(body) => {
                 if !self.daemon_epoch.is_empty() && body.epoch != self.daemon_epoch {

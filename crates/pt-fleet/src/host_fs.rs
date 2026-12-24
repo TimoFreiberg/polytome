@@ -987,9 +987,10 @@ where
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             let _ = std::fs::remove_file(tmp_path);
-            let current_hash = read_bounded(target, DEFAULT_MAX_TEXT_BYTES)
+            let current_hash = read_existing_cas_target(target, "", DEFAULT_MAX_TEXT_BYTES)
                 .ok()
-                .map(|b| sha256_hex(&b));
+                .flatten()
+                .map(|c| c.hash);
             Err(HostFsError::FileConflict { current_hash })
         }
         Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
@@ -1004,9 +1005,10 @@ where
             let mut file = match opts.open(target) {
                 Ok(f) => f,
                 Err(open_err) if open_err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let current_hash = read_bounded(target, DEFAULT_MAX_TEXT_BYTES)
+                    let current_hash = read_existing_cas_target(target, "", DEFAULT_MAX_TEXT_BYTES)
                         .ok()
-                        .map(|b| sha256_hex(&b));
+                        .flatten()
+                        .map(|c| c.hash);
                     return Err(HostFsError::FileConflict { current_hash });
                 }
                 Err(open_err) => return Err(HostFsError::Io(open_err)),
@@ -1067,23 +1069,20 @@ fn read_existing_cas_target(
     rel_label: &str,
     max_bytes: usize,
 ) -> Result<Option<ExistingCasTarget>, HostFsError> {
-    let meta = match std::fs::metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(HostFsError::Io(e)),
-    };
-    if !meta.is_file() {
-        return Err(HostFsError::NotAFile(rel_label.to_string()));
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
-    if meta.len() > max_bytes as u64 {
-        return Err(HostFsError::FileTooLarge {
-            size: meta.len(),
-            max_bytes: max_bytes as u64,
-        });
-    }
-    let file = match std::fs::File::open(path) {
+    let file = match opts.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(HostFsError::NotAFile(rel_label.to_string()));
+        }
         Err(e) => return Err(HostFsError::Io(e)),
     };
     let fmeta = file.metadata()?;
@@ -1130,6 +1129,12 @@ fn local_write_text_cas_with_hook<F>(
 where
     F: FnOnce(&Path),
 {
+    if content.len() > DEFAULT_MAX_TEXT_BYTES {
+        return Err(HostFsError::FileTooLarge {
+            size: content.len() as u64,
+            max_bytes: DEFAULT_MAX_TEXT_BYTES as u64,
+        });
+    }
     let canon_root = canonicalize_root(root)?;
     let clean_rel = parse_rel_path(rel_path, false)?;
     let rel_str = rel_to_slash(&clean_rel);
@@ -1235,6 +1240,22 @@ where
             return Err(HostFsError::Io(err));
         }
     } else {
+        let revalidated_target = match resolve_write_target(&canon_root, &clean_rel) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        };
+        if revalidated_target != target {
+            let _ = std::fs::remove_file(&tmp_path);
+            let current_hash =
+                read_existing_cas_target(&revalidated_target, &rel_str, DEFAULT_MAX_TEXT_BYTES)
+                    .ok()
+                    .flatten()
+                    .map(|c| c.hash);
+            return Err(HostFsError::FileConflict { current_hash });
+        }
         commit_exclusive_create(&tmp_path, &target, content.as_bytes(), |src, dst| {
             std::fs::hard_link(src, dst)
         })?;
@@ -2057,5 +2078,81 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_text_cas_rejects_oversized_replacement_content() {
+        let root = temp_dir("cas-oversized-replacement");
+        let oversized = "a".repeat(DEFAULT_MAX_TEXT_BYTES + 1);
+
+        // Creating a new file with oversized content must fail with FileTooLarge.
+        let create_err = local_write_text_cas(&root, "new.txt", &oversized, None)
+            .expect_err("oversized new file must fail cleanly");
+        assert!(
+            matches!(
+                create_err,
+                HostFsError::FileTooLarge { size, max_bytes }
+                    if size == (DEFAULT_MAX_TEXT_BYTES + 1) as u64
+                        && max_bytes == DEFAULT_MAX_TEXT_BYTES as u64
+            ),
+            "expected FileTooLarge, got {create_err:?}"
+        );
+        assert!(!root.join("new.txt").exists());
+
+        // Updating an existing file with oversized content must fail with FileTooLarge and keep original.
+        let existing = root.join("existing.txt");
+        std::fs::write(&existing, "small").unwrap();
+        let sha = sha256_hex(b"small");
+        let update_err = local_write_text_cas(&root, "existing.txt", &oversized, Some(&sha))
+            .expect_err("oversized update must fail cleanly");
+        assert!(
+            matches!(
+                update_err,
+                HostFsError::FileTooLarge { size, max_bytes }
+                    if size == (DEFAULT_MAX_TEXT_BYTES + 1) as u64
+                        && max_bytes == DEFAULT_MAX_TEXT_BYTES as u64
+            ),
+            "expected FileTooLarge, got {update_err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "small");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_text_cas_exclusive_create_revalidates_parent_before_link() {
+        let root = temp_dir("cas-create-parent-swap");
+        let outside = temp_dir("cas-create-outside");
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+
+        let root_clone = root.clone();
+        let sub_clone = sub.clone();
+        let outside_clone = outside.clone();
+        let err = local_write_text_cas_with_hook(
+            &root,
+            "sub/new.txt",
+            "secret",
+            None,
+            move |_target| {
+                // Swap `sub` with a symlink pointing outside `root`.
+                let backup = root_clone.join("sub-moved");
+                std::fs::rename(&sub_clone, &backup).unwrap();
+                std::os::unix::fs::symlink(&outside_clone, &sub_clone).unwrap();
+            },
+        )
+        .expect_err("swapped parent symlink outside root must be rejected");
+        assert!(
+            matches!(err, HostFsError::PathOutsideRoot(_)),
+            "expected PathOutsideRoot, got {err:?}"
+        );
+        assert!(
+            !outside.join("new.txt").exists(),
+            "file must not be created outside project root"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

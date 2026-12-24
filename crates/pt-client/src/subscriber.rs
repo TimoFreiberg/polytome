@@ -146,6 +146,15 @@ impl SessionSubscriber {
         self.lock_reducer().record_resync_decode_error(error)
     }
 
+    pub fn record_resync_decode_error_for(
+        &self,
+        error: &ClientError,
+        reason: SnapshotReplaceReason,
+    ) -> Vec<BridgeEvent> {
+        self.lock_reducer()
+            .record_resync_decode_error_for(error, reason)
+    }
+
     pub fn warm_cache_at(&self, at_ms: i64) -> pt_bridge::WarmCacheStatus {
         self.lock_reducer().warm_cache_at(at_ms)
     }
@@ -186,12 +195,25 @@ impl SessionSubscriber {
     where
         F: FnOnce(Vec<EvidenceEntry>, &[(u64, Option<String>)]) -> Vec<EvidenceEntry>,
     {
+        self.merge_evidence_with_revision(merge).1
+    }
+
+    pub fn merge_evidence_with_revision<F>(&self, merge: F) -> (u64, Vec<EvidenceEntry>)
+    where
+        F: FnOnce(Vec<EvidenceEntry>, &[(u64, Option<String>)]) -> Vec<EvidenceEntry>,
+    {
         let mut reducer = self.lock_reducer();
         let current = reducer.evidence();
         let surviving_turns = reducer.surviving_turns();
         let merged = merge(current, &surviving_turns);
         reducer.set_evidence(merged.clone());
-        merged
+        let rev = reducer.evidence_revision();
+        (rev, merged)
+    }
+
+    pub fn snapshot_evidence_with_revision(&self) -> (u64, Vec<EvidenceEntry>) {
+        let reducer = self.lock_reducer();
+        (reducer.evidence_revision(), reducer.evidence())
     }
 
     pub fn surviving_turns(&self) -> Vec<(u64, Option<String>)> {
@@ -622,6 +644,10 @@ impl SessionSubscription {
         self.subscriber.evidence_revision()
     }
 
+    pub fn snapshot_evidence_with_revision(&self) -> (u64, Vec<EvidenceEntry>) {
+        self.subscriber.snapshot_evidence_with_revision()
+    }
+
     pub fn surviving_turns(&self) -> Vec<(u64, Option<String>)> {
         self.subscriber.surviving_turns()
     }
@@ -901,15 +927,31 @@ async fn handle_jobs_refresh(
     }
 }
 
+fn merge_resync_reason(
+    current: SnapshotReplaceReason,
+    next: SnapshotReplaceReason,
+) -> SnapshotReplaceReason {
+    if matches!(current, SnapshotReplaceReason::Rewind)
+        || matches!(next, SnapshotReplaceReason::Rewind)
+    {
+        SnapshotReplaceReason::Rewind
+    } else {
+        current
+    }
+}
+
 async fn do_resync(
     subscriber: &Arc<SessionSubscriber>,
     events_tx: &mpsc::UnboundedSender<BridgeEvent>,
+    control_rx: &mut mpsc::UnboundedReceiver<SubscriptionControl>,
     inbound_rx: &mut mpsc::Receiver<Inbound>,
-    reason: SnapshotReplaceReason,
+    mut reason: SnapshotReplaceReason,
     delay: Duration,
 ) -> bool {
-    let mut current_delay = delay.max(Duration::from_millis(25));
+    let base_delay = delay.max(Duration::from_millis(25));
     let max_delay = Duration::from_secs(2);
+    let mut current_delay = base_delay;
+    let mut last_decode_error: Option<String> = None;
     loop {
         if events_tx.is_closed() {
             return false;
@@ -922,18 +964,42 @@ async fn do_resync(
                 break;
             }
             Err(error @ ClientError::Decode(_)) => {
-                let diag_events = subscriber.record_resync_decode_error(&error);
-                if !forward(events_tx, diag_events) {
-                    return false;
+                let err_text = error.to_string();
+                let diag_events = subscriber.record_resync_decode_error_for(&error, reason);
+                if last_decode_error.as_deref() != Some(err_text.as_str()) {
+                    last_decode_error = Some(err_text);
+                    if !forward(events_tx, diag_events) {
+                        return false;
+                    }
                 }
-                break;
+                tokio::select! {
+                    _ = events_tx.closed() => return false,
+                    control = control_rx.recv() => match control {
+                        None | Some(SubscriptionControl::Stop) => return false,
+                        Some(SubscriptionControl::Resync(next_reason)) => {
+                            reason = merge_resync_reason(reason, next_reason);
+                            current_delay = base_delay;
+                        }
+                    },
+                    _ = tokio::time::sleep(current_delay) => {
+                        current_delay = (current_delay * 2).min(max_delay);
+                    }
+                }
             }
             Err(_) => {
                 tokio::select! {
                     _ = events_tx.closed() => return false,
-                    _ = tokio::time::sleep(current_delay) => {}
+                    control = control_rx.recv() => match control {
+                        None | Some(SubscriptionControl::Stop) => return false,
+                        Some(SubscriptionControl::Resync(next_reason)) => {
+                            reason = merge_resync_reason(reason, next_reason);
+                            current_delay = base_delay;
+                        }
+                    },
+                    _ = tokio::time::sleep(current_delay) => {
+                        current_delay = (current_delay * 2).min(max_delay);
+                    }
                 }
-                current_delay = (current_delay * 2).min(max_delay);
             }
         }
     }
@@ -1154,7 +1220,16 @@ async fn run_subscription(
             jobs_retry = None;
             sync_task.abort();
             daemon_task.abort();
-            if !do_resync(&subscriber, &events_tx, &mut inbound_rx, reason, delay).await {
+            if !do_resync(
+                &subscriber,
+                &events_tx,
+                &mut control_rx,
+                &mut inbound_rx,
+                reason,
+                delay,
+            )
+            .await
+            {
                 break;
             }
             let (new_sync, new_daemon) = spawn_readers(&subscriber, &inbound_tx, delay);
