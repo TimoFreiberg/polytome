@@ -573,3 +573,268 @@ test("#5, #6, #14: sticky code header sits flush at top of .thread, Overview ali
     expect(Math.abs(composeCenter - turnCenter)).toBeLessThanOrEqual(8);
   }
 });
+
+test("R79 #8: grace period prevents native Enter/Space button activation on arrival, then allows activation after grace window", async ({
+  page,
+}) => {
+  let activeWs: WebSocketRoute | null = null;
+  const submitted: Array<{ id: string; response: unknown }> = [];
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    activeWs = ws;
+    ws.onMessage((raw) => {
+      const { id, req } = JSON.parse(String(raw));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [makeSummary("local:ux-grace")],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: "local:ux-grace",
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          header: BASE_HEADER,
+          transcript: [makeTurn(1, "Preparing command...")],
+          has_older_history: false,
+          oldest_history_token: null,
+          interrogatives: [],
+          fyi_updates: [],
+          queued_inputs: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          catalog: EMPTY_CATALOG,
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: "local:ux-grace", entries: [] };
+      } else if (req.type === "respond_interrogative") {
+        submitted.push({ id: req.interrogative_id, response: req.response });
+        data = { applied: true };
+      } else if (req.type === "put_client_store_entry") {
+        data = { saved: true };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/");
+  await expect(page.locator("[data-composer]")).toBeVisible();
+
+  // Push a fresh permission prompt so we can immediately test inside its 280ms grace window.
+  activeWs!.send(
+    JSON.stringify({
+      event: {
+        type: "session_interrogatives_updated",
+        session_key: "local:ux-grace",
+        interrogatives: [
+          {
+            id: "req-grace-perm",
+            kind: "permission",
+            question: "Run `rm -rf tmp`?",
+            payload: {
+              title: "permission",
+              command: "rm -rf tmp",
+              permission_tool_call: {
+                tool_name: "Bash",
+                input: { command: "rm -rf tmp" },
+              },
+            },
+          },
+        ],
+      },
+    }),
+  );
+
+  const allowBtn = page.locator("[data-permission-allow]");
+  await expect(allowBtn).toBeVisible();
+
+  // Focus the Allow button and press Enter & Space synchronously inside the 280ms grace period.
+  await allowBtn.focus();
+  await expect(allowBtn).toBeFocused();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Space");
+  expect(submitted).toHaveLength(0);
+
+  // Wait past the 280ms grace window; pressing Enter on the focused Allow button now submits.
+  await page.waitForTimeout(350);
+  await page.keyboard.press("Enter");
+  await expect.poll(() => submitted.length).toBe(1);
+  expect(submitted[0]).toEqual({
+    id: "req-grace-perm",
+    response: { kind: "permission_answer", granted: true, persistence_target: null },
+  });
+
+  // Also verify focused option buttons in ask_user_question do not toggle inside the grace window.
+  activeWs!.send(
+    JSON.stringify({
+      event: {
+        type: "session_interrogatives_updated",
+        session_key: "local:ux-grace",
+        interrogatives: [
+          {
+            id: "req-grace-q",
+            kind: "ask_user_question",
+            question: "Pick environment",
+            payload: {
+              questions: [
+                {
+                  id: "q1",
+                  question: "Pick environment",
+                  mode: "single_select",
+                  options: [
+                    { id: "opt-1", label: "Staging" },
+                    { id: "opt-2", label: "Production" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    }),
+  );
+
+  const opt1 = page.locator(".interview.interview-overlay button.option", {
+    hasText: "Staging",
+  });
+  await expect(opt1).toBeVisible();
+  await opt1.focus();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Space");
+  await expect(opt1).toHaveAttribute("aria-pressed", "false");
+
+  await page.waitForTimeout(350);
+  await page.keyboard.press("Enter");
+  await expect(opt1).toHaveAttribute("aria-pressed", "true");
+});
+
+test("R79 #9: long multiline plan feedback on a short viewport keeps approval controls reachable inside the overlay", async ({
+  page,
+}) => {
+  const submitted: Array<{ id: string; response: unknown }> = [];
+  const twentySteps = Array.from(
+    { length: 20 },
+    (_, idx) => `${idx + 1}. **Step ${idx + 1}**: Execute rollout phase ${idx + 1}.`,
+  ).join("\n\n");
+  const longFeedback = Array.from(
+    { length: 30 },
+    (_, idx) => `Feedback line ${idx + 1}: please verify edge case ${idx + 1} before proceeding.`,
+  ).join("\n");
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const { id, req } = JSON.parse(String(raw));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [makeSummary("local:ux-plan-short")],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: "local:ux-plan-short",
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          header: BASE_HEADER,
+          transcript: [makeTurn(1, "Plan ready for review.")],
+          has_older_history: false,
+          oldest_history_token: null,
+          interrogatives: [
+            {
+              id: "req-plan-short",
+              kind: "plan_handoff",
+              payload: {
+                plan_text: twentySteps,
+              },
+            },
+          ],
+          fyi_updates: [],
+          queued_inputs: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          catalog: EMPTY_CATALOG,
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: "local:ux-plan-short", entries: [] };
+      } else if (req.type === "respond_interrogative") {
+        submitted.push({ id: req.interrogative_id, response: req.response });
+        data = { applied: true };
+      } else if (req.type === "put_client_store_entry") {
+        data = { saved: true };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  // Short, narrow viewport where an uncapped 240px textarea would push buttons outside the overlay.
+  await page.setViewportSize({ width: 760, height: 480 });
+  await page.goto("/");
+
+  const overlay = page.locator(".interview.interview-overlay");
+  const planFooter = overlay.locator("[data-interview-plan-footer]");
+  const feedbackInput = planFooter.getByLabel("Feedback on the plan");
+  const approveBtn = planFooter.getByRole("button", {
+    name: /Implement in new context/i,
+  });
+  const requestChangesBtn = planFooter.getByRole("button", {
+    name: /Request changes/i,
+  });
+
+  await expect(overlay).toBeVisible();
+  await feedbackInput.fill(longFeedback);
+
+  const overlayBox = await overlay.boundingBox();
+  const footerBox = await planFooter.boundingBox();
+  const textareaBox = await feedbackInput.boundingBox();
+  expect(overlayBox).not.toBeNull();
+  expect(footerBox).not.toBeNull();
+  expect(textareaBox).not.toBeNull();
+
+  // Footer stays within the overlay and textarea is capped well below 240px on a short viewport.
+  expect(footerBox!.y + footerBox!.height).toBeLessThanOrEqual(
+    overlayBox!.y + overlayBox!.height + 2,
+  );
+  expect(textareaBox!.height).toBeLessThanOrEqual(140);
+
+  // Approval buttons remain reachable (scrollIntoViewIfNeeded succeeds and button sits inside overlay).
+  await approveBtn.scrollIntoViewIfNeeded();
+  await expect(approveBtn).toBeVisible();
+  const approveBox = await approveBtn.boundingBox();
+  expect(approveBox).not.toBeNull();
+  expect(approveBox!.y).toBeGreaterThanOrEqual(overlayBox!.y - 2);
+  expect(approveBox!.y + approveBox!.height).toBeLessThanOrEqual(
+    overlayBox!.y + overlayBox!.height + 2,
+  );
+
+  // Clicking Request changes submits the long feedback.
+  await requestChangesBtn.scrollIntoViewIfNeeded();
+  await requestChangesBtn.click();
+  await expect.poll(() => submitted.length).toBe(1);
+  expect(submitted[0]).toEqual({
+    id: "req-plan-short",
+    response: {
+      kind: "plan_handoff_answer",
+      decision: { refuse: { feedback: longFeedback } },
+    },
+  });
+});

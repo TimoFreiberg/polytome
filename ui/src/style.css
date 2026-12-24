@@ -1418,13 +1418,17 @@ pre {
     var(--shadow);
 }
 .interview-plan-footer {
-  flex: none;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: min(55%, 36vh);
+  overflow-y: auto;
   padding: 12px 20px 14px;
   border-top: 1px solid var(--divider, var(--line));
   background: var(--popup, var(--bg));
 }
-.interview-plan-footer textarea {
+.interview .interview-plan-footer textarea {
   margin: 0 0 10px;
+  max-height: clamp(48px, 15vh, 140px);
 }
 .interview-plan-footer .row {
   margin: 0;

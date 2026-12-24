@@ -40,6 +40,15 @@ function isEditableElement(el: Element | null): boolean {
   return Boolean(el.closest("[data-composer]"));
 }
 
+function shouldSuppressGraceActivation(
+  key: string,
+  target: Element | null,
+): boolean {
+  if (key !== "Enter" && key !== " ") return false;
+  if (!target || isEditableElement(target)) return false;
+  return Boolean(target.closest("button, a, [role='button'], [role='option']"));
+}
+
 const INLINE_MD_SANITIZE_CONFIG = {
   ALLOWED_TAGS: [
     "code",
@@ -96,10 +105,15 @@ function autoGrowTextarea(el: HTMLTextAreaElement | undefined) {
       ? (parseFloat(cs.borderTopWidth) || 0) +
         (parseFloat(cs.borderBottomWidth) || 0)
       : 0;
+  const cssMax = parseFloat(cs.maxHeight);
+  const maxHeight =
+    Number.isFinite(cssMax) && cssMax > 0
+      ? Math.min(TEXTAREA_MAX_HEIGHT, cssMax)
+      : TEXTAREA_MAX_HEIGHT;
   const needed = sh + borderY;
-  const next = Math.min(needed, TEXTAREA_MAX_HEIGHT);
+  const next = Math.min(needed, maxHeight);
   if (next > 0) el.style.height = `${next}px`;
-  el.style.overflowY = needed > TEXTAREA_MAX_HEIGHT ? "auto" : "hidden";
+  el.style.overflowY = needed > maxHeight ? "auto" : "hidden";
 }
 
 type Question = {
@@ -505,8 +519,18 @@ export function Interview(p: Props) {
     );
     if (!promptFocused) return;
 
+    const graceTarget =
+      targetEl ?? (activeEl instanceof Element ? activeEl : null);
+
     if (!list.length) {
-      if (inEditable || scopeOpen() || pending() || inGracePeriod()) return;
+      if (inEditable || scopeOpen() || pending()) return;
+      if (inGracePeriod()) {
+        if (shouldSuppressGraceActivation(e.key, graceTarget)) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+        return;
+      }
       if (e.repeat) {
         if (e.key === "Enter") e.preventDefault();
         return;
@@ -620,7 +644,13 @@ export function Interview(p: Props) {
       return;
     }
 
-    if (inGracePeriod()) return;
+    if (inGracePeriod()) {
+      if (shouldSuppressGraceActivation(e.key, graceTarget)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      return;
+    }
 
     if (e.key === "Enter") {
       if (e.repeat) {
@@ -699,7 +729,13 @@ export function Interview(p: Props) {
   });
 
   onMount(() => {
+    function onResize() {
+      if (!collapsed()) {
+        autoGrowTextarea(list.length ? answerTextarea : feedbackTextarea);
+      }
+    }
     window.addEventListener("keydown", keypress);
+    window.addEventListener("resize", onResize);
     const chatEl = rootEl?.closest<HTMLElement>(".chat");
     const threadEl = chatEl?.querySelector<HTMLElement>(".thread");
     if (threadEl) {
@@ -738,6 +774,7 @@ export function Interview(p: Props) {
     chatEl?.addEventListener("mousedown", onChatMouseDown);
     onCleanup(() => {
       window.removeEventListener("keydown", keypress);
+      window.removeEventListener("resize", onResize);
       chatEl?.removeEventListener("mousedown", onChatMouseDown);
       flushPendingDraftWrites();
       const active = document.activeElement;
