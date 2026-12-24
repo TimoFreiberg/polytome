@@ -41,6 +41,7 @@ export interface TerminalHandle {
   findPrevious(query: string, opts?: { caseSensitive?: boolean }): boolean;
   clearSearch(): void;
   onSearchResults(cb: (res: TerminalSearchResults) => void): () => void;
+  getSelection(): string;
   getText(): string;
   getSize(): TerminalSize;
   onData(cb: (data: string) => void): () => void;
@@ -509,6 +510,10 @@ export function createTerminalHandle(): TerminalHandle {
     onSearchResults(cb) {
       searchResultCbs.add(cb);
       return () => searchResultCbs.delete(cb);
+    },
+    getSelection() {
+      if (disposed) return "";
+      return term.getSelection();
     },
     getText() {
       if (disposed) return "";

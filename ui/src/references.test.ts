@@ -2,10 +2,13 @@ import { describe, expect, it } from "vitest";
 import type { VcsDiffDocument } from "./bridge-contract";
 import {
   addReference,
+  buildTerminalReferenceTitle,
   clearSessionReferences,
   diffComparisonScopeKey,
   getSessionReferences,
   reanchorDiffReferences,
+  serializeReference,
+  syncSessionReferencesFromDraft,
 } from "./references";
 
 function makeDoc(overrides: Partial<VcsDiffDocument>): VcsDiffDocument {
@@ -236,6 +239,110 @@ describe("reanchorDiffReferences comparison scoping (M12)", () => {
     expect(after?.stale).toBeFalsy();
     expect(after?.diff?.resolvedFromCommit).toBe("parent-a");
     expect(after?.diff?.resolvedToCommit).toBe("commit-a");
+
+    clearSessionReferences(sessionKey);
+  });
+});
+
+describe("terminal selection references (#12)", () => {
+  it("stores an immutable terminal snapshot and serializes quoted selection + note", () => {
+    const sessionKey = `test-term-ref-${Math.random()}`;
+    clearSessionReferences(sessionKey);
+
+    const anchor = {
+      sessionKey,
+      terminalId: "term-42",
+      cwd: "/repo/app",
+      label: "app",
+    };
+    const title = buildTerminalReferenceTitle({
+      label: anchor.label,
+      cwd: anchor.cwd,
+    });
+    expect(title).toBe("Terminal · app");
+
+    const added = addReference(sessionKey, {
+      source: "terminal",
+      title,
+      text: "error[E0308]: mismatched types\n  --> src/main.rs:12:5",
+      note: "Fix return type",
+      pane: "terminal",
+      anchor: anchor.cwd,
+      terminal: anchor,
+    });
+
+    // Mutating the caller's anchor object must not mutate the stored immutable snapshot.
+    anchor.terminalId = "mutated";
+    anchor.cwd = "/mutated";
+
+    const stored = getSessionReferences(sessionKey).find(
+      (r) => r.uid === added.uid,
+    );
+    expect(stored).toBeDefined();
+    expect(stored?.source).toBe("terminal");
+    expect(stored?.terminal).toEqual({
+      sessionKey,
+      terminalId: "term-42",
+      cwd: "/repo/app",
+      label: "app",
+    });
+
+    expect(serializeReference(stored!)).toBe(
+      "[Terminal · app]\n> error[E0308]: mismatched types\n>   --> src/main.rs:12:5\nFix return type\n",
+    );
+
+    clearSessionReferences(sessionKey);
+  });
+
+  it("preserves terminal source and anchor through draft sync normalization", () => {
+    const sessionKey = `test-term-sync-${Math.random()}`;
+    clearSessionReferences(sessionKey);
+
+    syncSessionReferencesFromDraft(sessionKey, [
+      {
+        uid: "term-ref-1",
+        source: "terminal",
+        title: "Terminal · repo",
+        text: "FAIL tests/foo.test.ts",
+        note: "",
+        pane: "terminal",
+        terminal: {
+          sessionKey,
+          terminalId: "term-99",
+          cwd: "/tmp/repo",
+          label: "repo",
+        },
+      },
+    ]);
+
+    const refs = getSessionReferences(sessionKey);
+    expect(refs).toHaveLength(1);
+    expect(refs[0]?.source).toBe("terminal");
+    expect(refs[0]?.terminal?.terminalId).toBe("term-99");
+    expect(refs[0]?.terminal?.cwd).toBe("/tmp/repo");
+
+    clearSessionReferences(sessionKey);
+  });
+
+  it("rejects terminal references without a structured TerminalAnchor", () => {
+    const sessionKey = `test-term-invalid-${Math.random()}`;
+    clearSessionReferences(sessionKey);
+
+    expect(() =>
+      addReference(sessionKey, {
+        source: "terminal",
+        title: "Terminal",
+        text: "oops",
+        note: "",
+        pane: "terminal",
+        terminal: undefined as unknown as {
+          sessionKey: string;
+          terminalId: string | null;
+          cwd: string;
+          label: string;
+        },
+      }),
+    ).toThrow(/TerminalAnchor/);
 
     clearSessionReferences(sessionKey);
   });

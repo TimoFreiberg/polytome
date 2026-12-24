@@ -1,6 +1,11 @@
 import { Show, createEffect, createSignal, onCleanup, untrack } from "solid-js";
 import type { ArtifactSandboxTicket } from "./bridge-contract";
-import { executeCommand, type Action, type CommandContext } from "./keys";
+import {
+  buildChordActionMap,
+  executeCommand,
+  type Action,
+  type CommandContext,
+} from "./keys";
 import { hasOpenModal } from "./Modal";
 import { readSandboxTheme, themeRootOf } from "./themeVars";
 import { openExternalUrl } from "./transport";
@@ -12,7 +17,7 @@ const MAX_EMBED_HEIGHT = 2400;
 // Hardcoded allowlist of safe read/navigation actions that a focused sandbox
 // frame may request. Never dispatch synthetic KeyboardEvents through the
 // rebindable global command registry.
-const SANDBOX_ACTION_TO_COMMAND: ReadonlyMap<string, Action> = new Map([
+export const SANDBOX_ACTION_TO_COMMAND: ReadonlyMap<string, Action> = new Map([
   ["commandPalette", "search"],
   ["projectPicker", "projectPicker"],
   ["focusComposer", "composer"],
@@ -33,6 +38,10 @@ const SANDBOX_ACTION_TO_COMMAND: ReadonlyMap<string, Action> = new Map([
   ["zoomOut", "zoomOut"],
   ["zoomReset", "zoomReset"],
 ]);
+
+export function buildSandboxKeymap(): Record<string, string> {
+  return buildChordActionMap(SANDBOX_ACTION_TO_COMMAND);
+}
 
 function dispatchSandboxAction(
   action: unknown,
@@ -179,6 +188,8 @@ export function SandboxFrame(p: {
     const send = (kind: string, data = {}) =>
       port?.postMessage({ kind, frame_nonce: t.frame_nonce, ...data });
     const theme = () => send("pt_theme_sync", readSandboxTheme(frame));
+    const syncKeymap = (keymap = buildSandboxKeymap()) =>
+      send("pt_keymap_sync", { keymap });
     const point = () =>
       send("pt_point_mode", {
         enabled: document.body.classList.contains("pointing"),
@@ -188,6 +199,9 @@ export function SandboxFrame(p: {
     const cap = () =>
       send("pt_sandbox_cap", { capped: height() > MAX_EMBED_HEIGHT });
     if (p.inline) createEffect(cap);
+    createEffect(() => {
+      syncKeymap(buildSandboxKeymap());
+    });
     const handlePortMessage = (e: MessageEvent) => {
       const d = e.data;
       if (leaving || d?.frame_nonce !== t.frame_nonce) return;
@@ -261,6 +275,7 @@ export function SandboxFrame(p: {
         attributeFilter: ["style", "data-variant", "data-theme", "class"],
       });
       theme();
+      syncKeymap();
       point();
       if (p.inline) cap();
       if (p.scrollTop) send("pt_restore_scroll", { top: p.scrollTop });

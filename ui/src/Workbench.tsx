@@ -80,6 +80,7 @@ export type WorkbenchActions = {
   closeTab: (tabId: string) => void;
   closeActiveTab: () => boolean;
   reopenClosedTab: () => boolean;
+  focusTerminal: () => boolean;
   action: (a: Action) => void;
 };
 export type StripActions = WorkbenchActions;
@@ -915,6 +916,22 @@ export function Workbench(p: {
     openPane(TERMINAL_PANE, { pin: true });
   }
 
+  function focusTerminal(): boolean {
+    const existing = tabs().find(
+      (t) => t.id === TERMINAL_PANE.id || t.kind === "terminal",
+    );
+    if (!existing) return false;
+    setLauncherOpen(false);
+    setOverviewOpen(false);
+    setActiveTabId(existing.id);
+    if (effectiveLayout() === "hidden") {
+      const target: WorkbenchLayout = narrow() ? "split" : lastOpenLayout;
+      lastOpenLayout = target;
+      applyLayout(target);
+    }
+    return true;
+  }
+
   const [launcherOpen, setLauncherOpen] = createSignal(false);
 
   function openLauncher() {
@@ -1198,6 +1215,7 @@ export function Workbench(p: {
       closeTab,
       closeActiveTab,
       reopenClosedTab,
+      focusTerminal,
       action: (a: Action) => {
         if (a === "toggleDrawer") toggleSidebar();
         else if (a === "newTab") openLauncher();

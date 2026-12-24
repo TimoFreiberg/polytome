@@ -132,6 +132,10 @@ import {
 import { createQuitCoordinator } from "./quitCoordinator";
 import { Workbench, type StripActions } from "./Workbench";
 import { CommandPalette, type PaletteExtraAction } from "./CommandPalette";
+import {
+  clearStashedTerminalSelection,
+  stashTerminalSelectionForPalette,
+} from "./TerminalPane";
 import { requestTranscriptJump } from "./Transcript";
 import type { ConversationSearchHit } from "./responses";
 const DEFAULT_FONT_SIZE_PX = 14;
@@ -1830,6 +1834,13 @@ export function Shell(p: {
     modal() === "Shortcuts" ||
     modal() === "SSH Hosts";
   function dialog(t = "", restoreFocus = true) {
+    if (t === "Search sessions") {
+      stashTerminalSelectionForPalette(current()?.id);
+    } else if (t === "") {
+      queueMicrotask(() => clearStashedTerminalSelection());
+    } else {
+      clearStashedTerminalSelection();
+    }
     clearSshHostForm();
     skipRestore = !restoreFocus;
     setModal(t);

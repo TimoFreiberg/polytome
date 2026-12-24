@@ -93,6 +93,90 @@ type TerminalViewportEl = HTMLDivElement & { __ptGetTerminalText?: () => string 
 const sessionTerminals = new Map<string, SessionTerminalEntry>();
 const workbenchTerminalExitHandlers = new Map<string, () => void>();
 const explicitOpenSessions = new Set<string>();
+let lastFocusedTerminalSessionKey: string | null = null;
+let stashedPaletteSelection: TerminalSelectionSnapshot | null = null;
+
+export interface TerminalSelectionSnapshot {
+  readonly sessionKey: string;
+  readonly terminalId: string | null;
+  readonly cwd: string;
+  readonly label: string;
+  readonly text: string;
+}
+
+export function captureTerminalSelection(
+  sessionKey?: string,
+): TerminalSelectionSnapshot | null {
+  const targetKey = sessionKey || lastFocusedTerminalSessionKey;
+  if (!targetKey) return null;
+  const entry = sessionTerminals.get(targetKey);
+  if (!entry) return null;
+  const text = entry.handle.getSelection();
+  if (!text || !text.trim()) return null;
+  const cwd = entry.resolvedCwd();
+  const projectRoot = targetMeta(entry.client, entry.sessionKey).projectRoot;
+  return {
+    sessionKey: entry.sessionKey,
+    terminalId: entry.terminalId(),
+    cwd,
+    label: formatCwdLabel(cwd, projectRoot),
+    text,
+  };
+}
+
+export function stashTerminalSelectionForPalette(sessionKey?: string): void {
+  const activeEl =
+    typeof document !== "undefined" ? document.activeElement : null;
+  const activePane =
+    activeEl instanceof Element
+      ? activeEl.closest<HTMLElement>("[data-terminal-pane]")
+      : null;
+  const activeKey = activePane?.dataset.terminalSessionKey || undefined;
+  const targetKey =
+    activeKey ??
+    (sessionKey && lastFocusedTerminalSessionKey === sessionKey
+      ? sessionKey
+      : lastFocusedTerminalSessionKey ?? sessionKey);
+  stashedPaletteSelection = targetKey
+    ? captureTerminalSelection(targetKey)
+    : null;
+}
+
+export function consumeStashedTerminalSelection(
+  sessionKey?: string,
+): TerminalSelectionSnapshot | null {
+  const snap = stashedPaletteSelection;
+  stashedPaletteSelection = null;
+  if (!snap) return null;
+  if (sessionKey && snap.sessionKey !== sessionKey) return null;
+  return snap;
+}
+
+export function clearStashedTerminalSelection(): void {
+  stashedPaletteSelection = null;
+}
+
+export function isTerminalAlive(
+  sessionKey: string,
+  terminalId: string | null,
+): boolean {
+  if (!terminalId) return false;
+  const entry = sessionTerminals.get(sessionKey);
+  if (!entry) return false;
+  return entry.status() === "running" && entry.terminalId() === terminalId;
+}
+
+export function focusLiveTerminal(
+  sessionKey: string,
+  terminalId: string | null,
+): boolean {
+  if (!isTerminalAlive(sessionKey, terminalId)) return false;
+  const entry = sessionTerminals.get(sessionKey);
+  if (!entry) return false;
+  lastFocusedTerminalSessionKey = sessionKey;
+  entry.handle.focus();
+  return true;
+}
 
 export function registerWorkbenchTerminalExitHandler(
   sessionKey: string,
@@ -162,6 +246,12 @@ export function disposeSessionTerminal(
   opts?: { closeTab?: boolean; client?: Pick<Live, "putStore"> },
 ) {
   explicitOpenSessions.delete(sessionKey);
+  if (lastFocusedTerminalSessionKey === sessionKey) {
+    lastFocusedTerminalSessionKey = null;
+  }
+  if (stashedPaletteSelection?.sessionKey === sessionKey) {
+    stashedPaletteSelection = null;
+  }
   const entry = sessionTerminals.get(sessionKey);
   if (entry) {
     sessionTerminals.delete(sessionKey);
@@ -984,6 +1074,10 @@ export function TerminalPane(p: {
         openFind();
       }
     };
+    const onPaneFocusIn = () => {
+      lastFocusedTerminalSessionKey = sessionKey;
+    };
+    paneEl.addEventListener("focusin", onPaneFocusIn);
     paneEl.addEventListener("keydown", onPaneKeyDown, true);
 
     if (entry.status() === "idle") {
@@ -998,6 +1092,7 @@ export function TerminalPane(p: {
     }
     onCleanup(() => {
       disposePaneHandle();
+      paneEl.removeEventListener("focusin", onPaneFocusIn);
       paneEl.removeEventListener("keydown", onPaneKeyDown, true);
       unsubSearch();
       delete viewportEl.__ptGetTerminalText;
@@ -1355,7 +1450,10 @@ export function TerminalPane(p: {
         classList={{ hidden: entry.status() === "unsupported_remote" }}
         data-terminal-viewport
         ref={viewportEl}
-        onClick={() => entry.handle.focus()}
+        onClick={() => {
+          lastFocusedTerminalSessionKey = sessionKey;
+          entry.handle.focus();
+        }}
       />
     </div>
   );

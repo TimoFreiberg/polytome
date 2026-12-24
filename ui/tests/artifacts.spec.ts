@@ -669,3 +669,132 @@ test("sandbox MessageChannel rejects forged window.postMessage even with real no
     await repo?.cleanup();
   }
 });
+
+test("#7 Artifact shortcuts: remapped shortcuts sync over MessagePort to focused sandbox iframe while unallowlisted actions are rejected", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  test.skip(!hostBinary || !simBinary, "Set PT_HOST and PT_SIM_FIXTURE");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-slice8-artifact-keys-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  let fixture: ChildProcess | undefined;
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  try {
+    repo = await createFixtureRepo();
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+
+    await writeFile(
+      repo.files.artifactHtml,
+      `<!doctype html>
+<html><body>
+  <h1 id="heading">Shortcut Sandbox Probe</h1>
+  <button id="focus-btn" type="button">Focus me</button>
+</body></html>`,
+    );
+
+    fixture = spawn(
+      resolve(simBinary!),
+      [
+        "--data-dir",
+        dataDir,
+        "--project-dir",
+        repo.repoDir,
+        "--session-id",
+        "0slice8-art-keys",
+        "--title",
+        "Slice 8 Artifact Keys",
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    fixture.stdin?.on("error", () => {});
+    const startup = JSON.parse(await nextLine(fixture, "pt-sim-fixture"));
+    expect(startup.admin_info).toBeTruthy();
+
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
+
+    await page.locator(".session-title", { hasText: "Slice 8 Artifact Keys" }).click();
+    const composer = page.locator("[data-composer]");
+    await expect(composer).toBeVisible();
+
+    await composer.click();
+    await composer.fill("Run initial turn");
+    await composer.press("Enter");
+    await expect(page.getByRole("heading", { name: "Summary" })).toBeVisible({
+      timeout: 20_000,
+    });
+
+    fixture.stdin!.write(
+      JSON.stringify({
+        cmd: "enqueue_prose_turn",
+        prose: "Open `artifact.html` to test shortcuts.",
+      }) + "\n",
+    );
+    await composer.click();
+    await composer.fill("Open shortcut probe");
+    await composer.press("Enter");
+
+    const htmlLink = page.locator('[data-file-link="artifact.html"]').first();
+    await expect(htmlLink).toBeVisible({ timeout: 20_000 });
+    await htmlLink.click();
+
+    const frame = page.frameLocator("iframe[data-artifact-frame]");
+    const focusBtn = frame.locator("#focus-btn");
+    await expect(focusBtn).toBeVisible({ timeout: 15_000 });
+
+    const modKey = process.platform === "darwin" ? "Meta" : "Control";
+    const paletteInput = page.locator("[data-palette-input], .palette-input").first();
+
+    // 1. Default shortcut works inside the focused sandbox iframe.
+    await focusBtn.click();
+    await page.keyboard.press(`${modKey}+KeyK`);
+    await expect(paletteInput).toBeVisible({ timeout: 5_000 });
+    await page.keyboard.press("Escape");
+    await expect(paletteInput).toHaveCount(0);
+
+    // 2. Rebind "search" (Search sessions) to Alt+Shift+KeyK in Settings -> Shortcuts
+    //    WITHOUT reloading the iframe, verifying live pt_keymap_sync over MessagePort.
+    await page.locator('button[title="Settings"]').click();
+    const dialog = page.locator('[role="dialog"]');
+    await dialog.locator('[data-settings-tab="Shortcuts"]').click();
+    await dialog.locator('[data-command-id="search"]').click();
+    await page.keyboard.press("Alt+Shift+KeyK");
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+
+    // 3. Old default shortcut no longer triggers inside the focused iframe.
+    await focusBtn.click();
+    await page.keyboard.press(`${modKey}+KeyK`);
+    await page.waitForTimeout(200);
+    await expect(paletteInput).toHaveCount(0);
+
+    // 4. New custom remapped shortcut DOES trigger inside the focused iframe.
+    await page.keyboard.press("Alt+Shift+KeyK");
+    await expect(paletteInput).toBeVisible({ timeout: 5_000 });
+    await page.keyboard.press("Escape");
+    await expect(paletteInput).toHaveCount(0);
+
+    // 5. Unallowlisted mutating command (closeTab = Mod+KeyW) is NOT forwarded from sandbox.
+    await focusBtn.click();
+    await page.keyboard.press(`${modKey}+KeyW`);
+    await page.waitForTimeout(200);
+    await expect(page.locator("iframe[data-artifact-frame]")).toBeVisible();
+    await expect(page.locator('[data-tab-id="fs:artifact.html"]')).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    stopChild(fixture);
+    await rm(runtimeDir, { recursive: true, force: true });
+    await repo?.cleanup();
+  }
+});

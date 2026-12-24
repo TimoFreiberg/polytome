@@ -65,6 +65,7 @@ import {
   syncSessionReferencesFromDraft,
   type ReferenceItem,
 } from "./references";
+import { focusLiveTerminal, isTerminalAlive } from "./TerminalPane";
 import {
   SAFE_IMAGE_ACCEPT,
   hasDraggedFiles,
@@ -443,6 +444,9 @@ export function Composer(p: {
           : null,
       ),
     [preview, peek] = createSignal(""),
+    [snapshotPreview, setSnapshotPreview] = createSignal<ReferenceItem | null>(
+      null,
+    ),
     [previewImageIndex, setPreviewImageIndex] = createSignal<number | null>(
       null,
     ),
@@ -495,6 +499,7 @@ export function Composer(p: {
     const currentKey = p.view.session_key;
     if (currentKey !== id) {
       invalidateDraftGeneration();
+      setSnapshotPreview(null);
     }
     const d = untrack(activeDialog);
     if (d && d.sessionKey !== currentKey) {
@@ -627,6 +632,25 @@ export function Composer(p: {
   let syncingFromStore = false;
   let draftHydrated = false;
   function jump(r: ReferenceItem) {
+    if (r.source === "terminal") {
+      const termSessionKey = r.terminal?.sessionKey ?? id;
+      const termId = r.terminal?.terminalId ?? null;
+      if (
+        termSessionKey === id &&
+        isTerminalAlive(termSessionKey, termId) &&
+        p.api().focusTerminal()
+      ) {
+        setSnapshotPreview(null);
+        requestAnimationFrame(() => {
+          focusLiveTerminal(termSessionKey, termId);
+        });
+        return;
+      }
+      clearTimeout(peekTimer);
+      peek("");
+      setSnapshotPreview(r);
+      return;
+    }
     p.api().open({ id: r.pane, title: r.title, kind: "details" });
     if (r.source === "diff" && r.diff) {
       requestAnimationFrame(() => {
@@ -778,6 +802,9 @@ export function Composer(p: {
     x.onclick = () => {
       clearTimeout(peekTimer);
       peek("");
+      if (untrack(snapshotPreview)?.uid === r.uid) {
+        setSnapshotPreview(null);
+      }
       e.remove();
       removeReference(id, r.uid);
       save();
@@ -1848,6 +1875,7 @@ export function Composer(p: {
   }
   function clearMounted() {
     invalidateDraftGeneration();
+    setSnapshotPreview(null);
     if (el) el.replaceChildren();
     range = undefined;
     historyIdx = -1;
@@ -4225,6 +4253,37 @@ export function Composer(p: {
         >
           {preview()}
         </pre>
+      </Show>
+      <Show when={snapshotPreview()}>
+        {(snap) => (
+          <div
+            class="preview terminal-snapshot-preview"
+            data-terminal-snapshot-preview
+            role="region"
+            aria-label="Terminal selection snapshot"
+          >
+            <div class="terminal-snapshot-head">
+              <strong class="truncate">{snap().title}</strong>
+              <span class="terminal-snapshot-badge">Terminal closed</span>
+              <button
+                type="button"
+                class="terminal-snapshot-close"
+                data-terminal-snapshot-close
+                title="Close snapshot"
+                aria-label="Close snapshot preview"
+                onClick={() => setSnapshotPreview(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <pre class="terminal-snapshot-text" data-terminal-snapshot-text>
+              {snap().text}
+            </pre>
+            <Show when={snap().note}>
+              <div class="terminal-snapshot-note">{snap().note}</div>
+            </Show>
+          </div>
+        )}
       </Show>
       <Show when={secretNotice()}>
         {(sn) => (

@@ -101,7 +101,7 @@ export const BUILTIN_COMMANDS = [
   { id: "openReview", title: "Open review", category: "Workspace", keywords: "review diff changes jj git", defaultKeys: [`${primaryMod}+Alt+KeyB`], when: requiresSession },
   { id: "toggleTerminal", title: "Toggle terminal", category: "Workspace", defaultKeys: [`${primaryMod}+KeyJ`, "Ctrl+Backquote"], when: requiresSession },
   { id: "annotate", title: "Toggle pointing mode", category: "Annotations", defaultKeys: [`${primaryMod}+Shift+KeyA`], when: requiresSession },
-  { id: "refer", title: "Add selection reference", category: "Annotations", defaultKeys: [], when: requiresSession },
+  { id: "refer", title: "Add selection reference", category: "Annotations", keywords: "refer to selection quote terminal", defaultKeys: [], when: requiresSession },
   { id: "composer", title: "Focus composer", category: "Workspace", defaultKeys: [`${primaryMod}+KeyL`], when: requiresSession },
   { id: "attachImage", title: "Attach image", category: "Controls", keywords: "upload image picture file", defaultKeys: [`${primaryMod}+KeyU`], when: requiresSession },
   { id: "facetMenu", title: "Switch facet", category: "Controls", defaultKeys: [`${primaryMod}+Shift+KeyF`], when: requiresSession },
@@ -763,6 +763,22 @@ function activeKeysForSpec(spec: CommandSpec, current: KeyMap): readonly string[
 export function activeKeysFor(action: Action): readonly string[] {
   const spec = BUILTIN_COMMANDS.find((cmd) => cmd.id === action);
   return spec ? activeKeysForSpec(spec, keys()) : [];
+}
+
+/**
+ * Build a chord-to-action map for an explicit allowlist of action->command pairs
+ * using the live active keymap (reactively tracks keymap changes).
+ */
+export function buildChordActionMap(
+  actionToCommand: ReadonlyMap<string, Action>,
+): Record<string, string> {
+  const keymap: Record<string, string> = {};
+  for (const [sandboxAction, commandId] of actionToCommand) {
+    for (const chord of activeKeysFor(commandId)) {
+      keymap[chord] = sandboxAction;
+    }
+  }
+  return keymap;
 }
 
 function allCommandSpecs(): readonly CommandSpec[] {

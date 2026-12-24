@@ -64,10 +64,20 @@ const SANDBOX_BRIDGE_SCRIPT: &str = r##"(function(){
       } catch (e) {}
     }
   }
+  var keymap=Object.create(null);
   // The transferred port belongs to this document, unlike a navigable WindowProxy.
   port.onmessage=({data:d})=>{
     if (!d || d.frame_nonce!==nonce) return;
     if (d.kind==="pt_theme_sync") applyTheme(d.variant,d.vars);
+    if (d.kind==="pt_keymap_sync" && d.keymap && typeof d.keymap==="object") {
+      var next=Object.create(null);
+      var ks=Object.keys(d.keymap);
+      for (var i=0;i<ks.length;i++) {
+        var chord=ks[i], act=d.keymap[chord];
+        if (typeof chord==="string" && typeof act==="string" && act) next[chord]=act;
+      }
+      keymap=next;
+    }
     if (d.kind==="pt_sandbox_cap" && inline) root.style.overflow=d.capped?"auto":"hidden";
     if (d.kind==="pt_point_mode" && overlay) {
       enabled=!!d.enabled;
@@ -82,43 +92,23 @@ const SANDBOX_BRIDGE_SCRIPT: &str = r##"(function(){
   };
   parent.postMessage({kind:"pt_sandbox_ready",frame_nonce:nonce},"*",[channel.port2]);
   window.addEventListener("pagehide",()=>{send("pt_sandbox_leaving"); port.close();});
-  // Forward only an explicit allowlist of structured navigation/view actions and
-  // unhandled Escape to the host SandboxFrame over the existing MessagePort.
-  const primaryOnlyActions={
-    KeyK:"commandPalette",
-    KeyL:"focusComposer",
-    KeyP:"projectPicker",
-    KeyB:"toggleSidebar",
-    Backslash:"toggleSidebar",
-    Comma:"openAppearance",
-    Slash:"shortcuts",
-    BracketLeft:"back",
-    BracketRight:"forward",
-    Equal:"zoomIn",
-    Minus:"zoomOut",
-    Digit0:"zoomReset"
-  };
-  const primaryShiftActions={
-    KeyO:"toggleOverview",
-    KeyB:"toggleDrawer",
-    KeyE:"openFiles",
-    BracketLeft:"prevPane",
-    BracketRight:"nextPane"
-  };
-  const primaryAltActions={
-    KeyB:"openReview",
-    BracketLeft:"prevSession",
-    BracketRight:"nextSession"
-  };
+  // Forward only host-synced allowlisted actions and unhandled Escape to the
+  // host SandboxFrame over the existing MessagePort.
+  function chordOf(e){
+    var code=e.code;
+    if(!code) return "";
+    if(!e.metaKey && !e.ctrlKey && !e.altKey) return "";
+    var mods=[];
+    if(e.metaKey) mods.push("Meta");
+    if(e.ctrlKey) mods.push("Ctrl");
+    if(e.altKey) mods.push("Alt");
+    if(e.shiftKey) mods.push("Shift");
+    return mods.join("+")+"+"+code;
+  }
   function sandboxActionFor(e){
     if(e.key==="Escape" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) return "escape";
-    if(e.ctrlKey && !e.metaKey && !e.altKey && e.code==="Tab") return e.shiftKey ? "prevPane" : "nextPane";
-    const primary=(e.metaKey?1:0)+(e.ctrlKey?1:0)===1;
-    if(!primary) return null;
-    if(!e.altKey && !e.shiftKey) return primaryOnlyActions[e.code] || null;
-    if(!e.altKey && e.shiftKey) return primaryShiftActions[e.code] || null;
-    if(e.altKey && !e.shiftKey) return primaryAltActions[e.code] || null;
-    return null;
+    var chord=chordOf(e);
+    return chord ? (keymap[chord] || null) : null;
   }
   window.addEventListener("keydown",e=>{
     if(!e.isTrusted || e.repeat || e.isComposing || e.keyCode===229 || e.defaultPrevented) return;
@@ -1778,21 +1768,31 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_bridge_action_allowlist_excludes_close_tab() {
-        assert!(
-            !SANDBOX_BRIDGE_SCRIPT.contains("closeTab"),
-            "sandbox bridge must not allowlist mutating closeTab action"
-        );
-        for allowed in [
-            "\"escape\"",
-            "\"commandPalette\"",
-            "\"focusComposer\"",
-            "\"toggleOverview\"",
-            "\"toggleSidebar\"",
+    fn sandbox_bridge_uses_dynamic_keymap_sync_without_hardcoded_chord_tables() {
+        for forbidden in [
+            "closeTab",
+            "primaryOnlyActions",
+            "primaryShiftActions",
+            "primaryAltActions",
+            "KeyK",
+            "KeyL",
+            "KeyB",
         ] {
             assert!(
-                SANDBOX_BRIDGE_SCRIPT.contains(allowed),
-                "sandbox bridge should retain safe navigation action {allowed}"
+                !SANDBOX_BRIDGE_SCRIPT.contains(forbidden),
+                "sandbox bridge must not contain hardcoded chord table or mutating action {forbidden}"
+            );
+        }
+        for required in [
+            "\"pt_keymap_sync\"",
+            "\"pt_sandbox_action\"",
+            "\"escape\"",
+            "e.isTrusted",
+            "Object.create(null)",
+        ] {
+            assert!(
+                SANDBOX_BRIDGE_SCRIPT.contains(required),
+                "sandbox bridge should retain dynamic keymap / safety guard {required}"
             );
         }
     }

@@ -17,10 +17,16 @@ import type { Live } from "./live";
 import {
   addReference,
   buildDiffReferenceLabels,
+  buildTerminalReferenceTitle,
   type DiffAnchor,
   type NewReferenceInput,
   type ReferenceSourceKind,
 } from "./references";
+import {
+  captureTerminalSelection,
+  consumeStashedTerminalSelection,
+  type TerminalSelectionSnapshot,
+} from "./TerminalPane";
 
 type Hit = {
   r: NewReferenceInput;
@@ -98,7 +104,7 @@ export function Point(p: { client: Live; sessionKey: string }) {
   function inferNonDiffSource(
     el: HTMLElement,
     pane: string,
-  ): Exclude<ReferenceSourceKind, "diff"> {
+  ): Exclude<ReferenceSourceKind, "diff" | "terminal"> {
     if (
       pane.startsWith("file:") ||
       el.closest("[data-code-editor], .cm-editor")
@@ -106,6 +112,28 @@ export function Point(p: { client: Live; sessionKey: string }) {
       return "file";
     if (el.tagName === "IFRAME") return "artifact";
     return "transcript";
+  }
+  function buildTerminalReferenceInput(
+    snap: TerminalSelectionSnapshot,
+  ): NewReferenceInput {
+    return {
+      uid: crypto.randomUUID(),
+      source: "terminal",
+      title: buildTerminalReferenceTitle({
+        label: snap.label,
+        cwd: snap.cwd,
+      }),
+      text: snap.text,
+      pane: "terminal",
+      anchor: snap.cwd || snap.label,
+      terminal: {
+        sessionKey: snap.sessionKey,
+        terminalId: snap.terminalId,
+        cwd: snap.cwd,
+        label: snap.label,
+      },
+      note: "",
+    };
   }
   function parseDiffLineNum(raw: string | undefined): number | null {
     if (!raw) return null;
@@ -410,6 +438,13 @@ export function Point(p: { client: Live; sessionKey: string }) {
   function handleSelectionChange() {
     const h = hit();
     if (!h || h.editing) return;
+    if (h.r.source === "terminal") {
+      if (!captureTerminalSelection(p.sessionKey)) {
+        cancelPendingSelect();
+        set();
+      }
+      return;
+    }
     const sel = getSelection();
     if (!sel || sel.isCollapsed || !sel.toString().trim()) {
       cancelPendingSelect();
@@ -426,6 +461,13 @@ export function Point(p: { client: Live; sessionKey: string }) {
     pendingSelectTimer = window.setTimeout(() => {
       pendingSelectTimer = undefined;
       if (enabled() || hit()?.editing) return;
+      if ((target as Element | null)?.closest("[data-terminal-pane]")) {
+        const snap = captureTerminalSelection(p.sessionKey);
+        if (snap) {
+          pop(buildTerminalReferenceInput(snap), clientX, clientY, false);
+        }
+        return;
+      }
       const sel = getSelection();
       if (!sel || sel.isCollapsed || !sel.rangeCount) return;
       const text = sel.toString();
@@ -436,11 +478,24 @@ export function Point(p: { client: Live; sessionKey: string }) {
     }, 0);
   }
   function referSelection(): boolean {
+    const stashedTerminal = consumeStashedTerminalSelection(p.sessionKey);
+    if (stashedTerminal) {
+      cancelPendingSelect();
+      addReference(p.sessionKey, buildTerminalReferenceInput(stashedTerminal));
+      set();
+      mode(false);
+      return true;
+    }
     if (!hit()) {
-      const sel = getSelection(),
-        el = element(sel?.anchorNode?.parentElement || null);
-      if (el && sel?.toString())
-        pop(inspect(el, sel.toString(), sel), 20, 20, false);
+      const liveTerminal = captureTerminalSelection(p.sessionKey);
+      if (liveTerminal) {
+        pop(buildTerminalReferenceInput(liveTerminal), 20, 20, false);
+      } else {
+        const sel = getSelection(),
+          el = element(sel?.anchorNode?.parentElement || null);
+        if (el && sel?.toString())
+          pop(inspect(el, sel.toString(), sel), 20, 20, false);
+      }
     }
     if (hit()) {
       add();

@@ -2,7 +2,19 @@ import { createSignal } from "solid-js";
 import type { VcsDiffDocument, VcsDiffSpec } from "./bridge-contract";
 import { local, persist } from "./model";
 
-export type ReferenceSourceKind = "diff" | "file" | "artifact" | "transcript";
+export type ReferenceSourceKind =
+  | "diff"
+  | "file"
+  | "artifact"
+  | "transcript"
+  | "terminal";
+
+export interface TerminalAnchor {
+  sessionKey: string;
+  terminalId: string | null;
+  cwd: string;
+  label: string;
+}
 
 export interface DiffAnchor {
   filePath: string;
@@ -33,6 +45,7 @@ export interface ReferenceItem {
   inActivity?: boolean;
   selector?: string;
   diff?: DiffAnchor;
+  terminal?: TerminalAnchor;
   stale?: boolean;
   createdAt: number;
   updatedAt: number;
@@ -40,18 +53,37 @@ export interface ReferenceItem {
 
 type ReferenceBaseInput = Omit<
   ReferenceItem,
-  "uid" | "sessionKey" | "source" | "diff" | "createdAt" | "updatedAt"
+  | "uid"
+  | "sessionKey"
+  | "source"
+  | "diff"
+  | "terminal"
+  | "createdAt"
+  | "updatedAt"
 > & { uid?: string };
 
 export type NewReferenceInput =
-  | (ReferenceBaseInput & { source: "diff"; diff: DiffAnchor })
   | (ReferenceBaseInput & {
-      source: Exclude<ReferenceSourceKind, "diff">;
+      source: "diff";
+      diff: DiffAnchor;
+      terminal?: undefined;
+    })
+  | (ReferenceBaseInput & {
+      source: "terminal";
+      terminal: TerminalAnchor;
       diff?: undefined;
+    })
+  | (ReferenceBaseInput & {
+      source: Exclude<ReferenceSourceKind, "diff" | "terminal">;
+      diff?: undefined;
+      terminal?: undefined;
     });
 
 export type ReferencePatch = Partial<
-  Pick<ReferenceItem, "note" | "title" | "text" | "anchor" | "diff" | "stale">
+  Pick<
+    ReferenceItem,
+    "note" | "title" | "text" | "anchor" | "diff" | "terminal" | "stale"
+  >
 >;
 
 const STORAGE_PREFIX = "references:";
@@ -76,6 +108,26 @@ function normalizeLegacyOrStoredItem(
   const now = Date.now();
   const normalizedDiff =
     obj.diff && typeof obj.diff === "object" ? { ...obj.diff } : undefined;
+  const normalizedTerminal =
+    obj.terminal && typeof obj.terminal === "object"
+      ? {
+          sessionKey:
+            typeof obj.terminal.sessionKey === "string" &&
+            obj.terminal.sessionKey
+              ? obj.terminal.sessionKey
+              : sessionKey,
+          terminalId:
+            typeof obj.terminal.terminalId === "string" &&
+            obj.terminal.terminalId
+              ? obj.terminal.terminalId
+              : null,
+          cwd: typeof obj.terminal.cwd === "string" ? obj.terminal.cwd : "",
+          label:
+            typeof obj.terminal.label === "string" && obj.terminal.label
+              ? obj.terminal.label
+              : "Terminal",
+        }
+      : undefined;
   const inferredSource: ReferenceSourceKind =
     obj.source === "diff"
       ? normalizedDiff
@@ -83,17 +135,23 @@ function normalizeLegacyOrStoredItem(
         : typeof obj.pane === "string" && obj.pane.startsWith("file:")
           ? "file"
           : "transcript"
-      : obj.source === "file" ||
-          obj.source === "artifact" ||
-          obj.source === "transcript"
-        ? obj.source
-        : normalizedDiff
-          ? "diff"
-          : obj.selector
-            ? "artifact"
-            : typeof obj.pane === "string" && obj.pane.startsWith("file:")
-              ? "file"
-              : "transcript";
+      : obj.source === "terminal"
+        ? normalizedTerminal
+          ? "terminal"
+          : "transcript"
+        : obj.source === "file" ||
+            obj.source === "artifact" ||
+            obj.source === "transcript"
+          ? obj.source
+          : normalizedDiff
+            ? "diff"
+            : normalizedTerminal
+              ? "terminal"
+              : obj.selector
+                ? "artifact"
+                : typeof obj.pane === "string" && obj.pane.startsWith("file:")
+                  ? "file"
+                  : "transcript";
   return {
     uid: obj.uid,
     sessionKey:
@@ -111,6 +169,7 @@ function normalizeLegacyOrStoredItem(
     inActivity: typeof obj.inActivity === "boolean" ? obj.inActivity : undefined,
     selector: typeof obj.selector === "string" ? obj.selector : undefined,
     diff: inferredSource === "diff" ? normalizedDiff : undefined,
+    terminal: inferredSource === "terminal" ? normalizedTerminal : undefined,
     stale: typeof obj.stale === "boolean" ? obj.stale : undefined,
     createdAt: typeof obj.createdAt === "number" ? obj.createdAt : now,
     updatedAt: typeof obj.updatedAt === "number" ? obj.updatedAt : now,
@@ -175,6 +234,9 @@ export function addReference(
   if (input.source === "diff" && !input.diff) {
     throw new Error("Diff references require a structured DiffAnchor");
   }
+  if (input.source === "terminal" && !input.terminal) {
+    throw new Error("Terminal references require a structured TerminalAnchor");
+  }
   const existing = ensureHydrated(sessionKey);
   const now = Date.now();
   const uid = input.uid || crypto.randomUUID();
@@ -183,6 +245,7 @@ export function addReference(
     uid,
     sessionKey,
     diff: input.diff ? { ...input.diff } : undefined,
+    terminal: input.terminal ? { ...input.terminal } : undefined,
     createdAt: now,
     updatedAt: now,
   };
@@ -210,6 +273,12 @@ export function updateReference(
             ? { ...patch.diff }
             : undefined
           : item.diff,
+      terminal:
+        patch.terminal !== undefined
+          ? patch.terminal
+            ? { ...patch.terminal }
+            : undefined
+          : item.terminal,
       updatedAt: Date.now(),
     };
     return updated;
@@ -303,6 +372,16 @@ export function buildDiffReferenceLabels(anchor: {
       ? `${workspaceDisplayLabel(ws)}/${anchor.filePath} (${rangePart} · ${anchor.revLabel})`
       : `${anchor.filePath} (${rangePart} · ${anchor.revLabel})`,
   };
+}
+
+export function buildTerminalReferenceTitle(anchor: {
+  label?: string;
+  cwd?: string;
+}): string {
+  const label = anchor.label?.trim() || "";
+  if (label) return `Terminal · ${label}`;
+  const cwd = anchor.cwd?.trim() || "";
+  return cwd ? `Terminal · ${cwd}` : "Terminal";
 }
 
 export function serializeReference(r: ReferenceItem): string {

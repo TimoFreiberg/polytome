@@ -3016,3 +3016,156 @@ test("UI3 M7: keystrokes typed during reconnect reattachment of a surviving term
   await expect(pane).toHaveAttribute("data-terminal-status", "running");
   expect(pageErrors).toEqual([]);
 });
+
+test("#12 Terminal selection references: ⌘K captures explicit selection, serializes chip, revisits live terminal, and shows snapshot on dead terminal without spawning", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  test.skip(!hostBinary || !simBinary, "Set PT_HOST and PT_SIM_FIXTURE");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-slice8-term-refs-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  const homeDir = join(runtimeDir, "home");
+  await Promise.all([mkdir(dataDir), mkdir(stateDir), mkdir(homeDir)]);
+  let simAlpha: ChildProcess | undefined;
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  let terminalCreateCount = 0;
+  await page.routeWebSocket(/\/api\/bridge/, (ws) => {
+    const server = ws.connectToServer();
+    ws.onMessage((msg) => {
+      if (typeof msg === "string") {
+        try {
+          const parsed = JSON.parse(msg);
+          if (parsed?.req?.type === "terminal_create") {
+            terminalCreateCount += 1;
+          }
+        } catch {
+          // ignore non-JSON
+        }
+      }
+      server.send(msg);
+    });
+    server.onMessage((msg) => {
+      ws.send(msg);
+    });
+  });
+
+  try {
+    repo = await createFixtureRepo();
+    simAlpha = await startFixture(dataDir, repo.repoDir, "s8-term-ref", "TermRef");
+    const started = await startHost(stateDir, dataDir, homeDir);
+    host = started.child;
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl);
+
+    const alphaRow = page.locator(".session").filter({ hasText: "TermRef" });
+    await expect(alphaRow).toBeVisible({ timeout: 15_000 });
+    await alphaRow.locator("button.fill").click();
+    await expect(page.locator("[data-overview-trigger]")).toBeVisible({ timeout: 10_000 });
+
+    const modKey = process.platform === "darwin" ? "Meta" : "Control";
+
+    // 1. Open Terminal via Mod+J and print two distinct lines at top of viewport.
+    await page.keyboard.press(`${modKey}+KeyJ`);
+    const pane = page.locator("[data-terminal-pane]");
+    await expect(pane).toBeVisible();
+    await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 15_000 });
+    expect(terminalCreateCount).toBe(1);
+
+    await typeInTerminal(
+      page,
+      "printf '\\033[2J\\033[HSCROLLBACK_SECRET_LINE\\nTARGET_ERR_LINE_42\\n'",
+    );
+    await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain(
+      "TARGET_ERR_LINE_42",
+    );
+
+    // 2. Drag-select ONLY the second line ("TARGET_ERR_LINE_42") in xterm.
+    const screen = page.locator("[data-terminal-viewport] .xterm-screen");
+    await expect(screen).toBeVisible();
+    const box = await screen.boundingBox();
+    expect(box).not.toBeNull();
+    // Row 0 is SCROLLBACK_SECRET_LINE (~0..18px); Row 1 is TARGET_ERR_LINE_42 (~18..36px).
+    const row1Y = box!.y + 25;
+    await page.mouse.move(box!.x + 2, row1Y);
+    await page.mouse.down();
+    await page.mouse.move(box!.x + 240, row1Y, { steps: 6 });
+    await page.mouse.up();
+
+    // 3. Press Mod+K while terminal is focused -> run "refer" (Add selection reference).
+    await page.keyboard.press(`${modKey}+KeyK`);
+    const paletteInput = page.locator("[data-palette-input], .palette-input").first();
+    await expect(paletteInput).toBeVisible({ timeout: 5_000 });
+    await paletteInput.fill("refer");
+    const referOption = page
+      .locator('[data-palette-item="action:refer"]')
+      .first();
+    await expect(referOption).toBeVisible({ timeout: 5_000 });
+    await referOption.click();
+
+    // 4. Verify terminal reference chip is added to composer with ONLY the selected line.
+    const composer = page.locator("[data-composer]");
+    const chip = composer.locator(".chip").first();
+    await expect(chip).toBeVisible({ timeout: 5_000 });
+    await expect(chip).toContainText("Terminal");
+
+    // Hover chip to verify serialized reference format and that scrollback was NOT captured.
+    const chipLink = chip.locator("[data-chip-link]");
+    await chipLink.hover();
+    const hoverPreview = page.locator("pre.preview");
+    await expect(hoverPreview).toBeVisible({ timeout: 5_000 });
+    await expect(hoverPreview).toContainText("[Terminal ·");
+    await expect(hoverPreview).toContainText("> TARGET_ERR_LINE_42");
+    await expect(hoverPreview).not.toContainText("SCROLLBACK_SECRET_LINE");
+
+    // 5. Switch to Files tab, then click the terminal chip -> focuses live terminal without respawning!
+    await page.keyboard.press(`${modKey}+Shift+KeyE`);
+    await expect(page.locator("[data-tab-id='files']")).toHaveClass(
+      /\bactive\b/,
+      { timeout: 5_000 },
+    );
+    await chipLink.click();
+    await expect(pane).toBeVisible({ timeout: 5_000 });
+    await expect(page.locator("[data-tab-id='terminal']")).toHaveClass(
+      /\bactive\b/,
+      { timeout: 5_000 },
+    );
+    expect(terminalCreateCount).toBe(1);
+
+    // 6. Exit the shell so the terminal dies and closes its tab.
+    await typeInTerminal(page, "exit");
+    await expect(pane).toHaveCount(0, { timeout: 15_000 });
+    const createCountBeforeDeadRevisit = terminalCreateCount;
+
+    // 7. Click the terminal chip again -> MUST display immutable snapshot preview WITHOUT spawning!
+    await chipLink.click();
+    const snapshot = page.locator("[data-terminal-snapshot-preview]");
+    await expect(snapshot).toBeVisible({ timeout: 5_000 });
+    await expect(snapshot.locator("[data-terminal-snapshot-text]")).toContainText(
+      "TARGET_ERR_LINE_42",
+    );
+    await expect(snapshot.locator("[data-terminal-snapshot-text]")).not.toContainText(
+      "SCROLLBACK_SECRET_LINE",
+    );
+    await page.waitForTimeout(300);
+    await expect(pane).toHaveCount(0);
+    expect(terminalCreateCount).toBe(createCountBeforeDeadRevisit);
+
+    // Dismiss snapshot preview cleanly.
+    await snapshot.locator("[data-terminal-snapshot-close]").click();
+    await expect(snapshot).toHaveCount(0);
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    stopChild(simAlpha);
+    await repo?.cleanup();
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
