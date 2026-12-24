@@ -1575,4 +1575,164 @@ test.describe("R27 quit generation threading, timeout escape path, and separate 
     ).toHaveCount(0);
     expect(pageErrors).toEqual([]);
   });
+
+  test("automatic picker fallback to local clears typed remote path so Enter does not open it locally", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    let releaseSlowPrefWrite: (() => void) | null = null;
+    const configureCalls: Array<{ hosts: Array<{ alias: string }> }> = [];
+
+    await page.routeWebSocket("**/api/bridge*", (ws) => {
+      ws.onMessage((raw) => {
+        const { id, req } = JSON.parse(String(raw));
+        if (!req || typeof req.type !== "string") return;
+        const reply = (data: unknown = { applied: true }) =>
+          ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+        if (req.type === "get_bootstrap") {
+          return reply({
+            sessions: [makeSessionSummary("s1", "Picker Query Clear Session")],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [
+              {
+                host_id: "ssh:prod-box",
+                label: "prod-box",
+                is_local: false,
+                connection_state: "connected",
+                last_error: null,
+              },
+            ],
+            client_store: {
+              preferences: {
+                theme_id: "polytome-dark",
+                ssh_hosts: [{ alias: "prod-box" }],
+              },
+              prompt_drafts: {},
+            },
+          });
+        }
+        if (req.type === "subscribe_session") {
+          return reply(
+            makeView(req.session_key, "Picker Query Clear Session"),
+          );
+        }
+        if (req.type === "list_projects") {
+          return reply({
+            projects: [
+              {
+                host_id: "local",
+                remote_host_label: null,
+                project_path: "/repo/atlas",
+                project_name: "atlas",
+                source: "active",
+                last_used_at_ms: 1_700_000_000_000,
+              },
+            ],
+            roots: ["~/src"],
+          });
+        }
+        if (req.type === "save_preferences") {
+          releaseSlowPrefWrite = () => {
+            releaseSlowPrefWrite = null;
+            reply({ applied: true });
+          };
+          return;
+        }
+        if (req.type === "configure_ssh_hosts") {
+          configureCalls.push({ hosts: req.hosts });
+          return reply({
+            hosts: (req.hosts as Array<{ alias: string }>).map((h) => ({
+              host_id: `ssh:${h.alias}`,
+              label: h.alias,
+              is_local: false,
+              connection_state: "connected",
+              last_error: null,
+            })),
+          });
+        }
+        return reply();
+      });
+    });
+
+    await page.goto("/?pt_token=test");
+    await expect(
+      page.getByText("Transcript answer for Picker Query Clear Session."),
+    ).toBeVisible();
+
+    // 1. Open project picker and select the remote SSH host.
+    await page.getByRole("button", { name: "Add project" }).click();
+    const pickerDialog = page.getByRole("dialog", { name: "Open project" });
+    await expect(pickerDialog).toBeVisible();
+    await pickerDialog.locator("[data-host-select]").click();
+    await page.getByRole("option", { name: "SSH · prod-box" }).click();
+    await expect(pickerDialog.locator("[data-host-select]")).toContainText(
+      "SSH · prod-box",
+    );
+
+    // 2. Block prefWriteTail with a slow save_preferences write.
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new CustomEvent("pt-ui-command", {
+          detail: { cmd: "theme", arg: "light" },
+        }),
+      );
+    });
+    await expect.poll(() => releaseSlowPrefWrite !== null).toBe(true);
+
+    // 3. Queue removal of prod-box via Manage SSH hosts…, then return to the picker.
+    await pickerDialog.locator("[data-host-select]").click();
+    await page.getByRole("option", { name: "Manage SSH hosts…" }).click();
+    const settingsModal = page.getByRole("dialog", { name: "Settings" });
+    await expect(settingsModal.locator("[data-ssh-hosts-pane]")).toBeVisible();
+    await settingsModal.locator('[data-host-remove="prod-box"]').click();
+    await settingsModal
+      .locator('[data-host-confirm-remove="prod-box"]')
+      .click();
+    expect(configureCalls).toHaveLength(0);
+
+    await settingsModal.locator(".host-back-btn").click();
+    await expect(pickerDialog).toBeVisible();
+    await expect(pickerDialog.locator("[data-host-select]")).toContainText(
+      "SSH · prod-box",
+    );
+
+    // 4. Type a manual remote path while the queued removal is still pending.
+    const pickerInput = pickerDialog.locator("[data-modal-primary]");
+    await pickerInput.fill("/srv/remote-app");
+    await expect(pickerInput).toHaveValue("/srv/remote-app");
+    await expect(
+      pickerDialog.locator(
+        '[data-project-option="ssh:prod-box:/srv/remote-app"][data-manual-project="true"]',
+      ),
+    ).toBeVisible();
+
+    // 5. Release the preceding preference write -> removal settles, pickerHost falls back to "local",
+    //    and the typed remote path is cleared so no local manual option is offered.
+    releaseSlowPrefWrite!();
+    await expect.poll(() => configureCalls.length).toBe(1);
+    expect(configureCalls[0]!.hosts).toEqual([]);
+    await expect(pickerDialog.locator("[data-host-select]")).toContainText(
+      "This Mac",
+    );
+    await expect(pickerInput).toHaveValue("");
+    await expect(
+      pickerDialog.locator('[data-project-option="local:/srv/remote-app"]'),
+    ).toHaveCount(0);
+    await expect(
+      pickerDialog.locator('[data-manual-project="true"]'),
+    ).toHaveCount(0);
+
+    // 6. Pressing Enter must NOT open /srv/remote-app on "local".
+    await pickerInput.focus();
+    await pickerInput.press("Enter");
+    await expect(
+      page.locator('[data-project-group="local:/srv/remote-app"]'),
+    ).toHaveCount(0);
+    await expect(page.getByText("/srv/remote-app")).toHaveCount(0);
+    expect(pageErrors).toEqual([]);
+  });
 });

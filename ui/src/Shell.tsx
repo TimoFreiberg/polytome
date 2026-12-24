@@ -2199,10 +2199,11 @@ export function Shell(p: {
     if (sshHosts().some((h) => "ssh:" + h.alias === selected)) return;
     untrack(() => {
       setPickerHost("local");
-      if (modal() === "Open project") {
+      if (modal() === "Open project" || returnToPicker()) {
+        search("");
         setModalKbdIdx(0);
         setRootsOpen(false);
-        if (!query().trim()) {
+        if (modal() === "Open project") {
           selectCurrentProjectIndex(projectRows());
         }
       }
