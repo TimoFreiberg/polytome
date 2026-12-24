@@ -564,6 +564,9 @@ export function Shell(p: {
   const notifSound = createMemo<NotificationSound>(
     () => c.preferences?.().notifications_sound ?? "default",
   );
+  const bundlePolytomeSkills = createMemo<boolean>(
+    () => c.preferences?.().bundle_polytome_skills ?? true,
+  );
   const preventSleepWhileRunning = createMemo<boolean>(
     () => c.preferences?.().prevent_sleep_while_running ?? false,
   );
@@ -5552,6 +5555,18 @@ export function Shell(p: {
                           Follow Polytoken config
                         </button>
                       </Show>
+                    </div>
+                    <div class="settings-panel-group">
+                      <h3 class="settings-group-head">Transcript</h3>
+                      <SwitchRow
+                        label="Inline HTML skill"
+                        description="Teach agents how to embed HTML widgets in Polytome. Changes apply only to new local sessions."
+                        checked={bundlePolytomeSkills()}
+                        attrs={{ "data-bundle-polytome-skills": "" }}
+                        onChange={(checked) =>
+                          updatePref({ bundle_polytome_skills: checked })
+                        }
+                      />
                     </div>
                   </Show>
                   <Show when={modal() === "Notifications"}>

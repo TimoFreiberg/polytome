@@ -1296,6 +1296,8 @@ pub struct ClientPreferences {
     pub notifications_sound: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prevent_sleep_while_running: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_polytome_skills: Option<bool>,
 }
 
 impl Default for ClientPreferences {
@@ -1314,6 +1316,7 @@ impl Default for ClientPreferences {
             notifications_questions_enabled: None,
             notifications_sound: None,
             prevent_sleep_while_running: None,
+            bundle_polytome_skills: None,
         }
     }
 }
@@ -1346,6 +1349,8 @@ pub struct PartialClientPreferences {
     pub notifications_sound: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prevent_sleep_while_running: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_polytome_skills: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3512,11 +3517,18 @@ mod tests {
             "notifications_permissions_enabled": false,
             "notifications_questions_enabled": true,
             "notifications_sound": "Ping",
-            "prevent_sleep_while_running": true
+            "prevent_sleep_while_running": true,
+            "bundle_polytome_skills": false
         });
         let partial: PartialClientPreferences =
             serde_json::from_value(prefs_json.clone()).expect("decodes partial prefs");
         assert_eq!(serde_json::to_value(&partial).expect("encodes"), prefs_json);
+
+        let mut prefs = ClientPreferences::default();
+        assert_eq!(prefs.bundle_polytome_skills, None);
+        prefs.bundle_polytome_skills = partial.bundle_polytome_skills;
+        let decoded: ClientPreferences = serde_json::from_value(json!(prefs)).unwrap();
+        assert_eq!(decoded.bundle_polytome_skills, Some(false));
 
         let activated_json = json!({
             "type": "notification_activated",

@@ -1093,6 +1093,28 @@ test("draft sessions show compact Pencil icon and support inline rename via cont
   await expect(p.locator("[data-history-time]")).toHaveText("Yesterday");
 });
 
+test("Inline HTML skill defaults on and saves the local session preference", async ({ page: p }) => {
+  const patches: unknown[] = [];
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const { id, req } = JSON.parse(String(raw));
+      if (req.type === "save_preferences") patches.push(req.preferences);
+      const data = req.type === "get_bootstrap"
+        ? { sessions: [], hosts: [], client_store: { preferences: {} } }
+        : { saved: true };
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+  await p.goto("/?pt_token=test");
+  await p.getByRole("button", { name: "Settings" }).click();
+  const modal = p.getByRole("dialog", { name: "Settings" });
+  const embedSkill = modal.locator('[data-bundle-polytome-skills][role="switch"]');
+  await expect(embedSkill).toHaveAttribute("aria-checked", "true");
+  await embedSkill.click();
+  await expect(embedSkill).toHaveAttribute("aria-checked", "false");
+  await expect.poll(() => patches).toContainEqual({ bundle_polytome_skills: false });
+});
+
 test("Round-3: 2-column Settings (swatches, pill Switch, Shortcuts search/unbind/replace, SSH Hosts), unified ContextMenu, and custom Select", async ({
   page: p,
 }) => {

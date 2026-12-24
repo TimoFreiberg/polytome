@@ -68,7 +68,7 @@ use crate::prompt_history::{ensure_local_host, PromptHistoryStore};
 use crate::pty::{PtyError, PtyManager};
 use crate::sandbox::{self, FilePayload, LocalFilePolicy, SandboxState, TicketState, TicketTarget};
 use crate::search::ConversationSearchIndex;
-use crate::store::{AsyncClientStore, SidebarMembershipStore};
+use crate::store::{materialize_bundled_skills, AsyncClientStore, SidebarMembershipStore};
 use crate::stream_hub::StreamHub;
 use crate::themes;
 use crate::watcher::{FsWatcherManager, WatcherError};
@@ -423,6 +423,10 @@ impl Core {
             .with_data_dir_override(options.polytoken_data_dir_override.is_some())
             .with_config_dir_override(options.polytoken_config_dir_override.clone());
         let store = AsyncClientStore::load(state_dir.clone()).await?;
+        // Resumed sessions retain this path even after the preference is turned off.
+        if let Err(err) = materialize_bundled_skills(&state_dir) {
+            eprintln!("pt-core: could not refresh bundled skills: {err:#}");
+        }
         let membership = SidebarMembershipStore::load(&state_dir)?;
         let mut store_recovery_warnings = store.recovery_warnings().to_vec();
         store_recovery_warnings.extend(membership.recovery_warnings().iter().cloned());
@@ -5968,6 +5972,10 @@ async fn start_live_subscription_claimed(
         ));
     }
 
+    // A background resync or rewind does not change the active harness.
+    if replace_reason.is_none() {
+        report_client_context(&connection.client).await;
+    }
     let metadata = SessionMetadata {
         session_key: runtime.summary.session_key.clone(),
         host_id: runtime.summary.host_id.clone(),
@@ -6620,6 +6628,15 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     ));
                 }
                 let canonical = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+                let skills_dir = inner
+                    .store
+                    .snapshot()
+                    .preferences
+                    .bundle_polytome_skills
+                    .unwrap_or(true)
+                    .then(|| materialize_bundled_skills(&inner.state_dir))
+                    .transpose()
+                    .map_err(|err| rpc_error("bundled_skills_error", format!("{err:#}")))?;
                 let discovered = inner
                     .local
                     .create_session(
@@ -6627,6 +6644,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                         launch_model.as_deref(),
                         facet.as_deref(),
                         initial_prompt.as_deref(),
+                        skills_dir.as_deref(),
                     )
                     .await
                     .map_err(fleet_error_to_rpc)?;
@@ -6662,11 +6680,10 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let mut config_errors: Vec<String> = Vec::new();
-            if runtime.summary.lifecycle == SessionLifecycleState::Live
-                && (pending_effort.is_some() || cleaned_title.is_some())
-            {
+            if runtime.summary.lifecycle == SessionLifecycleState::Live {
                 match connect_runtime(inner, &runtime).await {
                     Ok(connection) => {
+                        report_client_context(&connection.client).await;
                         if let Some(effort) = pending_effort {
                             let target_model = match connection.client.get_state().await {
                                 Ok(st) => st.value.active_model.ok_or_else(|| {
@@ -6699,6 +6716,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                             }
                         }
                     }
+                    Err(_) if pending_effort.is_none() && cleaned_title.is_none() => {}
                     Err(err) => {
                         config_errors.push(format!(
                             "failed to connect to new session for initial settings: {}",
@@ -6777,6 +6795,11 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     format!("unknown host_id: {host_id}"),
                 ));
             };
+            if runtime.summary.lifecycle == SessionLifecycleState::Live {
+                if let Ok(connection) = connect_runtime(inner, &runtime).await {
+                    report_client_context(&connection.client).await;
+                }
+            }
             let session = register_session(inner, runtime).await?;
             if let Some(discovered) = local_managed_discovered {
                 let initial_epoch = match discovered.daemon_client() {
@@ -6943,7 +6966,9 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                         ));
                     }
                     AcquireOutcome::Reuse(sub) => {
-                        return encode(sub.snapshot());
+                        let snapshot = sub.snapshot();
+                        report_client_context(sub.client()).await;
+                        return encode(snapshot);
                     }
                     AcquireOutcome::Start { gen, prev_entry } => {
                         let mut start_guard = SubscriptionStartGuard::new(
@@ -8816,6 +8841,14 @@ fn validate_ssh_hosts(hosts: Vec<SshHostConfig>) -> Result<Vec<SshHostConfig>, R
         });
     }
     Ok(validated)
+}
+
+async fn report_client_context(client: &DaemonClient) {
+    match tokio::time::timeout(Duration::from_secs(1), client.set_client_context()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => eprintln!("pt-core: failed to report client context: {err}"),
+        Err(_) => eprintln!("pt-core: client context request timed out"),
+    }
 }
 
 async fn register_session(

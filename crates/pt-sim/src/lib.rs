@@ -1004,6 +1004,9 @@ struct SimState {
     history_checkpoint_ttl_secs: u64,
     max_history_checkpoints: usize,
     history_token_secret: u128,
+    client_context: ClientContextResponse,
+    client_context_requests: Vec<Value>,
+    fail_next_client_context: bool,
     fail_next_history_continuations: usize,
     todos: Vec<TodoSnapshot>,
     jobs: BTreeMap<String, SimJob>,
@@ -1227,6 +1230,14 @@ pub struct SimController {
 impl SimController {
     fn tx(&self) -> &broadcast::Sender<LiveFrame> {
         &self.shared.live_tx
+    }
+
+    pub fn client_context_requests(&self) -> Vec<Value> {
+        self.shared.state().client_context_requests.clone()
+    }
+
+    pub fn fail_next_client_context(&self) {
+        self.shared.state().fail_next_client_context = true;
     }
 
     pub fn current_cursor(&self) -> String {
@@ -2477,6 +2488,12 @@ impl SimDaemon {
                 .unwrap_or(DEFAULT_MAX_HISTORY_CHECKPOINTS)
                 .max(1),
             history_token_secret: Uuid::new_v4().as_u128(),
+            client_context: ClientContextResponse {
+                harness_type: "simulator".into(),
+                orchestrators: Vec::new(),
+            },
+            client_context_requests: Vec::new(),
+            fail_next_client_context: false,
             fail_next_history_continuations: 0,
             todos: Vec::new(),
             jobs: BTreeMap::new(),
@@ -2589,6 +2606,7 @@ fn build_router(shared: Arc<SimShared>) -> Router {
             "/permission-monitor",
             get(get_permission_monitor).post(post_permission_monitor),
         )
+        .route("/client-context", post(post_client_context))
         .route("/title", post(post_title))
         .route("/session/star", post(post_session_star))
         .route("/clear", post(post_clear))
@@ -4472,6 +4490,53 @@ fn persist_record_title(record_path: &std::path::Path, effective: &str) -> Resul
         .map_err(|err| format!("failed to serialize {}: {err}", record_path.display()))?;
     std::fs::write(record_path, format!("{serialized}\n"))
         .map_err(|err| format!("failed to write {}: {err}", record_path.display()))
+}
+
+async fn post_client_context(
+    State(shared): State<Arc<SimShared>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut st = shared.state();
+    st.client_context_requests.push(body.clone());
+    if std::mem::take(&mut st.fail_next_client_context) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "write_failed",
+            "Metadata write failed",
+        );
+    }
+    let Ok(request) = serde_json::from_value::<ClientContextRequest>(body) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_context",
+            "Invalid client context",
+        );
+    };
+    if request
+        .harness_type
+        .iter()
+        .any(|s| s.contains(char::is_control))
+        || request
+            .orchestrators
+            .iter()
+            .flatten()
+            .any(|s| s.is_empty() || s.contains(char::is_control))
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_context",
+            "Invalid client context",
+        );
+    }
+    if let Some(harness) = request.harness_type {
+        st.client_context.harness_type = harness;
+    }
+    if let Some(mut names) = request.orchestrators {
+        names.sort();
+        names.dedup();
+        st.client_context.orchestrators = names;
+    }
+    Json(st.client_context.clone()).into_response()
 }
 
 async fn post_title(
@@ -7354,6 +7419,30 @@ mod tests {
         }
         assert!(handle.shared.state().history.is_empty());
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn client_context_preserves_omitted_fields() {
+        let handle = SimDaemon::start(SimConfig::default()).await.unwrap();
+        let client = reqwest::Client::new();
+        let post = |body: Value| auth_post(&client, &handle, "/client-context").json(&body);
+        post(json!({"orchestrators": ["zellij", "tmux", "tmux"]}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let response = post(json!({"harness_type": "polytome"}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            response,
+            json!({"harness_type": "polytome", "orchestrators": ["tmux", "zellij"]})
+        );
     }
 
     #[tokio::test]

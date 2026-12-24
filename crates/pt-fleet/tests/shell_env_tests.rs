@@ -290,8 +290,9 @@ exec /bin/sh -c "$4" "$5" "$6" "$7" "$8" "$9" "${{10:-}}"
         });
 
     // 1. Spawn path: `new` (`create_session`)
+    let skills = data_dir.join("bundled skills");
     let created = provider
-        .create_session(&project_dir, None, None, None)
+        .create_session(&project_dir, None, None, None, Some(&skills))
         .await
         .expect("create_session should succeed");
     assert_eq!(created.session_id(), "sess-new-1");
@@ -331,6 +332,14 @@ exec /bin/sh -c "$4" "$5" "$6" "$7" "$8" "$9" "${{10:-}}"
     // preserved POLYTOKEN_DATA_PATH & augmented PATH, and NEVER received blocked or unrequested vars.
     let invocations = read_recorded_invocations(&record_file);
     assert_eq!(invocations.len(), 3, "expected 3 recorded spawns");
+    assert_eq!(
+        invocations[0]["argv"],
+        serde_json::json!(["--working-dir", project_dir, "new", "--no-attach", "--skills-dir", skills])
+    );
+    assert_eq!(
+        invocations[1]["argv"],
+        serde_json::json!(["continue", "sess-resume-2", "--no-attach"])
+    );
     for (idx, inv) in invocations.iter().enumerate() {
         let env = inv["env"].as_object().expect("env object");
         assert_eq!(
@@ -566,7 +575,7 @@ exec /bin/sh -c "$4" "$5" "$6" "$7" "$8" "$9"
         });
 
     let err_new = provider
-        .create_session(&project_dir, None, None, None)
+        .create_session(&project_dir, None, None, None, None)
         .await
         .expect_err("create_session must fail on missing required env");
     let err_continue = provider

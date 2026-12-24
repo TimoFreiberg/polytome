@@ -1552,6 +1552,17 @@ impl DaemonClient {
             .await
     }
 
+    pub async fn set_client_context(&self) -> Result<pt_wire::ClientContextResponse, ClientError> {
+        let request = pt_wire::ClientContextRequest {
+            harness_type: Some("polytome".into()),
+            orchestrators: None,
+        };
+        let response = self
+            .post_value("/client-context", Some(&json!(request)))
+            .await?;
+        decode_payload("/client-context", &response)
+    }
+
     pub async fn set_title(&self, title: Option<&str>) -> Result<Value, ClientError> {
         self.post_value(
             "/title",
@@ -2370,6 +2381,20 @@ mod tests {
         assert!(checked_page_end(0, 0, 0, 20).is_err(), "non-progressing page");
         assert!(checked_page_end(15, 15, 10, 20).is_err(), "end exceeds total");
         assert!(checked_page_end(u64::MAX, u64::MAX, 1, u64::MAX).is_err(), "overflow");
+    }
+
+    #[tokio::test]
+    async fn client_context_sets_only_the_harness() {
+        let sim = pt_sim::SimDaemon::start(pt_sim::SimConfig::default())
+            .await
+            .unwrap();
+        let client = DaemonClient::new(sim.base_url(), ZeroizingToken::new(sim.token().to_owned()));
+        let context = client.set_client_context().await.unwrap();
+        assert_eq!(context.harness_type, "polytome");
+        assert_eq!(
+            sim.controller().client_context_requests(),
+            vec![json!({"harness_type": "polytome"})]
+        );
     }
 
     async fn spawn_single_response_http_server(

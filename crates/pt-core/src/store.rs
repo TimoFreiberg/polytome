@@ -125,6 +125,16 @@ fn quarantine_corrupt_file(path: &Path, label: &str) -> Result<PathBuf> {
     Ok(quarantine_path)
 }
 
+pub(crate) fn materialize_bundled_skills(state_dir: &Path) -> Result<PathBuf> {
+    const EMBED: &[u8] = include_bytes!("../assets/skills/polytome-embed/SKILL.md");
+    let dir = state_dir.join("bundled-skills");
+    let path = dir.join("polytome-embed/SKILL.md");
+    if std::fs::read(&path).ok().as_deref() != Some(EMBED) {
+        atomic_write_0600(&path, "Polytome embed skill", EMBED)?;
+    }
+    Ok(dir)
+}
+
 fn atomic_write_0600(target_path: &Path, label: &str, bytes: &[u8]) -> Result<()> {
     let parent = target_path
         .parent()
@@ -1374,6 +1384,9 @@ impl ClientStore {
             };
             preferences.notifications_sound = Some(normalized.to_string());
         }
+        if let Some(enabled) = partial.bundle_polytome_skills {
+            preferences.bundle_polytome_skills = Some(enabled);
+        }
         if let Some(prevent_sleep) = partial.prevent_sleep_while_running {
             preferences.prevent_sleep_while_running = Some(prevent_sleep);
         }
@@ -2012,6 +2025,7 @@ mod tests {
         assert_eq!(prefs.notifications_questions_enabled, None);
         assert_eq!(prefs.notifications_sound, None);
         assert_eq!(prefs.prevent_sleep_while_running, None);
+        assert_eq!(prefs.bundle_polytome_skills, None);
 
         store
             .save_preferences(PartialClientPreferences {
@@ -2020,6 +2034,7 @@ mod tests {
                 notifications_questions_enabled: Some(true),
                 notifications_sound: Some("Glass".to_string()),
                 prevent_sleep_while_running: Some(true),
+                bundle_polytome_skills: Some(false),
                 ..PartialClientPreferences::default()
             })
             .expect("save notification & sleep prefs");
@@ -2048,6 +2063,7 @@ mod tests {
         assert_eq!(prefs2.notifications_questions_enabled, Some(true));
         assert_eq!(prefs2.notifications_sound.as_deref(), Some("default"));
         assert_eq!(prefs2.prevent_sleep_while_running, Some(false));
+        assert_eq!(prefs2.bundle_polytome_skills, Some(false));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

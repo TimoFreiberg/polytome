@@ -4314,12 +4314,12 @@ async fn create_ssh_session_quotes_model_with_effort() {
 }
 
 #[cfg(unix)]
-mod session_models {
+mod local_session_launch {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
     async fn fixture(selection: &str) -> (TempDir, Core, pt_sim::SimDaemonHandle) {
-        let root = TempDir::new("session-model");
+        let root = TempDir::new("session-launch");
         let data = root.path().join("data");
         let sim = SimDaemon::start(
             SimConfig::new()
@@ -4361,6 +4361,97 @@ echo session_id=model-test
             }))
             .await;
         expect_ok(&result).clone()
+    }
+
+    #[tokio::test]
+    async fn skill_is_refreshed_in_place_and_only_supplied_to_new_local_sessions() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (root, core, _sim) = fixture("neon").await;
+        let dir = root.path().join("state/bundled-skills");
+        let path = dir.join("polytome-embed/SKILL.md");
+        let source = include_bytes!("../assets/skills/polytome-embed/SKILL.md");
+        assert_eq!(std::fs::read(&path).unwrap(), source);
+        let original = std::fs::File::open(&path).unwrap();
+        create(&core, &root, Some("neon"), "high").await;
+        let args = || std::fs::read_to_string(root.path().join("data/args")).unwrap();
+        assert!(args().contains(&format!(
+            "new\n--no-attach\n--skills-dir\n{}\n",
+            dir.display()
+        )));
+        assert_eq!(
+            original.metadata().unwrap().ino(),
+            path.metadata().unwrap().ino()
+        );
+
+        std::fs::write(&path, "stale").unwrap();
+        create(&core, &root, Some("neon"), "high").await;
+        assert_eq!(std::fs::read(&path).unwrap(), source);
+        assert_ne!(
+            original.metadata().unwrap().ino(),
+            path.metadata().unwrap().ino()
+        );
+
+        expect_ok(
+            &core
+                .rpc(json!({
+                    "type": "save_preferences", "preferences": {"bundle_polytome_skills": false},
+                }))
+                .await,
+        );
+        create(&core, &root, Some("neon"), "high").await;
+        assert!(!args().contains("--skills-dir"));
+        assert_eq!(std::fs::read(&path).unwrap(), source);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires polytoken on PATH"]
+    async fn validate_materialized_skill() {
+        let (root, _core, _sim) = fixture("neon").await;
+        let status = std::process::Command::new("polytoken")
+            .args(["validate", "skill"])
+            .arg(
+                root.path()
+                    .join("state/bundled-skills/polytome-embed/SKILL.md"),
+            )
+            .env("HOME", root.path())
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[tokio::test]
+    async fn create_resume_and_attach_report_context_even_after_failure() {
+        let (root, core, sim) = fixture("neon").await;
+        let controller = sim.controller();
+        let request = json!({"harness_type": "polytome"});
+        controller.fail_next_client_context();
+        let created = create(&core, &root, Some("neon"), "high").await;
+        assert!(created["config_error"].is_null());
+        assert_eq!(controller.client_context_requests(), vec![request.clone()]);
+
+        expect_ok(
+            &core
+                .rpc(json!({
+                    "type": "resume_session", "host_id": "local", "session_id": "model-test",
+                }))
+                .await,
+        );
+        let args = std::fs::read_to_string(root.path().join("data/args")).unwrap();
+        assert_eq!(args, "continue\nmodel-test\n--no-attach\n");
+        assert_eq!(
+            controller.client_context_requests(),
+            vec![request.clone(); 2]
+        );
+
+        let attach = json!({
+            "type": "subscribe_session", "session_key": created["session"]["session_key"],
+        });
+        controller.fail_next_client_context();
+        expect_ok(&core.rpc(attach.clone()).await);
+        expect_ok(&core.rpc(attach).await);
+        assert_eq!(controller.client_context_requests(), vec![request; 4]);
     }
 
     #[tokio::test]

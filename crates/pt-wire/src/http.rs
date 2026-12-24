@@ -5,6 +5,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientContextRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orchestrators: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientContextResponse {
+    pub harness_type: String,
+    pub orchestrators: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageUserKind {

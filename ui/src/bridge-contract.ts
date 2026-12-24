@@ -767,6 +767,7 @@ export interface ClientStoreSnapshot {
     notifications_questions_enabled?: boolean;
     notifications_sound?: NotificationSound;
     prevent_sleep_while_running?: boolean;
+    bundle_polytome_skills?: boolean;
   };
 }
 

@@ -784,6 +784,7 @@ impl LocalHostProvider {
         model: Option<&str>,
         facet: Option<&str>,
         initial_prompt: Option<&str>,
+        skills_dir: Option<&Path>,
     ) -> Result<DiscoveredSession, FleetError> {
         let extra_env = self.resolve_missing_child_env().await?;
         let bin = self.resolved_polytoken_bin();
@@ -794,6 +795,9 @@ impl LocalHostProvider {
             .arg(project_path)
             .arg("new")
             .arg("--no-attach");
+        if let Some(dir) = skills_dir {
+            command.arg("--skills-dir").arg(dir);
+        }
         if let Some(model) = model {
             command.arg("--model").arg(model);
         }
@@ -1043,7 +1047,7 @@ mod tests {
         let provider_missing = LocalHostProvider::new(&data_dir, &fake_missing_bin)
             .with_data_dir_override(true);
         let err = provider_missing
-            .create_session(&project_dir, None, None, None)
+            .create_session(&project_dir, None, None, None, None)
             .await
             .expect_err("create_session must fail loudly when session_id is missing from stdout");
         match err {
@@ -1072,7 +1076,7 @@ mod tests {
         let provider_ok = LocalHostProvider::new(&data_dir, &fake_ok_bin)
             .with_data_dir_override(true);
         let discovered = provider_ok
-            .create_session(&project_dir, None, None, None)
+            .create_session(&project_dir, None, None, None, None)
             .await
             .expect("create_session should succeed when session_id is printed");
         assert_eq!(discovered.session_id(), "reported-new-sess");
@@ -1154,7 +1158,7 @@ mod tests {
         let provider =
             LocalHostProvider::new(&data_dir, &fake_bin).with_data_dir_override(true);
         let err = provider
-            .create_session(&project_dir, None, None, None)
+            .create_session(&project_dir, None, None, None, None)
             .await
             .expect_err("create_session must reject mismatched record/session ID");
         match err {
