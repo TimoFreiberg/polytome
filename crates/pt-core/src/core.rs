@@ -7042,7 +7042,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             domains,
             reask_question_call_id,
         } => {
-            let (runtime, expected_identity, expected_owner, expected_gen) = {
+            let (runtime, expected_identity, expected_gen) = {
                 let mut captured = {
                     let fleet = inner.fleet.lock().await;
                     if let (Some(rt), Some(id)) = (
@@ -7052,12 +7052,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                         let subs = inner.subscriptions.lock().map_err(|_| {
                             rpc_error("internal_error", "subscriptions lock poisoned")
                         })?;
-                        Some((
-                            rt,
-                            id,
-                            subs.client_owners.get(&session_key).copied(),
-                            subs.generations.get(&session_key).copied(),
-                        ))
+                        Some((rt, id, subs.generations.get(&session_key).copied()))
                     } else {
                         None
                     }
@@ -7072,12 +7067,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                         let subs = inner.subscriptions.lock().map_err(|_| {
                             rpc_error("internal_error", "subscriptions lock poisoned")
                         })?;
-                        captured = Some((
-                            rt,
-                            id,
-                            subs.client_owners.get(&session_key).copied(),
-                            subs.generations.get(&session_key).copied(),
-                        ));
+                        captured = Some((rt, id, subs.generations.get(&session_key).copied()));
                     }
                 }
                 captured.ok_or_else(|| {
@@ -7117,9 +7107,9 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     .subscriptions
                     .lock()
                     .map_err(|_| rpc_error("internal_error", "subscriptions lock poisoned"))?;
-                let owner_matches = subs.client_owners.get(&session_key).copied() == expected_owner;
                 let gen_matches = subs.generations.get(&session_key).copied() == expected_gen;
-                if identity_matches && owner_matches && gen_matches {
+                if identity_matches && gen_matches {
+                    let current_owner = subs.client_owners.get(&session_key).copied();
                     if let Some(live_rt) = current_rt
                         .as_ref()
                         .filter(|rt| rt.summary.lifecycle == SessionLifecycleState::Live)
@@ -7134,7 +7124,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                             );
                             (
                                 current_rt,
-                                Some((live_rt, expected_identity, expected_owner, guard)),
+                                Some((live_rt, expected_identity, current_owner, guard)),
                                 prev,
                             )
                         } else {
@@ -16029,9 +16019,15 @@ mod tests {
             }))
             .await;
         assert_eq!(sub1["ok"], json!(true), "sub1 failed: {sub1}");
+        let sub1_gen = core
+            .inner
+            .subscriptions
+            .lock()
+            .expect("subs lock")
+            .active_generation(session_key)
+            .expect("sub1 should be active");
 
-        // Pause rewind right after it invalidates the subscription slot and before it
-        // awaits current_runtime() and attempts to reclaim startup.
+        // Pause rewind after its daemon RPC and before post-RPC subscription validation.
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
@@ -16066,10 +16062,20 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(3), entered_rx)
             .await
-            .expect("rewind did not reach invalidation gap")
+            .expect("rewind did not reach post-RPC hook")
             .expect("entered_tx dropped");
 
-        // While rewind is in its current_runtime() gap, a newer SubscribeSession arrives.
+        // While rewind is paused, release (1, 1) and establish a genuinely replaced
+        // post-rewind subscription for (2, 1) so the backend generation advances.
+        let unsub1 = core
+            .rpc(json!({
+                "type": "unsubscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(unsub1["ok"], json!(true), "unsub1 failed: {unsub1}");
         let sub2 = core
             .rpc(json!({
                 "type": "subscribe_session",
@@ -16086,6 +16092,10 @@ mod tests {
             .expect("subs lock")
             .active_generation(session_key)
             .expect("sub2 should be active");
+        assert!(
+            sub2_gen > sub1_gen,
+            "replaced subscription must advance backend generation (sub1={sub1_gen}, sub2={sub2_gen})"
+        );
 
         // Release rewind and verify it completes without aborting or superseding sub2.
         let _ = release_tx.send(());
@@ -17227,6 +17237,236 @@ mod tests {
         drop(core);
         handle1.shutdown().await;
         handle2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn rewind_rebuilds_reused_subscriber_after_client_owner_change() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-rewind-owner-reuse-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let session_id = "0simrewindreuse";
+        let session_key = format!("local:{session_id}");
+
+        let handle = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id(session_id)
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Rewind owner reuse")
+                .with_seeded_turn(
+                    "first prompt",
+                    pt_sim::ScriptedTurn::default().with_prose("first reply"),
+                )
+                .with_seeded_turn(
+                    "second prompt",
+                    pt_sim::ScriptedTurn::default().with_prose("second reply"),
+                ),
+        )
+        .await
+        .expect("start simulator");
+        handle
+            .write_session_files(&sessions_v1)
+            .expect("write session files");
+
+        let core = Arc::new(
+            Core::with_options(CoreOptions {
+                app_mode: AppMode::Desktop,
+                state_dir_override: Some(state_dir),
+                polytoken_data_dir_override: Some(data_dir),
+                polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+                ..CoreOptions::default()
+            })
+            .await
+            .expect("create core"),
+        );
+
+        let mut events_rx = core.subscribe();
+
+        // Owner (1, 1) subscribes and observes both turns.
+        let sub1 = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(sub1["ok"], json!(true), "sub1 failed: {sub1}");
+        assert!(
+            sub1["data"].to_string().contains("second prompt"),
+            "initial snapshot should contain second prompt: {sub1}"
+        );
+        let gen1 = core
+            .inner
+            .subscriptions
+            .lock()
+            .expect("subs lock")
+            .active_generation(&session_key)
+            .expect("gen1 should be active");
+
+        // Pause rewind after its daemon RPC and search-index invalidation, right before
+        // post-RPC subscription validation/invalidation.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(AsyncMutex::new(Some(release_rx)));
+        *core
+            .inner
+            .test_rewind_after_invalidate
+            .lock()
+            .expect("hook lock") = Some(Arc::new(move |_key: &str| {
+            let entered_tx = Arc::clone(&entered_tx);
+            let release_rx = Arc::clone(&release_rx);
+            Box::pin(async move {
+                if let Some(tx) = entered_tx.lock().expect("entered lock").take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().await.take() {
+                    let _ = rx.await;
+                }
+            })
+        }));
+
+        let core_for_rewind = Arc::clone(&core);
+        let key_for_rewind = session_key.clone();
+        let rewind_task = tokio::spawn(async move {
+            core_for_rewind
+                .rpc(json!({
+                    "type": "rewind_session",
+                    "session_key": key_for_rewind,
+                    "to_message_index": 2,
+                    "domains": ["conversation"],
+                }))
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), entered_rx)
+            .await
+            .expect("rewind did not reach post-RPC hook")
+            .expect("entered_tx dropped");
+
+        // While rewind is in flight, a newer client owner (2, 1) subscribes and reuses the
+        // pre-rewind active subscriber (same daemon identity and same backend generation).
+        let sub2 = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+                "client_epoch": 2,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(sub2["ok"], json!(true), "sub2 failed: {sub2}");
+        assert!(
+            sub2["data"].to_string().contains("second prompt"),
+            "reused subscriber during rewind still holds stale pre-rewind history: {sub2}"
+        );
+        {
+            let subs = core.inner.subscriptions.lock().expect("subs lock");
+            assert_eq!(
+                subs.active_generation(&session_key),
+                Some(gen1),
+                "sub2 should reuse pre-rewind subscriber without advancing backend generation"
+            );
+            assert_eq!(
+                subs.client_owner_record(&session_key),
+                Some(ClientOwnershipRecord {
+                    owner: ClientSubscriptionOwner {
+                        client_epoch: 2,
+                        generation: 1,
+                    },
+                    state: ClientOwnershipState::Acquired,
+                })
+            );
+        }
+
+        // Release rewind and verify it rebuilds the subscriber under the new owner (2, 1)
+        // with SnapshotReplaceReason::Rewind and delivers post-rewind history.
+        let _ = release_tx.send(());
+        let rewind_res = tokio::time::timeout(Duration::from_secs(5), rewind_task)
+            .await
+            .expect("rewind task timed out")
+            .expect("rewind task join");
+        assert_eq!(rewind_res["ok"], json!(true), "rewind failed: {rewind_res}");
+        let rewind_json = rewind_res["data"].to_string();
+        assert!(
+            rewind_json.contains("first prompt") && !rewind_json.contains("second prompt"),
+            "rewind response must contain post-rewind history: {rewind_res}"
+        );
+
+        let gen_after = {
+            let subs = core.inner.subscriptions.lock().expect("subs lock");
+            assert_eq!(
+                subs.client_owner_record(&session_key),
+                Some(ClientOwnershipRecord {
+                    owner: ClientSubscriptionOwner {
+                        client_epoch: 2,
+                        generation: 1,
+                    },
+                    state: ClientOwnershipState::Acquired,
+                }),
+                "rewind rebuild must preserve the current client owner"
+            );
+            subs.active_generation(&session_key)
+                .expect("rebuilt subscriber should be active")
+        };
+        assert!(
+            gen_after > gen1,
+            "rewind must rebuild reused subscriber and advance generation (gen1={gen1}, gen_after={gen_after})"
+        );
+
+        // Verify SnapshotReplaceReason::Rewind event was emitted with post-rewind history.
+        let mut saw_rewind_event = false;
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < drain_deadline {
+            match tokio::time::timeout(Duration::from_millis(100), events_rx.recv()).await {
+                Ok(Ok(ev))
+                    if ev["type"] == json!("session_snapshot_replaced")
+                        && ev["session_key"] == json!(session_key)
+                        && ev["reason"] == json!("rewind") =>
+                {
+                    let snap_json = ev["snapshot"].to_string();
+                    assert!(
+                        snap_json.contains("first prompt") && !snap_json.contains("second prompt"),
+                        "rewind replacement event must carry post-rewind history: {ev}"
+                    );
+                    saw_rewind_event = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(
+            saw_rewind_event,
+            "expected SessionSnapshotReplaced with SnapshotReplaceReason::Rewind"
+        );
+
+        // Re-subscribing with the current owner reuses the rebuilt post-rewind subscriber.
+        let sub_after = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+                "client_epoch": 2,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(sub_after["ok"], json!(true), "sub_after failed: {sub_after}");
+        let sub_after_json = sub_after["data"].to_string();
+        assert!(
+            sub_after_json.contains("first prompt") && !sub_after_json.contains("second prompt"),
+            "active subscriber must serve post-rewind history to new owner: {sub_after}"
+        );
+
+        drop(core);
+        handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
