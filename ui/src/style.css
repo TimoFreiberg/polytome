@@ -7047,7 +7047,7 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   .chat-stage.has-overview-open .find-bar { right: 348px; width: min(360px, calc(100% - 366px)); }
 }
 @container chat-stage (max-width: 719px) {
-  .chat-stage.has-overview-open:has(.find-bar) .overview-popover { top: 62px; max-height: min(440px, calc(100% - 76px)); }
+  .chat-stage.has-overview-open:has(.find-bar) .overview-popover { top: var(--pt-find-bar-bottom, 62px); max-height: min(440px, calc(100% - var(--pt-find-bar-bottom, 62px) - 14px)); }
 }
 .overview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px 7px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--rail) 78%, var(--box)); }
 .overview-title { font-size: calc(12px * var(--pt-font-scale, 1)); font-weight: 600; color: var(--fg); letter-spacing: 0.01em; }

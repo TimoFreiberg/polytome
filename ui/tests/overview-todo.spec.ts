@@ -2619,3 +2619,441 @@ test("Escape stops a running turn when Overview is open and focus is outside Ove
 
   expect(pageErrors).toEqual([]);
 });
+
+test("R35: Ctrl+G in composer reverse-history search cancels history search instead of stepping transcript find", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:r35-ctrl-g",
+              host_id: "local",
+              remote_host_label: null,
+              session_id: "r35-ctrl-g",
+              title: "R35 Ctrl+G",
+              project_path: "/repo/demo",
+              project_name: "demo",
+              starred: false,
+              lifecycle: "live",
+              activity: {},
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+              warm_cache: { state: "unknown_or_cold" },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: "R35 Ctrl+G",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo/demo",
+            project_cwd: "/repo/demo",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [
+            {
+              kind: "turn",
+              turn_id: "t1",
+              prompt_id: "p1",
+              user_prompt: { text: "First prompt in history" },
+              pre_answer_prose: [],
+              activity_groups: [],
+              final_answer_markdown: "First needle occurrence in transcript.",
+              completion: { state: "completed_collapsed", duration_ms: 800 },
+            },
+            {
+              kind: "turn",
+              turn_id: "t2",
+              prompt_id: "p2",
+              user_prompt: { text: "Second prompt in history" },
+              pre_answer_prose: [],
+              activity_groups: [],
+              final_answer_markdown: "Second needle occurrence in transcript.",
+              completion: { state: "completed_collapsed", duration_ms: 900 },
+            },
+          ],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: { jobs: [], artifacts: [], surfaces: [], flags: [], todos: [] },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: req.session_key, entries: [] };
+      } else if (req.type === "get_prompt_history") {
+        data = { entries: ["Older shared prompt"] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "R35 Ctrl+G" })).toBeVisible();
+
+  // Open transcript find and populate 2 matches.
+  await p.keyboard.press("Meta+KeyF");
+  const findBar = p.locator("[data-find-bar]");
+  const findInput = p.locator("[data-find-input]");
+  await expect(findBar).toBeVisible();
+  await findInput.fill("needle");
+  await expect(findBar.locator(".find-count")).toHaveText("1 / 2");
+
+  // Open composer reverse-history search with Ctrl+R, then cancel with Ctrl+G.
+  const composer = p.locator("[data-composer]");
+  await composer.click();
+  await composer.press("Control+KeyR");
+  const historySearch = p.locator("[data-prompt-history-search]");
+  const historyInput = p.locator("[data-prompt-history-input]");
+  await expect(historySearch).toBeVisible();
+  await expect(historyInput).toBeFocused();
+
+  await p.keyboard.press("Control+KeyG");
+  await expect(historySearch).toHaveCount(0);
+  await expect(findBar).toBeVisible();
+  await expect(findBar.locator(".find-count")).toHaveText("1 / 2");
+
+  // Focusing the find bar still allows Ctrl+G to step transcript find matches.
+  await findInput.focus();
+  await p.keyboard.press("Control+KeyG");
+  await expect(findBar.locator(".find-count")).toHaveText("2 / 2");
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("R35: Escape inside Overview closes Overview and leaves transcript find open", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:r35-esc-overview",
+              host_id: "local",
+              remote_host_label: null,
+              session_id: "r35-esc-overview",
+              title: "R35 Escape Overview",
+              project_path: "/repo/demo",
+              project_name: "demo",
+              starred: false,
+              lifecycle: "live",
+              activity: {},
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+              warm_cache: { state: "unknown_or_cold" },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: "R35 Escape Overview",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo/demo",
+            project_cwd: "/repo/demo",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [
+            {
+              kind: "turn",
+              turn_id: "t1",
+              prompt_id: "p1",
+              user_prompt: { text: "Check find and overview escape order" },
+              pre_answer_prose: [],
+              activity_groups: [],
+              final_answer_markdown: "Both Overview and find bar are open.",
+              completion: { state: "completed_collapsed", duration_ms: 800 },
+            },
+          ],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: {
+            jobs: [
+              {
+                handle: "sub-check",
+                job_kind: "subagent",
+                status: "running",
+                label: "Audit helper",
+              },
+            ],
+            artifacts: [],
+            surfaces: [],
+            flags: [],
+            todos: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: req.session_key, entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "R35 Escape Overview" })).toBeVisible();
+
+  const popover = p.locator("[data-overview-popover]");
+  const trigger = p.locator("[data-overview-trigger]");
+  await expect(popover).toBeVisible();
+
+  // Open transcript find while Overview is open.
+  await p.keyboard.press("Meta+KeyF");
+  const findBar = p.locator("[data-find-bar]");
+  const findInput = p.locator("[data-find-input]");
+  await expect(findBar).toBeVisible();
+  await findInput.fill("Overview");
+
+  // Focus inside Overview and press Escape -> Overview closes, find bar stays open.
+  await popover.locator("[data-overview-close]").focus();
+  await p.keyboard.press("Escape");
+  await expect(popover).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  await expect(findBar).toBeVisible();
+
+  // Focusing the find bar and pressing Escape closes the find bar.
+  await findInput.focus();
+  await p.keyboard.press("Escape");
+  await expect(findBar).toHaveCount(0);
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("R35: narrow pane with stopped banner, open find bar, and open Overview has zero overlap", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:r35-narrow-banner",
+              host_id: "local",
+              remote_host_label: null,
+              session_id: "r35-narrow-banner",
+              title: "R35 Narrow Banner",
+              project_path: "/repo/demo",
+              project_name: "demo",
+              starred: false,
+              lifecycle: "stopped",
+              activity: {},
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+              warm_cache: { state: "unknown_or_cold" },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: "R35 Narrow Banner",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo/demo",
+            project_cwd: "/repo/demo",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [
+            {
+              kind: "turn",
+              turn_id: "t1",
+              prompt_id: "p1",
+              user_prompt: { text: "Verify narrow banner geometry" },
+              pre_answer_prose: [],
+              activity_groups: [],
+              final_answer_markdown: "Stopped banner pushes thread-wrap and find-bar downward.",
+              completion: { state: "completed_collapsed", duration_ms: 800 },
+            },
+          ],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: {
+            jobs: [
+              {
+                handle: "sub-narrow",
+                job_kind: "subagent",
+                status: "completed",
+                label: "Narrow layout audit",
+              },
+            ],
+            artifacts: [],
+            surfaces: [],
+            flags: [],
+            todos: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: req.session_key, entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 640, height: 700 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".stopped-banner")).toBeVisible();
+
+  // Open transcript find while Overview and stopped-banner are visible in a narrow (<720px) chat-stage.
+  await p.keyboard.press("Meta+KeyF");
+  const findBar = p.locator("[data-find-bar]");
+  const popover = p.locator("[data-overview-popover]");
+  await expect(findBar).toBeVisible();
+  await expect(popover).toBeVisible();
+
+  await expect
+    .poll(async () => {
+      return await p.evaluate(() => {
+        const stage = document.querySelector(".chat-stage")?.getBoundingClientRect();
+        const banner = document.querySelector(".stopped-banner")?.getBoundingClientRect();
+        const find = document.querySelector("[data-find-bar]")?.getBoundingClientRect();
+        const overview = document.querySelector("[data-overview-popover]")?.getBoundingClientRect();
+        if (!stage || !banner || !find || !overview) return null;
+        return {
+          stageWidth: stage.width,
+          bannerBottom: banner.bottom,
+          findTop: find.top,
+          findBottom: find.bottom,
+          overviewTop: overview.top,
+          nonOverlapping: overview.top >= find.bottom,
+        };
+      });
+    })
+    .toMatchObject({ nonOverlapping: true });
+
+  const geom = await p.evaluate(() => {
+    const stage = document.querySelector(".chat-stage")!.getBoundingClientRect();
+    const banner = document.querySelector(".stopped-banner")!.getBoundingClientRect();
+    const find = document.querySelector("[data-find-bar]")!.getBoundingClientRect();
+    const overview = document.querySelector("[data-overview-popover]")!.getBoundingClientRect();
+    return {
+      stageWidth: stage.width,
+      bannerBottom: banner.bottom,
+      findTop: find.top,
+      findBottom: find.bottom,
+      overviewTop: overview.top,
+    };
+  });
+  expect(geom.stageWidth).toBeLessThan(720);
+  expect(geom.findTop).toBeGreaterThanOrEqual(geom.bannerBottom);
+  expect(geom.overviewTop).toBeGreaterThanOrEqual(geom.findBottom);
+
+  expect(pageErrors).toEqual([]);
+});

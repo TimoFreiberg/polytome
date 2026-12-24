@@ -202,6 +202,77 @@ export function SessionPane(p: {
     });
   }
 
+  const [chatStageEl, setChatStageEl] = createSignal<HTMLDivElement | undefined>();
+
+  createEffect(() => {
+    const stage = chatStageEl();
+    if (!stage || !overviewOpen()) {
+      stage?.style.removeProperty("--pt-find-bar-bottom");
+      return;
+    }
+    let observedFindBar: HTMLElement | null = null;
+    let observedThreadWrap: HTMLElement | null = null;
+    let observedBannerEls: Element[] = [];
+    const updateFindBarOffset = () => {
+      const findBar = stage.querySelector<HTMLElement>("[data-find-bar]");
+      if (!findBar) {
+        stage.style.removeProperty("--pt-find-bar-bottom");
+        return;
+      }
+      const stageRect = stage.getBoundingClientRect();
+      const findRect = findBar.getBoundingClientRect();
+      const offset = Math.max(
+        0,
+        Math.ceil(findRect.bottom - stageRect.top) + 8,
+      );
+      stage.style.setProperty("--pt-find-bar-bottom", `${offset}px`);
+    };
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => updateFindBarOffset())
+        : null;
+    const threadWrapMo =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(() => syncObserved())
+        : null;
+    const syncObserved = () => {
+      const nextThreadWrap = stage.querySelector<HTMLElement>(".thread-wrap");
+      if (nextThreadWrap !== observedThreadWrap) {
+        if (ro && observedThreadWrap) ro.unobserve(observedThreadWrap);
+        threadWrapMo?.disconnect();
+        observedThreadWrap = nextThreadWrap;
+        if (observedThreadWrap) {
+          ro?.observe(observedThreadWrap);
+          threadWrapMo?.observe(observedThreadWrap, { childList: true });
+        }
+      }
+      if (ro) {
+        if (observedFindBar) ro.unobserve(observedFindBar);
+        for (const el of observedBannerEls) ro.unobserve(el);
+        observedFindBar = stage.querySelector<HTMLElement>("[data-find-bar]");
+        observedBannerEls = Array.from(
+          stage.querySelectorAll(".stopped-banner, .fyi-banner"),
+        );
+        if (observedFindBar) ro.observe(observedFindBar);
+        for (const el of observedBannerEls) ro.observe(el);
+      }
+      updateFindBarOffset();
+    };
+    ro?.observe(stage);
+    const stageMo =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(() => syncObserved())
+        : null;
+    stageMo?.observe(stage, { childList: true });
+    syncObserved();
+    onCleanup(() => {
+      stageMo?.disconnect();
+      threadWrapMo?.disconnect();
+      ro?.disconnect();
+      stage.style.removeProperty("--pt-find-bar-bottom");
+    });
+  });
+
   function setOverview(next: boolean, restoreFocus = false) {
     setOverviewPref(session_key, next);
     if (next) {
@@ -524,6 +595,7 @@ export function SessionPane(p: {
                 </div>
               </Show>
               <div
+                ref={setChatStageEl}
                 class="chat-stage"
                 classList={{ "has-overview-open": overviewOpen() }}
               >

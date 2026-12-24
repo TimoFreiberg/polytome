@@ -38,7 +38,7 @@ import {
   type ReadAttachmentFn,
 } from "./attachmentCache";
 import { Modal, hasOpenModal } from "./Modal";
-import { registerCommandHandlers } from "./keys";
+import { isImeEvent, registerCommandHandlers } from "./keys";
 import {
   ImageLightbox,
   normalizeSafeImageMime,
@@ -50,6 +50,10 @@ import { decorateFencedCodeBlocks, highlightCodeElement } from "./codeHighlight"
 import { mountMermaidBlock } from "./mermaidBlock";
 import { copyTextWithNotice, formatRelativeTime, writeClipboard } from "./model";
 export { writeClipboard };
+
+const isMacPlatform =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 
 const [relClock, setRelClock] = createSignal(Date.now());
 if (typeof window !== "undefined") {
@@ -2495,7 +2499,7 @@ function TurnView(p: {
     if (!ask()) return;
     queueMicrotask(() => cancelRewindBtn?.focus({ preventScroll: true }));
     const onEsc = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.isComposing || hasOpenModal()) return;
+      if (e.key !== "Escape" || isImeEvent(e) || hasOpenModal()) return;
       e.preventDefault();
       e.stopPropagation();
       dismissRewindConfirm();
@@ -4023,7 +4027,7 @@ export function Transcript(p: {
     window.addEventListener("pt-pane-find", onPaneFind);
 
     const onWindowKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.defaultPrevented || hasOpenModal()) return;
+      if (isImeEvent(e) || e.defaultPrevented || hasOpenModal()) return;
       if (
         (e.metaKey || e.ctrlKey) &&
         !e.shiftKey &&
@@ -4053,7 +4057,7 @@ export function Transcript(p: {
       }
       if (
         findOpen() &&
-        (e.metaKey || e.ctrlKey) &&
+        e.metaKey !== e.ctrlKey &&
         !e.altKey &&
         e.code === "KeyG"
       ) {
@@ -4062,11 +4066,20 @@ export function Transcript(p: {
         if (myPane.getAttribute("data-pane") !== "chat") return;
         const active = document.activeElement;
         if (active instanceof HTMLIFrameElement) return;
-        if (active instanceof Element) {
-          const activePane = active.closest("[data-pane]");
-          if (activePane && activePane !== myPane) return;
-          if (active.closest(".cm-editor")) return;
-        }
+        const isInFindBar = (node: EventTarget | null) =>
+          node instanceof Element && !!node.closest("[data-find-bar]");
+        const isForeignTarget = (node: EventTarget | null) => {
+          if (!(node instanceof Element)) return false;
+          const pane = node.closest("[data-pane]");
+          if (pane && pane !== myPane) return true;
+          if (node.closest("[data-find-bar]")) return false;
+          return !!node.closest(
+            '.cm-editor, [data-composer], .compose-wrap, .modal, .foot-pop, [role="menu"], [role="listbox"], [role="dialog"], input, textarea, select, [contenteditable]:not([contenteditable="false"])',
+          );
+        };
+        const inFindBar = isInFindBar(active) || isInFindBar(e.target);
+        if (e.ctrlKey && !inFindBar && isMacPlatform) return;
+        if (isForeignTarget(active) || isForeignTarget(e.target)) return;
         e.preventDefault();
         e.stopPropagation();
         stepFind(e.shiftKey ? -1 : 1);
@@ -4075,13 +4088,22 @@ export function Transcript(p: {
       if (e.key === "Escape" && findOpen()) {
         const myPane = el.closest("[data-pane]");
         if (!myPane || myPane.hasAttribute("hidden")) return;
-        const isOutsidePane = (node: EventTarget | null) => {
+        const shouldYieldEscape = (node: EventTarget | null) => {
           if (!(node instanceof Element)) return false;
-          if (node.closest(".cm-editor")) return true;
+          if (
+            node.closest(
+              ".cm-editor, [data-overview-popover], [data-overview-trigger]",
+            )
+          ) {
+            return true;
+          }
           const pane = node.closest("[data-pane]");
           return !!pane && pane !== myPane;
         };
-        if (isOutsidePane(document.activeElement) || isOutsidePane(e.target)) {
+        if (
+          shouldYieldEscape(document.activeElement) ||
+          shouldYieldEscape(e.target)
+        ) {
           return;
         }
         e.preventDefault();
