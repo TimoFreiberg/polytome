@@ -178,7 +178,90 @@ impl AsyncWrite for SystemTunnel {
     }
 }
 
+fn format_sh_stdin(command: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(command.len() + 1);
+    bytes.extend_from_slice(command.as_bytes());
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    bytes
+}
+
+async fn write_ssh_stdin(
+    mut stdin: tokio::process::ChildStdin,
+    script: Vec<u8>,
+) -> Result<(), std::io::Error> {
+    use tokio::io::AsyncWriteExt;
+
+    match stdin.write_all(&script).await {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    match stdin.shutdown().await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 async fn run_ssh_command(
+    ssh_bin: &std::ffi::OsStr,
+    alias: &str,
+    command: &str,
+) -> Result<SshOutput, FleetError> {
+    use tokio::io::AsyncReadExt;
+
+    validate_ssh_alias(alias)?;
+    let mut cmd = tokio::process::Command::new(ssh_bin);
+    apply_augmented_path(&mut cmd);
+    cmd.args(["-o", "BatchMode=yes", alias, "/bin/sh", "-s"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| FleetError::Spawn(format!("ssh: {error}")))?;
+    let stdin_pipe = child
+        .stdin
+        .take()
+        .ok_or_else(|| FleetError::Spawn("ssh: stdin pipe unavailable".to_string()))?;
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| FleetError::Spawn("ssh: stdout pipe unavailable".to_string()))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| FleetError::Spawn("ssh: stderr pipe unavailable".to_string()))?;
+
+    let script = format_sh_stdin(command);
+    let (stdin_res, stdout_res, stderr_res) = tokio::join!(
+        write_ssh_stdin(stdin_pipe, script),
+        async {
+            let mut buf = Vec::new();
+            stdout_pipe.read_to_end(&mut buf).await.map(|_| buf)
+        },
+        async {
+            let mut buf = Vec::new();
+            stderr_pipe.read_to_end(&mut buf).await.map(|_| buf)
+        },
+    );
+    stdin_res?;
+    let stdout = stdout_res?;
+    let stderr = stderr_res?;
+    let status = child.wait().await?;
+
+    Ok(SshOutput {
+        status: status.code(),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
+async fn run_ssh_diff(
     ssh_bin: &std::ffi::OsStr,
     alias: &str,
     command: &str,
@@ -186,16 +269,12 @@ async fn run_ssh_command(
     validate_ssh_alias(alias)?;
     let mut cmd = tokio::process::Command::new(ssh_bin);
     apply_augmented_path(&mut cmd);
-    let output = cmd
-        .args(["-o", "BatchMode=yes", alias, command])
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|error| FleetError::Spawn(format!("ssh: {error}")))?;
+    cmd.args(["-o", "BatchMode=yes", alias, "/bin/sh", "-s"]);
+    let out = crate::jj::run_diff_with_stdin(&mut cmd, Some(format_sh_stdin(command))).await?;
     Ok(SshOutput {
-        status: output.status.code(),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        status: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     })
 }
 
@@ -232,8 +311,8 @@ pub(crate) async fn run_ssh_command_stream(
     validate_ssh_alias(alias)?;
     let mut cmd = tokio::process::Command::new(ssh_bin);
     apply_augmented_path(&mut cmd);
-    cmd.args(["-o", "BatchMode=yes", alias, command])
-        .stdin(Stdio::null())
+    cmd.args(["-o", "BatchMode=yes", alias, "/bin/sh", "-s"])
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -241,6 +320,10 @@ pub(crate) async fn run_ssh_command_stream(
     let mut child = cmd
         .spawn()
         .map_err(|error| FleetError::Spawn(format!("ssh: {error}")))?;
+    let stdin_pipe = child
+        .stdin
+        .take()
+        .ok_or_else(|| FleetError::Spawn("ssh: stdin pipe unavailable".to_string()))?;
     let mut stdout_pipe = child
         .stdout
         .take()
@@ -249,6 +332,11 @@ pub(crate) async fn run_ssh_command_stream(
         .stderr
         .take()
         .ok_or_else(|| FleetError::Spawn("ssh: stderr pipe unavailable".to_string()))?;
+
+    let script = format_sh_stdin(command);
+    let stdin_task = AbortOnDrop::new(tokio::spawn(async move {
+        write_ssh_stdin(stdin_pipe, script).await
+    }));
 
     let stderr_task = AbortOnDrop::new(tokio::spawn(async move {
         let mut stderr = Vec::new();
@@ -275,6 +363,7 @@ pub(crate) async fn run_ssh_command_stream(
             Ok(n) => n,
             Err(err) => {
                 drop(stdout_pipe);
+                stdin_task.abort();
                 let _ = child.kill().await;
                 stderr_task.abort();
                 return Err(err.into());
@@ -282,12 +371,18 @@ pub(crate) async fn run_ssh_command_stream(
         };
         if let Err(err) = on_stdout(&chunk[..n]) {
             drop(stdout_pipe);
+            stdin_task.abort();
             let _ = child.kill().await;
             stderr_task.abort();
             return Err(err);
         }
     }
 
+    if let Ok(Err(err)) = stdin_task.join().await {
+        let _ = child.kill().await;
+        stderr_task.abort();
+        return Err(err.into());
+    }
     let status = child.wait().await?;
     let stderr_bytes = stderr_task.join().await.unwrap_or_default();
     Ok(SshStreamStatus {
@@ -320,15 +415,12 @@ impl SshRunner for SystemSshRunner {
         })
     }
 
-    fn run_diff<'a>(&'a self, alias:&'a str, command:&'a str) -> BoxFuture<'a,Result<SshOutput,FleetError>> {
-        Box::pin(async move {
-            validate_ssh_alias(alias)?;
-            let mut cmd=tokio::process::Command::new("ssh");
-            apply_augmented_path(&mut cmd);
-            cmd.args(["-o","BatchMode=yes",alias,command]);
-            let out=crate::jj::run_diff(&mut cmd).await?;
-            Ok(SshOutput{status:out.status.code(),stdout:String::from_utf8_lossy(&out.stdout).into_owned(),stderr:String::from_utf8_lossy(&out.stderr).into_owned()})
-        })
+    fn run_diff<'a>(
+        &'a self,
+        alias: &'a str,
+        command: &'a str,
+    ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+        Box::pin(async move { run_ssh_diff(std::ffi::OsStr::new("ssh"), alias, command).await })
     }
 
     fn open_tunnel<'a>(
@@ -1821,5 +1913,149 @@ mod tests {
 
         tunnel.close().await;
         backend_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_exec_paths_invoke_bin_sh_and_pipe_posix_script_over_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pt-fleet-ssh-posix-sh-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let argv_file = dir.join("argv.log");
+        let stdin_file = dir.join("stdin.log");
+        let fake_ssh = dir.join("ssh");
+        let fake_script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                ": > '{argv}'\n",
+                "for arg in \"$@\"; do\n",
+                "  printf '%s\\n' \"$arg\" >> '{argv}'\n",
+                "done\n",
+                "cat > '{stdin}'\n",
+                "exec /bin/sh -s < '{stdin}'\n",
+            ),
+            argv = argv_file.display(),
+            stdin = stdin_file.display(),
+        );
+        std::fs::write(&fake_ssh, fake_script).expect("write fake ssh");
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake ssh");
+
+        let posix_script = r#"sessions_root='a'\''b\c'; printf 'ok:%s\n' "$sessions_root""#;
+        let expected_argv = "-o\nBatchMode=yes\nfish-host\n/bin/sh\n-s\n";
+        let expected_stdin = format!("{posix_script}\n");
+
+        // 1. run_ssh_command
+        let out = run_ssh_command(fake_ssh.as_os_str(), "fish-host", posix_script)
+            .await
+            .expect("run_ssh_command should succeed");
+        assert_eq!(out.status, Some(0), "stderr: {}", out.stderr);
+        assert_eq!(out.stdout, "ok:a'b\\c\n");
+        assert_eq!(std::fs::read_to_string(&argv_file).unwrap(), expected_argv);
+        assert_eq!(
+            std::fs::read_to_string(&stdin_file).unwrap(),
+            expected_stdin
+        );
+
+        // 2. run_ssh_command_stream
+        let mut streamed = Vec::new();
+        let stream_status = run_ssh_command_stream(
+            fake_ssh.as_os_str(),
+            "fish-host",
+            posix_script,
+            &mut |chunk| {
+                streamed.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .await
+        .expect("run_ssh_command_stream should succeed");
+        assert_eq!(stream_status.status, Some(0), "stderr: {}", stream_status.stderr);
+        assert_eq!(String::from_utf8(streamed).unwrap(), "ok:a'b\\c\n");
+        assert_eq!(std::fs::read_to_string(&argv_file).unwrap(), expected_argv);
+        assert_eq!(
+            std::fs::read_to_string(&stdin_file).unwrap(),
+            expected_stdin
+        );
+
+        // 3. run_ssh_diff (SystemSshRunner::run_diff)
+        let diff_script = format!("{posix_script}\n");
+        let diff_out = run_ssh_diff(fake_ssh.as_os_str(), "fish-host", &diff_script)
+            .await
+            .expect("run_ssh_diff should succeed");
+        assert_eq!(diff_out.status, Some(0), "stderr: {}", diff_out.stderr);
+        assert_eq!(diff_out.stdout, "ok:a'b\\c\n");
+        assert_eq!(std::fs::read_to_string(&argv_file).unwrap(), expected_argv);
+        // Should not double the trailing newline when one is already present.
+        assert_eq!(std::fs::read_to_string(&stdin_file).unwrap(), diff_script);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_exec_paths_surface_stderr_on_early_exit_broken_pipe() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pt-fleet-ssh-epipe-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let fake_ssh = dir.join("ssh");
+        // Exit immediately without reading stdin to force BrokenPipe on a large script write.
+        let fake_script = "#!/bin/sh\nprintf 'Permission denied (publickey).\\n' >&2\nexit 255\n";
+        std::fs::write(&fake_ssh, fake_script).expect("write fake ssh");
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake ssh");
+
+        // 512 KiB script exceeds the OS pipe buffer so write_all reliably observes BrokenPipe.
+        let large_script = format!("# {}\ntrue\n", "x".repeat(512 * 1024));
+
+        let out = run_ssh_command(fake_ssh.as_os_str(), "auth-fail-host", &large_script)
+            .await
+            .expect("run_ssh_command should surface ssh exit/stderr instead of BrokenPipe");
+        assert_eq!(out.status, Some(255));
+        assert!(
+            out.stderr.contains("Permission denied (publickey)."),
+            "unexpected stderr: {}",
+            out.stderr
+        );
+
+        let mut streamed = Vec::new();
+        let stream_status = run_ssh_command_stream(
+            fake_ssh.as_os_str(),
+            "auth-fail-host",
+            &large_script,
+            &mut |chunk| {
+                streamed.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .await
+        .expect("run_ssh_command_stream should surface ssh exit/stderr instead of BrokenPipe");
+        assert_eq!(stream_status.status, Some(255));
+        assert!(streamed.is_empty());
+        assert!(
+            stream_status.stderr.contains("Permission denied (publickey)."),
+            "unexpected stderr: {}",
+            stream_status.stderr
+        );
+
+        let diff_out = run_ssh_diff(fake_ssh.as_os_str(), "auth-fail-host", &large_script)
+            .await
+            .expect("run_ssh_diff should surface ssh exit/stderr instead of BrokenPipe");
+        assert_eq!(diff_out.status, Some(255));
+        assert!(
+            diff_out.stderr.contains("Permission denied (publickey)."),
+            "unexpected stderr: {}",
+            diff_out.stderr
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

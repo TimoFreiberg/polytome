@@ -559,14 +559,24 @@ impl Preview {
 }
 pub(crate) async fn run_diff(
     command: &mut tokio::process::Command,
-
 ) -> Result<std::process::Output, FleetError> {
-    let label="diff";
+    run_diff_with_stdin(command, None).await
+}
+
+pub(crate) async fn run_diff_with_stdin(
+    command: &mut tokio::process::Command,
+    stdin_data: Option<Vec<u8>>,
+) -> Result<std::process::Output, FleetError> {
+    let label = "diff";
     use std::process::Stdio;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     command
-        .stdin(Stdio::null())
+        .stdin(if stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -574,6 +584,16 @@ pub(crate) async fn run_diff(
     let mut child = command
         .spawn()
         .map_err(|error| FleetError::Spawn(format!("{label}: {error}")))?;
+    let stdin_pipe = if stdin_data.is_some() {
+        Some(
+            child
+                .stdin
+                .take()
+                .ok_or_else(|| FleetError::Spawn(format!("{label}: stdin pipe unavailable")))?,
+        )
+    } else {
+        None
+    };
     let mut stdout_pipe = child
         .stdout
         .take()
@@ -583,7 +603,24 @@ pub(crate) async fn run_diff(
         .take()
         .ok_or_else(|| FleetError::Spawn(format!("{label}: stderr pipe unavailable")))?;
 
-    let stderr_task = tokio::spawn(async move {
+    let stdin_fut = async move {
+        if let (Some(mut stdin), Some(data)) = (stdin_pipe, stdin_data) {
+            match stdin.write_all(&data).await {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+                Err(err) => return Err(err),
+            }
+            match stdin.shutdown().await {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+                Err(err) => Err(err),
+            }
+        } else {
+            Ok(())
+        }
+    };
+
+    let stderr_fut = async move {
         let mut stderr = Vec::new();
         let mut chunk = vec![0u8; 8192];
         loop {
@@ -599,18 +636,30 @@ pub(crate) async fn run_diff(
             }
         }
         stderr
-    });
+    };
 
+    let stdout_fut = async move {
+        let mut preview = Preview::default();
+        let mut chunk = vec![0; 32768];
+        loop {
+            let n = stdout_pipe.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            preview.push(&chunk[..n]);
+        }
+        Ok::<Vec<u8>, std::io::Error>(preview.bytes())
+    };
 
-    let mut preview=Preview::default();
-    let mut chunk=vec![0;32768];
-    loop {
-        let n=stdout_pipe.read(&mut chunk).await?;
-        if n==0 {break;}
-        preview.push(&chunk[..n]);
-    }
-    let status=child.wait().await?;
-    Ok(std::process::Output{status,stdout:preview.bytes(),stderr:stderr_task.await.unwrap_or_default()})
+    let (stdin_res, stdout_res, stderr) = tokio::join!(stdin_fut, stdout_fut, stderr_fut);
+    stdin_res?;
+    let stdout = stdout_res?;
+    let status = child.wait().await?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 pub(crate) async fn run_stream<F>(
