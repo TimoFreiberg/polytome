@@ -20,8 +20,9 @@ pub mod watcher;
 
 pub use artifact_policy::{
     check_allowed, has_credential_component, is_html_artifact_path, normalize_artifact_path,
-    resolve_artifact, resolve_subasset, session_scratch_root, ArtifactPolicy, ArtifactPolicyError,
-    ArtifactResolutionRequest, ResolvedArtifact, SubassetError, MAX_ARTIFACT_BYTES,
+    resolve_artifact, resolve_artifact_policy, resolve_subasset, session_scratch_root,
+    ArtifactPolicy, ArtifactPolicyError, ArtifactResolutionRequest, ResolvedArtifact,
+    ResolvedArtifactMeta, SubassetError, MAX_ARTIFACT_BYTES,
 };
 pub use config_watch::{ConfigWatcherHandle, DEFAULT_CONFIG_WATCH_DEBOUNCE};
 pub use file_links::ResolveTranscriptOptions;

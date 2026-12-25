@@ -13,19 +13,25 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use pt_bridge::{FsWatchEvent, RpcError, StreamFrame};
-use pt_fleet::{home_dir, resolve_polytoken_config_root, HostFs, LocalHostFs};
+use pt_fleet::{
+    expand_tilde_local, home_dir, resolve_polytoken_config_root, HostFs, LocalHostFs,
+    REMOTE_PATH_EXPORT_PREFIX,
+};
 use pt_host::prompt_history::PROMPT_HISTORY_DIR_NAME;
 use pt_host::{
-    read_frame, write_ready_marker, ControlRequest, ControlResponse, Frame, FrameKind, FrameWriter,
+    read_frame, resolve_artifact_policy, resolve_subasset, write_ready_marker, ArtifactPolicyError,
+    ArtifactResolutionRequest, ControlRequest, ControlResponse, Frame, FrameKind, FrameWriter,
     FsWatcherManager, HelperEvent, HelperWireError, OutboundStreamSender, PromptHistoryStore,
     ProtocolError, PtyManager, ResolveTranscriptOptions, StreamHub, StreamSubscription,
-    WriteQueueError, BULK_CHUNK_BYTES, DEFAULT_STREAM_WINDOW_BYTES, HELPER_PROTOCOL_VERSION,
-    MAX_FRAME_BYTES, MAX_IN_FLIGHT_REQUESTS, STREAM_WINDOW_LOW_WATER,
+    SubassetError, WriteQueueError, BULK_CHUNK_BYTES, DEFAULT_STREAM_WINDOW_BYTES,
+    HELPER_PROTOCOL_VERSION, MAX_ARTIFACT_BYTES, MAX_FRAME_BYTES, MAX_IN_FLIGHT_REQUESTS,
+    STREAM_WINDOW_LOW_WATER,
 };
 use sha2::{Digest, Sha256};
-use tokio::io::BufReader;
+use tokio::io::{AsyncReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 const INBOUND_UPLOAD_QUEUE_CAPACITY: usize = 32;
 
@@ -543,6 +549,28 @@ async fn handle_inbound_frame(state: &Arc<ServerState>, frame: Frame) {
                         *stream_id,
                         DEFAULT_STREAM_WINDOW_BYTES,
                         chunk_size,
+                    ) {
+                        Ok(sender) => Some((*stream_id, sender)),
+                        Err(err) => {
+                            drop(guard);
+                            send_control_error(
+                                &state.writer,
+                                req_id,
+                                HelperWireError::Internal {
+                                    message: err.to_string(),
+                                },
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
+                ControlRequest::ArtifactReadSubasset { stream_id, .. }
+                | ControlRequest::ExportSessionStart { stream_id, .. } => {
+                    match state.writer.open_outbound_stream(
+                        *stream_id,
+                        DEFAULT_STREAM_WINDOW_BYTES,
+                        BULK_CHUNK_BYTES,
                     ) {
                         Ok(sender) => Some((*stream_id, sender)),
                         Err(err) => {
@@ -1191,6 +1219,389 @@ async fn dispatch_request(
                 resp,
             )))
         }
+        ControlRequest::ScratchScan { session_dir } => {
+            let scratch_dir = expand_tilde_local(&session_dir).join("scratch");
+            let artifacts = tokio::task::spawn_blocking(move || {
+                pt_client::scan_scratch_artifacts(&scratch_dir)
+            })
+            .await
+            .map_err(|err| HelperWireError::Internal {
+                message: err.to_string(),
+            })?;
+            Ok(RequestOutcome::ok(ControlResponse::ScratchScan {
+                artifacts,
+            }))
+        }
+        ControlRequest::ArtifactReadSubasset {
+            stream_id,
+            project_path,
+            declared_cwds,
+            session_dir,
+            session_id,
+            data_path,
+            artifact_path,
+            subasset_rel_path,
+        } => {
+            let mut sender = match pre_opened_outbound {
+                Some((id, sender)) if id == stream_id => sender,
+                _ => state
+                    .writer
+                    .open_outbound_stream(stream_id, DEFAULT_STREAM_WINDOW_BYTES, BULK_CHUNK_BYTES)
+                    .map_err(|err| HelperWireError::Internal {
+                        message: err.to_string(),
+                    })?,
+            };
+            if sender.is_cancelled() {
+                return Err(HelperWireError::Cancelled {
+                    message: format!("artifact stream {stream_id} cancelled before start"),
+                });
+            }
+
+            let resolved = tokio::task::spawn_blocking(move || {
+                let data_dir = data_path
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(expand_tilde_local)
+                    .unwrap_or_else(|| home_dir().join(".local/share/polytoken"));
+                let session_dir_path = session_dir
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(expand_tilde_local)
+                    .unwrap_or_else(|| data_dir.join("sessions-v1").join(&session_id));
+                let expanded_project = if project_path.trim().is_empty() {
+                    String::new()
+                } else {
+                    expand_tilde_local(&project_path)
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                let expanded_cwds: Vec<PathBuf> = declared_cwds
+                    .iter()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| expand_tilde_local(s))
+                    .collect();
+                let expanded_artifact_path = if artifact_path.trim() == "~"
+                    || artifact_path.trim().starts_with("~/")
+                {
+                    expand_tilde_local(&artifact_path)
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    artifact_path
+                };
+
+                let meta = resolve_artifact_policy(&ArtifactResolutionRequest {
+                    project_path: &expanded_project,
+                    declared_cwds: &expanded_cwds,
+                    session_dir: Some(&session_dir_path),
+                    session_id: &session_id,
+                    data_dir: &data_dir,
+                    deny_dirs: &[],
+                    raw_path: &expanded_artifact_path,
+                })
+                .map_err(artifact_policy_err_to_wire)?;
+
+                let target_path = if subasset_rel_path.is_empty() {
+                    meta.policy.path.clone()
+                } else {
+                    resolve_subasset(&meta.policy, &subasset_rel_path).map_err(|err| match err {
+                        SubassetError::Denied => HelperWireError::PathOutsideRoot {
+                            message: "subasset path is outside allowed roots".to_string(),
+                        },
+                        SubassetError::Missing => HelperWireError::NotFound {
+                            message: "subasset not found".to_string(),
+                        },
+                    })?
+                };
+
+                let file = std::fs::File::open(&target_path).map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        HelperWireError::NotFound {
+                            message: err.to_string(),
+                        }
+                    } else if err.kind() == std::io::ErrorKind::PermissionDenied {
+                        HelperWireError::PermissionDenied {
+                            message: err.to_string(),
+                        }
+                    } else {
+                        HelperWireError::Io {
+                            message: err.to_string(),
+                        }
+                    }
+                })?;
+                let file_meta = file.metadata().map_err(|err| HelperWireError::Io {
+                    message: err.to_string(),
+                })?;
+                if !file_meta.is_file() {
+                    return Err(HelperWireError::NotAFile {
+                        message: "artifact target is not a regular file".to_string(),
+                    });
+                }
+                if file_meta.len() > MAX_ARTIFACT_BYTES as u64 {
+                    return Err(HelperWireError::FileTooLarge {
+                        size: file_meta.len(),
+                        max_bytes: MAX_ARTIFACT_BYTES as u64,
+                        message: format!(
+                            "artifact size {} exceeds limit of {MAX_ARTIFACT_BYTES} bytes",
+                            file_meta.len()
+                        ),
+                    });
+                }
+                Ok::<_, HelperWireError>((meta, file))
+            })
+            .await
+            .map_err(|err| {
+                state.writer.cancel_outbound_stream(stream_id);
+                HelperWireError::Internal {
+                    message: err.to_string(),
+                }
+            })?;
+
+            let (meta, std_file) = match resolved {
+                Ok(pair) => pair,
+                Err(err) => {
+                    state.writer.cancel_outbound_stream(stream_id);
+                    return Err(err);
+                }
+            };
+
+            if sender.is_cancelled() || cancel_flag.load(Ordering::Acquire) {
+                state.writer.cancel_outbound_stream(stream_id);
+                return Err(HelperWireError::Cancelled {
+                    message: format!("artifact stream {stream_id} cancelled"),
+                });
+            }
+
+            let resolved_path = meta.policy.path.to_string_lossy().into_owned();
+            let project_rel_path = meta.project_rel_path;
+            let is_scratch = meta.is_scratch;
+
+            state
+                .active_download_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(req_id, stream_id);
+            let cleanup = DownloadRequestCleanup {
+                state: Arc::clone(state),
+                req_id,
+            };
+
+            tokio::spawn(async move {
+                let _cleanup = cleanup;
+                let mut file = tokio::fs::File::from_std(std_file);
+                let mut buf = vec![0u8; BULK_CHUNK_BYTES];
+                let mut total_sent: usize = 0;
+                loop {
+                    match file.read(&mut buf).await {
+                        Ok(0) => {
+                            let _ = sender.finish(Vec::new());
+                            return;
+                        }
+                        Ok(n) => {
+                            total_sent = total_sent.saturating_add(n);
+                            if total_sent > MAX_ARTIFACT_BYTES {
+                                let _ = sender.fail(HelperWireError::FileTooLarge {
+                                    size: total_sent as u64,
+                                    max_bytes: MAX_ARTIFACT_BYTES as u64,
+                                    message: format!(
+                                        "artifact grew past {MAX_ARTIFACT_BYTES} byte limit while streaming"
+                                    ),
+                                });
+                                return;
+                            }
+                            if sender.send_bytes(&buf[..n]).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = sender.fail(HelperWireError::Io {
+                                message: format!("failed reading artifact: {err}"),
+                            });
+                            return;
+                        }
+                    }
+                }
+            });
+
+            Ok(RequestOutcome::ok(ControlResponse::ArtifactStreamStarted {
+                stream_id,
+                initial_window: DEFAULT_STREAM_WINDOW_BYTES,
+                resolved_path,
+                project_rel_path,
+                is_scratch,
+            }))
+        }
+        ControlRequest::ExportSessionStart {
+            stream_id,
+            session_id,
+            format,
+            data_path,
+            polytoken_bin,
+        } => {
+            let mut sender = match pre_opened_outbound {
+                Some((id, sender)) if id == stream_id => sender,
+                _ => state
+                    .writer
+                    .open_outbound_stream(stream_id, DEFAULT_STREAM_WINDOW_BYTES, BULK_CHUNK_BYTES)
+                    .map_err(|err| HelperWireError::Internal {
+                        message: err.to_string(),
+                    })?,
+            };
+            if sender.is_cancelled() {
+                return Err(HelperWireError::Cancelled {
+                    message: format!("export stream {stream_id} cancelled before start"),
+                });
+            }
+
+            let ext = match format.as_str() {
+                "html" => "html",
+                "tar" => "tar.gz",
+                other => {
+                    state.writer.cancel_outbound_stream(stream_id);
+                    return Err(HelperWireError::InvalidArgument {
+                        message: format!("unsupported export format: {other:?}"),
+                    });
+                }
+            };
+            if session_id.trim().is_empty()
+                || session_id.contains('/')
+                || session_id.contains('\\')
+                || session_id.contains('\0')
+                || session_id.contains("..")
+            {
+                state.writer.cancel_outbound_stream(stream_id);
+                return Err(HelperWireError::InvalidArgument {
+                    message: format!("invalid session_id for export: {session_id:?}"),
+                });
+            }
+
+            let temp_guard = match create_private_export_dir() {
+                Ok(guard) => guard,
+                Err(err) => {
+                    state.writer.cancel_outbound_stream(stream_id);
+                    return Err(HelperWireError::Io {
+                        message: format!("failed to create private export temp dir: {err}"),
+                    });
+                }
+            };
+            let output_path = temp_guard.path().join(format!("{session_id}.{ext}"));
+
+            let bin = polytoken_bin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("polytoken")
+                .to_string();
+            let expanded_bin = if bin == "~" || bin.starts_with("~/") {
+                expand_tilde_local(&bin).to_string_lossy().into_owned()
+            } else {
+                bin
+            };
+
+            let script = format!(
+                "{REMOTE_PATH_EXPORT_PREFIX}exec \"$1\" export-session \"$2\" --format \"$3\" --output-file \"$4\" --force"
+            );
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg(&script)
+                .arg("sh")
+                .arg(&expanded_bin)
+                .arg(&session_id)
+                .arg(&format)
+                .arg(&output_path)
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true);
+            if let Some(dp) = data_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                cmd.env("POLYTOKEN_DATA_PATH", expand_tilde_local(dp));
+            }
+
+            let output = match cmd.output().await {
+                Ok(out) => out,
+                Err(err) => {
+                    state.writer.cancel_outbound_stream(stream_id);
+                    drop(temp_guard);
+                    return Err(HelperWireError::Io {
+                        message: format!("failed to spawn polytoken export-session: {err}"),
+                    });
+                }
+            };
+            if cancel_flag.load(Ordering::Acquire) || sender.is_cancelled() {
+                state.writer.cancel_outbound_stream(stream_id);
+                drop(temp_guard);
+                return Err(HelperWireError::Cancelled {
+                    message: format!("export stream {stream_id} cancelled"),
+                });
+            }
+            if !output.status.success() {
+                state.writer.cancel_outbound_stream(stream_id);
+                drop(temp_guard);
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let detail = if stderr.is_empty() {
+                    format!(
+                        "polytoken export-session exited with status {:?}",
+                        output.status.code()
+                    )
+                } else {
+                    format!("polytoken export-session failed: {stderr}")
+                };
+                return Err(HelperWireError::Io { message: detail });
+            }
+
+            let mut file = match tokio::fs::File::open(&output_path).await {
+                Ok(f) => f,
+                Err(err) => {
+                    state.writer.cancel_outbound_stream(stream_id);
+                    drop(temp_guard);
+                    return Err(HelperWireError::Io {
+                        message: format!(
+                            "polytoken export-session did not produce {}: {err}",
+                            output_path.display()
+                        ),
+                    });
+                }
+            };
+
+            state
+                .active_download_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(req_id, stream_id);
+            let cleanup = DownloadRequestCleanup {
+                state: Arc::clone(state),
+                req_id,
+            };
+
+            tokio::spawn(async move {
+                let _cleanup = cleanup;
+                // TempExportDirGuard stays alive until streaming completes, errors, or is cancelled.
+                let _cleanup_guard = temp_guard;
+                let mut buf = vec![0u8; BULK_CHUNK_BYTES];
+                loop {
+                    match file.read(&mut buf).await {
+                        Ok(0) => {
+                            let _ = sender.finish(Vec::new());
+                            return;
+                        }
+                        Ok(n) => {
+                            if sender.send_bytes(&buf[..n]).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = sender.fail(HelperWireError::Io {
+                                message: format!("failed reading export file: {err}"),
+                            });
+                            return;
+                        }
+                    }
+                }
+            });
+
+            Ok(RequestOutcome::ok(ControlResponse::StreamStarted {
+                stream_id,
+                initial_window: DEFAULT_STREAM_WINDOW_BYTES,
+            }))
+        }
         other => Err(HelperWireError::Unsupported {
             message: format!("helper operation not implemented in this slice: {other:?}"),
         }),
@@ -1307,6 +1718,44 @@ async fn send_control_error(writer: &FrameWriter, req_id: u64, err: HelperWireEr
             }
         }
     }
+}
+
+fn artifact_policy_err_to_wire(err: ArtifactPolicyError) -> HelperWireError {
+    match err {
+        ArtifactPolicyError::InvalidPath(message) => HelperWireError::InvalidPath { message },
+        ArtifactPolicyError::AccessDenied(message) => HelperWireError::PathOutsideRoot { message },
+        ArtifactPolicyError::NotFound(message) => HelperWireError::NotFound { message },
+        ArtifactPolicyError::ReadFailed(message) => HelperWireError::Io { message },
+    }
+}
+
+struct TempExportDirGuard(PathBuf);
+
+impl TempExportDirGuard {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempExportDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_private_export_dir() -> std::io::Result<TempExportDirGuard> {
+    let dir = std::env::temp_dir().join(format!(
+        "pt-ssh-export-{}-{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(TempExportDirGuard(dir))
 }
 
 #[cfg(test)]

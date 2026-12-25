@@ -1,8 +1,8 @@
 //! Isolated loopback sandbox server for untrusted artifacts and plugin surfaces.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, RwLock as StdRwLock, Weak};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -13,12 +13,13 @@ use axum::{
     routing::{any, get},
     Router,
 };
-use pt_bridge::SandboxContentKind;
+use pt_bridge::{SandboxContentKind, SshHostConfig};
 use pt_host::artifact_policy::{
     check_allowed, resolve_subasset, ArtifactPolicy, SubassetError, MAX_ARTIFACT_BYTES,
 };
 
 use crate::core::Inner;
+use crate::helper_manager::{HelperManager, RemoteArtifactError, RemoteArtifactReadRequest};
 
 const FILE_CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'";
 const PLUGIN_CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; form-action 'none'; object-src 'none'; base-uri 'none'";
@@ -289,9 +290,181 @@ pub(crate) enum TicketTarget {
     },
 }
 
+const MAX_SUBASSET_CACHE_ENTRIES: usize = 64;
+const MAX_SUBASSET_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SINGLE_CACHED_SUBASSET_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct SubassetCache {
+    entries: HashMap<String, Vec<u8>>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl SubassetCache {
+    fn get(&self, key: &str) -> Option<Vec<u8>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, bytes: Vec<u8>) {
+        if bytes.len() > MAX_SINGLE_CACHED_SUBASSET_BYTES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+            self.order.retain(|k| k != &key);
+        }
+        while self.entries.len() >= MAX_SUBASSET_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(bytes.len()) > MAX_SUBASSET_CACHE_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        self.order.push_back(key.clone());
+        self.entries.insert(key, bytes);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RemoteArtifactPayload {
+    pub helpers: Arc<HelperManager>,
+    pub host_id: String,
+    pub ssh_config: Option<SshHostConfig>,
+    pub project_path: String,
+    pub declared_cwds: Vec<String>,
+    pub session_dir: Option<String>,
+    pub session_id: String,
+    pub data_path: Option<String>,
+    pub artifact_path: String,
+    pub initial_bytes: Arc<Vec<u8>>,
+    cache: Arc<StdMutex<SubassetCache>>,
+}
+
+impl std::fmt::Debug for RemoteArtifactPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteArtifactPayload")
+            .field("host_id", &self.host_id)
+            .field("session_id", &self.session_id)
+            .field("artifact_path", &self.artifact_path)
+            .finish()
+    }
+}
+
+impl RemoteArtifactPayload {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        helpers: Arc<HelperManager>,
+        host_id: String,
+        ssh_config: Option<SshHostConfig>,
+        project_path: String,
+        declared_cwds: Vec<String>,
+        session_dir: Option<String>,
+        session_id: String,
+        data_path: Option<String>,
+        artifact_path: String,
+        initial_bytes: Vec<u8>,
+    ) -> Self {
+        Self {
+            helpers,
+            host_id,
+            ssh_config,
+            project_path,
+            declared_cwds,
+            session_dir,
+            session_id,
+            data_path,
+            artifact_path,
+            initial_bytes: Arc::new(initial_bytes),
+            cache: Arc::new(StdMutex::new(SubassetCache::default())),
+        }
+    }
+
+    async fn fetch_subasset(&self, subpath: &str) -> Result<Vec<u8>, Response> {
+        // Syntactic pre-validation matching `pt_host::artifact_policy::resolve_subasset`
+        // so denied paths never consult the cache or cross the wire.
+        if subpath.is_empty() || subpath.contains('\0') || subpath.contains('\\') {
+            return Err(text_response(StatusCode::FORBIDDEN, "Forbidden", FILE_CSP));
+        }
+        for component in Path::new(subpath).components() {
+            match component {
+                Component::Normal(name) => {
+                    if name
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case("credential.json")
+                    {
+                        return Err(text_response(StatusCode::FORBIDDEN, "Forbidden", FILE_CSP));
+                    }
+                }
+                Component::CurDir => {}
+                _ => {
+                    return Err(text_response(StatusCode::FORBIDDEN, "Forbidden", FILE_CSP));
+                }
+            }
+        }
+
+        if let Some(cached) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(subpath)
+        {
+            return Ok(cached);
+        }
+
+        let res = self
+            .helpers
+            .read_artifact_or_subasset(
+                &self.host_id,
+                self.ssh_config.as_ref(),
+                RemoteArtifactReadRequest {
+                    project_path: self.project_path.clone(),
+                    declared_cwds: self.declared_cwds.clone(),
+                    session_dir: self.session_dir.clone(),
+                    session_id: self.session_id.clone(),
+                    data_path: self.data_path.clone(),
+                    artifact_path: self.artifact_path.clone(),
+                    subasset_rel_path: subpath.to_string(),
+                },
+            )
+            .await
+            .map_err(|err| match err {
+                RemoteArtifactError::AccessDenied(_) | RemoteArtifactError::InvalidPath(_) => {
+                    text_response(StatusCode::FORBIDDEN, "Forbidden", FILE_CSP)
+                }
+                RemoteArtifactError::NotFound(_) => {
+                    text_response(StatusCode::NOT_FOUND, "Not found", FILE_CSP)
+                }
+                RemoteArtifactError::TooLarge { .. } => text_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Artifact too large",
+                    FILE_CSP,
+                ),
+                RemoteArtifactError::HelperUnavailable(_) | RemoteArtifactError::Transport(_) => {
+                    text_response(
+                        StatusCode::BAD_GATEWAY,
+                        "Remote artifact helper unavailable",
+                        FILE_CSP,
+                    )
+                }
+            })?;
+
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(subpath.to_string(), res.bytes.clone());
+        Ok(res.bytes)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum FilePayload {
     Local(ArtifactPolicy),
+    Remote(RemoteArtifactPayload),
     InMemory { bytes: Vec<u8> },
 }
 
@@ -576,23 +749,36 @@ async fn serve_file(
     }
     match layout {
         FileLayout::Html => {
-            let FilePayload::Local(policy) = payload else {
-                return text_response(StatusCode::NOT_FOUND, "Not found", FILE_CSP);
-            };
-            let resolved = match resolve_subasset(policy, subpath) {
-                Ok(path) => path,
-                Err(SubassetError::Denied) => {
-                    return text_response(StatusCode::FORBIDDEN, "Forbidden", FILE_CSP);
+            let (bytes, mime) = match payload {
+                FilePayload::Local(policy) => {
+                    let resolved = match resolve_subasset(policy, subpath) {
+                        Ok(path) => path,
+                        Err(SubassetError::Denied) => {
+                            return text_response(StatusCode::FORBIDDEN, "Forbidden", FILE_CSP);
+                        }
+                        Err(SubassetError::Missing) => {
+                            return text_response(StatusCode::NOT_FOUND, "Not found", FILE_CSP);
+                        }
+                    };
+                    let bytes = match read_artifact(resolved.clone()).await {
+                        Ok(bytes) => bytes,
+                        Err(response) => return response,
+                    };
+                    let mime = mime_for_path(&resolved);
+                    (bytes, mime)
                 }
-                Err(SubassetError::Missing) => {
+                FilePayload::Remote(remote) => {
+                    let bytes = match remote.fetch_subasset(subpath).await {
+                        Ok(bytes) => bytes,
+                        Err(response) => return response,
+                    };
+                    let mime = mime_for_path(Path::new(subpath));
+                    (bytes, mime)
+                }
+                FilePayload::InMemory { .. } => {
                     return text_response(StatusCode::NOT_FOUND, "Not found", FILE_CSP);
                 }
             };
-            let bytes = match read_artifact(resolved.clone()).await {
-                Ok(bytes) => bytes,
-                Err(response) => return response,
-            };
-            let mime = mime_for_path(&resolved);
             if mime.starts_with("text/html") {
                 return artifact_html(state, &String::from_utf8_lossy(&bytes), head);
             }
@@ -614,6 +800,7 @@ async fn serve_file(
 async fn read_payload(payload: &FilePayload) -> Result<Vec<u8>, Response> {
     match payload {
         FilePayload::InMemory { bytes } => Ok(bytes.clone()),
+        FilePayload::Remote(remote) => Ok((*remote.initial_bytes).clone()),
         FilePayload::Local(policy) => {
             let canonical = match std::fs::canonicalize(&policy.path) {
                 Ok(path) => path,
@@ -1751,5 +1938,354 @@ mod tests {
                 "sandbox bridge should retain dynamic keymap / safety guard {required}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_file_payload_enforces_containment_cap_caches_and_serves_binary_subassets() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use pt_fleet::{BoxFuture, FleetError, SshOutput, SshRunner, TunnelStream};
+        use pt_host::{
+            read_frame, resolve_artifact_policy, write_ready_marker, ArtifactPolicyError,
+            ArtifactResolutionRequest, ControlRequest, ControlResponse, Frame, FrameKind,
+            FrameWriter, HelperClient, HelperWireError, StreamHub, BULK_CHUNK_BYTES,
+            DEFAULT_STREAM_WINDOW_BYTES, HELPER_PROTOCOL_VERSION, MAX_FRAME_BYTES,
+        };
+
+        struct DummySshRunner;
+        impl SshRunner for DummySshRunner {
+            fn run_command<'a>(
+                &'a self,
+                _alias: &'a str,
+                _command: &'a str,
+            ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+                Box::pin(async { Err(FleetError::Ssh("unused".into())) })
+            }
+            fn open_tunnel<'a>(
+                &'a self,
+                _alias: &'a str,
+                _port: u16,
+            ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+                Box::pin(async { Err(FleetError::Ssh("unused".into())) })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "pt-remote-sandbox-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let project = root.join("project");
+        let data_dir = root.join("data");
+        let session_dir = data_dir.join("sessions-v1/s1");
+        let scratch_dir = session_dir.join("scratch");
+        let other_session_scratch = data_dir.join("sessions-v1/s2/scratch");
+        for d in [&project, &scratch_dir, &other_session_scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let html_bytes = b"<html><body><img src=\"chart.png\"></body></html>".to_vec();
+        let png_bytes = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF, 0x80, 0x42,
+        ];
+        std::fs::write(scratch_dir.join("index.html"), &html_bytes).unwrap();
+        std::fs::write(scratch_dir.join("chart.png"), &png_bytes).unwrap();
+        std::fs::write(scratch_dir.join("credential.json"), "{\"secret\":true}").unwrap();
+        std::fs::write(other_session_scratch.join("secret.txt"), "cross-session").unwrap();
+        symlink(
+            other_session_scratch.join("secret.txt"),
+            scratch_dir.join("cross.txt"),
+        )
+        .unwrap();
+        let huge = std::fs::File::create(scratch_dir.join("huge.bin")).unwrap();
+        huge.set_len((MAX_ARTIFACT_BYTES + 1) as u64).unwrap();
+
+        let (client_read, mut server_write) = tokio::io::duplex(256 * 1024);
+        let (mut server_read, client_write) = tokio::io::duplex(256 * 1024);
+        let subasset_rpc_calls = Arc::new(AtomicUsize::new(0));
+        let rpc_calls_server = Arc::clone(&subasset_rpc_calls);
+
+        let server_task = tokio::spawn(async move {
+            write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION)
+                .await
+                .unwrap();
+            let (writer, _wh) = FrameWriter::spawn(server_write, MAX_FRAME_BYTES);
+            while let Ok(Some(frame)) = read_frame(&mut server_read, MAX_FRAME_BYTES).await {
+                if frame.kind != FrameKind::ControlRequest {
+                    continue;
+                }
+                let req: ControlRequest = serde_json::from_slice(&frame.payload).unwrap();
+                match req {
+                    ControlRequest::ArtifactReadSubasset {
+                        stream_id,
+                        project_path,
+                        session_dir,
+                        session_id,
+                        data_path,
+                        artifact_path,
+                        subasset_rel_path,
+                        ..
+                    } => {
+                        rpc_calls_server.fetch_add(1, Ordering::SeqCst);
+                        let d_dir = PathBuf::from(data_path.unwrap());
+                        let s_dir = PathBuf::from(session_dir.unwrap());
+                        let res = resolve_artifact_policy(&ArtifactResolutionRequest {
+                            project_path: &project_path,
+                            declared_cwds: &[],
+                            session_dir: Some(&s_dir),
+                            session_id: &session_id,
+                            data_dir: &d_dir,
+                            deny_dirs: &[],
+                            raw_path: &artifact_path,
+                        });
+                        let meta = match res {
+                            Ok(m) => m,
+                            Err(ArtifactPolicyError::AccessDenied(message)) => {
+                                let _ = writer
+                                    .send_high(
+                                        Frame::json(
+                                            FrameKind::ControlError,
+                                            frame.id,
+                                            &HelperWireError::PathOutsideRoot { message },
+                                        )
+                                        .unwrap(),
+                                    )
+                                    .await;
+                                continue;
+                            }
+                            Err(e) => {
+                                let _ = writer
+                                    .send_high(
+                                        Frame::json(
+                                            FrameKind::ControlError,
+                                            frame.id,
+                                            &HelperWireError::NotFound {
+                                                message: e.to_string(),
+                                            },
+                                        )
+                                        .unwrap(),
+                                    )
+                                    .await;
+                                continue;
+                            }
+                        };
+                        let target = match resolve_subasset(&meta.policy, &subasset_rel_path) {
+                            Ok(p) => p,
+                            Err(SubassetError::Denied) => {
+                                let _ = writer
+                                    .send_high(
+                                        Frame::json(
+                                            FrameKind::ControlError,
+                                            frame.id,
+                                            &HelperWireError::PathOutsideRoot {
+                                                message: "denied".into(),
+                                            },
+                                        )
+                                        .unwrap(),
+                                    )
+                                    .await;
+                                continue;
+                            }
+                            Err(SubassetError::Missing) => {
+                                let _ = writer
+                                    .send_high(
+                                        Frame::json(
+                                            FrameKind::ControlError,
+                                            frame.id,
+                                            &HelperWireError::NotFound {
+                                                message: "missing".into(),
+                                            },
+                                        )
+                                        .unwrap(),
+                                    )
+                                    .await;
+                                continue;
+                            }
+                        };
+                        let file_len = std::fs::metadata(&target).unwrap().len();
+                        if file_len > MAX_ARTIFACT_BYTES as u64 {
+                            let _ = writer
+                                .send_high(
+                                    Frame::json(
+                                        FrameKind::ControlError,
+                                        frame.id,
+                                        &HelperWireError::FileTooLarge {
+                                            size: file_len,
+                                            max_bytes: MAX_ARTIFACT_BYTES as u64,
+                                            message: "too large".into(),
+                                        },
+                                    )
+                                    .unwrap(),
+                                )
+                                .await;
+                            continue;
+                        }
+                        let bytes = std::fs::read(&target).unwrap();
+                        let mut sender = writer
+                            .open_outbound_stream(
+                                stream_id,
+                                DEFAULT_STREAM_WINDOW_BYTES,
+                                BULK_CHUNK_BYTES,
+                            )
+                            .unwrap();
+                        let _ = writer
+                            .send_high(
+                                Frame::json(
+                                    FrameKind::ControlResponse,
+                                    frame.id,
+                                    &ControlResponse::ArtifactStreamStarted {
+                                        stream_id,
+                                        initial_window: DEFAULT_STREAM_WINDOW_BYTES,
+                                        resolved_path: meta
+                                            .policy
+                                            .path
+                                            .to_string_lossy()
+                                            .into_owned(),
+                                        project_rel_path: meta.project_rel_path,
+                                        is_scratch: meta.is_scratch,
+                                    },
+                                )
+                                .unwrap(),
+                            )
+                            .await;
+                        sender.send_bytes(&bytes).await.unwrap();
+                        sender.finish(Vec::new()).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let helper_client = HelperClient::connect(client_read, client_write)
+            .await
+            .unwrap();
+        let helpers = Arc::new(HelperManager::new(
+            Arc::new(DummySshRunner),
+            StreamHub::new(),
+        ));
+        let cfg = SshHostConfig {
+            alias: "devbox".to_string(),
+            polytoken_bin: None,
+            data_path: None,
+        };
+        helpers
+            .register_client("ssh:devbox", helper_client, None, Some(cfg.clone()))
+            .await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = SandboxState::new(port);
+        let base = format!("http://127.0.0.1:{port}");
+        let ctx = SandboxContext {
+            tickets: state.tickets(),
+            core: Weak::new(),
+        };
+        let server_handle = tokio::spawn(serve(listener, None, ctx));
+
+        let payload = FilePayload::Remote(RemoteArtifactPayload::new(
+            Arc::clone(&helpers),
+            "ssh:devbox".to_string(),
+            Some(cfg),
+            project.to_string_lossy().into_owned(),
+            Vec::new(),
+            Some(session_dir.to_string_lossy().into_owned()),
+            "s1".to_string(),
+            Some(data_dir.to_string_lossy().into_owned()),
+            "scratch/index.html".to_string(),
+            html_bytes,
+        ));
+        state.insert(
+            "t-remote".to_string(),
+            TicketState {
+                frame_nonce: "nonce-remote".to_string(),
+                enable_pointing_overlay: false,
+                inline_embed: false,
+                target: TicketTarget::File {
+                    payload,
+                    layout: FileLayout::Html,
+                },
+            },
+        );
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Main HTML document served with FILE_CSP isolation.
+        let index_resp = http
+            .get(format!("{base}/sandbox/t-remote/index.html"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(index_resp.status(), StatusCode::OK);
+        assert_eq!(
+            index_resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some(FILE_CSP)
+        );
+
+        // 2. Binary PNG subasset round-trip + cache hit on second fetch.
+        let png_resp = http
+            .get(format!("{base}/sandbox/t-remote/chart.png"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(png_resp.status(), StatusCode::OK);
+        assert_eq!(
+            png_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        assert_eq!(png_resp.bytes().await.unwrap().as_ref(), png_bytes.as_slice());
+        assert_eq!(subasset_rpc_calls.load(Ordering::SeqCst), 1);
+
+        let png_resp_cached = http
+            .get(format!("{base}/sandbox/t-remote/chart.png"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(png_resp_cached.status(), StatusCode::OK);
+        assert_eq!(
+            png_resp_cached.bytes().await.unwrap().as_ref(),
+            png_bytes.as_slice()
+        );
+        assert_eq!(
+            subasset_rpc_calls.load(Ordering::SeqCst),
+            1,
+            "second fetch should be served from bounded subasset cache"
+        );
+
+        // 3. credential.json denied (403) without even hitting helper RPC.
+        let cred_resp = http
+            .get(format!("{base}/sandbox/t-remote/credential.json"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cred_resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(subasset_rpc_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Cross-session symlink denied (403).
+        let cross_resp = http
+            .get(format!("{base}/sandbox/t-remote/cross.txt"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cross_resp.status(), StatusCode::FORBIDDEN);
+
+        // 5. >16 MiB subasset rejected (413).
+        let huge_resp = http
+            .get(format!("{base}/sandbox/t-remote/huge.bin"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(huge_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        server_handle.abort();
+        server_task.abort();
+        helpers.shutdown_all();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

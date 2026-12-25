@@ -3211,6 +3211,7 @@ dependencies = [
  "base64 0.22.1",
  "libc",
  "pt-bridge",
+ "pt-client",
  "pt-fleet",
  "pt-host",
  "serde_json",

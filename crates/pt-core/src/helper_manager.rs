@@ -9,23 +9,25 @@
 //!   prior remote PTYs ended on helper disconnect or reconnect.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use pt_bridge::{
-    AppendPromptHistoryResponse, FsWatchEvent, FsWatchEventKind, FsWatchResponse,
+    AppendPromptHistoryResponse, ArtifactEntry, FsWatchEvent, FsWatchEventKind, FsWatchResponse,
     PromptHistoryResponse, RpcError, SshHostConfig, TerminalAttachResponse, TerminalInfo,
 };
-use pt_fleet::{FleetError, HostFsError, SshRunner};
+use pt_fleet::{ExportSessionFormat, FleetError, HostFsError, SshRunner};
 use pt_host::{
     ControlRequest, ControlResponse, HelperClient, HelperClientConfig, HelperClientError,
     HelperEvent, HelperWireError, ProtocolError, PtyError, ScrollbackRing, StreamHub, WatcherError,
     DEFAULT_HELPER_CONNECT_TIMEOUT, DEFAULT_HELPER_RPC_TIMEOUT, DEFAULT_SCROLLBACK_BYTES,
-    HELPER_PROTOCOL_VERSION,
+    HELPER_PROTOCOL_VERSION, MAX_ARTIFACT_BYTES,
 };
 use thiserror::Error;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -45,6 +47,55 @@ pub struct RemoteHelperEnvInfo {
     pub arch: String,
     pub home_dir: Option<String>,
     pub config_root: Option<String>,
+}
+
+/// Request parameters for reading a remote artifact or HTML subasset through `pt-ssh-helper`.
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteArtifactReadRequest {
+    pub project_path: String,
+    pub declared_cwds: Vec<String>,
+    pub session_dir: Option<String>,
+    pub session_id: String,
+    pub data_path: Option<String>,
+    pub artifact_path: String,
+    pub subasset_rel_path: String,
+}
+
+/// Result returned when streaming a remote artifact or subasset through `pt-ssh-helper`.
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteArtifactStreamResult {
+    pub resolved_path: String,
+    pub project_rel_path: Option<String>,
+    pub is_scratch: bool,
+    pub bytes: Vec<u8>,
+}
+
+/// Errors returned when reading a remote artifact or subasset via `pt-ssh-helper`.
+#[derive(Debug, Error)]
+pub(crate) enum RemoteArtifactError {
+    #[error("{0}")]
+    HelperUnavailable(HelperConnectError),
+    #[error("{0}")]
+    InvalidPath(String),
+    #[error("{0}")]
+    AccessDenied(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("artifact size {size} exceeds limit of {max_bytes} bytes")]
+    TooLarge { size: u64, max_bytes: u64 },
+    #[error("{0}")]
+    Transport(String),
+}
+
+/// Errors returned when exporting a remote session via `pt-ssh-helper`.
+#[derive(Debug, Error)]
+pub(crate) enum RemoteExportError {
+    #[error("{0}")]
+    HelperUnavailable(HelperConnectError),
+    #[error("{0}")]
+    InvalidArgument(String),
+    #[error("{0}")]
+    Failed(String),
 }
 
 /// Errors returned when obtaining or launching a per-host [`HelperClient`].
@@ -1742,6 +1793,207 @@ impl HelperManager {
         Ok(())
     }
 
+    // ------------------------------------------------------------------------
+    // Remote Scratch Scanning, Artifact Subassets & Export (H8)
+    // ------------------------------------------------------------------------
+
+    /// Scan a remote session's `scratch/` directory via `pt-ssh-helper`.
+    pub(crate) async fn scan_scratch_artifacts(
+        self: &Arc<Self>,
+        host_id: &str,
+        config: Option<&SshHostConfig>,
+        session_dir: &str,
+    ) -> Result<Vec<ArtifactEntry>, HelperConnectError> {
+        let client = self.get_or_connect(host_id, config).await?;
+        match client
+            .request(ControlRequest::ScratchScan {
+                session_dir: session_dir.to_string(),
+            })
+            .await
+        {
+            Ok(ControlResponse::ScratchScan { artifacts }) => Ok(artifacts),
+            Ok(_) => Err(HelperConnectError::Transport {
+                host_id: host_id.to_string(),
+                message: "unexpected response to ScratchScan".to_string(),
+            }),
+            Err(err) => Err(HelperConnectError::Transport {
+                host_id: host_id.to_string(),
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    /// Stream a remote artifact (when `req.subasset_rel_path` is empty) or HTML subasset
+    /// over a flow-controlled raw binary stream from `pt-ssh-helper`.
+    pub(crate) async fn read_artifact_or_subasset(
+        self: &Arc<Self>,
+        host_id: &str,
+        config: Option<&SshHostConfig>,
+        req: RemoteArtifactReadRequest,
+    ) -> Result<RemoteArtifactStreamResult, RemoteArtifactError> {
+        let client = self
+            .get_or_connect(host_id, config)
+            .await
+            .map_err(|err| {
+                if err.is_permanent() {
+                    RemoteArtifactError::HelperUnavailable(err)
+                } else {
+                    RemoteArtifactError::Transport(err.to_string())
+                }
+            })?;
+
+        let stream_id = client.allocate_stream_id();
+        // Register inbound stream BEFORE sending ControlRequest so early StreamData frames are never lost.
+        let mut inbound = client.register_inbound_stream(stream_id);
+
+        let resp = client
+            .request(ControlRequest::ArtifactReadSubasset {
+                stream_id,
+                project_path: req.project_path,
+                declared_cwds: req.declared_cwds,
+                session_dir: req.session_dir,
+                session_id: req.session_id,
+                data_path: req.data_path,
+                artifact_path: req.artifact_path,
+                subasset_rel_path: req.subasset_rel_path,
+            })
+            .await
+            .map_err(helper_client_err_to_artifact_err)?;
+
+        let (resolved_path, project_rel_path, is_scratch) = match resp {
+            ControlResponse::ArtifactStreamStarted {
+                resolved_path,
+                project_rel_path,
+                is_scratch,
+                ..
+            } => (resolved_path, project_rel_path, is_scratch),
+            _ => {
+                return Err(RemoteArtifactError::Transport(
+                    "unexpected response to ArtifactReadSubasset".to_string(),
+                ));
+            }
+        };
+
+        let mut bytes = Vec::new();
+        while let Some(chunk) = inbound
+            .next_chunk()
+            .await
+            .map_err(helper_client_err_to_artifact_err)?
+        {
+            let next_len = bytes.len().saturating_add(chunk.len());
+            if next_len > MAX_ARTIFACT_BYTES {
+                return Err(RemoteArtifactError::TooLarge {
+                    size: next_len as u64,
+                    max_bytes: MAX_ARTIFACT_BYTES as u64,
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
+        Ok(RemoteArtifactStreamResult {
+            resolved_path,
+            project_rel_path,
+            is_scratch,
+            bytes,
+        })
+    }
+
+    /// Run `polytoken export-session` on the remote host via `pt-ssh-helper` and stream
+    /// the raw binary export directly to `out_dir/<session_id>.<ext>`.
+    pub(crate) async fn export_session(
+        self: &Arc<Self>,
+        host_id: &str,
+        config: Option<&SshHostConfig>,
+        session_id: &str,
+        format: ExportSessionFormat,
+        out_dir: &Path,
+    ) -> Result<PathBuf, RemoteExportError> {
+        let client = self
+            .get_or_connect(host_id, config)
+            .await
+            .map_err(|err| {
+                if err.is_permanent() {
+                    RemoteExportError::HelperUnavailable(err)
+                } else {
+                    RemoteExportError::Failed(err.to_string())
+                }
+            })?;
+
+        std::fs::create_dir_all(out_dir)
+            .map_err(|err| RemoteExportError::Failed(format!("create exports dir: {err}")))?;
+
+        let stream_id = client.allocate_stream_id();
+        let mut inbound = client.register_inbound_stream(stream_id);
+
+        let resp = client
+            .request(ControlRequest::ExportSessionStart {
+                stream_id,
+                session_id: session_id.to_string(),
+                format: format.as_cli_arg().to_string(),
+                data_path: config.and_then(|c| c.data_path.clone()),
+                polytoken_bin: config.and_then(|c| c.polytoken_bin.clone()),
+            })
+            .await
+            .map_err(|err| match err {
+                HelperClientError::Remote(HelperWireError::InvalidArgument { message }) => {
+                    RemoteExportError::InvalidArgument(message)
+                }
+                other => RemoteExportError::Failed(other.to_string()),
+            })?;
+
+        if !matches!(resp, ControlResponse::StreamStarted { .. }) {
+            return Err(RemoteExportError::Failed(
+                "unexpected response to ExportSessionStart".to_string(),
+            ));
+        }
+
+        let final_path = out_dir.join(format!("{session_id}.{}", format.file_extension()));
+        let tmp_path = out_dir.join(format!(
+            ".{session_id}.{}.tmp-{}",
+            format.file_extension(),
+            Uuid::new_v4().simple()
+        ));
+
+        struct LocalTmpGuard(Option<PathBuf>);
+        impl Drop for LocalTmpGuard {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+
+        let mut tmp_guard = LocalTmpGuard(Some(tmp_path.clone()));
+        let mut out_file = tokio::fs::File::create(&tmp_path)
+            .await
+            .map_err(|err| RemoteExportError::Failed(format!("create local export temp file: {err}")))?;
+
+        while let Some(chunk) = inbound
+            .next_chunk()
+            .await
+            .map_err(|err| RemoteExportError::Failed(err.to_string()))?
+        {
+            out_file
+                .write_all(&chunk)
+                .await
+                .map_err(|err| RemoteExportError::Failed(format!("write export chunk: {err}")))?;
+        }
+        out_file
+            .flush()
+            .await
+            .map_err(|err| RemoteExportError::Failed(format!("flush export file: {err}")))?;
+        drop(out_file);
+
+        std::fs::rename(&tmp_path, &final_path).map_err(|err| {
+            RemoteExportError::Failed(format!(
+                "finalize export file {}: {err}",
+                final_path.display()
+            ))
+        })?;
+        tmp_guard.0 = None;
+        Ok(final_path)
+    }
+
     fn has_active_watches(&self, host_id: &str) -> bool {
         self.remote_watches
             .lock()
@@ -2070,6 +2322,25 @@ fn helper_client_err_to_prompt_history_rpc_err(host_id: &str, err: HelperClientE
     }
 }
 
+fn helper_client_err_to_artifact_err(err: HelperClientError) -> RemoteArtifactError {
+    match err {
+        HelperClientError::Remote(wire_err) => match wire_err {
+            HelperWireError::InvalidPath { message } => RemoteArtifactError::InvalidPath(message),
+            HelperWireError::PathOutsideRoot { message }
+            | HelperWireError::PermissionDenied { message } => {
+                RemoteArtifactError::AccessDenied(message)
+            }
+            HelperWireError::NotFound { message } | HelperWireError::NotAFile { message } => {
+                RemoteArtifactError::NotFound(message)
+            }
+            HelperWireError::FileTooLarge {
+                size, max_bytes, ..
+            } => RemoteArtifactError::TooLarge { size, max_bytes },
+            other => RemoteArtifactError::Transport(other.to_string()),
+        },
+        other => RemoteArtifactError::Transport(other.to_string()),
+    }
+}
 /// POSIX `/bin/sh` launch script sent over `ssh -T ... /bin/sh -s`.
 ///
 /// Picks the newest executable matching `~/.local/lib/polytome/pt-ssh-helper-<proto>-*`
@@ -2093,7 +2364,6 @@ pub(crate) fn helper_launch_script() -> String {
          exec \"$helper\" --stdio\n"
     )
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2518,5 +2788,156 @@ mod tests {
             Err(HelperConnectError::UnconfiguredHost(ref id)) if id == "ssh:devbox"
         ));
         assert!(c2.is_closed(), "unconfigured host must close cached helper");
+    }
+
+    struct UnusedSshRunner;
+    impl SshRunner for UnusedSshRunner {
+        fn run_command<'a>(
+            &'a self,
+            _alias: &'a str,
+            _command: &'a str,
+        ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+            Box::pin(async { Err(FleetError::Ssh("unused".into())) })
+        }
+        fn open_tunnel<'a>(
+            &'a self,
+            _alias: &'a str,
+            _port: u16,
+        ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+            Box::pin(async { Err(FleetError::Ssh("unused".into())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn export_session_streams_raw_binary_to_local_exports_and_cleans_up_on_error() {
+        use pt_host::{
+            write_ready_marker, FrameWriter, BULK_CHUNK_BYTES, DEFAULT_STREAM_WINDOW_BYTES,
+        };
+
+        let out_dir = std::env::temp_dir().join(format!(
+            "pt-helper-export-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        let binary_fixture: Vec<u8> = (0..150_000usize)
+            .map(|i| match i {
+                0 => 0x1F,
+                1 => 0x8B,
+                2 => 0x08,
+                3 => 0x00,
+                4 => 0xFF,
+                _ => (i % 253) as u8,
+            })
+            .collect();
+        let fixture_for_server = binary_fixture.clone();
+
+        let (client_read, mut server_write) = tokio::io::duplex(256 * 1024);
+        let (mut server_read, client_write) = tokio::io::duplex(256 * 1024);
+
+        let server_task = tokio::spawn(async move {
+            write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION)
+                .await
+                .unwrap();
+            let (writer, _wh) = FrameWriter::spawn(server_write, MAX_FRAME_BYTES);
+            while let Ok(Some(frame)) = read_frame(&mut server_read, MAX_FRAME_BYTES).await {
+                if frame.kind != FrameKind::ControlRequest {
+                    continue;
+                }
+                let req: ControlRequest = serde_json::from_slice(&frame.payload).unwrap();
+                if let ControlRequest::ExportSessionStart {
+                    stream_id,
+                    session_id,
+                    ..
+                } = req
+                {
+                    let mut sender = writer
+                        .open_outbound_stream(
+                            stream_id,
+                            DEFAULT_STREAM_WINDOW_BYTES,
+                            BULK_CHUNK_BYTES,
+                        )
+                        .unwrap();
+                    let _ = writer
+                        .send_high(
+                            Frame::json(
+                                FrameKind::ControlResponse,
+                                frame.id,
+                                &ControlResponse::StreamStarted {
+                                    stream_id,
+                                    initial_window: DEFAULT_STREAM_WINDOW_BYTES,
+                                },
+                            )
+                            .unwrap(),
+                        )
+                        .await;
+                    if session_id == "sess-fail" {
+                        sender.send_bytes(b"partial-bytes").await.unwrap();
+                        sender
+                            .fail(HelperWireError::Io {
+                                message: "stream aborted mid-export".into(),
+                            })
+                            .unwrap();
+                    } else {
+                        for chunk in fixture_for_server.chunks(BULK_CHUNK_BYTES) {
+                            sender.send_bytes(chunk).await.unwrap();
+                        }
+                        sender.finish(Vec::new()).unwrap();
+                    }
+                }
+            }
+        });
+
+        let client = HelperClient::connect(client_read, client_write)
+            .await
+            .unwrap();
+        let manager = Arc::new(HelperManager::new(
+            Arc::new(UnusedSshRunner),
+            StreamHub::new(),
+        ));
+        let cfg = SshHostConfig {
+            alias: "devbox".to_string(),
+            polytoken_bin: None,
+            data_path: None,
+        };
+        manager
+            .register_client("ssh:devbox", client, None, Some(cfg.clone()))
+            .await;
+
+        // 1. Success: writes exact binary bytes to out_dir/sess-ok.tar.gz.
+        let saved = manager
+            .export_session(
+                "ssh:devbox",
+                Some(&cfg),
+                "sess-ok",
+                ExportSessionFormat::Tar,
+                &out_dir,
+            )
+            .await
+            .expect("export_session should succeed");
+        assert_eq!(saved, out_dir.join("sess-ok.tar.gz"));
+        assert_eq!(std::fs::read(&saved).unwrap(), binary_fixture);
+
+        // 2. Mid-stream failure: returns error and leaves no temp or partial file behind.
+        let err = manager
+            .export_session(
+                "ssh:devbox",
+                Some(&cfg),
+                "sess-fail",
+                ExportSessionFormat::Tar,
+                &out_dir,
+            )
+            .await
+            .expect_err("mid-stream export failure must error");
+        assert!(err.to_string().contains("stream aborted mid-export"));
+        assert!(!out_dir.join("sess-fail.tar.gz").exists());
+        let leftover: Vec<_> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftover, vec!["sess-ok.tar.gz".to_string()]);
+
+        manager.shutdown_all();
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&out_dir);
     }
 }

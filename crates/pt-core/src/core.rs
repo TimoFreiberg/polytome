@@ -30,7 +30,7 @@ use pt_bridge::{
     SessionSummary, SessionViewSnapshot, ShowDesktopNotificationResponse,
     SnapshotReplaceReason, SshHelperStatus, SshHostConfig, StorePersistenceWarning,
     StoreRecoveryWarning,
-    TerminalListResponse,
+    TerminalListResponse, TurnCompletionState,
     UndoArchiveSessionResponse, UnsubscribeSessionResponse, UpdateStateSnapshot, UpdateStatus,
     WaitingInterrogativeSummary, WarmCacheStatus,
 };
@@ -66,7 +66,7 @@ use pt_host::artifact_policy::{
 use pt_host::config_watch::{ConfigWatcherHandle, DEFAULT_CONFIG_WATCH_DEBOUNCE};
 use pt_host::prompt_history::PromptHistoryStore;
 use pt_host::pty::{PtyError, PtyManager};
-use pt_host::stream_hub::StreamHub;
+use pt_host::stream_hub::{StreamHub, StreamSubscription};
 use pt_host::watcher::{FsWatcherManager, WatcherError};
 use pt_host::{HelperClient, RemoteHostFs};
 
@@ -76,8 +76,12 @@ use crate::config_watch::{
 };
 
 use crate::evidence::merge_reopened_evidence;
-use crate::helper_manager::HelperManager;
-use crate::sandbox::{self, FilePayload, SandboxState, TicketState, TicketTarget};
+use crate::helper_manager::{
+    HelperManager, RemoteArtifactError, RemoteArtifactReadRequest, RemoteExportError,
+};
+use crate::sandbox::{
+    self, FilePayload, RemoteArtifactPayload, SandboxState, TicketState, TicketTarget,
+};
 use crate::search::ConversationSearchIndex;
 use crate::store::{materialize_bundled_skills, AsyncClientStore, ReadStore, SidebarMembershipStore};
 use crate::themes;
@@ -7640,6 +7644,46 @@ async fn start_live_subscription_claimed(
 
     let subscriber = subscription.subscriber().clone();
     let control = subscription.control_handle();
+    let remote_scratch_ctx = if runtime.summary.host_id != "local" {
+        let host_id = runtime.summary.host_id.clone();
+        let ssh_cfg = match host_id.strip_prefix("ssh:") {
+            Some(alias) => ssh_config_opt(inner, alias).await,
+            None => None,
+        };
+        let remote_session_dir = subscriber.session_dir().or_else(|| {
+            let data_root = ssh_cfg
+                .as_ref()
+                .and_then(|c| c.data_path.clone())
+                .unwrap_or_else(|| "~/.local/share/polytoken".to_string());
+            Some(format!(
+                "{}/sessions-v1/{}",
+                data_root.trim_end_matches('/'),
+                runtime.summary.session_id
+            ))
+        });
+        remote_session_dir.map(|dir| (host_id, ssh_cfg, dir))
+    } else {
+        None
+    };
+
+    let mut scratch_watch: Option<(String, StreamSubscription)> = None;
+    if let Some((ref host_id, ref ssh_cfg, ref remote_session_dir)) = remote_scratch_ctx {
+        if let Ok(artifacts) = inner
+            .helpers
+            .scan_scratch_artifacts(host_id, ssh_cfg.as_ref(), remote_session_dir)
+            .await
+        {
+            let _ = subscriber.set_remote_scratch_artifacts(artifacts);
+        }
+        scratch_watch = start_remote_scratch_watch(
+            inner,
+            host_id,
+            ssh_cfg.as_ref(),
+            remote_session_dir,
+        )
+        .await;
+    }
+
     let baseline_saved_rev = match sync_session_evidence(
         inner,
         session_key,
@@ -7657,13 +7701,17 @@ async fn start_live_subscription_claimed(
     };
     let snapshot = subscription.snapshot();
     let mut baseline_events = subscription.drain_events();
-    if let Some(reason) = replace_reason {
-        for event in &mut baseline_events {
-            if let BridgeEvent::SessionSnapshotReplaced {
-                reason: event_reason,
-                ..
-            } = event
-            {
+    for event in &mut baseline_events {
+        if let BridgeEvent::SessionSnapshotReplaced {
+            snapshot: ref mut snap,
+            reason: event_reason,
+            ..
+        } = event
+        {
+            if remote_scratch_ctx.is_some() {
+                snap.attached = snapshot.attached.clone();
+            }
+            if let Some(reason) = replace_reason {
                 *event_reason = reason;
             }
         }
@@ -7672,6 +7720,7 @@ async fn start_live_subscription_claimed(
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
     let mut subscription_opt = Some(subscription);
     let mut tunnel_opt = Some(tunnel);
+    let mut scratch_watch_opt = scratch_watch.take();
     let committed = {
         let mut subscriptions = inner
             .subscriptions
@@ -7684,11 +7733,17 @@ async fn start_live_subscription_claimed(
                 .take()
                 .expect("subscription present for commit");
             let tunnel = tunnel_opt.take().expect("tunnel present for commit");
+            let mut scratch_watch = scratch_watch_opt.take();
             let weak = Arc::downgrade(inner);
             let key = session_key.to_string();
             let task = tokio::spawn(async move {
                 let _tunnel = tunnel;
                 if ready_rx.await.is_err() {
+                    if let (Some((watch_id, _)), Some(inner)) =
+                        (scratch_watch.take(), weak.upgrade())
+                    {
+                        let _ = inner.helpers.watch_stop(&watch_id).await;
+                    }
                     subscription.shutdown().await;
                     return;
                 }
@@ -7702,70 +7757,124 @@ async fn start_live_subscription_claimed(
                     };
                 let mut last_logged_error: Option<String> = None;
 
+                enum LoopWake {
+                    Daemon(Option<BridgeEvent>),
+                    EvidenceRetry,
+                    ScratchWatch(Option<pt_bridge::StreamFrame>),
+                }
+
                 loop {
-                    let next_event = if let Some(deadline) = next_evidence_retry_at {
-                        tokio::select! {
-                            ev = subscription.next_event() => Some(ev),
-                            _ = tokio::time::sleep_until(deadline) => None,
+                    let wake = match next_evidence_retry_at {
+                        Some(deadline) => {
+                            tokio::select! {
+                                ev = subscription.next_event() => LoopWake::Daemon(ev),
+                                frame = recv_optional_stream(&mut scratch_watch), if scratch_watch.is_some() => {
+                                    LoopWake::ScratchWatch(frame)
+                                }
+                                _ = tokio::time::sleep_until(deadline) => LoopWake::EvidenceRetry,
+                            }
                         }
-                    } else {
-                        Some(subscription.next_event().await)
+                        None => {
+                            tokio::select! {
+                                ev = subscription.next_event() => LoopWake::Daemon(ev),
+                                frame = recv_optional_stream(&mut scratch_watch), if scratch_watch.is_some() => {
+                                    LoopWake::ScratchWatch(frame)
+                                }
+                            }
+                        }
                     };
 
                     let Some(inner) = weak.upgrade() else {
                         break;
                     };
 
-                    let Some(maybe_event) = next_event else {
-                        // Retry timer fired: verify generation and retry dirty evidence sync.
-                        let active = inner
-                            .subscriptions
-                            .lock()
-                            .map(|subs| subs.is_active_current(&key, gen))
-                            .unwrap_or(false);
-                        if !active {
-                            break;
-                        }
-                        let current_rev = subscription.evidence_revision();
-                        if last_saved_rev == Some(current_rev) {
-                            next_evidence_retry_at = None;
-                            continue;
-                        }
-                        match sync_session_evidence(
-                            &inner,
-                            &key,
-                            subscription.subscriber(),
-                            false,
-                            false,
-                        )
-                        .await
-                        {
-                            Ok(written_rev) => {
-                                last_saved_rev = Some(written_rev);
-                                evidence_failures = 0;
-                                next_evidence_retry_at = None;
-                                last_logged_error = None;
-                                inner.clear_evidence_sync_error(&key);
+                    let maybe_event = match wake {
+                        LoopWake::Daemon(ev) => ev,
+                        LoopWake::ScratchWatch(frame) => {
+                            let active = inner
+                                .subscriptions
+                                .lock()
+                                .map(|subs| subs.is_active_current(&key, gen))
+                                .unwrap_or(false);
+                            if !active {
+                                break;
                             }
-                            Err(err) => {
-                                evidence_failures = evidence_failures.saturating_add(1);
-                                next_evidence_retry_at = Some(
-                                    tokio::time::Instant::now()
-                                        + evidence_sync_backoff(evidence_failures),
-                                );
-                                if evidence_failures >= EVIDENCE_SYNC_DIAG_THRESHOLD {
-                                    let msg = format!(
-                                        "failed to persist session evidence after {evidence_failures} attempts: {err}"
-                                    );
-                                    inner.record_evidence_sync_error(&key, msg.clone());
-                                    if last_logged_error.as_deref() != Some(msg.as_str()) {
-                                        eprintln!("pt-core: evidence sync error for {key}: {msg}");
-                                        last_logged_error = Some(msg);
+                            match frame {
+                                None | Some(pt_bridge::StreamFrame::Closed { .. }) => {
+                                    scratch_watch = None;
+                                }
+                                Some(_) => {
+                                    if let Some((ref host_id, ref ssh_cfg, ref remote_dir)) =
+                                        remote_scratch_ctx
+                                    {
+                                        refresh_remote_scratch_artifacts(
+                                            &inner,
+                                            &key,
+                                            gen,
+                                            subscription.subscriber(),
+                                            host_id,
+                                            ssh_cfg.as_ref(),
+                                            remote_dir,
+                                        )
+                                        .await;
                                     }
                                 }
                             }
+                            continue;
                         }
-                        continue;
+                        LoopWake::EvidenceRetry => {
+                            // Retry timer fired: verify generation and retry dirty evidence sync.
+                            let active = inner
+                                .subscriptions
+                                .lock()
+                                .map(|subs| subs.is_active_current(&key, gen))
+                                .unwrap_or(false);
+                            if !active {
+                                break;
+                            }
+                            let current_rev = subscription.evidence_revision();
+                            if last_saved_rev == Some(current_rev) {
+                                next_evidence_retry_at = None;
+                                continue;
+                            }
+                            match sync_session_evidence(
+                                &inner,
+                                &key,
+                                subscription.subscriber(),
+                                false,
+                                false,
+                            )
+                            .await
+                            {
+                                Ok(written_rev) => {
+                                    last_saved_rev = Some(written_rev);
+                                    evidence_failures = 0;
+                                    next_evidence_retry_at = None;
+                                    last_logged_error = None;
+                                    inner.clear_evidence_sync_error(&key);
+                                }
+                                Err(err) => {
+                                    evidence_failures = evidence_failures.saturating_add(1);
+                                    next_evidence_retry_at = Some(
+                                        tokio::time::Instant::now()
+                                            + evidence_sync_backoff(evidence_failures),
+                                    );
+                                    if evidence_failures >= EVIDENCE_SYNC_DIAG_THRESHOLD {
+                                        let msg = format!(
+                                            "failed to persist session evidence after {evidence_failures} attempts: {err}"
+                                        );
+                                        inner.record_evidence_sync_error(&key, msg.clone());
+                                        if last_logged_error.as_deref() != Some(msg.as_str()) {
+                                            eprintln!(
+                                                "pt-core: evidence sync error for {key}: {msg}"
+                                            );
+                                            last_logged_error = Some(msg);
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                     };
 
                     let Some(event) = maybe_event else {
@@ -7779,6 +7888,8 @@ async fn start_live_subscription_claimed(
                     if !active {
                         break;
                     }
+                    let should_refresh_scratch = remote_scratch_ctx.is_some()
+                        && should_refresh_remote_scratch_for_event(&event);
                     let summary = subscription.summary();
                     let changed =
                         update_runtime_summary_for_gen(&inner, &key, Some(gen), summary).await;
@@ -7884,6 +7995,21 @@ async fn start_live_subscription_claimed(
                         inner.emit_event(event);
                         cleared_status
                     };
+                    if published && should_refresh_scratch {
+                        if let Some((ref host_id, ref ssh_cfg, ref remote_dir)) = remote_scratch_ctx
+                        {
+                            refresh_remote_scratch_artifacts(
+                                &inner,
+                                &key,
+                                gen,
+                                subscription.subscriber(),
+                                host_id,
+                                ssh_cfg.as_ref(),
+                                remote_dir,
+                            )
+                            .await;
+                        }
+                    }
                     if published
                         && inner.auto_reload.on_sse_queued_cleared(&key)
                             == QueuedClearOutcome::Exhausted
@@ -7900,6 +8026,10 @@ async fn start_live_subscription_claimed(
                         }
                     }
                 }
+                if let (Some((watch_id, _)), Some(inner)) = (scratch_watch.take(), weak.upgrade())
+                {
+                    let _ = inner.helpers.watch_stop(&watch_id).await;
+                }
             });
             subscriptions
                 .commit_active(
@@ -7915,6 +8045,9 @@ async fn start_live_subscription_claimed(
         }
     };
     if !committed {
+        if let Some((watch_id, _)) = scratch_watch_opt.take() {
+            let _ = inner.helpers.watch_stop(&watch_id).await;
+        }
         if let Some(subscription) = subscription_opt {
             subscription.shutdown().await;
         }
@@ -7975,6 +8108,81 @@ async fn start_live_subscription_claimed(
     }
     start_guard.disarm();
     Ok(snapshot)
+}
+
+async fn start_remote_scratch_watch(
+    inner: &Arc<Inner>,
+    host_id: &str,
+    ssh_cfg: Option<&SshHostConfig>,
+    remote_session_dir: &str,
+) -> Option<(String, StreamSubscription)> {
+    let resp = match inner
+        .helpers
+        .watch_start(
+            host_id,
+            ssh_cfg,
+            remote_session_dir,
+            &["scratch".to_string(), String::new()],
+        )
+        .await
+    {
+        Ok(resp) => resp,
+        Err(WatcherError::NotFound(_)) => inner
+            .helpers
+            .watch_start(host_id, ssh_cfg, remote_session_dir, &[String::new()])
+            .await
+            .ok()?,
+        Err(_) => return None,
+    };
+    let sub = inner.streams.subscribe(&resp.stream_name);
+    Some((resp.watch_id, sub))
+}
+
+async fn recv_optional_stream(
+    slot: &mut Option<(String, StreamSubscription)>,
+) -> Option<pt_bridge::StreamFrame> {
+    match slot.as_mut() {
+        Some((_, sub)) => sub.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn should_refresh_remote_scratch_for_event(event: &BridgeEvent) -> bool {
+    match event {
+        BridgeEvent::SessionSnapshotReplaced { .. }
+        | BridgeEvent::SessionAttachedUpdated { .. } => true,
+        BridgeEvent::SessionTurnDelta { turn, .. } => {
+            !matches!(turn.completion, TurnCompletionState::InProgress { .. })
+        }
+        _ => false,
+    }
+}
+
+async fn refresh_remote_scratch_artifacts(
+    inner: &Arc<Inner>,
+    session_key: &str,
+    gen: u64,
+    subscriber: &SessionSubscriber,
+    host_id: &str,
+    ssh_cfg: Option<&SshHostConfig>,
+    remote_session_dir: &str,
+) {
+    let Ok(artifacts) = inner
+        .helpers
+        .scan_scratch_artifacts(host_id, ssh_cfg, remote_session_dir)
+        .await
+    else {
+        return;
+    };
+    let Some(attached_event) = subscriber.set_remote_scratch_artifacts(artifacts) else {
+        return;
+    };
+    let Ok(subs) = inner.subscriptions.lock() else {
+        return;
+    };
+    if subs.is_active_current(session_key, gen) {
+        inner.emit_event(attached_event);
+    }
 }
 
 pub(crate) fn stopped_artifacts(dir: &Path, session_id: &str, project: &str) -> Vec<ArtifactEntry> {
@@ -8075,11 +8283,15 @@ fn hydrate_stopped_snapshot(runtime: &SessionRuntime) -> SessionViewSnapshot {
     if cwd.is_empty() {
         cwd = summary.project_path.clone();
     }
-    let artifacts = runtime
-        .session_dir
-        .as_ref()
-        .map(|dir| stopped_artifacts(dir, &summary.session_id, &summary.project_path))
-        .unwrap_or_else(|| runtime.artifacts.clone());
+    let artifacts = if summary.host_id == "local" {
+        runtime
+            .session_dir
+            .as_ref()
+            .map(|dir| stopped_artifacts(dir, &summary.session_id, &summary.project_path))
+            .unwrap_or_else(|| runtime.artifacts.clone())
+    } else {
+        runtime.artifacts.clone()
+    };
     SessionViewSnapshot {
         session_key: summary.session_key.clone(),
         daemon_epoch: "stopped".to_string(),
@@ -9731,22 +9943,42 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             format,
         } => {
             let runtime = current_runtime(inner, &session_key).await?;
-            if runtime.ssh_alias.is_some() {
-                return Err(rpc_error(
-                    "unsupported_host",
-                    "Session export is only available for local sessions",
-                ));
-            }
             let fleet_format = match format {
                 ExportSessionFormat::Html => pt_fleet::ExportSessionFormat::Html,
                 ExportSessionFormat::Tar => pt_fleet::ExportSessionFormat::Tar,
             };
             let out_dir = inner.state_dir.join("exports");
-            let path = inner
-                .local
-                .export_session(&runtime.summary.session_id, &out_dir, fleet_format)
-                .await
-                .map_err(fleet_error_to_rpc)?;
+            let path = if runtime.summary.host_id != "local" {
+                let ssh_cfg = match runtime.summary.host_id.strip_prefix("ssh:") {
+                    Some(alias) => ssh_config_opt(inner, alias).await,
+                    None => None,
+                };
+                inner
+                    .helpers
+                    .export_session(
+                        &runtime.summary.host_id,
+                        ssh_cfg.as_ref(),
+                        &runtime.summary.session_id,
+                        fleet_format,
+                        &out_dir,
+                    )
+                    .await
+                    .map_err(|err| match err {
+                        RemoteExportError::HelperUnavailable(e) => {
+                            rpc_error("unsupported_remote", e.to_string())
+                        }
+                        RemoteExportError::InvalidArgument(msg) => {
+                            rpc_error("invalid_argument", msg)
+                        }
+                        RemoteExportError::Failed(msg) => rpc_error("export_failed", msg),
+                    })?
+            } else {
+                inner
+                    .local
+                    .export_session(&runtime.summary.session_id, &out_dir, fleet_format)
+                    .await
+                    .map_err(fleet_error_to_rpc)?
+            };
             encode(ExportSessionResponse {
                 saved_path: path.to_string_lossy().into_owned(),
                 format,
@@ -11881,21 +12113,102 @@ async fn open_artifact_ticket(
                 resolved_path,
                 project_rel_path,
                 is_scratch,
-            ) = if runtime.ssh_alias.is_some() {
-                let remote = read_remote_artifact(inner, &runtime, &path).await?;
-                let (content_kind, layout, raw_text) =
-                    sandbox::classify_file(Path::new(&remote.normalized_path), &remote.bytes);
-                (
-                    content_kind,
-                    layout,
-                    raw_text,
-                    FilePayload::InMemory {
-                        bytes: remote.bytes,
-                    },
-                    remote.resolved_path,
-                    remote.project_rel_path,
-                    remote.is_scratch,
-                )
+            ) = if runtime.summary.host_id != "local" {
+                let ssh_cfg = match runtime.summary.host_id.strip_prefix("ssh:") {
+                    Some(alias) => ssh_config_opt(inner, alias).await,
+                    None => None,
+                };
+                let remote_session_dir = inner
+                    .subscriptions
+                    .lock()
+                    .ok()
+                    .and_then(|subs| subs.active_subscriber(&session_key))
+                    .and_then(|sub| sub.session_dir());
+                let declared_cwds: Vec<String> = runtime_declared_cwds(&runtime)
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                let data_path = ssh_cfg.as_ref().and_then(|c| c.data_path.clone());
+                match inner
+                    .helpers
+                    .read_artifact_or_subasset(
+                        &runtime.summary.host_id,
+                        ssh_cfg.as_ref(),
+                        RemoteArtifactReadRequest {
+                            project_path: runtime.summary.project_path.clone(),
+                            declared_cwds: declared_cwds.clone(),
+                            session_dir: remote_session_dir.clone(),
+                            session_id: runtime.summary.session_id.clone(),
+                            data_path: data_path.clone(),
+                            artifact_path: path.clone(),
+                            subasset_rel_path: String::new(),
+                        },
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        let (content_kind, layout, raw_text) =
+                            sandbox::classify_file(Path::new(&res.resolved_path), &res.bytes);
+                        let payload = FilePayload::Remote(RemoteArtifactPayload::new(
+                            Arc::clone(&inner.helpers),
+                            runtime.summary.host_id.clone(),
+                            ssh_cfg,
+                            runtime.summary.project_path.clone(),
+                            declared_cwds,
+                            remote_session_dir,
+                            runtime.summary.session_id.clone(),
+                            data_path,
+                            res.resolved_path.clone(),
+                            res.bytes,
+                        ));
+                        (
+                            content_kind,
+                            layout,
+                            raw_text,
+                            payload,
+                            Some(res.resolved_path),
+                            res.project_rel_path,
+                            res.is_scratch,
+                        )
+                    }
+                    Err(RemoteArtifactError::HelperUnavailable(_)) => {
+                        // Preserve agentless single-file artifact preview fallback when helper is unavailable.
+                        let remote = read_remote_artifact(inner, &runtime, &path).await?;
+                        let (content_kind, layout, raw_text) = sandbox::classify_file(
+                            Path::new(&remote.normalized_path),
+                            &remote.bytes,
+                        );
+                        (
+                            content_kind,
+                            layout,
+                            raw_text,
+                            FilePayload::InMemory {
+                                bytes: remote.bytes,
+                            },
+                            remote.resolved_path,
+                            remote.project_rel_path,
+                            remote.is_scratch,
+                        )
+                    }
+                    Err(RemoteArtifactError::InvalidPath(msg)) => {
+                        return Err(artifact_error("invalid_artifact_path", msg));
+                    }
+                    Err(RemoteArtifactError::AccessDenied(msg)) => {
+                        return Err(artifact_error("artifact_access_denied", msg));
+                    }
+                    Err(RemoteArtifactError::NotFound(msg)) => {
+                        return Err(artifact_error("artifact_not_found", msg));
+                    }
+                    Err(RemoteArtifactError::TooLarge { size, max_bytes }) => {
+                        return Err(artifact_error(
+                            "artifact_read_failed",
+                            format!("artifact size {size} exceeds limit of {max_bytes} bytes"),
+                        ));
+                    }
+                    Err(RemoteArtifactError::Transport(msg)) => {
+                        return Err(artifact_error("artifact_read_failed", msg));
+                    }
+                }
             } else {
                 let resolved = resolve_local_artifact(
                     &runtime,
@@ -12152,7 +12465,8 @@ async fn read_remote_artifact(
 ) -> Result<ResolvedRemoteArtifact, RpcError> {
     let alias = runtime
         .ssh_alias
-        .as_ref()
+        .as_deref()
+        .or_else(|| runtime.summary.host_id.strip_prefix("ssh:"))
         .ok_or_else(|| rpc_error("invalid_host", "session is not remote"))?;
     let trimmed = normalize_artifact_path(raw)?;
     let raw_path = Path::new(&trimmed);

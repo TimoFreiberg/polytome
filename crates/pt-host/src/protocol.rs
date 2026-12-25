@@ -719,8 +719,15 @@ pub enum ControlRequest {
     },
     ArtifactReadSubasset {
         stream_id: u64,
-        session_dir: String,
-        artifact_rel_path: String,
+        project_path: String,
+        #[serde(default)]
+        declared_cwds: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_dir: Option<String>,
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_path: Option<String>,
+        artifact_path: String,
         subasset_rel_path: String,
     },
     ExportSessionStart {
@@ -729,6 +736,8 @@ pub enum ControlRequest {
         format: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        polytoken_bin: Option<String>,
     },
 
     // --- Chunked Attachments (H9) ---
@@ -906,6 +915,14 @@ pub enum ControlResponse {
     // --- Artifacts & Uploads ---
     ScratchScan {
         artifacts: Vec<ArtifactEntry>,
+    },
+    ArtifactStreamStarted {
+        stream_id: u64,
+        initial_window: u32,
+        resolved_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_rel_path: Option<String>,
+        is_scratch: bool,
     },
     UploadAttachmentComplete {
         rel_path: String,

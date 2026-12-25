@@ -1427,6 +1427,7 @@ pub struct SessionReducer {
     turns: HashMap<String, TurnTracker>,
     preserved_non_success_outcomes: HashMap<String, TurnCompletionState>,
     scratch_mentions: ScratchMentions,
+    remote_scratch_artifacts: Vec<ArtifactEntry>,
     dirty_turns: Vec<String>,
     markers: HashMap<String, LifecycleMarkerItem>,
     hook_warning_counts: HashMap<String, u64>,
@@ -2556,6 +2557,9 @@ fn collect_scratch_files(base: &Path, current: &Path, depth: usize, out: &mut Ve
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
+            if depth == 0 && entry.file_name() == "uploads" {
+                continue;
+            }
             collect_scratch_files(base, &path, depth + 1, out);
         } else if path.is_file() && path.starts_with(base) {
             out.push(path);
@@ -2686,6 +2690,7 @@ impl SessionReducer {
             turns: HashMap::new(),
             preserved_non_success_outcomes: HashMap::new(),
             scratch_mentions: ScratchMentions::default(),
+            remote_scratch_artifacts: Vec::new(),
             dirty_turns: Vec::new(),
             markers: HashMap::new(),
             hook_warning_counts: HashMap::new(),
@@ -2732,6 +2737,30 @@ impl SessionReducer {
 
     pub fn history_truncation(&self) -> Option<&BaselineHistoryTruncation> {
         self.history_truncation.as_ref()
+    }
+
+    /// Return the session directory reported by the daemon state snapshot, if any.
+    pub fn session_dir(&self) -> Option<String> {
+        self.state.as_ref().and_then(|s| s.session_dir.clone())
+    }
+
+    /// Inject scratch artifacts scanned remotely (via `pt-ssh-helper`) for a non-local session.
+    /// Returns a `SessionAttachedUpdated` event if the injected list changed.
+    pub fn set_remote_scratch_artifacts(
+        &mut self,
+        artifacts: Vec<ArtifactEntry>,
+    ) -> Option<BridgeEvent> {
+        if self.metadata.host_id == "local" {
+            return None;
+        }
+        if self.remote_scratch_artifacts == artifacts {
+            return None;
+        }
+        self.remote_scratch_artifacts = artifacts;
+        Some(BridgeEvent::SessionAttachedUpdated {
+            session_key: self.metadata.session_key.clone(),
+            attached: self.attached(),
+        })
     }
 
     /// Replay only public assistant steps and outcomes for a stopped session.
@@ -3555,10 +3584,16 @@ impl SessionReducer {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let mut artifacts = state
-            .and_then(|state| state.session_dir.as_ref())
-            .map(|session_dir| scan_scratch_artifacts(&PathBuf::from(session_dir).join("scratch")))
-            .unwrap_or_default();
+        let mut artifacts = if self.metadata.host_id == "local" {
+            state
+                .and_then(|state| state.session_dir.as_ref())
+                .map(|session_dir| {
+                    scan_scratch_artifacts(&PathBuf::from(session_dir).join("scratch"))
+                })
+                .unwrap_or_default()
+        } else {
+            self.remote_scratch_artifacts.clone()
+        };
         self.scratch_mentions.mark(&mut artifacts);
         let surfaces = sync
             .map(|sync| {
@@ -3606,7 +3641,11 @@ impl SessionReducer {
                         content: plan.clone(),
                     }
                 } else {
-                    let content = std::fs::read_to_string(plan).unwrap_or_default();
+                    let content = if self.metadata.host_id == "local" {
+                        std::fs::read_to_string(plan).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                     ActivePlanSnapshot {
                         path: Some(plan.clone()),
                         content,
@@ -12773,5 +12812,100 @@ mod tests {
             "Hook 'guard' blocked (pre_model_turn): missing required approval token"
         );
         assert_eq!(hook_markers2[2].detail.as_ref().unwrap()["count"], 1);
+    }
+
+    #[test]
+    fn scan_scratch_artifacts_excludes_top_level_uploads_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "pt-scratch-uploads-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let scratch = root.join("scratch");
+        let top_uploads = scratch.join("uploads");
+        let nested_uploads_in_top = top_uploads.join("nested");
+        let sub_dir = scratch.join("sub");
+        let nested_uploads_in_sub = sub_dir.join("uploads");
+        for dir in [&nested_uploads_in_top, &nested_uploads_in_sub] {
+            std::fs::create_dir_all(dir).expect("create scratch test dirs");
+        }
+        std::fs::write(scratch.join("report.html"), "<h1>ok</h1>").unwrap();
+        std::fs::write(sub_dir.join("diagram.svg"), "<svg/>").unwrap();
+        std::fs::write(top_uploads.join("attached.png"), [0x89, 0x50, 0x4E, 0x47]).unwrap();
+        std::fs::write(nested_uploads_in_top.join("notes.md"), "# uploaded").unwrap();
+        std::fs::write(nested_uploads_in_sub.join("kept.html"), "<p>nested</p>").unwrap();
+
+        let entries = scan_scratch_artifacts(&scratch);
+        let keys: Vec<&str> = entries.iter().map(|e| e.artifact_key.as_str()).collect();
+        assert_eq!(keys, vec!["report.html", "sub/diagram.svg", "sub/uploads/kept.html"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_reducer_never_scans_local_session_dir_and_uses_injected_scratch_artifacts() {
+        let root = std::env::temp_dir().join(format!(
+            "pt-remote-reducer-scratch-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let scratch = root.join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("local-trap.html"), "<h1>must not be read</h1>").unwrap();
+
+        let mut meta = SessionMetadata::local("sess-remote-1", "/remote/project");
+        meta.session_key = "ssh:devbox:sess-remote-1".to_string();
+        meta.host_id = "ssh:devbox".to_string();
+        meta.remote_host_label = Some("devbox".to_string());
+
+        let mut reducer = SessionReducer::new(meta);
+        let mut baseline = make_baseline("p1", Vec::new(), Vec::new());
+        baseline.state.value.session_dir = Some(root.to_string_lossy().into_owned());
+        reducer.replace_baseline(baseline, SnapshotReplaceReason::Initial);
+
+        // Remote session must never scan local disk even if `state.session_dir` happens to exist locally.
+        assert!(
+            reducer.attached().artifacts.is_empty(),
+            "remote reducer must not scan local session_dir"
+        );
+        assert_eq!(
+            reducer.session_dir().as_deref(),
+            Some(root.to_string_lossy().as_ref())
+        );
+
+        let remote_artifacts = vec![ArtifactEntry {
+            artifact_key: "chart.html".to_string(),
+            mentioned: false,
+            kind: ArtifactKind::Html,
+            title: "chart.html".to_string(),
+            path: "/remote/data/sessions-v1/sess-remote-1/scratch/chart.html".to_string(),
+            source: ArtifactSource::Scratch,
+            updated_at_ms: Some(1_700_000_000_000),
+        }];
+        let ev = reducer
+            .set_remote_scratch_artifacts(remote_artifacts.clone())
+            .expect("first remote scratch injection emits SessionAttachedUpdated");
+        match ev {
+            BridgeEvent::SessionAttachedUpdated {
+                session_key,
+                attached,
+            } => {
+                assert_eq!(session_key, "ssh:devbox:sess-remote-1");
+                assert_eq!(attached.artifacts.len(), 1);
+                assert_eq!(attached.artifacts[0].artifact_key, "chart.html");
+            }
+            other => panic!("expected SessionAttachedUpdated, got {other:?}"),
+        }
+
+        // Re-injecting identical artifacts is a no-op.
+        assert!(reducer
+            .set_remote_scratch_artifacts(remote_artifacts)
+            .is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

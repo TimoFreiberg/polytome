@@ -60,6 +60,13 @@ pub struct ArtifactResolutionRequest<'a> {
 }
 
 #[derive(Debug, Clone)]
+pub struct ResolvedArtifactMeta {
+    pub policy: ArtifactPolicy,
+    pub project_rel_path: Option<String>,
+    pub is_scratch: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct ResolvedArtifact {
     pub policy: ArtifactPolicy,
     pub project_rel_path: Option<String>,
@@ -194,9 +201,9 @@ pub fn resolve_subasset(policy: &ArtifactPolicy, subpath: &str) -> Result<PathBu
     Ok(canonical)
 }
 
-pub fn resolve_artifact(
+pub fn resolve_artifact_policy(
     req: &ArtifactResolutionRequest<'_>,
-) -> Result<ResolvedArtifact, ArtifactPolicyError> {
+) -> Result<ResolvedArtifactMeta, ArtifactPolicyError> {
     let trimmed = normalize_artifact_path(req.raw_path)?;
     let raw_path = Path::new(&trimmed);
     for component in raw_path.components() {
@@ -297,8 +304,6 @@ pub fn resolve_artifact(
                 ));
             }
         }
-        let bytes = pt_fleet::host_fs::read_bounded(&canonical, MAX_ARTIFACT_BYTES)
-            .map_err(|error| ArtifactPolicyError::ReadFailed(error.to_string()))?;
         let is_scratch = scratch_root
             .as_ref()
             .is_some_and(|root| canonical.starts_with(root));
@@ -320,7 +325,7 @@ pub fn resolve_artifact(
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| canonical.clone());
-        return Ok(ResolvedArtifact {
+        return Ok(ResolvedArtifactMeta {
             policy: ArtifactPolicy {
                 path: canonical,
                 main_roots,
@@ -330,12 +335,25 @@ pub fn resolve_artifact(
             },
             project_rel_path,
             is_scratch,
-            bytes,
         });
     }
     Err(ArtifactPolicyError::NotFound(
         last_error.unwrap_or_else(|| "artifact file not found".to_string()),
     ))
+}
+
+pub fn resolve_artifact(
+    req: &ArtifactResolutionRequest<'_>,
+) -> Result<ResolvedArtifact, ArtifactPolicyError> {
+    let meta = resolve_artifact_policy(req)?;
+    let bytes = pt_fleet::host_fs::read_bounded(&meta.policy.path, MAX_ARTIFACT_BYTES)
+        .map_err(|error| ArtifactPolicyError::ReadFailed(error.to_string()))?;
+    Ok(ResolvedArtifact {
+        policy: meta.policy,
+        project_rel_path: meta.project_rel_path,
+        is_scratch: meta.is_scratch,
+        bytes,
+    })
 }
 
 fn absolute_path(path: &Path) -> PathBuf {

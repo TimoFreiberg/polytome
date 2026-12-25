@@ -329,6 +329,17 @@ impl SessionSubscriber {
         self.lock_reducer().surviving_turns()
     }
 
+    pub fn session_dir(&self) -> Option<String> {
+        self.lock_reducer().session_dir()
+    }
+
+    pub fn set_remote_scratch_artifacts(
+        &self,
+        artifacts: Vec<pt_bridge::ArtifactEntry>,
+    ) -> Option<BridgeEvent> {
+        self.lock_reducer().set_remote_scratch_artifacts(artifacts)
+    }
+
     fn extract_projected_tool_meta(
         items: &[serde_json::Value],
         out: &mut HashMap<(u64, String), ProjectedToolResultMeta>,

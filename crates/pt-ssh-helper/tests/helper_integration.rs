@@ -685,7 +685,6 @@ async fn interactive_rpc_latency_stays_low_during_25mb_bulk_download_and_upload(
         .expect("wait helper");
     assert!(status.success());
 }
-
 #[cfg(unix)]
 #[tokio::test]
 async fn pty_interactive_echo_resize_exit_and_zero_orphans() {
@@ -877,6 +876,329 @@ async fn pty_interactive_echo_resize_exit_and_zero_orphans() {
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .expect("helper exit timeout")
+        .expect("wait helper");
+    assert!(status.success());
+}
+
+#[tokio::test]
+async fn scratch_scan_excludes_top_level_uploads() {
+    let (env, mut child, client) = spawn_helper_stdio("scratch-scan").await;
+    let session_dir = env.root.join("sessions-v1/s1");
+    let scratch = session_dir.join("scratch");
+    std::fs::create_dir_all(scratch.join("uploads/sub")).unwrap();
+    std::fs::create_dir_all(scratch.join("charts")).unwrap();
+    std::fs::write(scratch.join("report.html"), "<h1>hi</h1>").unwrap();
+    std::fs::write(scratch.join("charts/plot.svg"), "<svg/>").unwrap();
+    std::fs::write(scratch.join("uploads/attached.png"), [0x89, 0x50, 0x4E, 0x47]).unwrap();
+    std::fs::write(scratch.join("uploads/sub/doc.md"), "# uploaded").unwrap();
+
+    let resp = client
+        .request(ControlRequest::ScratchScan {
+            session_dir: session_dir.to_string_lossy().into_owned(),
+        })
+        .await
+        .expect("ScratchScan RPC");
+    match resp {
+        ControlResponse::ScratchScan { artifacts } => {
+            let keys: Vec<&str> = artifacts.iter().map(|a| a.artifact_key.as_str()).collect();
+            assert_eq!(keys, vec!["charts/plot.svg", "report.html"]);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .expect("helper exit timeout")
+        .expect("wait helper");
+    assert!(status.success());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn artifact_read_subasset_containment_cap_and_binary_roundtrip() {
+    use pt_host::MAX_ARTIFACT_BYTES;
+    use std::os::unix::fs::symlink;
+
+    let (env, mut child, client) = spawn_helper_stdio("artifact-subasset").await;
+    let data_dir = env.root.join("data");
+    let session_dir = data_dir.join("sessions-v1/s1");
+    let scratch_dir = session_dir.join("scratch");
+    let other_session_scratch = data_dir.join("sessions-v1/s2/scratch");
+    let outside = env.root.join("outside");
+    for d in [&scratch_dir, &other_session_scratch, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    std::fs::write(
+        scratch_dir.join("index.html"),
+        "<html><img src=\"logo.png\"></html>",
+    )
+    .unwrap();
+    let png_bytes: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF, 0xFE, 0x01, 0x7F, 0x80,
+    ];
+    std::fs::write(scratch_dir.join("logo.png"), &png_bytes).unwrap();
+    std::fs::write(scratch_dir.join("credential.json"), "{\"token\":\"secret\"}").unwrap();
+    std::fs::write(other_session_scratch.join("secret.txt"), "other-session").unwrap();
+    std::fs::write(outside.join("escape.txt"), "outside").unwrap();
+    symlink(
+        other_session_scratch.join("secret.txt"),
+        scratch_dir.join("cross-session.txt"),
+    )
+    .unwrap();
+    symlink(
+        outside.join("escape.txt"),
+        scratch_dir.join("escape-link.txt"),
+    )
+    .unwrap();
+    let huge_file = std::fs::File::create(scratch_dir.join("huge.bin")).unwrap();
+    huge_file
+        .set_len((MAX_ARTIFACT_BYTES + 1) as u64)
+        .unwrap();
+
+    // 1. Binary subasset round-trip
+    let sid = client.allocate_stream_id();
+    let mut inbound = client.register_inbound_stream(sid);
+    let resp = client
+        .request(ControlRequest::ArtifactReadSubasset {
+            stream_id: sid,
+            project_path: env.project_root.to_string_lossy().into_owned(),
+            declared_cwds: Vec::new(),
+            session_dir: Some(session_dir.to_string_lossy().into_owned()),
+            session_id: "s1".to_string(),
+            data_path: Some(data_dir.to_string_lossy().into_owned()),
+            artifact_path: "scratch/index.html".to_string(),
+            subasset_rel_path: "logo.png".to_string(),
+        })
+        .await
+        .expect("read binary subasset");
+    assert!(matches!(
+        resp,
+        ControlResponse::ArtifactStreamStarted { is_scratch: true, .. }
+    ));
+    let mut got = Vec::new();
+    while let Some(chunk) = inbound.next_chunk().await.expect("chunk") {
+        got.extend_from_slice(&chunk);
+    }
+    drop(inbound);
+    assert_eq!(got, png_bytes);
+
+    // 2. credential.json denied
+    let sid = client.allocate_stream_id();
+    let inb = client.register_inbound_stream(sid);
+    let err = client
+        .request(ControlRequest::ArtifactReadSubasset {
+            stream_id: sid,
+            project_path: env.project_root.to_string_lossy().into_owned(),
+            declared_cwds: Vec::new(),
+            session_dir: Some(session_dir.to_string_lossy().into_owned()),
+            session_id: "s1".to_string(),
+            data_path: Some(data_dir.to_string_lossy().into_owned()),
+            artifact_path: "scratch/index.html".to_string(),
+            subasset_rel_path: "credential.json".to_string(),
+        })
+        .await
+        .expect_err("credential.json must be denied");
+    drop(inb);
+    assert!(matches!(
+        err,
+        HelperClientError::Remote(HelperWireError::PathOutsideRoot { .. })
+    ));
+
+    // 3. Cross-session symlink denied
+    let sid = client.allocate_stream_id();
+    let inb = client.register_inbound_stream(sid);
+    let err = client
+        .request(ControlRequest::ArtifactReadSubasset {
+            stream_id: sid,
+            project_path: env.project_root.to_string_lossy().into_owned(),
+            declared_cwds: Vec::new(),
+            session_dir: Some(session_dir.to_string_lossy().into_owned()),
+            session_id: "s1".to_string(),
+            data_path: Some(data_dir.to_string_lossy().into_owned()),
+            artifact_path: "scratch/index.html".to_string(),
+            subasset_rel_path: "cross-session.txt".to_string(),
+        })
+        .await
+        .expect_err("cross-session symlink must be denied");
+    drop(inb);
+    assert!(matches!(
+        err,
+        HelperClientError::Remote(HelperWireError::PathOutsideRoot { .. })
+    ));
+
+    // 4. Outside symlink denied
+    let sid = client.allocate_stream_id();
+    let inb = client.register_inbound_stream(sid);
+    let err = client
+        .request(ControlRequest::ArtifactReadSubasset {
+            stream_id: sid,
+            project_path: env.project_root.to_string_lossy().into_owned(),
+            declared_cwds: Vec::new(),
+            session_dir: Some(session_dir.to_string_lossy().into_owned()),
+            session_id: "s1".to_string(),
+            data_path: Some(data_dir.to_string_lossy().into_owned()),
+            artifact_path: "scratch/index.html".to_string(),
+            subasset_rel_path: "escape-link.txt".to_string(),
+        })
+        .await
+        .expect_err("outside symlink must be denied");
+    drop(inb);
+    assert!(matches!(
+        err,
+        HelperClientError::Remote(HelperWireError::PathOutsideRoot { .. })
+    ));
+
+    // 5. >16 MiB file rejected with FileTooLarge
+    let sid = client.allocate_stream_id();
+    let inb = client.register_inbound_stream(sid);
+    let err = client
+        .request(ControlRequest::ArtifactReadSubasset {
+            stream_id: sid,
+            project_path: env.project_root.to_string_lossy().into_owned(),
+            declared_cwds: Vec::new(),
+            session_dir: Some(session_dir.to_string_lossy().into_owned()),
+            session_id: "s1".to_string(),
+            data_path: Some(data_dir.to_string_lossy().into_owned()),
+            artifact_path: "scratch/index.html".to_string(),
+            subasset_rel_path: "huge.bin".to_string(),
+        })
+        .await
+        .expect_err(">16 MiB subasset must be rejected");
+    drop(inb);
+    assert!(matches!(
+        err,
+        HelperClientError::Remote(HelperWireError::FileTooLarge { .. })
+    ));
+
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .expect("helper exit timeout")
+        .expect("wait helper");
+    assert!(status.success());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn export_session_streams_raw_binary_and_cleans_up_temp_dir_on_success_and_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (env, mut child, client) = spawn_helper_stdio("export-session").await;
+    let fixture_bin = env.root.join("fixture.bin");
+    let mut expected_bytes = Vec::with_capacity(200_000);
+    expected_bytes.extend_from_slice(&[0x1F, 0x8B, 0x08, 0x00, 0x00, 0xFF, 0xFE, 0x80]);
+    for i in 0..200_000usize {
+        expected_bytes.push((i % 251) as u8);
+    }
+    std::fs::write(&fixture_bin, &expected_bytes).unwrap();
+
+    let recorded_ok_path = env.root.join("recorded_ok_path.txt");
+    let recorded_fail_path = env.root.join("recorded_fail_path.txt");
+
+    let ok_script = env.root.join("fake-polytoken-ok.sh");
+    std::fs::write(
+        &ok_script,
+        format!(
+            "#!/bin/sh\n\
+             out=\"\"\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = \"--output-file\" ]; then shift; out=\"$1\"; fi\n\
+               shift\n\
+             done\n\
+             printf '%s' \"$out\" > {}\n\
+             cp {} \"$out\"\n",
+            recorded_ok_path.display(),
+            fixture_bin.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fail_script = env.root.join("fake-polytoken-fail.sh");
+    std::fs::write(
+        &fail_script,
+        format!(
+            "#!/bin/sh\n\
+             out=\"\"\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = \"--output-file\" ]; then shift; out=\"$1\"; fi\n\
+               shift\n\
+             done\n\
+             printf '%s' \"$out\" > {}\n\
+             printf 'partial' > \"$out\"\n\
+             echo 'simulated export failure' >&2\n\
+             exit 1\n",
+            recorded_fail_path.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Success path: streams exact binary bytes and removes remote temp dir afterwards.
+    let sid = client.allocate_stream_id();
+    let mut inbound = client.register_inbound_stream(sid);
+    let resp = client
+        .request(ControlRequest::ExportSessionStart {
+            stream_id: sid,
+            session_id: "sess-exp-1".to_string(),
+            format: "tar".to_string(),
+            data_path: None,
+            polytoken_bin: Some(ok_script.to_string_lossy().into_owned()),
+        })
+        .await
+        .expect("ExportSessionStart should succeed");
+    assert!(matches!(resp, ControlResponse::StreamStarted { .. }));
+
+    let mut received = Vec::new();
+    while let Some(chunk) = inbound.next_chunk().await.expect("export chunk") {
+        received.extend_from_slice(&chunk);
+    }
+    drop(inbound);
+    assert_eq!(received, expected_bytes);
+
+    let remote_tmp_file = PathBuf::from(std::fs::read_to_string(&recorded_ok_path).unwrap());
+    let remote_tmp_dir = remote_tmp_file.parent().unwrap().to_path_buf();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while remote_tmp_dir.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "remote export temp dir was not cleaned up after success: {}",
+            remote_tmp_dir.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!remote_tmp_file.exists());
+
+    // 2. Failure path: returns error and removes remote temp dir immediately.
+    let sid = client.allocate_stream_id();
+    let inb = client.register_inbound_stream(sid);
+    let err = client
+        .request(ControlRequest::ExportSessionStart {
+            stream_id: sid,
+            session_id: "sess-exp-fail".to_string(),
+            format: "html".to_string(),
+            data_path: None,
+            polytoken_bin: Some(fail_script.to_string_lossy().into_owned()),
+        })
+        .await
+        .expect_err("failing export-session must return error");
+    drop(inb);
+    assert!(err.to_string().contains("simulated export failure"));
+
+    let fail_tmp_file = PathBuf::from(std::fs::read_to_string(&recorded_fail_path).unwrap());
+    let fail_tmp_dir = fail_tmp_file.parent().unwrap();
+    assert!(
+        !fail_tmp_dir.exists(),
+        "remote export temp dir was not cleaned up on failure: {}",
+        fail_tmp_dir.display()
+    );
 
     drop(client);
     let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
