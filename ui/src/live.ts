@@ -373,6 +373,81 @@ function isTerminalTurnState(state: string): boolean {
   return state !== "in_progress";
 }
 
+type LifecycleMarker = Extract<TranscriptItem, { kind: "lifecycle_marker" }>;
+
+function compactionStateRank(
+  compaction: LifecycleMarker["compaction"],
+): number {
+  switch (compaction?.state) {
+    case "queued":
+      return 0;
+    case "running":
+      return 1;
+    case "retrying":
+      return 2;
+    case "completed":
+    case "cancelled":
+    case "discarded":
+    case "failed":
+      return 3;
+    default:
+      return -1;
+  }
+}
+
+function isStaleCompactionUpdate(
+  current: LifecycleMarker,
+  incoming: Omit<LifecycleMarker, "kind">,
+): boolean {
+  const curRank = compactionStateRank(current.compaction);
+  const nextRank = compactionStateRank(incoming.compaction);
+  if (curRank > nextRank) return true;
+  if (
+    current.compaction?.state === "retrying" &&
+    incoming.compaction?.state === "retrying" &&
+    incoming.compaction.attempt < current.compaction.attempt
+  ) {
+    return true;
+  }
+  if (
+    current.compaction?.state === "completed" &&
+    current.detail &&
+    !incoming.detail
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isNewerCompactionUpdate(
+  current: LifecycleMarker,
+  incoming: Omit<LifecycleMarker, "kind">,
+): boolean {
+  const curRank = compactionStateRank(current.compaction);
+  const nextRank = compactionStateRank(incoming.compaction);
+  if (nextRank > curRank) return true;
+  if (nextRank < curRank) return false;
+  if (
+    current.compaction?.state === "retrying" &&
+    incoming.compaction?.state === "retrying"
+  ) {
+    return incoming.compaction.attempt > current.compaction.attempt;
+  }
+  if (current.compaction?.state === "completed") {
+    return !current.detail && !!incoming.detail;
+  }
+  return false;
+}
+
+function isAnonymousQueuedCompaction(item: TranscriptItem): boolean {
+  return (
+    item.kind === "lifecycle_marker" &&
+    item.marker_type === "compaction" &&
+    item.compaction?.state === "queued" &&
+    item.compaction.compaction_id === null
+  );
+}
+
 function transcriptItemIdentity(item: TranscriptItem): string {
   if (item.kind === "turn") return "turn:" + item.turn_id;
   if (item.kind === "lifecycle_marker") return "marker:" + item.id;
@@ -550,19 +625,63 @@ export function createSessionViewsStore(opts?: {
           set(id, "transcript", (t) => t.filter((_, i) => i !== idx));
           break;
         }
+        const destIdx =
+          e.marker.id !== e.marker_id
+            ? views[id].transcript.findIndex(
+                (item) =>
+                  item.kind === "lifecycle_marker" && item.id === e.marker!.id,
+              )
+            : -1;
+        if (destIdx >= 0 && destIdx !== idx) {
+          const dest = views[id].transcript[destIdx];
+          batch(() => {
+            if (
+              dest.kind === "lifecycle_marker" &&
+              isNewerCompactionUpdate(dest, e.marker!)
+            ) {
+              set(
+                id,
+                "transcript",
+                destIdx,
+                reconcile({ kind: "lifecycle_marker" as const, ...e.marker! }),
+              );
+            }
+            set(id, "transcript", (t) => t.filter((_, i) => i !== idx));
+          });
+          break;
+        }
         const current = views[id].transcript[idx];
-        if (isReplayAfterSnapshot && current.kind === "lifecycle_marker" &&
-            current.compaction?.state === "completed" && current.detail && !e.marker.detail) break;
-        set(id, "transcript", idx, reconcile({ kind: "lifecycle_marker" as const, ...e.marker }));
+        if (
+          isReplayAfterSnapshot &&
+          current.kind === "lifecycle_marker" &&
+          isStaleCompactionUpdate(current, e.marker)
+        ) {
+          break;
+        }
+        set(
+          id,
+          "transcript",
+          idx,
+          reconcile({ kind: "lifecycle_marker" as const, ...e.marker }),
+        );
         break;
       }
       case "session_transcript_appended": {
         set(id, "transcript", (t) => {
           if (!isReplayAfterSnapshot) return [...t, ...e.items];
           const seen = new Set(t.map(transcriptItemIdentity));
-          const fresh = e.items.filter(
-            (item) => !seen.has(transcriptItemIdentity(item)),
-          );
+          let hasAnonymousQueued = t.some(isAnonymousQueuedCompaction);
+          const fresh: TranscriptItem[] = [];
+          for (const item of e.items) {
+            const identity = transcriptItemIdentity(item);
+            if (seen.has(identity)) continue;
+            if (isAnonymousQueuedCompaction(item)) {
+              if (hasAnonymousQueued) continue;
+              hasAnonymousQueued = true;
+            }
+            seen.add(identity);
+            fresh.push(item);
+          }
           return fresh.length ? [...t, ...fresh] : t;
         });
         break;

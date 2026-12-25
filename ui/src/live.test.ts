@@ -348,6 +348,256 @@ describe("createSessionViewsStore", () => {
       merge: true,
     });
   });
+
+  it("deduplicates compaction rename replay when the snapshot already contains the permanent ID", () => {
+    const store = createSessionViewsStore();
+    const id = "local:compaction-replay";
+    const snap = makeSnapshot(id);
+    snap.transcript = [
+      {
+        kind: "lifecycle_marker",
+        id: "compaction-cmp-1",
+        marker_type: "compaction",
+        label: "Compacting context",
+        compaction: {
+          compaction_id: "cmp-1",
+          started_at_ms: 1500,
+          elapsed_ms: null,
+          before_pct: 82,
+          state: "running",
+          reason: "manual",
+        },
+      },
+    ];
+    store.replace(id, snap);
+
+    // Replay buffered append of the temporary ID-less queued marker.
+    store.applyEvent(
+      id,
+      {
+        type: "session_transcript_appended",
+        session_key: id,
+        items: [
+          {
+            kind: "lifecycle_marker",
+            id: "queued-1000-0",
+            marker_type: "compaction",
+            label: "Compaction queued",
+            compaction: {
+              compaction_id: null,
+              started_at_ms: null,
+              elapsed_ms: null,
+              before_pct: null,
+              state: "queued",
+            },
+          },
+        ],
+      },
+      true,
+    );
+
+    // Replay buffered promotion renaming queued-1000-0 -> compaction-cmp-1.
+    store.applyEvent(
+      id,
+      {
+        type: "session_compaction_updated",
+        session_key: id,
+        marker_id: "queued-1000-0",
+        marker: {
+          id: "compaction-cmp-1",
+          marker_type: "compaction",
+          label: "Compacting context",
+          compaction: {
+            compaction_id: "cmp-1",
+            started_at_ms: 1200,
+            elapsed_ms: null,
+            before_pct: 79,
+            state: "running",
+            reason: "manual",
+          },
+        },
+      },
+      true,
+    );
+
+    expect(store.views[id]!.transcript).toHaveLength(1);
+    expect(store.views[id]!.transcript[0]).toMatchObject({
+      kind: "lifecycle_marker",
+      id: "compaction-cmp-1",
+      compaction: {
+        compaction_id: "cmp-1",
+        started_at_ms: 1500,
+        before_pct: 82,
+        state: "running",
+      },
+    });
+
+    // Subsequent live completion mutates the single row cleanly (no stale running row left behind).
+    store.applyEvent(id, {
+      type: "session_compaction_updated",
+      session_key: id,
+      marker_id: "compaction-cmp-1",
+      marker: {
+        id: "compaction-cmp-1",
+        marker_type: "compaction",
+        label: "Context compacted",
+        detail: { summary: "Compacted cleanly." },
+        compaction: {
+          compaction_id: "cmp-1",
+          started_at_ms: 1500,
+          elapsed_ms: 2100,
+          before_pct: 82,
+          state: "completed",
+          preserved_files_count: 2,
+          todos_count: 1,
+          after_pct: 31,
+        },
+      },
+    });
+
+    expect(store.views[id]!.transcript).toHaveLength(1);
+    expect(store.views[id]!.transcript[0]).toMatchObject({
+      kind: "lifecycle_marker",
+      id: "compaction-cmp-1",
+      label: "Context compacted",
+      detail: { summary: "Compacted cleanly." },
+      compaction: { state: "completed", after_pct: 31 },
+    });
+  });
+
+  it("keeps a newer completed snapshot row when replaying an older compaction promotion rename", () => {
+    const store = createSessionViewsStore();
+    const id = "local:compaction-replay-completed";
+    const snap = makeSnapshot(id);
+    snap.transcript = [
+      {
+        kind: "lifecycle_marker",
+        id: "compaction-cmp-2",
+        marker_type: "compaction",
+        label: "Context compacted",
+        detail: { summary: "Snapshot summary." },
+        compaction: {
+          compaction_id: "cmp-2",
+          started_at_ms: 1500,
+          elapsed_ms: 1800,
+          before_pct: 85,
+          state: "completed",
+          preserved_files_count: 3,
+          todos_count: 0,
+          after_pct: 28,
+        },
+      },
+    ];
+    store.replace(id, snap);
+
+    store.applyEvent(
+      id,
+      {
+        type: "session_transcript_appended",
+        session_key: id,
+        items: [
+          {
+            kind: "lifecycle_marker",
+            id: "queued-1000-0",
+            marker_type: "compaction",
+            label: "Compaction queued",
+            compaction: {
+              compaction_id: null,
+              started_at_ms: null,
+              elapsed_ms: null,
+              before_pct: null,
+              state: "queued",
+            },
+          },
+        ],
+      },
+      true,
+    );
+
+    store.applyEvent(
+      id,
+      {
+        type: "session_compaction_updated",
+        session_key: id,
+        marker_id: "queued-1000-0",
+        marker: {
+          id: "compaction-cmp-2",
+          marker_type: "compaction",
+          label: "Compacting context",
+          compaction: {
+            compaction_id: "cmp-2",
+            started_at_ms: 1500,
+            elapsed_ms: null,
+            before_pct: 85,
+            state: "running",
+            reason: "manual",
+          },
+        },
+      },
+      true,
+    );
+
+    expect(store.views[id]!.transcript).toHaveLength(1);
+    expect(store.views[id]!.transcript[0]).toMatchObject({
+      kind: "lifecycle_marker",
+      id: "compaction-cmp-2",
+      label: "Context compacted",
+      detail: { summary: "Snapshot summary." },
+      compaction: { state: "completed", after_pct: 28 },
+    });
+  });
+
+  it("deduplicates replayed anonymous queued compaction appends when one already exists", () => {
+    const store = createSessionViewsStore();
+    const id = "local:compaction-queued-replay";
+    const snap = makeSnapshot(id);
+    snap.transcript = [
+      {
+        kind: "lifecycle_marker",
+        id: "queued-1000-0",
+        marker_type: "compaction",
+        label: "Compaction queued",
+        compaction: {
+          compaction_id: null,
+          started_at_ms: null,
+          elapsed_ms: null,
+          before_pct: null,
+          state: "queued",
+        },
+      },
+    ];
+    store.replace(id, snap);
+
+    store.applyEvent(
+      id,
+      {
+        type: "session_transcript_appended",
+        session_key: id,
+        items: [
+          {
+            kind: "lifecycle_marker",
+            id: "queued-1005-0",
+            marker_type: "compaction",
+            label: "Compaction queued",
+            compaction: {
+              compaction_id: null,
+              started_at_ms: null,
+              elapsed_ms: null,
+              before_pct: null,
+              state: "queued",
+            },
+          },
+        ],
+      },
+      true,
+    );
+
+    expect(store.views[id]!.transcript).toHaveLength(1);
+    expect(store.views[id]!.transcript[0]).toMatchObject({
+      kind: "lifecycle_marker",
+      id: "queued-1000-0",
+    });
+  });
 });
 
 describe("live() local draft archive/restore (H1) and retarget (M6)", () => {
