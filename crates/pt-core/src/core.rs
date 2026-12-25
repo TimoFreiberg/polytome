@@ -64,7 +64,7 @@ use pt_host::artifact_policy::{
     resolve_artifact, session_scratch_root as host_session_scratch_root, ArtifactResolutionRequest,
 };
 use pt_host::config_watch::{ConfigWatcherHandle, DEFAULT_CONFIG_WATCH_DEBOUNCE};
-use pt_host::prompt_history::{ensure_local_host, PromptHistoryStore};
+use pt_host::prompt_history::PromptHistoryStore;
 use pt_host::pty::{PtyError, PtyManager};
 use pt_host::stream_hub::StreamHub;
 use pt_host::watcher::{FsWatcherManager, WatcherError};
@@ -8478,7 +8478,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 runtime_from_local(discovered)
             } else if let Some(alias) = host_id.strip_prefix("ssh:") {
                 let config = ssh_config(inner, alias).await?;
-                let provider = SshHostProvider::new(config, inner.ssh_runner.clone());
+                let provider = SshHostProvider::new(config.clone(), inner.ssh_runner.clone());
                 let discovered = provider
                     .create_session(
                         trimmed_path,
@@ -8488,6 +8488,22 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     )
                     .await
                     .map_err(fleet_error_to_rpc)?;
+                if let Some(prompt) = initial_prompt
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    let project_path = if discovered.summary.project_path.trim().is_empty() {
+                        trimmed_path.to_owned()
+                    } else {
+                        discovered.summary.project_path.clone()
+                    };
+                    inner.helpers.record_accepted_remote(
+                        host_id.clone(),
+                        Some(config),
+                        project_path,
+                        prompt.to_owned(),
+                    );
+                }
                 runtime_from_ssh(discovered)
             } else {
                 return Err(rpc_error(
@@ -9018,18 +9034,27 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             }
             inner.emit_sessions_updated().await;
             if !text.trim().is_empty() {
-                let local_project = {
+                let target = {
                     let fleet = inner.fleet.lock().await;
                     fleet
                         .sessions
                         .get(&session_key)
-                        .filter(|rt| rt.summary.host_id == "local")
-                        .map(|rt| rt.summary.project_path.clone())
-                        .filter(|p| !p.trim().is_empty())
+                        .map(|rt| (rt.summary.host_id.clone(), rt.summary.project_path.clone()))
+                        .filter(|(_, p)| !p.trim().is_empty())
                 };
-                if let Some(project_path) = local_project {
-                    let expanded = expand_tilde_local(&project_path);
-                    inner.prompt_history.record_accepted(expanded, text);
+                if let Some((host_id, project_path)) = target {
+                    if host_id == "local" {
+                        let expanded = expand_tilde_local(&project_path);
+                        inner.prompt_history.record_accepted(expanded, text);
+                    } else {
+                        let config = match host_id.strip_prefix("ssh:") {
+                            Some(alias) => ssh_config_opt(inner, alias).await,
+                            None => None,
+                        };
+                        inner
+                            .helpers
+                            .record_accepted_remote(host_id, config, project_path, text);
+                    }
                 }
             }
             let disposition = if accepted.queued_item.is_some() {
@@ -10491,7 +10516,11 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             project_path,
             host_id,
         } => {
-            ensure_local_host(host_id.as_deref())?;
+            let host = host_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("local");
             let trimmed = project_path.trim();
             if trimmed.is_empty() {
                 return Err(rpc_error(
@@ -10499,11 +10528,22 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     "project_path must not be empty",
                 ));
             }
-            let expanded = expand_tilde_local(trimmed);
-            let store = inner.prompt_history.clone();
-            let resp = tokio::task::spawn_blocking(move || store.read(&expanded))
-                .await
-                .map_err(|err| rpc_error("internal_error", err.to_string()))?;
+            let resp = if host == "local" {
+                let expanded = expand_tilde_local(trimmed);
+                let store = inner.prompt_history.clone();
+                tokio::task::spawn_blocking(move || store.read(&expanded))
+                    .await
+                    .map_err(|err| rpc_error("internal_error", err.to_string()))?
+            } else {
+                let config = match host.strip_prefix("ssh:") {
+                    Some(alias) => ssh_config_opt(inner, alias).await,
+                    None => None,
+                };
+                inner
+                    .helpers
+                    .prompt_history_read(host, config.as_ref(), trimmed)
+                    .await?
+            };
             encode(resp)
         }
         BridgeRequest::AppendPromptHistory {
@@ -10511,7 +10551,11 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             text,
             host_id,
         } => {
-            ensure_local_host(host_id.as_deref())?;
+            let host = host_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("local");
             let trimmed = project_path.trim();
             if trimmed.is_empty() {
                 return Err(rpc_error(
@@ -10519,11 +10563,22 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     "project_path must not be empty",
                 ));
             }
-            let expanded = expand_tilde_local(trimmed);
-            let store = inner.prompt_history.clone();
-            let resp = tokio::task::spawn_blocking(move || store.append(&expanded, &text))
-                .await
-                .map_err(|err| rpc_error("internal_error", err.to_string()))??;
+            let resp = if host == "local" {
+                let expanded = expand_tilde_local(trimmed);
+                let store = inner.prompt_history.clone();
+                tokio::task::spawn_blocking(move || store.append(&expanded, &text))
+                    .await
+                    .map_err(|err| rpc_error("internal_error", err.to_string()))??
+            } else {
+                let config = match host.strip_prefix("ssh:") {
+                    Some(alias) => ssh_config_opt(inner, alias).await,
+                    None => None,
+                };
+                inner
+                    .helpers
+                    .prompt_history_append(host, config.as_ref(), trimmed, &text, None)
+                    .await?
+            };
             encode(resp)
         }
         BridgeRequest::ShowDesktopNotification {

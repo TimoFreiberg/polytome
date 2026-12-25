@@ -1951,7 +1951,7 @@ export function Composer(p: {
     identity = sharedHistoryIdentity(pm),
   ) {
     const reqSeq = ++reverseSearchReqSeq;
-    if (pm.path && pm.hostId === "local") {
+    if (pm.path) {
       void call({
         type: "get_prompt_history",
         project_path: pm.path,

@@ -5862,3 +5862,384 @@ async fn core_rpc_remote_watch_events_overflow_and_reconnect_rescan() {
         Some(StreamFrame::Closed { .. })
     ));
 }
+
+#[tokio::test]
+async fn core_rpc_ssh_prompt_history_and_record_accepted_via_helper() {
+    use pt_fleet::{
+        BoxFuture, FleetError, SshExecStream, SshOutput, SshRunner, TunnelStream,
+    };
+    use pt_host::prompt_history::{PromptHistoryStore, PROMPT_HISTORY_DIR_NAME};
+    use pt_host::{
+        read_frame, write_ready_marker, ControlRequest, ControlResponse, Frame, FrameKind,
+        FrameWriter, HelperWireError, HELPER_PROTOCOL_VERSION, MAX_FRAME_BYTES,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct PromptHistorySshRunner {
+        remote_config_dir: PathBuf,
+        remote_data_dir_devbox: PathBuf,
+        remote_data_dir_no_helper: PathBuf,
+        devbox_session_id: String,
+        no_helper_session_id: String,
+        helper_spawn_count: Arc<AtomicUsize>,
+    }
+
+    impl SshRunner for PromptHistorySshRunner {
+        fn run_command<'a>(
+            &'a self,
+            alias: &'a str,
+            command: &'a str,
+        ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+            let alias = alias.to_string();
+            let command = command.to_string();
+            let devbox_sid = self.devbox_session_id.clone();
+            let no_helper_sid = self.no_helper_session_id.clone();
+            let remote_data_dir = if alias == "devbox" {
+                self.remote_data_dir_devbox.clone()
+            } else {
+                self.remote_data_dir_no_helper.clone()
+            };
+            Box::pin(async move {
+                if command.contains(" new --no-attach") {
+                    let sid = if alias == "devbox" {
+                        devbox_sid
+                    } else {
+                        no_helper_sid
+                    };
+                    return Ok(SshOutput {
+                        status: Some(0),
+                        stdout: format!("session_id: {sid}\n"),
+                        stderr: String::new(),
+                    });
+                }
+                // Run the discovery shell script locally against our isolated remote_data_dir.
+                let out = tokio::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(&command)
+                    .env("POLYTOKEN_DATA_PATH", &remote_data_dir)
+                    .output()
+                    .await
+                    .map_err(|err| FleetError::Ssh(err.to_string()))?;
+                Ok(SshOutput {
+                    status: out.status.code(),
+                    stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                })
+            })
+        }
+
+        fn open_tunnel<'a>(
+            &'a self,
+            _alias: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+            Box::pin(async move {
+                let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .map_err(|err| FleetError::Ssh(err.to_string()))?;
+                Ok(Box::new(stream) as Box<dyn TunnelStream>)
+            })
+        }
+
+        fn spawn_exec_stream<'a>(
+            &'a self,
+            alias: &'a str,
+            _script: &'a str,
+        ) -> BoxFuture<'a, Result<SshExecStream, FleetError>> {
+            let alias = alias.to_string();
+            let remote_config_dir = self.remote_config_dir.clone();
+            let helper_spawn_count = Arc::clone(&self.helper_spawn_count);
+            Box::pin(async move {
+                if alias == "no-helper" {
+                    return Err(FleetError::Ssh(
+                        "duplex exec stream not supported in test".into(),
+                    ));
+                }
+
+                helper_spawn_count.fetch_add(1, Ordering::SeqCst);
+                let (client_read, mut server_write) = tokio::io::duplex(64 * 1024);
+                let (mut server_read, client_write) = tokio::io::duplex(64 * 1024);
+
+                tokio::spawn(async move {
+                    if write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let (writer, writer_handle) = FrameWriter::spawn(server_write, MAX_FRAME_BYTES);
+                    let store = PromptHistoryStore::new(Some(
+                        remote_config_dir.join(PROMPT_HISTORY_DIR_NAME),
+                    ));
+
+                    while let Ok(Some(frame)) = read_frame(&mut server_read, MAX_FRAME_BYTES).await
+                    {
+                        if frame.kind != FrameKind::ControlRequest {
+                            continue;
+                        }
+                        let req: ControlRequest = match serde_json::from_slice(&frame.payload) {
+                            Ok(r) => r,
+                            Err(_) => break,
+                        };
+                        let result: Result<ControlResponse, HelperWireError> = match req {
+                            ControlRequest::Hello { .. } => Ok(ControlResponse::Hello {
+                                protocol_version: HELPER_PROTOCOL_VERSION,
+                                pid: std::process::id(),
+                                os: std::env::consts::OS.to_string(),
+                                arch: std::env::consts::ARCH.to_string(),
+                                home_dir: None,
+                                config_root: Some(
+                                    remote_config_dir.to_string_lossy().into_owned(),
+                                ),
+                            }),
+                            ControlRequest::PromptHistoryRead { project_path, .. } => {
+                                let resp = store.read(std::path::Path::new(&project_path));
+                                Ok(ControlResponse::PromptHistoryRead(resp))
+                            }
+                            ControlRequest::PromptHistoryAppend {
+                                project_path,
+                                prompt,
+                                entry_id,
+                                ..
+                            } => store
+                                .append_with_entry_id(
+                                    std::path::Path::new(&project_path),
+                                    &prompt,
+                                    entry_id.as_deref(),
+                                )
+                                .map(ControlResponse::PromptHistoryAppend)
+                                .map_err(|err| HelperWireError::Io {
+                                    message: err.message,
+                                }),
+                            other => Err(HelperWireError::Unsupported {
+                                message: format!("unexpected request: {other:?}"),
+                            }),
+                        };
+                        let out = match result {
+                            Ok(resp) => Frame::json(FrameKind::ControlResponse, frame.id, &resp),
+                            Err(err) => Frame::json(FrameKind::ControlError, frame.id, &err),
+                        };
+                        if let Ok(out_frame) = out {
+                            if writer.send_high(out_frame).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    writer.mark_closed();
+                    drop(writer);
+                    let _ = writer_handle.await;
+                });
+
+                Ok(SshExecStream::from_parts(
+                    Box::new(client_read),
+                    Box::new(client_write),
+                ))
+            })
+        }
+    }
+
+    let tmp = TempDir::new("ssh-prompt-history");
+    let state_dir = tmp.path().join("state");
+    let local_data_dir = tmp.path().join("local-data");
+    let remote_config_dir = tmp.path().join("remote-config");
+    let remote_data_dir_devbox = tmp.path().join("remote-data-devbox");
+    let remote_data_dir_no_helper = tmp.path().join("remote-data-no-helper");
+    let remote_project = tmp.path().join("remote-project");
+    for dir in [
+        &state_dir,
+        &local_data_dir,
+        &remote_config_dir,
+        &remote_data_dir_devbox.join("sessions-v1"),
+        &remote_data_dir_no_helper.join("sessions-v1"),
+        &remote_project,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let devbox_sim = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0sshhist01")
+            .with_project_path(remote_project.to_string_lossy())
+            .with_title("Remote Helper Session"),
+    )
+    .await
+    .expect("start devbox sim");
+    devbox_sim
+        .write_session_files(&remote_data_dir_devbox.join("sessions-v1"))
+        .unwrap();
+
+    let no_helper_sim = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0sshhist02")
+            .with_project_path(remote_project.to_string_lossy())
+            .with_title("Remote Agentless Session"),
+    )
+    .await
+    .expect("start no-helper sim");
+    no_helper_sim
+        .write_session_files(&remote_data_dir_no_helper.join("sessions-v1"))
+        .unwrap();
+
+    let helper_spawn_count = Arc::new(AtomicUsize::new(0));
+    let runner = Arc::new(PromptHistorySshRunner {
+        remote_config_dir: remote_config_dir.clone(),
+        remote_data_dir_devbox: remote_data_dir_devbox.clone(),
+        remote_data_dir_no_helper: remote_data_dir_no_helper.clone(),
+        devbox_session_id: "0sshhist01".to_string(),
+        no_helper_session_id: "0sshhist02".to_string(),
+        helper_spawn_count: Arc::clone(&helper_spawn_count),
+    });
+
+    let core = Core::with_ssh_runner(core_options(&state_dir, &local_data_dir), runner)
+        .await
+        .expect("core");
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "configure_ssh_hosts",
+                "hosts": [
+                    {
+                        "alias": "devbox",
+                        "data_path": remote_data_dir_devbox.to_string_lossy()
+                    },
+                    {
+                        "alias": "no-helper",
+                        "data_path": remote_data_dir_no_helper.to_string_lossy()
+                    }
+                ]
+            }))
+            .await,
+    );
+
+    let project_str = remote_project.to_string_lossy().into_owned();
+
+    // 1. Missing-helper SSH host degrades cleanly to `unsupported_remote` for explicit RPCs.
+    let missing_read_resp = core
+        .rpc(json!({
+            "type": "get_prompt_history",
+            "host_id": "ssh:no-helper",
+            "project_path": &project_str
+        }))
+        .await;
+    let missing_read = expect_err(&missing_read_resp);
+    assert_eq!(missing_read["code"], json!("unsupported_remote"));
+
+    let missing_append_resp = core
+        .rpc(json!({
+            "type": "append_prompt_history",
+            "host_id": "ssh:no-helper",
+            "project_path": &project_str,
+            "text": "should fail cleanly"
+        }))
+        .await;
+    let missing_append = expect_err(&missing_append_resp);
+    assert_eq!(missing_append["code"], json!("unsupported_remote"));
+
+    // 2. Helper-backed SSH host serves explicit append + read under the remote config root.
+    let appended_resp = core
+        .rpc(json!({
+            "type": "append_prompt_history",
+            "host_id": "ssh:devbox",
+            "project_path": &project_str,
+            "text": "explicit remote append"
+        }))
+        .await;
+    let appended = expect_ok(&appended_resp);
+    assert_eq!(appended["appended"], json!(true));
+    assert_eq!(helper_spawn_count.load(Ordering::SeqCst), 1);
+
+    let read_back_resp = core
+        .rpc(json!({
+            "type": "get_prompt_history",
+            "host_id": "ssh:devbox",
+            "project_path": &project_str
+        }))
+        .await;
+    let read_back = expect_ok(&read_back_resp);
+    assert_eq!(read_back["entries"], json!(["explicit remote append"]));
+
+    // 3. Call site #1 (`create_session` with `initial_prompt`) records into remote history.
+    let created_devbox_resp = core
+        .rpc(json!({
+            "type": "create_session",
+            "host_id": "ssh:devbox",
+            "project_path": &project_str,
+            "initial_prompt": "initial remote prompt"
+        }))
+        .await;
+    let created_devbox = expect_ok(&created_devbox_resp);
+    let devbox_key = created_devbox["session"]["session_key"]
+        .as_str()
+        .expect("devbox session_key")
+        .to_string();
+
+    // 4. Call site #2 (`send_prompt`) records into remote history.
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "send_prompt",
+                "session_key": &devbox_key,
+                "client_draft_id": "draft-devbox-1",
+                "text": "followup remote prompt"
+            }))
+            .await,
+    );
+
+    // Wait briefly for the background FIFO remote recorder to flush both prompts.
+    let expected_remote = vec![
+        "explicit remote append".to_string(),
+        "initial remote prompt".to_string(),
+        "followup remote prompt".to_string(),
+    ];
+    let remote_store =
+        PromptHistoryStore::new(Some(remote_config_dir.join(PROMPT_HISTORY_DIR_NAME)));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if remote_store.read(&remote_project).entries == expected_remote {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected remote prompt history {expected_remote:?}, got {:?}",
+            remote_store.read(&remote_project).entries
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Confirm local prompt history store was never polluted by remote SSH prompts.
+    let local_store = PromptHistoryStore::from_core_dirs(Some(&local_data_dir), None);
+    assert!(local_store.read(&remote_project).entries.is_empty());
+
+    // 5. Missing-helper SSH host still succeeds on `create_session` and `send_prompt`
+    //    (graceful degradation: skips history recording without breaking chat).
+    let created_agentless_resp = core
+        .rpc(json!({
+            "type": "create_session",
+            "host_id": "ssh:no-helper",
+            "project_path": &project_str,
+            "initial_prompt": "agentless initial prompt"
+        }))
+        .await;
+    let created_agentless = expect_ok(&created_agentless_resp);
+    let agentless_key = created_agentless["session"]["session_key"]
+        .as_str()
+        .expect("agentless session_key")
+        .to_string();
+
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "send_prompt",
+                "session_key": &agentless_key,
+                "client_draft_id": "draft-agentless-1",
+                "text": "agentless followup prompt"
+            }))
+            .await,
+    );
+
+    // Ensure no agentless prompts leaked into the devbox or local stores.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(remote_store.read(&remote_project).entries, expected_remote);
+    assert!(local_store.read(&remote_project).entries.is_empty());
+}

@@ -12,14 +12,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use pt_bridge::{FsWatchEvent, StreamFrame};
+use pt_bridge::{FsWatchEvent, RpcError, StreamFrame};
 use pt_fleet::{home_dir, resolve_polytoken_config_root, HostFs, LocalHostFs};
+use pt_host::prompt_history::PROMPT_HISTORY_DIR_NAME;
 use pt_host::{
     read_frame, write_ready_marker, ControlRequest, ControlResponse, Frame, FrameKind, FrameWriter,
-    FsWatcherManager, HelperEvent, HelperWireError, OutboundStreamSender, ProtocolError,
-    PtyManager, ResolveTranscriptOptions, StreamHub, StreamSubscription, WriteQueueError,
-    BULK_CHUNK_BYTES, DEFAULT_STREAM_WINDOW_BYTES, HELPER_PROTOCOL_VERSION, MAX_FRAME_BYTES,
-    MAX_IN_FLIGHT_REQUESTS, STREAM_WINDOW_LOW_WATER,
+    FsWatcherManager, HelperEvent, HelperWireError, OutboundStreamSender, PromptHistoryStore,
+    ProtocolError, PtyManager, ResolveTranscriptOptions, StreamHub, StreamSubscription,
+    WriteQueueError, BULK_CHUNK_BYTES, DEFAULT_STREAM_WINDOW_BYTES, HELPER_PROTOCOL_VERSION,
+    MAX_FRAME_BYTES, MAX_IN_FLIGHT_REQUESTS, STREAM_WINDOW_LOW_WATER,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::BufReader;
@@ -179,6 +180,7 @@ struct ServerState {
     pty_manager: Arc<PtyManager>,
     fs_watchers: Arc<FsWatcherManager>,
     watch_forwarders: Mutex<HashMap<String, JoinHandle<()>>>,
+    default_config_path_override: Mutex<Option<PathBuf>>,
 }
 
 struct DownloadRequestCleanup {
@@ -211,6 +213,7 @@ impl ServerState {
             pty_manager,
             fs_watchers,
             watch_forwarders: Mutex::new(HashMap::new()),
+            default_config_path_override: Mutex::new(None),
         }
     }
 
@@ -262,6 +265,28 @@ impl ServerState {
         }
     }
 
+    fn set_default_config_path_override(&self, path: Option<PathBuf>) {
+        *self
+            .default_config_path_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
+    }
+
+    fn prompt_history_store(&self, config_path_override: Option<&str>) -> PromptHistoryStore {
+        let effective_override = config_path_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(expand_tilde_remote)
+            .or_else(|| {
+                self.default_config_path_override
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            });
+        let base_dir = resolve_polytoken_config_root(effective_override.as_deref(), None)
+            .map(|cfg| cfg.config_dir.join(PROMPT_HISTORY_DIR_NAME));
+        PromptHistoryStore::new(base_dir)
+    }
     fn register_inbound_stream(&self, stream_id: u64) -> mpsc::Receiver<InboundStreamEvent> {
         let (tx, rx) = mpsc::channel(INBOUND_UPLOAD_QUEUE_CAPACITY);
         self.inbound_streams
@@ -706,8 +731,14 @@ async fn dispatch_request(
                 });
             }
             let home = Some(home_dir().to_string_lossy().into_owned());
-            let config_override_path = config_path_override.as_deref().map(std::path::Path::new);
-            let resolved_config = resolve_polytoken_config_root(config_override_path, None);
+            let config_override_path = config_path_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(expand_tilde_remote);
+            state.set_default_config_path_override(config_override_path.clone());
+            let resolved_config =
+                resolve_polytoken_config_root(config_override_path.as_deref(), None);
             Ok(RequestOutcome::ok(ControlResponse::Hello {
                 protocol_version: HELPER_PROTOCOL_VERSION,
                 pid: std::process::id(),
@@ -1115,9 +1146,81 @@ async fn dispatch_request(
                 .collect();
             Ok(RequestOutcome::ok(ControlResponse::PtyList { terminals }))
         }
+        ControlRequest::PromptHistoryRead {
+            project_path,
+            config_path_override,
+        } => {
+            let trimmed = project_path.trim();
+            if trimmed.is_empty() {
+                return Err(HelperWireError::InvalidArgument {
+                    message: "project_path must not be empty".to_string(),
+                });
+            }
+            let project = expand_tilde_remote(trimmed);
+            let store = state.prompt_history_store(config_path_override.as_deref());
+            let resp = tokio::task::spawn_blocking(move || store.read(&project))
+                .await
+                .map_err(|err| HelperWireError::Internal {
+                    message: err.to_string(),
+                })?;
+            Ok(RequestOutcome::ok(ControlResponse::PromptHistoryRead(resp)))
+        }
+        ControlRequest::PromptHistoryAppend {
+            project_path,
+            prompt,
+            entry_id,
+            config_path_override,
+        } => {
+            let trimmed = project_path.trim();
+            if trimmed.is_empty() {
+                return Err(HelperWireError::InvalidArgument {
+                    message: "project_path must not be empty".to_string(),
+                });
+            }
+            let project = expand_tilde_remote(trimmed);
+            let store = state.prompt_history_store(config_path_override.as_deref());
+            let resp = tokio::task::spawn_blocking(move || {
+                store.append_with_entry_id(&project, &prompt, entry_id.as_deref())
+            })
+            .await
+            .map_err(|err| HelperWireError::Internal {
+                message: err.to_string(),
+            })?
+            .map_err(rpc_error_to_wire_error)?;
+            Ok(RequestOutcome::ok(ControlResponse::PromptHistoryAppend(
+                resp,
+            )))
+        }
         other => Err(HelperWireError::Unsupported {
             message: format!("helper operation not implemented in this slice: {other:?}"),
         }),
+    }
+}
+
+fn expand_tilde_remote(raw: &str) -> PathBuf {
+    if raw == "~" {
+        home_dir()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home_dir().join(rest)
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+fn rpc_error_to_wire_error(err: RpcError) -> HelperWireError {
+    match err.code.as_str() {
+        "unsupported_remote" => HelperWireError::Unsupported {
+            message: err.message,
+        },
+        "invalid_argument" => HelperWireError::InvalidArgument {
+            message: err.message,
+        },
+        "io_error" => HelperWireError::Io {
+            message: err.message,
+        },
+        _ => HelperWireError::Internal {
+            message: err.message,
+        },
     }
 }
 

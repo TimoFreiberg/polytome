@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use pt_bridge::{
-    FsWatchEvent, FsWatchEventKind, FsWatchResponse, SshHostConfig, TerminalAttachResponse,
-    TerminalInfo,
+    AppendPromptHistoryResponse, FsWatchEvent, FsWatchEventKind, FsWatchResponse,
+    PromptHistoryResponse, RpcError, SshHostConfig, TerminalAttachResponse, TerminalInfo,
 };
 use pt_fleet::{FleetError, HostFsError, SshRunner};
 use pt_host::{
@@ -26,7 +26,7 @@ use pt_host::{
     HELPER_PROTOCOL_VERSION,
 };
 use thiserror::Error;
-use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -34,6 +34,7 @@ const HELPER_MISSING_MARKER: &str = "PT-SSH-HELPER-MISSING";
 const RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(5);
 const REMOTE_PTY_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_PENDING_REMOTE_PROMPTS_PER_PROJECT: usize = 256;
 
 /// Remote environment metadata returned by the helper's `Hello` handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +119,31 @@ impl HelperConnectError {
         }
     }
 
+    /// Convert a helper connection error into a prompt-history [`RpcError`].
+    ///
+    /// Missing/outdated/unconfigured helpers degrade cleanly to `unsupported_remote`
+    /// so agentless hosts keep working.
+    pub fn into_prompt_history_rpc_error(self) -> RpcError {
+        match self {
+            Self::UnconfiguredHost(host_id)
+            | Self::NotInstalled(host_id)
+            | Self::UnsupportedTransport(host_id)
+            | Self::ProtocolMismatch { host_id, .. } => RpcError {
+                code: "unsupported_remote".to_string(),
+                message: format!("Prompt history is not available on {host_id} without the SSH helper"),
+                http_status: None,
+                retryable: Some(false),
+                raw: Some(serde_json::json!({ "host_id": host_id })),
+            },
+            Self::Transport { host_id, message } => RpcError {
+                code: "io_error".to_string(),
+                message: format!("SSH helper transport error on {host_id}: {message}"),
+                http_status: None,
+                retryable: Some(true),
+                raw: Some(serde_json::json!({ "host_id": host_id })),
+            },
+        }
+    }
     fn is_permanent(&self) -> bool {
         matches!(
             self,
@@ -604,6 +630,12 @@ struct RemoteWatchRegistry {
     by_remote_id: HashMap<(String, String), String>,
 }
 
+struct RemoteHistoryTask {
+    config: Option<SshHostConfig>,
+    prompt: String,
+    entry_id: String,
+}
+
 /// Per-host registry managing lazy connections to `pt-ssh-helper --stdio`,
 /// event forwarding, remote watch lifecycle/re-arming across reconnects, and remote PTYs.
 pub(crate) struct HelperManager {
@@ -615,6 +647,7 @@ pub(crate) struct HelperManager {
     event_tasks: StdMutex<HashMap<String, JoinHandle<()>>>,
     remote_watches: StdMutex<RemoteWatchRegistry>,
     remote_ptys: Arc<RemotePtyRegistry>,
+    remote_history_queues: StdMutex<HashMap<(String, String), mpsc::Sender<RemoteHistoryTask>>>,
     shutting_down: AtomicBool,
 }
 
@@ -638,6 +671,7 @@ impl HelperManager {
             event_tasks: StdMutex::new(HashMap::new()),
             remote_watches: StdMutex::new(RemoteWatchRegistry::default()),
             remote_ptys,
+            remote_history_queues: StdMutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -1092,6 +1126,11 @@ impl HelperManager {
             handle.abort();
         }
 
+        self.remote_history_queues
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+
         let clients: Vec<HelperClient> = {
             let mut guard = self
                 .live_clients
@@ -1329,6 +1368,166 @@ impl HelperManager {
             }
         }
         count
+    }
+
+    // ========================================================================
+    // Remote Prompt History (H10)
+    // ========================================================================
+
+    /// Read shared per-project prompt history on an SSH host via `pt-ssh-helper`.
+    pub(crate) async fn prompt_history_read(
+        self: &Arc<Self>,
+        host_id: &str,
+        config: Option<&SshHostConfig>,
+        project_path: &str,
+    ) -> Result<PromptHistoryResponse, RpcError> {
+        let client = self
+            .get_or_connect(host_id, config)
+            .await
+            .map_err(|err| err.into_prompt_history_rpc_error())?;
+
+        match client
+            .request(ControlRequest::PromptHistoryRead {
+                project_path: project_path.to_string(),
+                config_path_override: None,
+            })
+            .await
+            .map_err(|err| helper_client_err_to_prompt_history_rpc_err(host_id, err))?
+        {
+            ControlResponse::PromptHistoryRead(resp) => Ok(resp),
+            _ => Err(RpcError {
+                code: "internal_error".to_string(),
+                message: "unexpected response to PromptHistoryRead".to_string(),
+                http_status: None,
+                retryable: Some(false),
+                raw: None,
+            }),
+        }
+    }
+
+    /// Append a prompt entry on an SSH host via `pt-ssh-helper` with an idempotency `entry_id`.
+    /// Never blindly retries an in-flight append after disconnect.
+    pub(crate) async fn prompt_history_append(
+        self: &Arc<Self>,
+        host_id: &str,
+        config: Option<&SshHostConfig>,
+        project_path: &str,
+        prompt: &str,
+        entry_id: Option<String>,
+    ) -> Result<AppendPromptHistoryResponse, RpcError> {
+        let client = self
+            .get_or_connect(host_id, config)
+            .await
+            .map_err(|err| err.into_prompt_history_rpc_error())?;
+
+        let entry_id = entry_id
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        match client
+            .request(ControlRequest::PromptHistoryAppend {
+                project_path: project_path.to_string(),
+                prompt: prompt.to_string(),
+                entry_id: Some(entry_id),
+                config_path_override: None,
+            })
+            .await
+            .map_err(|err| helper_client_err_to_prompt_history_rpc_err(host_id, err))?
+        {
+            ControlResponse::PromptHistoryAppend(resp) => Ok(resp),
+            _ => Err(RpcError {
+                code: "internal_error".to_string(),
+                message: "unexpected response to PromptHistoryAppend".to_string(),
+                http_status: None,
+                retryable: Some(false),
+                raw: None,
+            }),
+        }
+    }
+
+    /// Fire-and-forget accepted prompt recording for an SSH host, serialized FIFO per
+    /// `(host_id, project_path)`. Skips silently when the helper is unavailable so chat
+    /// and `send_prompt` / `create_session` are never blocked or broken.
+    pub(crate) fn record_accepted_remote(
+        self: &Arc<Self>,
+        host_id: String,
+        config: Option<SshHostConfig>,
+        project_path: String,
+        prompt: String,
+    ) {
+        if self.shutting_down.load(Ordering::Acquire)
+            || prompt.trim().is_empty()
+            || project_path.trim().is_empty()
+        {
+            return;
+        }
+        let task = RemoteHistoryTask {
+            config,
+            prompt,
+            entry_id: Uuid::new_v4().to_string(),
+        };
+        let key = (host_id.clone(), project_path.clone());
+        let sender = {
+            let mut queues = self
+                .remote_history_queues
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = queues.get(&key).filter(|tx| !tx.is_closed()).cloned() {
+                existing
+            } else {
+                let (tx, mut rx) =
+                    mpsc::channel::<RemoteHistoryTask>(MAX_PENDING_REMOTE_PROMPTS_PER_PROJECT);
+                queues.insert(key.clone(), tx.clone());
+                let weak = Arc::downgrade(self);
+                let task_host_id = host_id;
+                let task_project = project_path;
+                tokio::spawn(async move {
+                    while let Some(item) = rx.recv().await {
+                        let Some(manager) = weak.upgrade() else {
+                            return;
+                        };
+                        if manager.shutting_down.load(Ordering::Acquire) {
+                            return;
+                        }
+                        match manager
+                            .prompt_history_append(
+                                &task_host_id,
+                                item.config.as_ref(),
+                                &task_project,
+                                &item.prompt,
+                                Some(item.entry_id),
+                            )
+                            .await
+                        {
+                            Ok(resp) => {
+                                if let Some(notice) = resp.notice {
+                                    eprintln!(
+                                        "warning: could not record accepted prompt in remote history for {task_host_id}:{task_project}: {notice}"
+                                    );
+                                }
+                            }
+                            Err(err) if err.code == "unsupported_remote" => {
+                                // Agentless host without helper: degrade silently without breaking chat.
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "warning: could not record accepted prompt in remote history for {task_host_id}:{task_project}: {}",
+                                    err.message
+                                );
+                            }
+                        }
+                    }
+                });
+                tx
+            }
+        };
+
+        if sender.try_send(task).is_err() {
+            eprintln!(
+                "warning: remote prompt history queue full for {}:{}, skipping accepted prompt",
+                key.0, key.1
+            );
+        }
     }
 
     // ========================================================================
@@ -1835,6 +2034,39 @@ fn helper_client_err_to_watcher_err(err: HelperClientError) -> WatcherError {
     match err {
         HelperClientError::Remote(wire_err) => wire_err.into_watcher_error(),
         other => WatcherError::Io(std::io::Error::other(other.to_string())),
+    }
+}
+
+fn helper_client_err_to_prompt_history_rpc_err(host_id: &str, err: HelperClientError) -> RpcError {
+    match err {
+        HelperClientError::Remote(HelperWireError::Unsupported { message }) => RpcError {
+            code: "unsupported_remote".to_string(),
+            message,
+            http_status: None,
+            retryable: Some(false),
+            raw: Some(serde_json::json!({ "host_id": host_id })),
+        },
+        HelperClientError::Remote(HelperWireError::InvalidArgument { message }) => RpcError {
+            code: "invalid_argument".to_string(),
+            message,
+            http_status: None,
+            retryable: Some(false),
+            raw: None,
+        },
+        HelperClientError::Remote(wire_err) => RpcError {
+            code: "io_error".to_string(),
+            message: wire_err.to_string(),
+            http_status: None,
+            retryable: Some(false),
+            raw: Some(serde_json::json!({ "host_id": host_id })),
+        },
+        other => RpcError {
+            code: "io_error".to_string(),
+            message: format!("SSH helper prompt history request failed on {host_id}: {other}"),
+            http_status: None,
+            retryable: Some(true),
+            raw: Some(serde_json::json!({ "host_id": host_id })),
+        },
     }
 }
 

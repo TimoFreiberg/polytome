@@ -28,6 +28,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 const PROMPT_HISTORY_LOCK_NAME: &str = ".prompt_prompt.txt.lock";
+const PROMPT_HISTORY_DEDUP_NAME: &str = ".prompt_prompt.txt.dedup";
+const MAX_DEDUP_ENTRY_IDS: usize = 256;
 const MAX_PENDING_PROMPTS_PER_PROJECT: usize = 256;
 const MAX_CONCURRENT_HISTORY_WORKERS: usize = 8;
 
@@ -327,6 +329,19 @@ impl PromptHistoryStore {
     /// Blank prompts and consecutive duplicates are ignored.
     /// Fail-closed: if the existing file is unparseable, refuses to overwrite and returns `read_only: true`.
     pub fn append(&self, project_path: &Path, text: &str) -> Result<AppendPromptHistoryResponse, RpcError> {
+        self.append_with_entry_id(project_path, text, None)
+    }
+
+    /// Idempotent variant of [`Self::append`] that deduplicates retries carrying the same
+    /// non-empty `entry_id` (persisted in a sibling dotfile under the same advisory lock so
+    /// upstream `prompt_prompt.txt` stays byte-for-byte compatible with Polytoken TUI and
+    /// deduplication survives helper reconnects / process restarts).
+    pub fn append_with_entry_id(
+        &self,
+        project_path: &Path,
+        text: &str,
+        entry_id: Option<&str>,
+    ) -> Result<AppendPromptHistoryResponse, RpcError> {
         if text.trim().is_empty() {
             return Ok(AppendPromptHistoryResponse {
                 appended: false,
@@ -364,6 +379,23 @@ impl PromptHistoryStore {
             .lock()
             .map_err(|err| io_rpc_error("lock prompt history", err))?;
 
+        let entry_id = entry_id.map(str::trim).filter(|id| !id.is_empty());
+        let dedup_path = parent.join(PROMPT_HISTORY_DEDUP_NAME);
+        let mut dedup_ids = if entry_id.is_some() {
+            read_dedup_ids(&dedup_path)
+        } else {
+            Vec::new()
+        };
+        if let Some(id) = entry_id {
+            if dedup_ids.iter().any(|existing| existing == id) {
+                return Ok(AppendPromptHistoryResponse {
+                    appended: false,
+                    read_only: false,
+                    notice: None,
+                });
+            }
+        }
+
         let mut records = match read_and_parse_v2(&file_path) {
             ReadOutcome::Missing => Vec::new(),
             ReadOutcome::Parsed(existing) => existing,
@@ -380,6 +412,9 @@ impl PromptHistoryStore {
             .last()
             .is_some_and(|last| last.kind == PromptHistoryKind::Prompt && last.text == text)
         {
+            if let Some(id) = entry_id {
+                let _ = record_dedup_id(parent, &dedup_path, &mut dedup_ids, id);
+            }
             return Ok(AppendPromptHistoryResponse {
                 appended: false,
                 read_only: false,
@@ -402,6 +437,10 @@ impl PromptHistoryStore {
 
         let payload = serialize_v2_records(&records)?;
         atomic_write_sibling(parent, &file_path, &payload)?;
+
+        if let Some(id) = entry_id {
+            let _ = record_dedup_id(parent, &dedup_path, &mut dedup_ids, id);
+        }
 
         Ok(AppendPromptHistoryResponse {
             appended: true,
@@ -572,10 +611,49 @@ pub fn serialize_v2_records(records: &[PromptHistoryRecordV2]) -> Result<Vec<u8>
     Ok(out)
 }
 
+fn read_dedup_ids(path: &Path) -> Vec<String> {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn record_dedup_id(
+    parent: &Path,
+    dedup_path: &Path,
+    ids: &mut Vec<String>,
+    id: &str,
+) -> Result<(), RpcError> {
+    if !ids.iter().any(|existing| existing == id) {
+        ids.push(id.to_string());
+    }
+    if ids.len() > MAX_DEDUP_ENTRY_IDS {
+        let excess = ids.len() - MAX_DEDUP_ENTRY_IDS;
+        ids.drain(..excess);
+    }
+    let bytes = serde_json::to_vec(ids).map_err(|err| RpcError {
+        code: "serialization_error".to_string(),
+        message: err.to_string(),
+        http_status: None,
+        retryable: Some(false),
+        raw: None,
+    })?;
+    atomic_write_sibling_named(parent, PROMPT_HISTORY_DEDUP_NAME, dedup_path, &bytes)
+}
+
 fn atomic_write_sibling(parent: &Path, target: &Path, payload: &[u8]) -> Result<(), RpcError> {
+    atomic_write_sibling_named(parent, PROMPT_HISTORY_FILE_NAME, target, payload)
+}
+
+fn atomic_write_sibling_named(
+    parent: &Path,
+    prefix: &str,
+    target: &Path,
+    payload: &[u8],
+) -> Result<(), RpcError> {
     let tmp_name = format!(
         ".{}.tmp.{}.{}",
-        PROMPT_HISTORY_FILE_NAME,
+        prefix,
         std::process::id(),
         Uuid::new_v4().simple()
     );
@@ -1155,6 +1233,50 @@ mod tests {
             );
         }
         assert_eq!(store.read(&fast_project).entries.len(), rounds);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn append_with_entry_id_deduplicates_even_across_interleaved_prompts() {
+        let root = temp_dir("entry-id-dedup");
+        let project = root.join("repo");
+        fs::create_dir_all(&project).unwrap();
+        let store = PromptHistoryStore::new(Some(root.join("prompt_history")));
+
+        let first = store
+            .append_with_entry_id(&project, "first prompt", Some("id-1"))
+            .unwrap();
+        assert!(first.appended);
+
+        let second = store
+            .append_with_entry_id(&project, "second prompt", Some("id-2"))
+            .unwrap();
+        assert!(second.appended);
+
+        // Retrying id-1 after an interleaved prompt must NOT append a duplicate.
+        let retry = store
+            .append_with_entry_id(&project, "first prompt", Some("id-1"))
+            .unwrap();
+        assert!(!retry.appended);
+        assert_eq!(
+            store.read(&project).entries,
+            vec!["first prompt".to_string(), "second prompt".to_string()]
+        );
+
+        // A genuinely new entry_id with the same text appends normally.
+        let fresh = store
+            .append_with_entry_id(&project, "first prompt", Some("id-3"))
+            .unwrap();
+        assert!(fresh.appended);
+        assert_eq!(
+            store.read(&project).entries,
+            vec![
+                "first prompt".to_string(),
+                "second prompt".to_string(),
+                "first prompt".to_string(),
+            ]
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
