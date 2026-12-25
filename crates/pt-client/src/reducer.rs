@@ -8985,6 +8985,95 @@ mod tests {
     }
 
     #[test]
+    fn scratch_mentions_uri_normalization_matches_across_live_and_replay() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let scratch = dir.join("scratch");
+        std::fs::create_dir_all(scratch.join("out")).unwrap();
+        for name in [
+            "out/a b.md",
+            "out/c d.md",
+            "out/my chart.html",
+            "out/embed abs.html",
+            "out/remote.md",
+            "out/lit%20name.md",
+        ] {
+            std::fs::write(scratch.join(name), "").unwrap();
+        }
+        let assistant = |raw_index, blocks| -> PublicHistoryItemV1 {
+            serde_json::from_value(serde_json::json!({
+                "raw_index": raw_index, "lineage": "main", "prompt_id": "p",
+                "attribution": { "provenance": "model", "secret_coverage": "none" },
+                "body": { "type": "assistant_message", "blocks": blocks }
+            }))
+            .unwrap()
+        };
+        let scratch_str = scratch.display();
+        let body = format!(
+            concat!(
+                r#"[report](file://{s}/out/a%20b.md#L2) "#,
+                r#"<agent-embed src="out/my%20chart.html#top" /> "#,
+                r#"<agent-embed src="file://{s}/out/embed%20abs.html" /> "#,
+                r#"[remote](file://remote-host{s}/out/remote.md) "#,
+                r#"file://localhost{s}/out/c%20d.md?foo=1#L10 and `out/lit%20name.md`."#
+            ),
+            s = scratch_str,
+        );
+        let expected = vec![
+            "out/a b.md",
+            "out/c d.md",
+            "out/embed abs.html",
+            "out/lit%20name.md",
+            "out/my chart.html",
+        ];
+        let promoted = |r: &SessionReducer| {
+            r.attached()
+                .artifacts
+                .into_iter()
+                .filter(|a| a.mentioned)
+                .map(|a| a.artifact_key)
+                .collect::<Vec<_>>()
+        };
+
+        // Replay / baseline hydration path.
+        let mut baseline = make_idle_baseline(0, serde_json::Value::Null);
+        baseline.state.value.session_dir = Some(dir.display().to_string());
+        let item = assistant(1, vec![text_block(&body)]);
+        baseline.history_items = vec![make_user_history_item(0, "p", "go", vec![]), item.clone()];
+        baseline.sync.value.history.total_items = 2;
+
+        let mut replayed = test_reducer();
+        replayed.replace_baseline(baseline, SnapshotReplaceReason::Initial);
+        assert_eq!(promoted(&replayed), expected);
+
+        // Saved-output offline hydration path.
+        let mut saved = test_reducer();
+        saved.index_saved_output(&item);
+        let mut saved_artifacts = replayed.attached().artifacts;
+        for entry in &mut saved_artifacts {
+            entry.mentioned = false;
+        }
+        saved.mark_saved_artifacts(&mut saved_artifacts);
+        let saved_promoted: Vec<_> = saved_artifacts
+            .into_iter()
+            .filter(|a| a.mentioned)
+            .map(|a| a.artifact_key)
+            .collect();
+        assert_eq!(saved_promoted, expected);
+
+        // Live streaming path.
+        let mut empty_baseline = make_idle_baseline(0, serde_json::Value::Null);
+        empty_baseline.state.value.session_dir = Some(dir.display().to_string());
+        let mut live = test_reducer();
+        live.replace_baseline(empty_baseline, SnapshotReplaceReason::Initial);
+        send_turn_started(&mut live, "live-uri");
+        send_daemon(&mut live, text_delta("live-uri", 0, &body));
+        send_daemon(&mut live, turn_outcome_ev("live-uri", "completed"));
+        assert_eq!(promoted(&live), expected);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn tracker_seeded_idle_baseline_finalizes_history_without_outcome() {
         let mut r = test_reducer();
         r.seed_activity_machine(SessionActivityMachine::new());
