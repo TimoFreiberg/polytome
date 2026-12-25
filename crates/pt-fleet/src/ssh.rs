@@ -178,11 +178,13 @@ impl AsyncWrite for SystemTunnel {
     }
 }
 
-fn ssh_exec_args(alias: &str) -> [&str; 8] {
+fn ssh_exec_args(alias: &str) -> [&str; 10] {
     [
         "-T",
         "-o",
         "BatchMode=yes",
+        "-o",
+        "IgnoreUnknown=StdinNull",
         "-o",
         "StdinNull=no",
         alias,
@@ -1965,7 +1967,7 @@ mod tests {
             .expect("chmod fake ssh");
 
         let posix_script = r#"sessions_root='a'\''b\c'; printf 'ok:%s\n' "$sessions_root""#;
-        let expected_argv = "-T\n-o\nBatchMode=yes\n-o\nStdinNull=no\nfish-host\n/bin/sh\n-s\n";
+        let expected_argv = "-T\n-o\nBatchMode=yes\n-o\nIgnoreUnknown=StdinNull\n-o\nStdinNull=no\nfish-host\n/bin/sh\n-s\n";
         let expected_stdin = format!("{posix_script}\n");
 
         // 1. run_ssh_command
