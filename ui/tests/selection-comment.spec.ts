@@ -471,4 +471,117 @@ test.describe("FR #12, #13, #14, #26: Selection comment popup & composer scroll"
     await expect(composer).toContainText("cat");
     await expect(pin.getByLabel("Reference comment")).toHaveCount(0);
   });
+
+  test("reserves clickable blank space below chips and clicking it places caret at the end without hijacking trailing text", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await setupMock(page);
+    await page.goto("/");
+
+    const composer = page.locator("[data-composer]");
+    await expect(composer).toBeVisible();
+
+    // Empty composer without chips does NOT get extra bottom padding.
+    const emptyStyle = await composer.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return {
+        paddingBottom: parseFloat(cs.paddingBottom),
+        cursor: cs.cursor,
+      };
+    });
+    expect(emptyStyle.paddingBottom).toBe(0);
+    expect(emptyStyle.cursor).toBe("text");
+
+    // Add multiple comment/reference chips to the composer.
+    const comments = [
+      "First reference comment chip",
+      "Second reference comment chip",
+      "Third reference comment chip",
+    ];
+    for (let i = 0; i < comments.length; i += 1) {
+      await selectParagraphText(page, i % 2);
+      const pin = page.locator(".pin");
+      await expect(pin).toBeVisible();
+      await pin.getByRole("button", { name: "Comment" }).click();
+      const textarea = pin.getByLabel("Reference comment");
+      await expect(textarea).toBeFocused();
+      await textarea.fill(comments[i]);
+      await pin.getByRole("button", { name: "Add to draft" }).click();
+      await expect(pin).toHaveCount(0);
+    }
+
+    const chips = composer.locator(".chip");
+    await expect(chips).toHaveCount(3);
+
+    // Composer with chips reserves >= 24px of clickable blank space below the last chip.
+    const metrics = await composer.evaluate((el) => {
+      const chipEls = el.querySelectorAll<HTMLElement>(".chip");
+      const lastChip = chipEls[chipEls.length - 1];
+      const composerRect = el.getBoundingClientRect();
+      const lastChipRect = lastChip.getBoundingClientRect();
+      return {
+        paddingBottom: parseFloat(getComputedStyle(el).paddingBottom),
+        spaceBelow: composerRect.bottom - lastChipRect.bottom,
+        clickX: composerRect.left + 20,
+        clickY: lastChipRect.bottom + 12,
+      };
+    });
+    expect(metrics.paddingBottom).toBeGreaterThanOrEqual(24);
+    expect(metrics.spaceBelow).toBeGreaterThanOrEqual(24);
+
+    // Blur composer, then click in the blank space below the last chip.
+    await composer.evaluate((el) => (el as HTMLElement).blur());
+    await expect(composer).not.toBeFocused();
+
+    await page.mouse.click(metrics.clickX, metrics.clickY);
+    await expect(composer).toBeFocused();
+
+    // Typing appears cleanly after the last chip.
+    await page.keyboard.type("typed at end");
+    const afterTyping = await composer.evaluate((el) => {
+      const chipEls = el.querySelectorAll<HTMLElement>(".chip");
+      const lastChip = chipEls[chipEls.length - 1];
+      let trailing = "";
+      let node = lastChip.nextSibling;
+      while (node) {
+        trailing += node.textContent || "";
+        node = node.nextSibling;
+      }
+      return trailing;
+    });
+    expect(afterTyping).toBe("typed at end");
+
+    // Trailing text below the last chip is not hijacked when clicked.
+    await page.keyboard.press("Shift+Enter");
+    await page.keyboard.type("first trailing line");
+    await page.keyboard.press("Shift+Enter");
+    await page.keyboard.type("second trailing line");
+
+    const firstLineMid = await composer.evaluate((el) => {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let node: Node | null;
+      while ((node = walker.nextNode())) {
+        const text = node.textContent || "";
+        const idx = text.indexOf("first trailing line");
+        if (idx !== -1) {
+          const r = document.createRange();
+          r.setStart(node, idx + 5);
+          r.setEnd(node, idx + 6);
+          const rect = r.getBoundingClientRect();
+          return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+        }
+      }
+      return null;
+    });
+    expect(firstLineMid).not.toBeNull();
+    await page.mouse.click(firstLineMid!.x, firstLineMid!.y);
+    await page.keyboard.type("X");
+    const fullText = await composer.innerText();
+    expect(fullText).toMatch(/first(X | X)trailing line/);
+    expect(fullText).toContain("second trailing line");
+    expect(fullText.endsWith("X")).toBe(false);
+  });
 });

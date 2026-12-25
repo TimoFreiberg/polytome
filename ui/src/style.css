@@ -3018,8 +3018,12 @@ article img {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   outline: none;
+  cursor: text;
   color: var(--fg);
   font-size: calc(15px * var(--pt-font-scale, 1));
+}
+.compose [data-composer]:has(.chip) {
+  padding-bottom: 28px;
 }
 [data-composer]:empty:before {
   content: "Message session… (@ to reference, / for commands)";

@@ -5292,35 +5292,85 @@ export function Composer(p: {
           }
         }}
         onMouseDown={(e) => {
-          if (e.target !== el) return;
+          if (e.button !== 0 || e.target !== el) return;
           const blocks = el.querySelectorAll<HTMLElement>(
             "[data-composer-code-block]",
           );
-          if (!blocks.length) return;
-          const lastBlock = blocks[blocks.length - 1];
-          const rect = lastBlock.getBoundingClientRect();
-          if (e.clientY < rect.bottom) return;
-          let cur: Node | null = lastBlock;
+          if (blocks.length) {
+            const lastBlock = blocks[blocks.length - 1];
+            const rect = lastBlock.getBoundingClientRect();
+            if (e.clientY >= rect.bottom) {
+              let hasTrailingAfterBlock = false;
+              let cur: Node | null = lastBlock;
+              while (cur && cur !== el && !hasTrailingAfterBlock) {
+                let sib = cur.nextSibling;
+                while (sib) {
+                  if (sib.nodeType === Node.TEXT_NODE) {
+                    if ((sib.textContent || "").length > 0) {
+                      hasTrailingAfterBlock = true;
+                      break;
+                    }
+                  } else if (sib instanceof HTMLElement) {
+                    const isEmptySentinel =
+                      sib.hasAttribute("data-composer-after-block") &&
+                      (sib.textContent || "").length === 0 &&
+                      !sib.querySelector(".chip, [data-composer-code-block]");
+                    if (!isEmptySentinel) {
+                      hasTrailingAfterBlock = true;
+                      break;
+                    }
+                  } else {
+                    hasTrailingAfterBlock = true;
+                    break;
+                  }
+                  sib = sib.nextSibling;
+                }
+                cur = cur.parentNode;
+              }
+              if (!hasTrailingAfterBlock) {
+                e.preventDefault();
+                exitCodeBlock(lastBlock, "after");
+                return;
+              }
+            }
+          }
+          const chips = el.querySelectorAll<HTMLElement>(".chip");
+          if (!chips.length) return;
+          const lastChip = chips[chips.length - 1];
+          const lastChipRect = lastChip.getBoundingClientRect();
+          if (e.clientY < lastChipRect.bottom) return;
+          let cur: Node | null = lastChip;
           while (cur && cur !== el) {
             let sib = cur.nextSibling;
             while (sib) {
               if (sib.nodeType === Node.TEXT_NODE) {
-                if ((sib.textContent || "").length > 0) return;
+                if ((sib.textContent || "").length > 0) {
+                  const textRange = document.createRange();
+                  textRange.selectNodeContents(sib);
+                  const textRect = textRange.getBoundingClientRect();
+                  if (textRect.height > 0 && e.clientY < textRect.bottom) {
+                    return;
+                  }
+                }
               } else if (sib instanceof HTMLElement) {
-                const isEmptySentinel =
-                  sib.hasAttribute("data-composer-after-block") &&
-                  (sib.textContent || "").length === 0 &&
-                  !sib.querySelector(".chip, [data-composer-code-block]");
-                if (!isEmptySentinel) return;
-              } else {
-                return;
+                const sibRect = sib.getBoundingClientRect();
+                if (sibRect.height > 0 && e.clientY < sibRect.bottom) {
+                  return;
+                }
               }
               sib = sib.nextSibling;
             }
             cur = cur.parentNode;
           }
           e.preventDefault();
-          exitCodeBlock(lastBlock, "after");
+          const r = document.createRange();
+          r.selectNodeContents(el);
+          r.collapse(false);
+          el.focus({ preventScroll: true });
+          const sel = getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(r);
+          range = r.cloneRange();
         }}
         onKeyDown={(e) => {
           if (e.defaultPrevented || isImeEvent(e) || composing()) return;
