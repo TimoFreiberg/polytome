@@ -48,7 +48,7 @@ async function setupSessionInfoMock(
       detail: { version: "1.2.0" },
     },
   ];
-  const currentLspStatus = opts?.lspStatus ?? {
+  let currentLspStatus = opts?.lspStatus ?? {
     active: [{ name: "rust-analyzer", language: "rust", status: "ready" }],
     installed: [{ name: "typescript-language-server", language: "typescript" }],
     missing: [{ name: "pyright", language: "python" }],
@@ -274,6 +274,14 @@ async function setupSessionInfoMock(
     updateEffectiveTools: (tools: string[]) => {
       currentTools = tools;
     },
+    updateLspStatus: (next: {
+      active: unknown[];
+      installed: unknown[];
+      missing: unknown[];
+      failure_history: unknown[];
+    }) => {
+      currentLspStatus = next;
+    },
     updateMcpServers: (servers: McpServer[]) => {
       currentMcpServers = servers;
       catalogRev += 1;
@@ -327,15 +335,35 @@ test.describe("Slim Composer Footer + Session Info Tab (Z3)", () => {
     await expect(infoPane.locator(".si-refresh-btn")).toHaveCount(0);
     await expect(infoPane.locator("[data-session-info-refresh]")).toHaveCount(0);
 
-    // Compact metadata summary grid at top with copyable directory and session key.
+    // Compact metadata summary grid at top with readable values next to compact copy buttons.
     const summary = infoPane.locator('[data-si-section="summary"]');
     await expect(summary).toBeVisible();
     await expect(summary).toContainText("anthropic/claude-sonnet-4-5 (high)");
     await expect(summary).toContainText("claude-sonnet-4-5-20250929");
     await expect(summary).toContainText("execute · Standard");
-    await expect(summary.locator('[data-si-copy="cwd"]')).toContainText("/repo/polytome");
-    await expect(summary.locator('[data-si-copy="cwd"]')).toContainText("jj");
-    await expect(summary.locator('[data-si-copy="session_key"]')).toContainText("local:sess-z3");
+    await expect(summary.locator('[data-si-value="cwd"]')).toHaveText("/repo/polytome");
+    await expect(summary.locator("[data-si-source-control]")).toHaveText("jj");
+    await expect(summary.locator("[data-si-source-control]")).toHaveAttribute(
+      "title",
+      "Source control: jj",
+    );
+    await expect(summary.locator('[data-si-value="session_key"]')).toHaveText("local:sess-z3");
+
+    // Copy buttons are compact siblings (not wrapping the values or source-control pill)
+    // and associate with their readable values via aria-describedby.
+    const cwdCopyBtn = summary.getByRole("button", { name: "Copy working directory" });
+    const sessionCopyBtn = summary.getByRole("button", { name: "Copy session key" });
+    await expect(cwdCopyBtn).toBeVisible();
+    await expect(sessionCopyBtn).toBeVisible();
+    await expect(cwdCopyBtn.locator('[data-si-value="cwd"]')).toHaveCount(0);
+    await expect(cwdCopyBtn.locator("[data-si-source-control]")).toHaveCount(0);
+    await expect(sessionCopyBtn.locator('[data-si-value="session_key"]')).toHaveCount(0);
+    const cwdValueId = await summary.locator('[data-si-value="cwd"]').getAttribute("id");
+    const sessionValueId = await summary.locator('[data-si-value="session_key"]').getAttribute("id");
+    expect(cwdValueId).toBeTruthy();
+    expect(sessionValueId).toBeTruthy();
+    await expect(cwdCopyBtn).toHaveAttribute("aria-describedby", cwdValueId!);
+    await expect(sessionCopyBtn).toHaveAttribute("aria-describedby", sessionValueId!);
 
     // MCP servers visible directly below summary.
     await expect(infoPane.locator('[data-si-section="mcp"]')).toContainText("github");
@@ -528,6 +556,104 @@ test.describe("Slim Composer Footer + Session Info Tab (Z3)", () => {
     await expect(toolsDiag.locator("[data-si-generate-tools]")).toBeVisible();
     await expect(copyBtn).toHaveCount(0);
     expect(rpcCalls.filter((c) => c.type === "get_effective_tools")).toHaveLength(1);
+
+    // Switching back to the original facet must NOT resurrect the discarded payload or auto-fetch.
+    switchFacet("execute");
+    await expect(toolsDiag.locator("[data-si-generate-tools]")).toBeVisible();
+    await expect(toolsDiag.locator("[data-si-generate-tools]")).toHaveText("Generate JSON");
+    await expect(copyBtn).toHaveCount(0);
+    expect(rpcCalls.filter((c) => c.type === "get_effective_tools")).toHaveLength(1);
+  });
+
+  test("summary copy buttons copy directory and session key without hiding values from assistive tech", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      const copied: string[] = [];
+      (window as unknown as { __copiedTexts?: string[] }).__copiedTexts = copied;
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: async (text: string) => {
+            copied.push(text);
+          },
+        },
+      });
+    });
+
+    await setupSessionInfoMock(page);
+    await page.locator("[data-session-title-actions]").click();
+    await page.locator("[data-ctx-session-info]").click();
+
+    const summary = page.locator('[data-si-section="summary"]');
+    await expect(summary).toBeVisible();
+
+    const cwdCopyBtn = summary.getByRole("button", { name: "Copy working directory" });
+    const sessionCopyBtn = summary.getByRole("button", { name: "Copy session key" });
+    await cwdCopyBtn.click();
+    await sessionCopyBtn.click();
+
+    const copied = await page.evaluate(
+      () => (window as unknown as { __copiedTexts?: string[] }).__copiedTexts ?? [],
+    );
+    expect(copied).toEqual(["/repo/polytome", "local:sess-z3"]);
+  });
+
+  test("LSP status refreshes on disclosure expand and via inline refresh button even when session metadata is unchanged", async ({
+    page,
+  }) => {
+    const { rpcCalls, updateLspStatus } = await setupSessionInfoMock(page, {
+      lspStatus: {
+        active: [],
+        installed: [{ name: "rust-analyzer", language: "rust" }],
+        missing: [],
+        failure_history: [],
+      },
+    });
+
+    await page.locator("[data-session-title-actions]").click();
+    await page.locator("[data-ctx-session-info]").click();
+
+    const lsp = page.locator('[data-si-section="lsp"]');
+    await expect(lsp.locator("[data-si-lsp-count]")).toHaveText("0 active");
+    const initialCalls = rpcCalls.filter((c) => c.type === "lsp_status").length;
+    expect(initialCalls).toBe(1);
+
+    // Server starts while Session Info stays open and session metadata does not change.
+    updateLspStatus({
+      active: [{ name: "rust-analyzer", language: "rust", status: "ready" }],
+      installed: [],
+      missing: [],
+      failure_history: [],
+    });
+
+    // Expanding Language Servers fetches fresh LSP status.
+    await lsp.locator("> summary").click();
+    await expect
+      .poll(() => rpcCalls.filter((c) => c.type === "lsp_status").length)
+      .toBe(2);
+    await expect(lsp.locator("[data-si-lsp-count]")).toHaveText("1 active");
+    await expect(lsp.locator('[data-si-lsp-active="rust-analyzer"]')).toBeVisible();
+
+    // Another server crashes while the disclosure remains open and session metadata is unchanged.
+    updateLspStatus({
+      active: [{ name: "rust-analyzer", language: "rust", status: "ready" }],
+      installed: [],
+      missing: [],
+      failure_history: [{ name: "pyright", error: "exited with code 1" }],
+    });
+
+    // Clicking the inline LSP refresh button fetches updated status.
+    const refreshBtn = lsp.locator("[data-si-lsp-refresh]");
+    await expect(refreshBtn).toBeVisible();
+    await refreshBtn.click();
+    await expect
+      .poll(() => rpcCalls.filter((c) => c.type === "lsp_status").length)
+      .toBe(3);
+    await expect(lsp.locator("[data-si-lsp-count]")).toHaveText(
+      "1 active · 1 failed",
+    );
+    await expect(lsp.locator('[data-si-lsp-failure="pyright"]')).toBeVisible();
   });
 
   test("Plugins section is omitted when 0 plugins are loaded and LSP badge surfaces failure count", async ({

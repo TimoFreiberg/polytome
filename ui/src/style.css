@@ -10501,21 +10501,21 @@ button.danger-ghost:hover:not(:disabled) {
 }
 .si-copy-cell {
   display: flex;
+  align-items: center;
   justify-content: flex-end;
+  gap: 5px;
   min-width: 0;
 }
 .si-copy-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  max-width: 100%;
-  min-width: 0;
-  padding: 1px 5px;
+  justify-content: center;
+  flex: none;
+  padding: 3px;
   border: 1px solid transparent;
   border-radius: 4px;
   background: transparent;
   color: inherit;
-  font: inherit;
   cursor: pointer;
 }
 .si-copy-btn:hover {
@@ -10656,6 +10656,36 @@ button.danger-ghost:hover:not(:disabled) {
 .si-inline-error {
   align-items: center;
   gap: 8px;
+}
+.si-lsp-actions {
+  justify-content: flex-end;
+  margin-top: 2px;
+}
+.si-subtle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mut);
+  font-size: calc(11.5px * var(--pt-font-scale, 1));
+  cursor: pointer;
+}
+.si-subtle-btn:hover:not(:disabled) {
+  color: var(--fg);
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+  border-color: color-mix(in srgb, var(--line) 80%, transparent);
+}
+.si-subtle-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.si-inline-icon {
+  width: 11px;
+  height: 11px;
+  flex: none;
 }
 .si-nested-details {
   margin-top: 4px;

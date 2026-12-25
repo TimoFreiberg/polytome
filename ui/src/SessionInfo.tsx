@@ -2,6 +2,7 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  createUniqueId,
   For,
   onCleanup,
   Show,
@@ -15,6 +16,7 @@ import {
   Info,
   Plug,
   Puzzle,
+  RefreshCw,
   SlidersHorizontal,
   Sparkles,
 } from "lucide-solid";
@@ -171,6 +173,8 @@ export function SessionInfo(p: {
   const [optJson, setOptJson] = createSignal("null");
   const [skillFilter, setSkillFilter] = createSignal("");
   const [copiedField, setCopiedField] = createSignal<string | null>(null);
+  const cwdValueId = `si-cwd-${createUniqueId()}`;
+  const sessionKeyValueId = `si-session-key-${createUniqueId()}`;
 
   const snapshotKey = createMemo(() => runtimeDiagnosticsKey(p.view));
   function createDiagnostic<T>() {
@@ -320,6 +324,10 @@ export function SessionInfo(p: {
 
   function clearEffectiveTools() {
     toolsFetchSeq += 1;
+    if (toolsCopyTimer !== undefined) {
+      window.clearTimeout(toolsCopyTimer);
+      toolsCopyTimer = undefined;
+    }
     setToolsPayload(undefined);
     setToolsErr(null);
     setToolsLoading(false);
@@ -342,14 +350,15 @@ export function SessionInfo(p: {
   }
 
   createEffect(() => {
-    // Track snapshotKey so switching sessions or changing facet/model/catalog
-    // resets on-demand effective tools and refreshes LSP status automatically.
+    // Clear on-demand effective tools whenever session/model/facet/catalog changes,
+    // without clearing when merely switching tabs away and back.
     snapshotKey();
-    toolsFetchSeq += 1;
-    setToolsErr(null);
-    setToolsLoading(false);
-    setToolsCopied(false);
+    clearEffectiveTools();
+  });
 
+  createEffect(() => {
+    // Refresh LSP status automatically when snapshot identity or pane activation changes.
+    snapshotKey();
     if (isDraft() || (p.active && !p.active())) {
       lspFetchSeq += 1;
       setLspErr(null);
@@ -628,9 +637,28 @@ export function SessionInfo(p: {
         </div>
         <Show when={workingDir()}>
           {(dir) => (
-            <div class="si-summary-row">
+            <div class="si-summary-row" data-si-summary-row="cwd">
               <dt class="muted">Directory</dt>
               <dd class="si-copy-cell">
+                <span
+                  id={cwdValueId}
+                  class="truncate"
+                  data-si-value="cwd"
+                  title={dir()}
+                >
+                  {dir()}
+                </span>
+                <Show when={h().source_control}>
+                  {(sc) => (
+                    <span
+                      class="si-pill"
+                      data-si-source-control
+                      title={`Source control: ${sc()}`}
+                    >
+                      {sc()}
+                    </span>
+                  )}
+                </Show>
                 <button
                   type="button"
                   class="si-copy-btn"
@@ -641,6 +669,7 @@ export function SessionInfo(p: {
                       : `Copy ${dir()}`
                   }
                   aria-label="Copy working directory"
+                  aria-describedby={cwdValueId}
                   onClick={() =>
                     void copySummaryField(
                       "cwd",
@@ -649,10 +678,6 @@ export function SessionInfo(p: {
                     )
                   }
                 >
-                  <span class="truncate">{dir()}</span>
-                  <Show when={h().source_control}>
-                    {(sc) => <span class="si-pill">{sc()}</span>}
-                  </Show>
                   <Show
                     when={copiedField() === "cwd"}
                     fallback={<Copy class="si-copy-icon" aria-hidden="true" />}
@@ -664,9 +689,17 @@ export function SessionInfo(p: {
             </div>
           )}
         </Show>
-        <div class="si-summary-row">
+        <div class="si-summary-row" data-si-summary-row="session_key">
           <dt class="muted">Session</dt>
           <dd class="si-copy-cell">
+            <span
+              id={sessionKeyValueId}
+              class="truncate si-mono"
+              data-si-value="session_key"
+              title={key()}
+            >
+              {key()}
+            </span>
             <button
               type="button"
               class="si-copy-btn"
@@ -677,6 +710,7 @@ export function SessionInfo(p: {
                   : `Copy ${key()}`
               }
               aria-label="Copy session key"
+              aria-describedby={sessionKeyValueId}
               onClick={() =>
                 void copySummaryField(
                   "session_key",
@@ -685,7 +719,6 @@ export function SessionInfo(p: {
                 )
               }
             >
-              <span class="truncate si-mono">{key()}</span>
               <Show
                 when={copiedField() === "session_key"}
                 fallback={<Copy class="si-copy-icon" aria-hidden="true" />}
@@ -922,7 +955,15 @@ export function SessionInfo(p: {
       </details>
 
       {/* Language Servers (LSP) (collapsed by default) */}
-      <details class="si-section si-collapsible" data-si-section="lsp">
+      <details
+        class="si-section si-collapsible"
+        data-si-section="lsp"
+        onToggle={(e) => {
+          if (e.target === e.currentTarget && e.currentTarget.open && !isDraft()) {
+            void refreshLspStatus();
+          }
+        }}
+      >
         <summary class="si-section-head si-collapsible-summary">
           <ChevronRight class="si-chevron" aria-hidden="true" />
           <Cpu class="si-section-icon" aria-hidden="true" />
@@ -1095,6 +1136,18 @@ export function SessionInfo(p: {
                       </details>
                     </Show>
                   </Show>
+                  <div class="si-lsp-actions row">
+                    <button
+                      type="button"
+                      class="si-subtle-btn"
+                      data-si-lsp-refresh
+                      disabled={isDraft() || lspLoading()}
+                      onClick={() => void refreshLspStatus()}
+                    >
+                      <RefreshCw class="si-inline-icon" aria-hidden="true" />
+                      <span>{lspLoading() ? "Refreshing…" : "Refresh"}</span>
+                    </button>
+                  </div>
                 </div>
               )}
             </Show>
