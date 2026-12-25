@@ -688,7 +688,7 @@ test("D5: Live Preview hides/reveals syntax marks, toggles exact task checkboxes
           requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
         ),
     );
-    await expect(editorHost.locator(".cm-gutters")).toHaveCount(0);
+    await expect(editorHost.locator(".cm-gutters")).toBeVisible();
     if (d5EvidenceDir) {
       await page.screenshot({ path: join(d5EvidenceDir, "d5-narrow.png") });
     }

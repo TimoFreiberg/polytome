@@ -2240,6 +2240,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tauri_csp_keeps_style_src_safe_for_codemirror_style_mod() {
+        let config: Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid tauri.conf.json");
+        let security = &config["app"]["security"];
+        let csp = security["csp"]
+            .as_str()
+            .expect("app.security.csp string");
+        let style_src = csp
+            .split(';')
+            .map(str::trim)
+            .find(|directive| directive.starts_with("style-src "))
+            .expect("style-src directive in CSP");
+        assert!(
+            style_src.split_whitespace().any(|tok| tok == "'unsafe-inline'"),
+            "style-src must include 'unsafe-inline' for CodeMirror style-mod; got: {style_src}"
+        );
+
+        let disabled = &security["dangerousDisableAssetCspModification"];
+        let disables_style_src = disabled.as_bool() == Some(true)
+            || disabled
+                .as_array()
+                .map(|arr| arr.iter().any(|v| v.as_str() == Some("style-src")))
+                .unwrap_or(false);
+        assert!(
+            disables_style_src,
+            "dangerousDisableAssetCspModification must disable style-src hash injection; got: {disabled}"
+        );
+
+        let index_html = include_str!("../../../ui/index.html");
+        assert!(
+            !index_html.to_ascii_lowercase().contains("<style"),
+            "ui/index.html must not contain an inline <style> block that would trigger CSP style-src hashes"
+        );
+        assert!(
+            index_html.contains("/theme-boot.css"),
+            "ui/index.html must link the external /theme-boot.css stylesheet"
+        );
+    }
+
     #[tokio::test]
     async fn menu_event_focuses_main_window_before_triggering_action() {
         use std::sync::{

@@ -54,6 +54,7 @@ import {
 } from "./TodoBar";
 import { FileTree, fsTarget, revealTreeDir } from "./FileTree";
 import { CodeEditor, type CodeEditorHandle } from "./CodeEditor";
+import { languageKeyForPath, languageLabelForKey } from "./syntaxLanguages";
 import {
   MarkdownView,
   dirOf,
@@ -1803,6 +1804,7 @@ function FileViewer(
   const [bannerDismissed, setBannerDismissed] = createSignal(false);
   const [showRetainedDiff, setShowRetainedDiff] = createSignal(false);
   const [copiedPath, setCopiedPath] = createSignal(false);
+  const [copiedContents, setCopiedContents] = createSignal(false);
   const [toolbarWidth, setToolbarWidth] = createSignal(0);
   const [overflowMenu, setOverflowMenu] = createSignal<{ x: number; y: number } | null>(null);
   let viewerEl: HTMLDivElement | undefined;
@@ -1993,6 +1995,14 @@ function FileViewer(
     if (ok) {
       setCopiedPath(true);
       window.setTimeout(() => setCopiedPath(false), 1500);
+    }
+  }
+
+  async function copyFileContents() {
+    const ok = await writeClipboard(displayedContent());
+    if (ok) {
+      setCopiedContents(true);
+      window.setTimeout(() => setCopiedContents(false), 1500);
     }
   }
 
@@ -2842,7 +2852,7 @@ function FileViewer(
 
   const overflowItems = createMemo((): ContextMenuItem[] => {
     const items: ContextMenuItem[] = [];
-    if (p.onPreviewArtifact) {
+    if (p.onPreviewArtifact && compactToolbar()) {
       items.push({
         label: "Preview artifact",
         icon: () => <Eye />,
@@ -2851,23 +2861,41 @@ function FileViewer(
       });
     }
     if (!isReadMode()) {
-      items.push({
-        label: wordWrap() ? "Disable word wrap" : "Enable word wrap",
-        icon: () => <WrapText />,
-        attrs: { "data-file-word-wrap": "" },
-        onSelect: toggleWordWrap,
-      });
+      items.push(
+        {
+          label: "Find in file",
+          icon: () => <Search />,
+          shortcut: "⌘F",
+          attrs: { "data-file-find": "" },
+          onSelect: () => editorHandle()?.openSearch(),
+        },
+        {
+          label: "Word wrap",
+          role: "menuitemcheckbox",
+          checked: wordWrap(),
+          icon: () => <WrapText />,
+          trailing: () => (wordWrap() ? <Check /> : null),
+          attrs: { "data-file-word-wrap": "" },
+          onSelect: toggleWordWrap,
+        },
+      );
     } else {
       items.push({
         label: "Find in document",
         icon: () => <Search />,
         shortcut: "⌘F",
-        attrs: { "data-md-find-trigger": "" },
+        attrs: { "data-md-find-trigger": "", "data-file-find": "" },
         onSelect: triggerReadFind,
       });
     }
     items.push(
       { kind: "separator" },
+      {
+        label: copiedContents() ? "Copied file contents" : "Copy file contents",
+        icon: () => (copiedContents() ? <Check /> : <Copy />),
+        attrs: { "data-file-copy-contents": "" },
+        onSelect: () => void copyFileContents(),
+      },
       {
         label: copiedPath() ? "Copied path" : "Copy path",
         icon: () => (copiedPath() ? <Check /> : <Copy />),
@@ -2996,6 +3024,13 @@ function FileViewer(
         </div>
         <Show when={!isMissingFile()}>
           <div class="file-actions">
+            <span
+              class="file-lang-pill mono"
+              data-file-lang-pill
+              title={`Language: ${languageLabelForKey(languageKeyForPath(p.relPath))}`}
+            >
+              {languageLabelForKey(languageKeyForPath(p.relPath))}
+            </span>
             <Show when={isMarkdown()}>
               <div
                 class="md-mode-switch"
@@ -3047,63 +3082,20 @@ function FileViewer(
                 <span>Preview artifact</span>
               </button>
             </Show>
-            <Show
-              when={!compactToolbar()}
-              fallback={
-                <button
-                  type="button"
-                  ref={overflowBtnEl}
-                  class="file-icon-btn"
-                  classList={{ active: !!overflowMenu() }}
-                  data-file-toolbar-overflow
-                  aria-haspopup="menu"
-                  aria-expanded={!!overflowMenu()}
-                  aria-label="More file actions"
-                  title="More file actions"
-                  onClick={toggleOverflowMenu}
-                >
-                  <Ellipsis />
-                </button>
-              }
+            <button
+              type="button"
+              ref={overflowBtnEl}
+              class="file-icon-btn"
+              classList={{ active: !!overflowMenu() }}
+              data-file-toolbar-overflow
+              aria-haspopup="menu"
+              aria-expanded={!!overflowMenu()}
+              aria-label="More file actions"
+              title="More file actions"
+              onClick={toggleOverflowMenu}
             >
-              <Show when={!isReadMode()}>
-                <button
-                  type="button"
-                  class="file-icon-btn"
-                  classList={{ active: wordWrap() }}
-                  data-file-word-wrap
-                  aria-pressed={wordWrap()}
-                  title={wordWrap() ? "Disable word wrap" : "Enable word wrap"}
-                  aria-label="Toggle word wrap"
-                  onClick={toggleWordWrap}
-                >
-                  <WrapText />
-                </button>
-              </Show>
-              <button
-                type="button"
-                class="file-icon-btn"
-                data-copy-file-path
-                title={copiedPath() ? "Copied path" : "Copy path"}
-                aria-label="Copy path"
-                onClick={() => void copyFilePath()}
-              >
-                <Show when={copiedPath()} fallback={<Copy />}>
-                  <Check />
-                </Show>
-              </button>
-              <button
-                type="button"
-                class="file-icon-btn"
-                data-open-in-editor
-                disabled={isRemote() || !projectRoot()}
-                title={isRemote() ? "Not available over SSH yet" : "Open in editor"}
-                aria-label="Open in editor"
-                onClick={() => void openInExternalEditor()}
-              >
-                <ExternalLink />
-              </button>
-            </Show>
+              <Ellipsis />
+            </button>
           </div>
         </Show>
       </div>

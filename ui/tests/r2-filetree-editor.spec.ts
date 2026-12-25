@@ -429,13 +429,18 @@ test.describe("Round-2 audit: FileTree, FileViewer/CodeEditor, MarkdownView & Li
     await expect(page.locator(".pt-tooltip, [data-pt-tooltip]")).toHaveCount(0);
     await expect(deepCrumb).toHaveAttribute("title", "");
 
-    // Word wrap toggle reconfigures CM6 lineWrapping
-    const wrapBtn = viewer.locator("[data-file-word-wrap]");
-    await expect(wrapBtn).toHaveAttribute("aria-pressed", "false");
+    // Word wrap toggle in overflow menu reconfigures CM6 lineWrapping
+    const overflowBtn = viewer.locator("[data-file-toolbar-overflow]");
+    const overflowMenu = page.locator("[data-file-toolbar-overflow-menu]");
+    await overflowBtn.click();
+    const wrapItem = overflowMenu.locator("[data-file-word-wrap]");
+    await expect(wrapItem).toHaveAttribute("aria-checked", "false");
     await expect(viewer.locator(".cm-content")).not.toHaveClass(/cm-lineWrapping/);
-    await wrapBtn.click();
-    await expect(wrapBtn).toHaveAttribute("aria-pressed", "true");
+    await wrapItem.click();
     await expect(viewer.locator(".cm-content")).toHaveClass(/cm-lineWrapping/);
+    await overflowBtn.click();
+    await expect(overflowMenu.locator("[data-file-word-wrap]")).toHaveAttribute("aria-checked", "true");
+    await page.keyboard.press("Escape");
 
     // Edit + Save triggers Deleted on disk conflict banner with zero literal "·" separators
     await viewer.locator(".cm-content").click();
@@ -476,14 +481,16 @@ test.describe("Round-2 audit: FileTree, FileViewer/CodeEditor, MarkdownView & Li
     await expect(liveBtn).toHaveAttribute("aria-pressed", "true");
 
     // Word wrap compartment is the sole source of wrapping in Live Preview mode (Markdown defaults to wrapped)
-    const mdWrapBtn = viewer.locator("[data-file-word-wrap]");
-    await expect(mdWrapBtn).toHaveAttribute("aria-pressed", "true");
+    const mdOverflowBtn = viewer.locator("[data-file-toolbar-overflow]");
+    const mdOverflowMenu = page.locator("[data-file-toolbar-overflow-menu]");
     await expect(viewer.locator(".cm-content")).toHaveClass(/cm-lineWrapping/);
-    await mdWrapBtn.click();
-    await expect(mdWrapBtn).toHaveAttribute("aria-pressed", "false");
+    await mdOverflowBtn.click();
+    await expect(mdOverflowMenu.locator("[data-file-word-wrap]")).toHaveAttribute("aria-checked", "true");
+    await mdOverflowMenu.locator("[data-file-word-wrap]").click();
     await expect(viewer.locator(".cm-content")).not.toHaveClass(/cm-lineWrapping/);
-    await mdWrapBtn.click();
-    await expect(mdWrapBtn).toHaveAttribute("aria-pressed", "true");
+    await mdOverflowBtn.click();
+    await expect(mdOverflowMenu.locator("[data-file-word-wrap]")).toHaveAttribute("aria-checked", "false");
+    await mdOverflowMenu.locator("[data-file-word-wrap]").click();
     await expect(viewer.locator(".cm-content")).toHaveClass(/cm-lineWrapping/);
 
     // Live Preview GFM Table widget renders a real <table> when cursor is outside

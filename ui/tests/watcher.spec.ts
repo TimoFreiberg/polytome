@@ -805,7 +805,7 @@ test("Markdown layout after leaving Read mode", async ({ page }) => {
     await page.locator(`[data-md-mode="${mode}"]`).click();
     const host = page.locator("[data-cm-editor]");
     await expect(host).toBeVisible();
-    await expect(host.locator(".cm-gutters")).toHaveCount(0);
+    await expect(host.locator(".cm-gutters")).toBeVisible();
     await expect(host.locator(".cm-editor")).toHaveCSS("display", "flex");
     await expect(host.locator(".cm-scroller")).toHaveCSS("display", "flex");
     await expect(host.locator(".cm-line").first()).toContainText("Title");

@@ -65,15 +65,16 @@ html[data-variant="dark"] body {
   --diff-del: #ff6464;
   --diff-ctx: #b4b4b4;
   --diff-hunk: #64b4ff;
-  --syn-keyword: #78a0ff;
-  --syn-string: #64dc64;
-  --syn-comment: #9b9b9b;
-  --syn-literal: #ffa550;
-  --syn-type: #50c8dc;
-  --syn-function: #dcc850;
-  --syn-operator: #c8c8c8;
-  --syn-number: #dc78dc;
-  --syn-punctuation: #bebebe;
+  --syn-keyword: #c695ff;
+  --syn-string: #98d379;
+  --syn-comment: #767d8a;
+  --syn-literal: #e89f65;
+  --syn-type: #69c9d0;
+  --syn-function: #7cb7ff;
+  --syn-operator: #9fb0c4;
+  --syn-number: #e5a96b;
+  --syn-punctuation: #7a808d;
+  --syn-property: #9cdcfe;
   --ref-ok: #9bebaa;
   --ref-err: #ff9696;
   --goal-accent: #c8a0ff;
@@ -183,15 +184,16 @@ html[data-variant="dark"] body {
   --diff-del: #b40000;
   --diff-ctx: #505050;
   --diff-hunk: #0050b4;
-  --syn-keyword: #0000b4;
-  --syn-string: #008200;
-  --syn-comment: #646464;
-  --syn-literal: #c86400;
-  --syn-type: #0082b4;
-  --syn-function: #825a00;
-  --syn-operator: #323232;
-  --syn-number: #960096;
-  --syn-punctuation: #3c3c3c;
+  --syn-keyword: #7c3aed;
+  --syn-string: #15803d;
+  --syn-comment: #6b7280;
+  --syn-literal: #b45309;
+  --syn-type: #0e7490;
+  --syn-function: #1d4ed8;
+  --syn-operator: #4b5563;
+  --syn-number: #b45309;
+  --syn-punctuation: #6b7280;
+  --syn-property: #0369a1;
   --ref-ok: #005f28;
   --ref-err: #a00000;
   --goal-accent: #8246c8;
@@ -5105,6 +5107,7 @@ input.jj-rev-input,
 .tok-operator { color: var(--syn-operator); }
 .tok-number { color: var(--syn-number); }
 .tok-punctuation { color: var(--syn-punctuation); }
+.tok-property { color: var(--syn-property); }
 
 .diff-line.add {
   color: var(--fg);
@@ -6541,6 +6544,7 @@ input.jj-rev-input,
 .file-crumb-sep { flex: none; color: var(--dim); user-select: none; }
 .file-crumb-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); font-weight: 500; }
 .file-actions { flex: 0 0 auto; flex-shrink: 0; display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
+.file-lang-pill { flex: none; display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 4px; font-size: calc(10.5px * var(--pt-font-scale, 1)); line-height: 1.4; color: var(--mut); background: color-mix(in srgb, var(--fg) 5%, transparent); border: 1px solid color-mix(in srgb, var(--divider) 70%, transparent); user-select: none; white-space: nowrap; }
 .file-icon-btn { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; padding: 0; border: 1px solid transparent; border-radius: var(--radius); background: transparent; color: var(--mut); cursor: pointer; }
 .file-icon-btn svg.lucide { width: 13.5px; height: 13.5px; }
 .file-icon-btn:hover:not(:disabled) { color: var(--fg); background: var(--hover); }
@@ -6681,6 +6685,7 @@ input.jj-rev-input,
 
 .file-toolbar-compact { padding: 4px 6px; gap: 4px; }
 .file-toolbar-compact .file-actions { gap: 2px; }
+.file-toolbar-compact .file-lang-pill { padding: 1px 5px; font-size: calc(10px * var(--pt-font-scale, 1)); }
 .file-toolbar-compact .file-meta { display: none; }
 .file-toolbar-compact .md-mode-btn { padding: 2px 4px; font-size: calc(10.5px * var(--pt-font-scale, 1)); }
 
@@ -6702,6 +6707,17 @@ input.jj-rev-input,
   }
 }
 
+[data-cm-editor] .cm-scroller {
+  overscroll-behavior-x: contain;
+}
+[data-cm-editor] .cm-content {
+  white-space: pre;
+  font-family: var(--mono);
+}
+[data-cm-editor] .cm-content.cm-lineWrapping {
+  white-space: pre-wrap;
+  white-space: break-spaces;
+}
 [data-cm-editor] .cm-panel.cm-search {
   display: block;
   padding: 4px 28px 4px 8px;
@@ -6717,7 +6733,18 @@ input.jj-rev-input,
   margin: 0;
 }
 @media (max-width: 900px) {
-  [data-cm-editor] .cm-panel.cm-search {
+  [data-cm-editor] .cm-scroller {
+  overscroll-behavior-x: contain;
+}
+[data-cm-editor] .cm-content {
+  white-space: pre;
+  font-family: var(--mono);
+}
+[data-cm-editor] .cm-content.cm-lineWrapping {
+  white-space: pre-wrap;
+  white-space: break-spaces;
+}
+[data-cm-editor] .cm-panel.cm-search {
     padding: 3px 26px 3px 6px;
   }
   [data-cm-editor] .cm-panel.cm-search input,

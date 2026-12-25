@@ -1,5 +1,6 @@
-import { highlightTree, tagHighlighter, tags } from "@lezer/highlight";
+import { highlightTree } from "@lezer/highlight";
 import { copyTextWithNotice } from "./model";
+import { sharedTagHighlighter } from "./syntaxHighlight";
 import {
   getCachedSyntaxLanguage,
   loadSyntaxLanguage,
@@ -18,90 +19,12 @@ type LezerParser = { parse(input: string): LezerTree };
 
 const MAX_HIGHLIGHT_CHARS = 40_000;
 
-const tokHighlighter = tagHighlighter([
-  {
-    tag: [
-      tags.keyword,
-      tags.controlKeyword,
-      tags.operatorKeyword,
-      tags.definitionKeyword,
-      tags.moduleKeyword,
-      tags.modifier,
-    ],
-    class: "tok-keyword",
-  },
-  {
-    tag: [
-      tags.string,
-      tags.special(tags.string),
-      tags.regexp,
-      tags.attributeValue,
-    ],
-    class: "tok-string",
-  },
-  {
-    tag: [tags.comment, tags.lineComment, tags.blockComment, tags.docComment],
-    class: "tok-comment",
-  },
-  {
-    tag: [tags.bool, tags.null, tags.atom, tags.self],
-    class: "tok-literal",
-  },
-  {
-    tag: [tags.number, tags.integer, tags.float],
-    class: "tok-number",
-  },
-  {
-    tag: [
-      tags.typeName,
-      tags.className,
-      tags.namespace,
-      tags.macroName,
-      tags.tagName,
-    ],
-    class: "tok-type",
-  },
-  {
-    tag: [
-      tags.function(tags.variableName),
-      tags.function(tags.propertyName),
-      tags.definition(tags.function(tags.variableName)),
-      tags.labelName,
-      tags.propertyName,
-      tags.attributeName,
-    ],
-    class: "tok-function",
-  },
-  {
-    tag: [
-      tags.operator,
-      tags.compareOperator,
-      tags.logicOperator,
-      tags.arithmeticOperator,
-      tags.updateOperator,
-    ],
-    class: "tok-operator",
-  },
-  {
-    tag: [
-      tags.punctuation,
-      tags.separator,
-      tags.bracket,
-      tags.paren,
-      tags.squareBracket,
-      tags.brace,
-      tags.angleBracket,
-    ],
-    class: "tok-punctuation",
-  },
-]);
-
 function applyLezerHighlight(codeEl: HTMLElement, src: string, parser: LezerParser): void {
   const tree = parser.parse(src);
   const frag = document.createDocumentFragment();
   let pos = 0;
 
-  highlightTree(tree, tokHighlighter, (from, to, classes) => {
+  highlightTree(tree, sharedTagHighlighter, (from, to, classes) => {
     if (from > pos) {
       frag.append(document.createTextNode(src.slice(pos, from)));
     }

@@ -39,7 +39,7 @@ export type ContextMenuItem =
   | {
       kind?: "item";
       id?: string;
-      role?: "menuitem" | "menuitemradio";
+      role?: "menuitem" | "menuitemradio" | "menuitemcheckbox";
       checked?: boolean;
       label: string;
       labelClass?: string;
@@ -665,7 +665,8 @@ export function ContextMenu(p: ContextMenuProps) {
                       type="button"
                       role={actionItem().role ?? "menuitem"}
                       aria-checked={
-                        actionItem().role === "menuitemradio"
+                        actionItem().role === "menuitemradio" ||
+                        actionItem().role === "menuitemcheckbox"
                           ? !!actionItem().checked
                           : undefined
                       }
@@ -677,7 +678,8 @@ export function ContextMenu(p: ContextMenuProps) {
                       classList={{
                         danger: !!actionItem().danger,
                         active:
-                          actionItem().role === "menuitemradio" &&
+                          (actionItem().role === "menuitemradio" ||
+                            actionItem().role === "menuitemcheckbox") &&
                           !!actionItem().checked,
                       }}
                       disabled={actionItem().disabled}

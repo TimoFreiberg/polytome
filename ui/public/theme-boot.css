@@ -1,0 +1,19 @@
+html,
+body {
+  margin: 0;
+  background: #181818;
+}
+@media (prefers-color-scheme: light) {
+  html:not([data-variant="dark"]),
+  html:not([data-variant="dark"]) body {
+    background: #ffffff;
+  }
+}
+html[data-variant="light"],
+html[data-variant="light"] body {
+  background: #ffffff;
+}
+html[data-variant="dark"],
+html[data-variant="dark"] body {
+  background: #181818;
+}

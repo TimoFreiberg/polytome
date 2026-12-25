@@ -18,11 +18,12 @@ import {
   type ViewUpdate,
   drawSelection,
   highlightActiveLine,
+  highlightActiveLineGutter,
   highlightSpecialChars,
   keymap,
+  lineNumbers,
 } from "@codemirror/view";
 import {
-  HighlightStyle,
   bracketMatching,
   forceParsing,
   syntaxHighlighting,
@@ -30,8 +31,8 @@ import {
 } from "@codemirror/language";
 import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { defaultKeymap, history, historyKeymap, invertedEffects } from "@codemirror/commands";
-import { tags } from "@lezer/highlight";
 import { registerPaneHandle } from "./paneRouter";
+import { polytokenHighlightStyle } from "./syntaxHighlight";
 import {
   getCachedSyntaxLanguage,
   languageKeyForPath,
@@ -143,13 +144,31 @@ const polytokenEditorTheme = EditorView.theme({
     height: "100%", flex: "1 1 auto", minHeight: "0",
     backgroundColor: "var(--bg)", color: "var(--fg)",
     fontFamily: 'var(--mono, "JetBrains Mono Variable", ui-monospace, monospace)',
-    fontSize: "calc(12.5px * var(--pt-font-scale, 1))", lineHeight: "1.5",
+    fontSize: "calc(12.5px * var(--pt-font-scale, 1))", lineHeight: "1.55",
   },
   "&.cm-focused": { outline: "none" },
-  ".cm-scroller": { overflow: "auto", fontFamily: "inherit", lineHeight: "inherit" },
-  ".cm-content": { padding: "8px 0", caretColor: "var(--accent)" },
-  ".cm-line": { padding: "0 12px 0 8px" },
-  ".cm-activeLine": { backgroundColor: "color-mix(in srgb, var(--hover) 62%, transparent)" },
+  ".cm-scroller": { overflow: "auto", overscrollBehaviorX: "contain", fontFamily: "inherit", lineHeight: "inherit" },
+  ".cm-content": { padding: "10px 0", caretColor: "var(--accent)" },
+  ".cm-line": { padding: "0 16px 0 14px" },
+  ".cm-gutters": {
+    backgroundColor: "transparent",
+    color: "var(--dim)",
+    borderRight: "1px solid color-mix(in srgb, var(--divider) 55%, transparent)",
+    fontVariantNumeric: "tabular-nums",
+    userSelect: "none",
+  },
+  ".cm-gutter.cm-lineNumbers": {
+    minWidth: "44px",
+  },
+  ".cm-lineNumbers .cm-gutterElement": {
+    padding: "0 10px 0 12px",
+    textAlign: "right",
+  },
+  ".cm-activeLine": { backgroundColor: "color-mix(in srgb, var(--hover) 90%, transparent)" },
+  ".cm-activeLineGutter": {
+    backgroundColor: "color-mix(in srgb, var(--hover) 90%, transparent)",
+    color: "var(--fg)",
+  },
   ".cm-selectionMatch": {
     backgroundColor: "color-mix(in srgb, var(--accent) 20%, transparent)",
     borderRadius: "2px",
@@ -217,26 +236,6 @@ const polytokenEditorTheme = EditorView.theme({
     appearance: "auto", width: "12px", height: "12px", margin: "0", accentColor: "var(--accent)",
   },
 });
-
-const polytokenHighlightStyle = HighlightStyle.define([
-  { tag: [tags.keyword, tags.controlKeyword, tags.operatorKeyword, tags.definitionKeyword, tags.moduleKeyword], color: "var(--syn-keyword)" },
-  { tag: [tags.string, tags.special(tags.string), tags.regexp], color: "var(--syn-string)" },
-  { tag: [tags.comment, tags.lineComment, tags.blockComment, tags.docComment], color: "var(--syn-comment)", fontStyle: "italic" },
-  { tag: [tags.number, tags.integer, tags.float], color: "var(--syn-number)" },
-  { tag: [tags.bool, tags.null, tags.atom, tags.self], color: "var(--syn-literal)" },
-  { tag: [tags.typeName, tags.className, tags.namespace, tags.macroName, tags.tagName], color: "var(--syn-type)" },
-  { tag: [tags.function(tags.variableName), tags.function(tags.propertyName), tags.definition(tags.function(tags.variableName)), tags.labelName], color: "var(--syn-function)" },
-  { tag: [tags.operator, tags.compareOperator, tags.logicOperator, tags.arithmeticOperator], color: "var(--syn-operator)" },
-  { tag: [tags.punctuation, tags.separator, tags.bracket, tags.paren, tags.squareBracket, tags.brace], color: "var(--syn-punctuation)" },
-  { tag: [tags.propertyName, tags.attributeName], color: "var(--accent)" },
-  { tag: [tags.heading, tags.heading1, tags.heading2, tags.heading3], color: "var(--accent)", fontWeight: "600" },
-  { tag: tags.emphasis, fontStyle: "italic" },
-  { tag: tags.strong, fontWeight: "600" },
-  { tag: [tags.link, tags.url], color: "var(--link)", textDecoration: "underline" },
-  { tag: tags.monospace, color: "var(--code-inline)" },
-  { tag: [tags.meta, tags.processingInstruction], color: "var(--mut)" },
-  { tag: tags.invalid, color: "var(--error)" },
-]);
 
 const markdownExtCache: {
   source?: typeof import("./editor/markdown").markdownSourceStyling;
@@ -596,6 +595,8 @@ export function CodeEditor(props: CodeEditorProps) {
           return delta ? [patchLineEndingsEffect.of(delta.inverse)] : [];
         }),
         historyCompartment.of(history()),
+        lineNumbers(),
+        highlightActiveLineGutter(),
         highlightActiveLine(),
         highlightSpecialChars(),
         drawSelection(),

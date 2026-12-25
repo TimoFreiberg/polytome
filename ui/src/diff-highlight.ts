@@ -1,5 +1,6 @@
 import type { Language } from "@codemirror/language";
-import { highlightTree, tagHighlighter, tags } from "@lezer/highlight";
+import { highlightTree } from "@lezer/highlight";
+import { sharedTagHighlighter } from "./syntaxHighlight";
 import {
   getCachedSyntaxLanguage,
   languageKeyForPath,
@@ -29,90 +30,6 @@ const MAX_HIGHLIGHT_BLOCK_CHARS = 120_000;
 const MAX_WORD_DIFF_CHARS = 1000;
 const MAX_WORD_DIFF_TOKENS = 400;
 const MAX_WORD_DIFF_CHANGE_RATIO = 0.85;
-
-const diffHighlighter = tagHighlighter([
-  {
-    tag: [
-      tags.keyword,
-      tags.controlKeyword,
-      tags.operatorKeyword,
-      tags.definitionKeyword,
-      tags.moduleKeyword,
-    ],
-    class: "tok-keyword",
-  },
-  {
-    tag: [tags.string, tags.special(tags.string), tags.regexp],
-    class: "tok-string",
-  },
-  {
-    tag: [tags.comment, tags.lineComment, tags.blockComment, tags.docComment],
-    class: "tok-comment",
-  },
-  {
-    tag: [tags.number, tags.integer, tags.float],
-    class: "tok-number",
-  },
-  {
-    tag: [tags.bool, tags.null, tags.atom, tags.self],
-    class: "tok-literal",
-  },
-  {
-    tag: [
-      tags.typeName,
-      tags.className,
-      tags.namespace,
-      tags.macroName,
-      tags.tagName,
-    ],
-    class: "tok-type",
-  },
-  {
-    tag: [
-      tags.function(tags.variableName),
-      tags.function(tags.propertyName),
-      tags.definition(tags.function(tags.variableName)),
-      tags.labelName,
-    ],
-    class: "tok-function",
-  },
-  {
-    tag: [
-      tags.operator,
-      tags.compareOperator,
-      tags.logicOperator,
-      tags.arithmeticOperator,
-    ],
-    class: "tok-operator",
-  },
-  {
-    tag: [
-      tags.punctuation,
-      tags.separator,
-      tags.bracket,
-      tags.paren,
-      tags.squareBracket,
-      tags.brace,
-    ],
-    class: "tok-punctuation",
-  },
-  {
-    tag: [tags.propertyName, tags.attributeName],
-    class: "tok-function",
-  },
-  {
-    tag: [tags.heading, tags.heading1, tags.heading2, tags.heading3],
-    class: "tok-keyword",
-  },
-  {
-    tag: [tags.link, tags.url],
-    class: "tok-string",
-  },
-  {
-    tag: [tags.meta, tags.processingInstruction],
-    class: "tok-comment",
-  },
-]);
 
 export function getCachedDiffLanguage(relPath: string): Language | null {
   const key = languageKeyForPath(relPath);
@@ -157,7 +74,7 @@ export function highlightLines(
   }
 
   const spans: Array<{ from: number; to: number; cls: string }> = [];
-  highlightTree(tree, diffHighlighter, (from, to, classes) => {
+  highlightTree(tree, sharedTagHighlighter, (from, to, classes) => {
     if (to > from && classes) {
       spans.push({ from, to, cls: classes });
     }

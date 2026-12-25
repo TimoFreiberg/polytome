@@ -201,10 +201,13 @@ test.describe("Slice I3: External Open-In & Resilient WS Auto-Reconnect", () => 
 
     // Click file row to open FileViewer, copy path, and Open in editor
     await row.click();
-    await expect(p.locator('[data-file-viewer][data-file-path="main.rs"]')).toBeVisible();
+    const fileViewer = p.locator('[data-file-viewer][data-file-path="main.rs"]');
+    await expect(fileViewer).toBeVisible();
 
-    await p.locator("[data-copy-file-path]").click();
-    await p.locator("[data-open-in-editor]").first().click();
+    await fileViewer.locator("[data-file-toolbar-overflow]").click();
+    await p.locator("[data-file-toolbar-overflow-menu] [data-copy-file-path]").click();
+    await fileViewer.locator("[data-file-toolbar-overflow]").click();
+    await p.locator("[data-file-toolbar-overflow-menu] [data-open-in-editor]").click();
 
     await expect
       .poll(() =>
