@@ -514,20 +514,16 @@ export function Point(p: { client: Live; sessionKey: string }) {
     pendingSelectTimer = window.setTimeout(() => {
       pendingSelectTimer = undefined;
       if (enabled() || hit()?.editing) return;
+      const terminalSnap = captureTerminalSelection(p.sessionKey);
       const isTerminalGesture =
         wasInTerminal ||
-        didTerminalChange ||
-        Boolean(targetEl?.closest("[data-terminal-pane]"));
+        Boolean(
+          didTerminalChange &&
+            terminalSnap &&
+            !terminalSelectionsEqual(terminalSnap, prevTerminalSelection),
+        );
       if (isTerminalGesture) {
-        const snap = captureTerminalSelection(p.sessionKey);
-        if (!snap) return;
-        if (
-          !wasInTerminal &&
-          !didTerminalChange &&
-          terminalSelectionsEqual(snap, prevTerminalSelection)
-        ) {
-          return;
-        }
+        if (!terminalSnap) return;
         const termPane =
           Array.from(
             document.querySelectorAll<HTMLElement>("[data-terminal-pane]"),
@@ -538,7 +534,7 @@ export function Point(p: { client: Live; sessionKey: string }) {
           clientY,
           termPane?.getBoundingClientRect(),
         );
-        pop(buildTerminalReferenceInput(snap), pos.x, pos.y, false);
+        pop(buildTerminalReferenceInput(terminalSnap), pos.x, pos.y, false);
         return;
       }
       const sel = getSelection();

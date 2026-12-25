@@ -37,10 +37,17 @@ function makeSummary() {
   };
 }
 
-async function setupMock(page: Page) {
+async function setupMock(
+  page: Page,
+  opts?: { terminalScrollback?: string },
+) {
+  let terminalAlive = false;
   await page.routeWebSocket("**/api/bridge*", (ws) => {
     ws.onMessage((raw) => {
-      const { id, req } = JSON.parse(String(raw));
+      const parsed = JSON.parse(String(raw));
+      if (parsed.stream_sub || parsed.stream_unsub) return;
+      const { id, req } = parsed;
+      if (!req || typeof req.type !== "string") return;
       let data: unknown = { applied: true };
       if (req.type === "get_bootstrap") {
         data = {
@@ -114,6 +121,53 @@ async function setupMock(page: Page) {
         data = { session_key: "local:sel", entries: [] };
       } else if (req.type === "put_client_store_entry") {
         data = { saved: true };
+      } else if (req.type === "terminal_list") {
+        data = {
+          terminals: terminalAlive
+            ? [
+                {
+                  terminal_id: "term-sel-1",
+                  stream_name: "term-stream-sel-1",
+                  cwd: "/tmp/sel-demo",
+                  cols: 80,
+                  rows: 24,
+                  alive: true,
+                },
+              ]
+            : [],
+        };
+      } else if (req.type === "terminal_create") {
+        terminalAlive = true;
+        data = {
+          terminal_id: "term-sel-1",
+          stream_name: "term-stream-sel-1",
+          cwd: "/tmp/sel-demo",
+          cols: req.cols ?? 80,
+          rows: req.rows ?? 24,
+          alive: true,
+        };
+      } else if (req.type === "terminal_attach") {
+        data = {
+          terminal: {
+            terminal_id: "term-sel-1",
+            stream_name: "term-stream-sel-1",
+            cwd: "/tmp/sel-demo",
+            cols: 80,
+            rows: 24,
+            alive: true,
+          },
+          scrollback_base64: Buffer.from(
+            opts?.terminalScrollback ?? "",
+            "utf8",
+          ).toString("base64"),
+          scrollback_seq: 1,
+        };
+      } else if (
+        req.type === "terminal_write" ||
+        req.type === "terminal_resize" ||
+        req.type === "terminal_close"
+      ) {
+        data = { ok: true };
       }
       ws.send(JSON.stringify({ id, res: { ok: true, data } }));
     });
@@ -1092,5 +1146,127 @@ test.describe("FR #12, #13, #14, #26: Selection comment popup & composer scroll"
     expect(pinBox2).not.toBeNull();
     expect(pinBox2!.x).toBeGreaterThanOrEqual(selRect2!.left - 24);
     expect(pinBox2!.x).toBeLessThanOrEqual(selRect2!.right + 24);
+  });
+
+  test("drag-selecting transcript text and releasing over an open terminal pane opens .pin for the transcript selection (empty and preexisting unchanged terminal selection)", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await setupMock(page, {
+      terminalScrollback: "TERMINAL_PREEXISTING_LINE\r\n",
+    });
+    await page.goto("/");
+
+    // Open the terminal pane in the right sidebar and wait for scrollback.
+    const modKey = process.platform === "darwin" ? "Meta" : "Control";
+    await page.keyboard.press(`${modKey}+KeyJ`);
+    const termPane = page.locator("[data-terminal-pane]");
+    await expect(termPane).toHaveAttribute("data-terminal-status", "running", {
+      timeout: 10_000,
+    });
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const el = document.querySelector("[data-terminal-viewport]") as
+              | (HTMLElement & { __ptGetTerminalText?: () => string })
+              | null;
+            return el?.__ptGetTerminalText?.() ?? "";
+          }),
+        { timeout: 5_000 },
+      )
+      .toContain("TERMINAL_PREEXISTING_LINE");
+
+    const para = page.locator(".pane .markdown p").first();
+    await expect(para).toBeVisible();
+    const paraBox = await para.boundingBox();
+    const termBox = await termPane.boundingBox();
+    expect(paraBox).not.toBeNull();
+    expect(termBox).not.toBeNull();
+
+    const pin = page.locator(".pin");
+    const composer = page.locator("[data-composer]");
+
+    const dragTranscriptAndReleaseOverTerminal = async () => {
+      const startX = paraBox!.x + 2;
+      const startY = paraBox!.y + paraBox!.height / 2;
+      const releaseX = termBox!.x + termBox!.width / 2;
+      const releaseY = Math.min(
+        termBox!.y + termBox!.height - 24,
+        Math.max(startY, termBox!.y + 24),
+      );
+
+      await page.mouse.move(startX, startY);
+      await page.mouse.down();
+      await page.mouse.move(paraBox!.x + 140, startY, { steps: 6 });
+      await page.mouse.move(releaseX, releaseY, { steps: 6 });
+      await page.mouse.up();
+
+      await expect(pin).toBeVisible({ timeout: 5_000 });
+      const selRect = await page.evaluate(() => {
+        const sel = window.getSelection();
+        if (!sel || sel.rangeCount === 0) return null;
+        const r = sel.getRangeAt(0).getBoundingClientRect();
+        return {
+          text: sel.toString().trim(),
+          left: r.left,
+          right: r.right,
+          top: r.top,
+          bottom: r.bottom,
+        };
+      });
+      expect(selRect).not.toBeNull();
+      expect(selRect!.text).toContain("Alpha");
+
+      const pinBox = await pin.boundingBox();
+      expect(pinBox).not.toBeNull();
+      // Popup must be clamped near the transcript selection, not stranded over the terminal pane.
+      expect(pinBox!.x).toBeGreaterThanOrEqual(selRect!.left - 24);
+      expect(pinBox!.x).toBeLessThanOrEqual(selRect!.right + 24);
+      expect(pinBox!.x).toBeLessThan(termBox!.x);
+      expect(pinBox!.y).toBeGreaterThanOrEqual(selRect!.top - 24);
+      expect(pinBox!.y).toBeLessThanOrEqual(selRect!.bottom + 40);
+    };
+
+    // (a) Empty terminal selection: drag transcript and release over [data-terminal-pane].
+    await dragTranscriptAndReleaseOverTerminal();
+    await pin.getByRole("button", { name: "Comment" }).dblclick();
+    await expect(pin).toHaveCount(0);
+    await expect(composer.locator(".chip")).toHaveCount(1);
+    const firstChip = composer.locator(".chip").first();
+    await firstChip.locator("[data-chip-link]").hover();
+    const hoverPreview = page.locator("pre.preview");
+    await expect(hoverPreview).toBeVisible({ timeout: 5_000 });
+    await expect(hoverPreview).toContainText("Alpha");
+    await expect(hoverPreview).not.toContainText("TERMINAL_PREEXISTING_LINE");
+
+    // Clear DOM selection before setting up the terminal selection.
+    await page.evaluate(() => window.getSelection()?.removeAllRanges());
+
+    // (b) Preexisting unchanged terminal selection: first select text in xterm, dismiss .pin,
+    // then drag transcript text and release over [data-terminal-pane].
+    const screen = page.locator("[data-terminal-viewport] .xterm-screen");
+    const screenBox = await screen.boundingBox();
+    expect(screenBox).not.toBeNull();
+    await page.mouse.move(screenBox!.x + 2, screenBox!.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(screenBox!.x + 220, screenBox!.y + 10, { steps: 6 });
+    await page.mouse.up();
+    await expect(pin).toBeVisible({ timeout: 5_000 });
+    await page.keyboard.press("Escape");
+    await expect(pin).toHaveCount(0);
+
+    await dragTranscriptAndReleaseOverTerminal();
+    await pin.getByRole("button", { name: "Comment" }).dblclick();
+    await expect(pin).toHaveCount(0);
+    await expect(composer.locator(".chip")).toHaveCount(2);
+    const secondChip = composer.locator(".chip").nth(1);
+    await secondChip.locator("[data-chip-link]").hover();
+    await expect(hoverPreview).toBeVisible({ timeout: 5_000 });
+    await expect(hoverPreview).toContainText("Alpha");
+    await expect(hoverPreview).not.toContainText("TERMINAL_PREEXISTING_LINE");
   });
 });
