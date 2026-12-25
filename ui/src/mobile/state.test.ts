@@ -1,0 +1,374 @@
+import { describe, expect, it } from "vitest";
+import type { PendingInterrogative, SessionSummary } from "../bridge-contract";
+import type { Session } from "../model";
+import {
+  answerSummary,
+  archiveConfirmStep,
+  archiveRiskText,
+  buildAnswersResponse,
+  draftAnswersText,
+  editedFiles,
+  editedLabel,
+  filterCounts,
+  isAnswered,
+  isAtLiveEdge,
+  isPermissiveMode,
+  lastUpdatedLabel,
+  liveSummary,
+  matchesFilter,
+  needsYou,
+  nextWaiting,
+  normalizeStack,
+  openThread,
+  parseProgress,
+  parseUi,
+  permissionDetails,
+  pop,
+  push,
+  replaceThreadId,
+  requestRace,
+  rowDetail,
+  rowState,
+  runningAction,
+  selectOption,
+  serializeUi,
+  shortAgo,
+  splitContext,
+  swipeReduce,
+  todoSummary,
+  turnRuleLabel,
+  type RowInfo,
+  type Screen,
+  type Turn,
+} from "./state";
+
+function session(id: string, o: Partial<Session> = {}): Session {
+  return {
+    id,
+    title: id,
+    project: "polytome",
+    projectPath: "/src/polytome",
+    host: "mac-mini",
+    hostId: "ssh:mac-mini",
+    running: true,
+    attachments: [],
+    ...o,
+  };
+}
+
+function summary(kind?: string, text?: string): SessionSummary {
+  return {
+    activity: {
+      turn_in_flight: false,
+      active_job_count: 0,
+      active_service_count: 0,
+      waiting_interrogative: kind ? { id: "r", kind: kind as never, summary: text } : null,
+      unread_completion: false,
+      discreet_error: null,
+    },
+  } as SessionSummary;
+}
+
+function row(id: string, state: RowInfo["state"], o: Partial<Session> = {}): RowInfo {
+  return { session: session(id, o), state, detail: "" };
+}
+
+describe("rows and filters", () => {
+  it("derives row state from waiting kind, activity and drafts", () => {
+    expect(rowState(session("a"), summary("permission"))).toBe("permission");
+    expect(rowState(session("a"), summary("ask_user_question"))).toBe("interview");
+    expect(rowState(session("a"), summary("confirmation"))).toBe("waiting");
+    expect(rowState(session("a", { turnInFlight: true }))).toBe("running");
+    expect(rowState(session("a", { unreadError: true }))).toBe("failed");
+    expect(rowState(session("a", { unread: true }))).toBe("unread");
+    expect(rowState(session("new:a", { isDraft: true }))).toBe("draft");
+    expect(rowState(session("a"), undefined, true)).toBe("draft");
+    expect(rowState(session("a"))).toBe("idle");
+  });
+
+  it("shows one detail line, preferring the blocker summary", () => {
+    expect(rowDetail(session("a", { latestFyi: "fyi" }), summary("permission", "Run cargo\ntest"))).toBe(
+      "Run cargo test",
+    );
+    expect(rowDetail(session("a", { latestFyi: "fyi" }), undefined, "draft text")).toBe("draft text");
+    expect(rowDetail(session("a", { latestFyi: "fyi" }))).toBe("fyi");
+  });
+
+  it("counts filters and builds the live summary", () => {
+    const rows = [
+      row("p", "permission"),
+      row("i", "interview"),
+      row("r", "running"),
+      row("u", "unread", { unread: true }),
+      row("f", "failed", { unreadError: true }),
+    ];
+    expect(filterCounts(rows)).toEqual({ all: 5, waiting: 2, running: 1, unread: 2, failed: 1 });
+    expect(matchesFilter(row("j", "idle", { hasActiveJobs: true }), "running")).toBe(true);
+    expect(liveSummary(rows, 2)).toBe("2 waiting · 1 running · 2 hosts");
+    expect(liveSummary([], 1)).toBe("0 waiting · 0 running · 1 host");
+  });
+
+  it("caps Needs you at two blockers, most recent first", () => {
+    const rows = [
+      row("old", "permission", { lastActiveAtMs: 1 }),
+      row("new", "interview", { lastActiveAtMs: 3 }),
+      row("mid", "waiting", { lastActiveAtMs: 2 }),
+      row("idle", "idle", { lastActiveAtMs: 9 }),
+    ];
+    const n = needsYou(rows);
+    expect(n.total).toBe(3);
+    expect(n.shown.map((r) => r.session.id)).toEqual(["new", "mid"]);
+    expect(nextWaiting(rows, "new")).toEqual({ count: 2, first: "mid" });
+  });
+});
+
+describe("swipe to archive", () => {
+  it("requires a second press on the open row", () => {
+    let s = swipeReduce({ openId: null, armedId: null }, { type: "open", id: "a" }).state;
+    expect(s).toEqual({ openId: "a", armedId: null });
+    const first = swipeReduce(s, { type: "press", id: "a" });
+    expect(first.archive).toBeUndefined();
+    expect(first.state.armedId).toBe("a");
+    const second = swipeReduce(first.state, { type: "press", id: "a" });
+    expect(second.archive).toBe("a");
+    expect(second.state).toEqual({ openId: null, armedId: null });
+  });
+
+  it("ignores presses on closed rows and disarms when another row opens", () => {
+    const s = { openId: "a", armedId: "a" };
+    expect(swipeReduce(s, { type: "press", id: "b" }).archive).toBeUndefined();
+    expect(swipeReduce(s, { type: "open", id: "b" }).state).toEqual({ openId: "b", armedId: null });
+    expect(swipeReduce(s, { type: "close" }).state).toEqual({ openId: null, armedId: null });
+  });
+
+  it("thread archive confirms in two steps and names active work", () => {
+    expect(archiveConfirmStep(0)).toEqual({ step: 1, archive: false });
+    expect(archiveConfirmStep(1)).toEqual({ step: 1, archive: true });
+    expect(archiveRiskText("Fix", ["active turn", "2 running jobs"])).toBe(
+      "Stops the daemon for Fix, interrupting active turn and 2 running jobs. History stays.",
+    );
+    expect(archiveRiskText("Fix")).toBe("Stops the daemon for Fix. History stays.");
+  });
+});
+
+describe("navigation stack", () => {
+  it("pushes and pops within Sessions → Thread → …", () => {
+    let s: Screen[] = openThread("a");
+    s = push(s, { kind: "interview", id: "a", requestId: "r" });
+    s = push(s, { kind: "context", id: "a", requestId: "r", question: 1 });
+    expect(s.map((x) => x.kind)).toEqual(["sessions", "thread", "interview", "context"]);
+    s = pop(s);
+    expect(s.at(-1)?.kind).toBe("interview");
+    expect(pop([{ kind: "sessions" }])).toEqual([{ kind: "sessions" }]);
+  });
+
+  it("drops invalid nesting from restored state", () => {
+    expect(normalizeStack(null)).toEqual([{ kind: "sessions" }]);
+    expect(
+      normalizeStack([{ kind: "sessions" }, { kind: "interview", id: "a", requestId: "r" }]),
+    ).toEqual([{ kind: "sessions" }]);
+    expect(
+      normalizeStack([
+        { kind: "sessions" },
+        { kind: "thread", id: "a" },
+        { kind: "artifact", id: "b", path: "x.html" },
+      ]).length,
+    ).toBe(2);
+  });
+
+  it("rewrites draft ids after promotion", () => {
+    const s = replaceThreadId(openThread("new:1"), "new:1", "local:abc");
+    expect(s[1]).toEqual({ kind: "thread", id: "local:abc" });
+  });
+
+  it("round-trips persisted UI and tolerates garbage", () => {
+    const ui = {
+      stack: openThread("a"),
+      sheet: { type: "overview" as const, tab: "jobs" as const },
+      filter: "waiting" as const,
+      scroll: { "thread:a": 120 },
+    };
+    expect(parseUi(serializeUi(ui))).toEqual(ui);
+    expect(parseUi("{not json").stack).toEqual([{ kind: "sessions" }]);
+    expect(parseUi(JSON.stringify({ filter: "bogus", sheet: { type: "nope" } }))).toMatchObject({
+      filter: "all",
+      sheet: null,
+    });
+  });
+});
+
+describe("times", () => {
+  it("formats short ages and last-updated labels", () => {
+    const now = 10_000_000;
+    expect(shortAgo(now - 10_000, now)).toBe("now");
+    expect(shortAgo(now - 120_000, now)).toBe("2m");
+    expect(shortAgo(now - 3 * 3_600_000, now)).toBe("3h");
+    expect(shortAgo(now - 30 * 3_600_000, now)).toBe("yesterday");
+    expect(lastUpdatedLabel(null, now)).toBe("never");
+    expect(lastUpdatedLabel(now - 5_000, now)).toBe("just now");
+    expect(lastUpdatedLabel(now - 120_000, now)).toBe("2m ago");
+  });
+});
+
+describe("thread helpers", () => {
+  it("summarizes todos", () => {
+    expect(
+      todoSummary([
+        { id: "1", title: "a", status: "done", depends_on: [] },
+        { id: "2", title: "b", status: "in_progress", depends_on: [] },
+        { id: "3", title: "c", status: "pending", depends_on: [] },
+      ]),
+    ).toEqual({ total: 3, done: 1, current: "b" });
+  });
+
+  it("turns Stop into Steer when a prompt is queued", () => {
+    expect(runningAction(false, 2)).toBeNull();
+    expect(runningAction(true, 0)).toBe("stop");
+    expect(runningAction(true, 1)).toBe("steer");
+  });
+
+  it("counts edited files from diff previews", () => {
+    const files = editedFiles([
+      {
+        group_id: "g",
+        kind: "edit",
+        label: "",
+        in_progress: false,
+        items: [
+          { diff_preview: { new_path: "a.rs", added_lines: 3, removed_lines: 1 } },
+          { diff_preview: { new_path: "a.rs", added_lines: 2, removed_lines: 0 } },
+          { diff_preview: null },
+          { diff_preview: { new_path: "b.rs", added_lines: 1, removed_lines: 4 } },
+        ] as never,
+      },
+    ]);
+    expect(files).toEqual([
+      { path: "a.rs", add: 5, del: 1 },
+      { path: "b.rs", add: 1, del: 4 },
+    ]);
+    expect(editedLabel(files)).toBe("Edited 2 files");
+    expect(editedLabel(files.slice(0, 1))).toBe("Edited 1 file");
+  });
+
+  it("labels the elapsed rule", () => {
+    const base = { kind: "turn", turn_id: "t", pre_answer_prose: [], activity_groups: [], final_answer_markdown: null } as unknown as Turn;
+    expect(turnRuleLabel({ ...base, completion: { state: "completed_collapsed", duration_ms: 54_000 } }, 0).text).toBe("54s");
+    expect(turnRuleLabel({ ...base, completion: { state: "failed", duration_ms: 24_000, error_message: "x" } }, 0)).toEqual({
+      text: "24s · Failed",
+      tone: "failed",
+    });
+    expect(turnRuleLabel({ ...base, completion: { state: "in_progress", started_at_ms: 1_000 } }, 39_000).tone).toBe("live");
+  });
+
+  it("follows only at the live edge", () => {
+    expect(isAtLiveEdge(964, 2000, 1000)).toBe(true);
+    expect(isAtLiveEdge(900, 2000, 1000)).toBe(false);
+  });
+});
+
+describe("permissions", () => {
+  const req: PendingInterrogative = {
+    id: "p1",
+    kind: "permission",
+    payload: {
+      permission_tool_call: { tool_name: "shell_exec", input: { command: "a \\\n && b", cwd: "/w" } },
+      permission_candidate_rule: { candidate_rule_raw: "shell_exec(a:*)", keep_targets: ["session", "user"], default_target: "user" },
+    },
+  };
+
+  it("extracts tool, directory and the full multiline command", () => {
+    const d = permissionDetails(req, "/fallback");
+    expect(d.tool).toBe("shell_exec");
+    expect(d.cwd).toBe("/w");
+    expect(d.command).toBe("a \\\n && b");
+    expect(d.rule).toBe("shell_exec(a:*)");
+    expect(d.scopes.map((s) => s.target)).toEqual(["session", "user"]);
+    expect(d.defaultScope).toBe("user");
+  });
+
+  it("falls back to the session directory and JSON input", () => {
+    const d = permissionDetails(
+      { id: "p", kind: "permission", payload: { permission_tool_call: { tool_name: "write", input: { path: "", x: 1 } } } },
+      "/cwd",
+    );
+    expect(d.cwd).toBe("/cwd");
+    expect(d.command).toContain('"x": 1');
+    expect(d.scopes[0].target).toBe("session");
+  });
+
+  it("flags permissive modes only", () => {
+    expect(isPermissiveMode("standard")).toBe(false);
+    expect(isPermissiveMode("bypass")).toBe(true);
+    expect(isPermissiveMode("bypass_plus")).toBe(true);
+    expect(isPermissiveMode("autonomous")).toBe(true);
+  });
+});
+
+describe("interviews", () => {
+  const qs = [
+    { id: "q1", question: "Pick", mode: "single_select" as const, options: [{ id: "a", label: "A", description: "" }, { id: "b", label: "B", description: "" }] },
+    { id: "q2", question: "Many", mode: "multi_select" as const, allow_free_text: false, options: [{ id: "x", label: "X", description: "" }, { id: "y", label: "Y", description: "" }] },
+    { id: "q3", question: "Text", mode: "text" as const },
+  ];
+
+  it("selects single and multi options without auto-advancing", () => {
+    let a = selectOption(qs[0], undefined, "a");
+    expect(a.optionIds).toEqual(["a"]);
+    a = selectOption(qs[0], a, "b");
+    expect(a.optionIds).toEqual(["b"]);
+    let m = selectOption(qs[1], undefined, "x");
+    m = selectOption(qs[1], m, "y");
+    expect(m.optionIds).toEqual(["x", "y"]);
+    m = selectOption(qs[1], m, "x");
+    expect(m.optionIds).toEqual(["y"]);
+  });
+
+  it("builds the respond payload and review summaries", () => {
+    const progress = {
+      step: 2,
+      reviewing: true,
+      answers: {
+        q1: { optionIds: ["a"], text: "because" },
+        q2: { optionIds: ["y"], text: "ignored" },
+        q3: { optionIds: [], text: " free " },
+      },
+    };
+    expect(qs.every((q) => isAnswered(q, progress.answers[q.id as keyof typeof progress.answers]))).toBe(true);
+    expect(buildAnswersResponse(qs, progress)).toEqual({
+      kind: "ask_user_question_answers",
+      answers: [
+        { question_id: "q1", selected_option_ids: ["a"], free_text: "because" },
+        { question_id: "q2", selected_option_ids: ["y"], free_text: null },
+        { question_id: "q3", free_text: "free" },
+      ],
+    });
+    expect(answerSummary(qs[0], progress.answers.q1)).toBe("A — because");
+    expect(draftAnswersText(qs, progress)).toContain("Q3. Text\nfree");
+  });
+
+  it("restores saved progress defensively", () => {
+    expect(parseProgress('{"step":9,"answers":{"q1":{"optionIds":["a",3],"text":"t"}}}', 3)).toEqual({
+      step: 2,
+      reviewing: false,
+      answers: { q1: { optionIds: ["a"], text: "t" } },
+    });
+    expect(parseProgress("nope", 3)).toEqual({ step: 0, reviewing: false, answers: {} });
+  });
+
+  it("shows the first context paragraph and whether more exists", () => {
+    expect(splitContext("One.\n\nTwo.")).toEqual({ first: "One.", hasMore: true });
+    expect(splitContext("### Head\n\nBody")).toEqual({ first: "Body", hasMore: true });
+    expect(splitContext("Only")).toEqual({ first: "Only", hasMore: false });
+    expect(splitContext(null)).toEqual({ first: "", hasMore: false });
+  });
+
+  it("detects multi-client races", () => {
+    const pending = [{ id: "r1", kind: "ask_user_question", payload: {} }] as PendingInterrogative[];
+    expect(requestRace("r1", pending, new Set())).toBe("pending");
+    expect(requestRace("r1", pending, new Set(), new Set(["r1"]))).toBe("submitting");
+    expect(requestRace("r1", [], new Set(["r1"]))).toBe("submitted");
+    expect(requestRace("r1", [], new Set())).toBe("already_answered");
+    // A replacement request has a new id and never inherits the old one.
+    expect(requestRace("r1", [{ ...pending[0], id: "r2" }], new Set())).toBe("already_answered");
+  });
+});

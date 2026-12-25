@@ -1,0 +1,331 @@
+import {
+  For,
+  Match,
+  Show,
+  Switch,
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  onMount,
+  untrack,
+} from "solid-js";
+import { createStore } from "solid-js/store";
+import { connectionState } from "../transport";
+import type { Live } from "../live";
+import { getPromptDraft, hasUnsentDraft, recordDraftEdit } from "../drafts";
+import { Ctx, type HistoryEntry, type MobileCtx } from "./ctx";
+import {
+  ROOT,
+  UI_STORAGE_KEY,
+  draftPartsText,
+  openThread,
+  parseUi,
+  pop,
+  push,
+  replaceThreadId,
+  rowDetail,
+  rowState,
+  screenKey,
+  serializeUi,
+  type Filter,
+  type RowInfo,
+  type Screen,
+  type SheetState,
+} from "./state";
+import { attachBackSwipe } from "./gestures";
+import { installViewport } from "./viewport";
+import { SessionsScreen } from "./Sessions";
+import { ThreadScreen } from "./Thread";
+import { ContextReader, InterviewScreen } from "./Interview";
+import { ArtifactViewer } from "./Artifact";
+import { SheetHost } from "./Sheets";
+
+function readStorage(): string | null {
+  try {
+    return sessionStorage.getItem(UI_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function MobileApp(p: { client: Live }) {
+  const client = p.client;
+  const restored = parseUi(readStorage());
+  const knownIds = new Set(client.sessions().map((s) => s.id));
+  const initialStack = restored.stack.every((s) => s.kind === "sessions" || knownIds.has(s.id))
+    ? restored.stack
+    : [ROOT];
+  const [stack, setStack] = createSignal<Screen[]>(initialStack);
+  const [sheet, setSheet] = createSignal<SheetState | null>(
+    initialStack.length > 1 || restored.sheet?.type === "host-info" || restored.sheet?.type === "new-session"
+      ? restored.sheet
+      : null,
+  );
+  const [filter, setFilter] = createSignal<Filter>(restored.filter);
+  const scroll: Record<string, number> = { ...restored.scroll };
+  const [now, setNow] = createSignal(Date.now());
+  const [toastMsg, setToastMsg] = createSignal("");
+  const [toastShown, setToastShown] = createSignal(false);
+  const [submitted, setSubmitted] = createSignal<ReadonlySet<string>>(new Set());
+  const [submitting, setSubmitting] = createSignal<ReadonlySet<string>>(new Set());
+  const [history, setHistory] = createStore<Record<string, HistoryEntry[]>>({});
+  const [drafts, setDrafts] = createStore<Record<string, string>>({});
+  const [justResolved, setJustResolved] = createSignal<string | null>(null);
+  const [expanded, setExpanded] = createSignal<ReadonlySet<string>>(new Set());
+  const [swipeDx, setSwipeDx] = createSignal<number | null>(null);
+  const wrappedCode = new Set<string>();
+  let appEl!: HTMLDivElement;
+
+  const offline = () => connectionState().status !== "connected";
+  const writeDraftStore = (key: string, value: unknown | null) =>
+    client.putStore("prompt_drafts", key, value);
+
+  const tick = setInterval(() => setNow(Date.now()), 1000);
+  onCleanup(() => clearInterval(tick));
+
+  let toastTimer: ReturnType<typeof setTimeout> | undefined;
+  function toast(msg: string) {
+    setToastMsg(msg);
+    setToastShown(true);
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => setToastShown(false), 2600);
+  }
+
+  const draft = (id: string) => {
+    if (id in drafts) return drafts[id];
+    return draftPartsText(getPromptDraft(id)?.parts);
+  };
+  const setDraft = (id: string, text: string) => {
+    setDrafts(id, text);
+    recordDraftEdit(
+      id,
+      { parts: text ? [text] : [], images: [] },
+      writeDraftStore,
+    );
+  };
+
+  const rows = createMemo<RowInfo[]>(() =>
+    client.sessions().map((s) => {
+      const summary = client.summary(s.id);
+      const text = untrack(() => draft(s.id));
+      const hasDraft = s.isDraft || hasUnsentDraft(s.id) || !!drafts[s.id]?.trim();
+      return {
+        session: s,
+        state: rowState(s, summary, hasDraft),
+        detail: rowDetail(s, summary, hasDraft ? text : ""),
+      };
+    }),
+  );
+
+  // Persist navigation, sheet, filter and scroll for resume.
+  let saveTimer: ReturnType<typeof setTimeout> | undefined;
+  const save = () => {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      try {
+        sessionStorage.setItem(
+          UI_STORAGE_KEY,
+          serializeUi({ stack: stack(), sheet: sheet(), filter: filter(), scroll }),
+        );
+      } catch {
+        // Storage may be unavailable (private mode); resume is best-effort.
+      }
+    }, 120);
+  };
+  createEffect(() => {
+    stack();
+    sheet();
+    filter();
+    save();
+  });
+  const flush = () => {
+    clearTimeout(saveTimer);
+    try {
+      sessionStorage.setItem(
+        UI_STORAGE_KEY,
+        serializeUi({ stack: stack(), sheet: sheet(), filter: filter(), scroll }),
+      );
+    } catch {
+      // Best-effort.
+    }
+  };
+  const onHide = () => {
+    if (document.visibilityState === "hidden") flush();
+  };
+  document.addEventListener("visibilitychange", onHide);
+  window.addEventListener("pagehide", flush);
+  onCleanup(() => {
+    document.removeEventListener("visibilitychange", onHide);
+    window.removeEventListener("pagehide", flush);
+  });
+
+  client.onDraftPromoted?.((draftId, realId) => {
+    setStack((s) => replaceThreadId(s, draftId, realId));
+  });
+
+  // Drop screens for sessions that disappear (archived elsewhere).
+  createEffect(() => {
+    const ids = new Set(client.sessions().map((s) => s.id));
+    const s = untrack(stack);
+    const cut = s.findIndex((x) => x.kind !== "sessions" && !ids.has(x.id));
+    if (cut > 0) {
+      setStack(s.slice(0, cut));
+      setSheet(null);
+    }
+  });
+
+  const ctx: MobileCtx = {
+    client,
+    now,
+    offline,
+    stack,
+    navigate: (s) => {
+      setSheet(null);
+      setStack(s);
+    },
+    push: (s) => {
+      setSheet(null);
+      setStack((cur) => push(cur, s));
+    },
+    back: () => {
+      setSheet(null);
+      setStack((cur) => pop(cur));
+    },
+    openSession: (id) => {
+      setSheet(null);
+      setJustResolved(null);
+      setStack(openThread(id));
+    },
+    sheet,
+    openSheet: (s) => setSheet(s),
+    closeSheet: () => setSheet(null),
+    toast,
+    rows,
+    session: (id) => client.sessions().find((s) => s.id === id),
+    summary: (id) => client.summary(id),
+    draft,
+    setDraft,
+    scrollMemory: (key) => scroll[key],
+    rememberScroll: (key, top) => {
+      delete scroll[key];
+      scroll[key] = top;
+      save();
+    },
+    submitted,
+    submitting,
+    beginSubmit: (id) => setSubmitting((s) => new Set(s).add(id)),
+    endSubmit: (id, ok) => {
+      setSubmitting((s) => {
+        const n = new Set(s);
+        n.delete(id);
+        return n;
+      });
+      if (ok) setSubmitted((s) => new Set(s).add(id));
+    },
+    history: (id) => history[id] ?? [],
+    addHistory: (id, entry) =>
+      setHistory(id, (list) => [...(list ?? []).filter((e) => e.id !== entry.id), entry]),
+    justResolved,
+    setJustResolved,
+    wrappedCode,
+    expandedActivity: expanded,
+    toggleActivity: (turnId) =>
+      setExpanded((s) => {
+        const n = new Set(s);
+        if (n.has(turnId)) n.delete(turnId);
+        else n.add(turnId);
+        return n;
+      }),
+  };
+
+  onMount(() => {
+    const dispose = installViewport(appEl);
+    onCleanup(dispose);
+  });
+
+  const keys = createMemo(() => stack().map(screenKey));
+  const screenFor = (key: string) => stack().find((s) => screenKey(s) === key);
+  const initialKeys = new Set(initialStack.map(screenKey));
+
+  function ScreenHost(hp: { k: string }) {
+    const index = () => keys().indexOf(hp.k);
+    const top = () => keys().length - 1;
+    const [entered, setEntered] = createSignal(initialKeys.has(hp.k));
+    initialKeys.delete(hp.k);
+    let el!: HTMLDivElement;
+    onMount(() => {
+      if (!entered()) requestAnimationFrame(() => requestAnimationFrame(() => setEntered(true)));
+      const dispose = attachBackSwipe(el, {
+        enabled: () => index() > 0 && index() === top() && !sheet(),
+        onProgress: setSwipeDx,
+        onBack: () => ctx.back(),
+      });
+      onCleanup(dispose);
+    });
+    const cls = () => {
+      const i = index();
+      if (i === top()) return entered() ? "active" : "hidden-right";
+      if (i === top() - 1 && swipeDx() !== null) return "under";
+      return "hidden-left";
+    };
+    const style = () => {
+      const dx = swipeDx();
+      if (dx === null) return undefined;
+      const i = index();
+      if (i === top()) return { transform: `translateX(${dx}px)`, transition: "none" };
+      if (i === top() - 1) {
+        const w = appEl?.clientWidth || 390;
+        const p = Math.min(1, dx / w);
+        return { transform: `translateX(${-28 * (1 - p)}%)`, transition: "none" };
+      }
+      return undefined;
+    };
+    return (
+      <div
+        ref={el}
+        class={"screen " + cls()}
+        style={style()}
+        data-screen={screenFor(hp.k)?.kind}
+        aria-hidden={index() !== top() ? "true" : undefined}
+        inert={index() !== top() ? true : undefined}
+      >
+        <Show when={screenFor(hp.k)}>
+          {(s) => (
+            <Switch>
+              <Match when={s().kind === "sessions"}>
+                <SessionsScreen filter={filter()} setFilter={setFilter} />
+              </Match>
+              <Match when={s().kind === "thread" && (s() as Extract<Screen, { kind: "thread" }>)}>
+                {(t) => <ThreadScreen id={t().id} />}
+              </Match>
+              <Match when={s().kind === "interview" && (s() as Extract<Screen, { kind: "interview" }>)}>
+                {(t) => <InterviewScreen id={t().id} requestId={t().requestId} />}
+              </Match>
+              <Match when={s().kind === "context" && (s() as Extract<Screen, { kind: "context" }>)}>
+                {(t) => <ContextReader id={t().id} requestId={t().requestId} question={t().question} />}
+              </Match>
+              <Match when={s().kind === "artifact" && (s() as Extract<Screen, { kind: "artifact" }>)}>
+                {(t) => <ArtifactViewer id={t().id} path={t().path} title={t().title} />}
+              </Match>
+            </Switch>
+          )}
+        </Show>
+      </div>
+    );
+  }
+
+  return (
+    <Ctx.Provider value={ctx}>
+      <div class="m-app" ref={appEl} data-mobile-app data-connection={connectionState().status}>
+        <div class="phone-toast" classList={{ show: toastShown() }} role="status" data-toast>
+          {toastMsg()}
+        </div>
+        <div class="app-viewport">
+          <For each={keys()}>{(k) => <ScreenHost k={k} />}</For>
+        </div>
+        <SheetHost />
+      </div>
+    </Ctx.Provider>
+  );
+}
