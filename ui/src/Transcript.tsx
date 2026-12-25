@@ -830,6 +830,7 @@ export function Markdown(p: {
 }) {
   let root!: HTMLDivElement;
   const buffer = new StreamingMarkdown();
+  const published = new WeakMap<Token, HTMLElement[]>();
   const queue: RenderUnit[] = [];
   const disposers: (() => void)[] = [];
   let initial = true;
@@ -857,6 +858,29 @@ export function Markdown(p: {
     frame = 0;
     publishFrame(queue, prefersReducedMotion());
     if (queue.length) frame = requestAnimationFrame(step);
+  }
+
+  function decorate(blockEl: HTMLElement) {
+    decorateMarkdownBlock(blockEl, {
+      enableFileLinks: !!p.onOpenFileLink,
+      loadLocalImage: p.loadLocalImage,
+      onExpandTable: p.onExpandTable
+        ? (payload) =>
+            p.onExpandTable?.({
+              ...payload,
+              onOpenFileLink: p.onOpenFileLink,
+            })
+        : undefined,
+    });
+  }
+
+  // Corrections run behind any queued words for this block. Keep the
+  // wrapper mounted so siblings and their selections remain untouched.
+  function reconcile(blockEl: HTMLElement, fragment: DocumentFragment) {
+    queue.push(() => {
+      blockEl.replaceChildren(fragment);
+      decorate(blockEl);
+    });
   }
 
   function enqueue(next: MarkdownBlock, animate: boolean, growing = false) {
@@ -890,6 +914,13 @@ export function Markdown(p: {
       return;
     }
 
+    if (active && next.fragment.firstElementChild?.tagName !== active.container.tagName) {
+      // A setext underline or table separator can change a live paragraph.
+      const mounted = active.container.parentElement!;
+      active = undefined;
+      reconcile(mounted, next.fragment);
+      return mounted;
+    }
     blockEl.append(next.fragment);
     const paragraph = blockEl.firstElementChild;
     if (
@@ -952,7 +983,7 @@ export function Markdown(p: {
         );
         active = undefined;
       }
-      return;
+      return container.parentElement!;
     }
     const pace =
       animate &&
@@ -965,20 +996,10 @@ export function Markdown(p: {
     queue.push(() => {
       first?.();
       root.append(blockEl);
-      if (!pace)
-        decorateMarkdownBlock(blockEl, {
-          enableFileLinks: !!p.onOpenFileLink,
-          loadLocalImage: p.loadLocalImage,
-          onExpandTable: p.onExpandTable
-            ? (payload) =>
-                p.onExpandTable?.({
-                  ...payload,
-                  onOpenFileLink: p.onOpenFileLink,
-                })
-            : undefined,
-        });
+      if (!pace) decorate(blockEl);
     });
     for (const unit of units) queue.push(unit);
+    return blockEl;
   }
 
   const onVisibilityChange = () => {
@@ -986,7 +1007,7 @@ export function Markdown(p: {
   };
   createEffect(() => {
     const live = !!p.streaming;
-    const { reset, tokens, tail } = buffer.update(p.text, !live);
+    const { reset, tokens, revisions, tail } = buffer.update(p.text, !live);
     if (reset) {
       clear();
       // Leave DOM removal on unmount to Solid. Clearing early would clamp
@@ -1000,8 +1021,25 @@ export function Markdown(p: {
       !isDocumentHidden() &&
       (!initial || (p.animateInitial?.() ?? p.text.length <= 160));
     initial = false;
-    for (const block of renderMarkdownBlocks(tokens, !!p.openArtifactTicket))
-      enqueue(block, animate);
+    for (const [previous, next] of revisions) {
+      const targets = published.get(previous);
+      if (!targets) continue;
+      published.set(next, targets);
+      let index = 0;
+      for (const block of renderMarkdownBlocks([next], !!p.openArtifactTicket)) {
+        if (block.kind !== "html") continue;
+        const target = targets[index++];
+        if (target) reconcile(target, block.fragment);
+      }
+    }
+    for (const token of tokens) {
+      const targets: HTMLElement[] = [];
+      for (const block of renderMarkdownBlocks([token], !!p.openArtifactTicket)) {
+        const target = enqueue(block, animate);
+        if (target) targets.push(target);
+      }
+      if (live && token.raw.includes("[")) published.set(token, targets);
+    }
     if (tail) {
       for (const partial of renderMarkdownBlocks([tail], !!p.openArtifactTicket))
         enqueue(partial, animate, true);

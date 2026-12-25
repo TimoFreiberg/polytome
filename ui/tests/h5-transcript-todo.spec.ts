@@ -701,14 +701,108 @@ test("streaming Markdown keeps published words on their lines through EOF", asyn
   );
   await expect(snapshot).toContainText("EOF_suffix");
   await expect(md.locator("[onclick]")).toHaveCount(0);
-  const blocks = (el: Element) => {
-    const copy = el.cloneNode(true) as Element;
-    for (const span of copy.querySelectorAll(".md-stream-chunk"))
-      span.replaceWith(...span.childNodes);
-    return Array.from(copy.children, (block) => block.innerHTML);
-  };
-  expect(await md.evaluate(blocks)).toEqual(await snapshot.evaluate(blocks));
+  expect(await md.evaluate(markdownBlocks)).toEqual(
+    await snapshot.evaluate(markdownBlocks),
+  );
 });
+
+function markdownBlocks(el: Element) {
+  const copy = el.cloneNode(true) as Element;
+  for (const span of copy.querySelectorAll(".md-stream-chunk"))
+    span.replaceWith(...span.childNodes);
+  return Array.from(copy.children, (block) => block.innerHTML);
+}
+
+for (const [name, first, rest, selector, text] of [
+  [
+    "list reference",
+    "- See [ref] for details\n- Next item ",
+    "\n\n[ref]: /docs",
+    'li a[href="/docs"]',
+    "ref",
+  ],
+  [
+    "late table",
+    "First column ",
+    "| Second\n--- | ---\na | b\n\n",
+    "table th:first-child",
+    "First column",
+  ],
+  ["setext heading", "Title line\n", "===", "h1", "Title line"],
+  [
+    "literal brackets",
+    "Use arr[0] here.\n\nSecond paragraph ",
+    "continues...",
+    "p:last-child",
+    "Second paragraph continues...",
+  ],
+  [
+    "settled reference",
+    "See [ref].\n\nOther words.\n\n",
+    "[ref]: /docs\n\n",
+    'p a[href="/docs"]',
+    "ref",
+  ],
+]) {
+  test(`streaming Markdown matches a fresh snapshot for ${name}`, async ({
+    page,
+  }) => {
+    const prefix = "Keep selected.\n\n";
+    const live = makeTurn("live", "Stream", prefix + first, true);
+    const mock = await setupH5Mock(page, { turns: [live], turnInFlight: true });
+    await page.goto("/?pt_token=test");
+    const md = page.locator('[data-turn="live"] .answer-wrap .markdown');
+    await expect(md.locator(".md-block").nth(1)).toBeVisible();
+    if (name === "list reference") await expect(md).toContainText("Next item");
+    if (name === "literal brackets")
+      await expect(md).toContainText("Second paragraph");
+    if (name === "settled reference")
+      await expect(md).toContainText("Other words.");
+    await md
+      .locator("p")
+      .first()
+      .evaluate((p) => {
+        const range = document.createRange();
+        range.selectNodeContents(p);
+        getSelection()?.removeAllRanges();
+        getSelection()?.addRange(range);
+      });
+    const source = prefix + first + rest;
+    function send(done: boolean) {
+      mock.emit({
+        type: "session_turn_delta",
+        session_key: "local:h5",
+        fyi_updates: [],
+        queued_inputs: [],
+        turn: done
+          ? makeTurn("live", "Stream", source)
+          : { ...live, final_answer_markdown: source },
+      });
+    }
+    send(false);
+    if (name === "settled reference")
+      await expect(md.locator(selector)).toHaveText(text);
+    send(true);
+    await expect(md.locator(selector).last()).toHaveText(text);
+    if (name === "late table")
+      await expect(md.locator("[data-expand-table]")).toHaveCount(1);
+    expect(await page.evaluate(() => getSelection()?.toString())).toBe(
+      "Keep selected.",
+    );
+    mock.emit({
+      type: "session_transcript_appended",
+      session_key: "local:h5",
+      items: [makeTurn("snapshot", "One shot", source)],
+    });
+    const snapshot = page.locator(
+      '[data-turn="snapshot"] .answer-wrap .markdown',
+    );
+    await expect(snapshot.locator(selector).last()).toHaveText(text);
+    expect(await md.evaluate(markdownBlocks)).toEqual(
+      await snapshot.evaluate(markdownBlocks),
+    );
+  });
+}
 
 test("reduced motion publishes live words without fading", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });

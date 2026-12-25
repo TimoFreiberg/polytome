@@ -1,4 +1,4 @@
-import { marked, type Token } from "marked";
+import { marked, type Links, type Token, type Tokens } from "marked";
 
 // A block can be finished, or have a stable inline prefix while still open.
 function closedTail(token: Token, blank: boolean): boolean {
@@ -23,11 +23,11 @@ function closedTail(token: Token, blank: boolean): boolean {
   }
 }
 
-function unresolvedReference(token: Token) {
+function unresolvedReference(tokens: Token[]) {
   // A later reference definition may still convert literal brackets to a
   // link. Resolved links and code spans have their own tokens.
   let pending = false;
-  marked.walkTokens([token], (t) => {
+  marked.walkTokens(tokens, (t) => {
     if (t.type === "text" && !t.tokens?.length && t.raw.includes("["))
       pending = true;
   });
@@ -108,21 +108,34 @@ function preview(
     };
   }
   if (token?.type === "list") {
-    const items = token.items.slice();
-    const last = items.pop()!;
-    const stable = stableInline(last.text, boundary);
-    const body = last.tokens.at(-1);
-    if (
-      stable &&
-      body &&
-      (body.type === "text" || body.type === "paragraph") &&
-      last.tokens.length === (last.task ? 2 : 1)
-    ) {
+    const items: Tokens.ListItem[] = [];
+    for (const item of token.items) {
+      // Each row has an append-only cursor. Hold the suffix from a possible
+      // reference even in earlier rows, without blocking later items. Lex
+      // without definitions since the last URL can still be incomplete.
+      const last = item === token.items.at(-1);
+      if (
+        !last &&
+        (!item.text.includes("[") ||
+          !unresolvedReference(marked.Lexer.lexInline(item.text)))
+      ) {
+        items.push(item);
+        continue;
+      }
+      const stable = stableInline(item.text, !last || boundary);
+      const body = item.tokens.at(-1);
+      if (
+        !stable ||
+        !body ||
+        (body.type !== "text" && body.type !== "paragraph") ||
+        item.tokens.length !== (item.task ? 2 : 1)
+      )
+        break;
       items.push({
-        ...last,
+        ...item,
         text: stable,
         tokens: [
-          ...last.tokens.slice(0, -1),
+          ...item.tokens.slice(0, -1),
           {
             ...body,
             raw: stable,
@@ -139,10 +152,48 @@ function preview(
 export class StreamingMarkdown {
   private source = "";
   private start = 0;
-  private liveParagraph = false;
   private published = 0;
   private complete = false;
   private lastPreview = "";
+  private links: Links = Object.create(null);
+  private waiting = new Map<string, Set<Token>>();
+
+  private lex(source: string, links = this.links) {
+    const lexer = new marked.Lexer();
+    Object.assign(lexer.tokens.links, links);
+    return lexer.lex(source);
+  }
+
+  // Index candidates only. Marked decides whether a matching definition
+  // actually changes the rendered block (including links inside lists).
+  private remember(token: Token, links: Links) {
+    if (!token.raw.includes("[") || !unresolvedReference([token])) return;
+    for (const match of token.raw.matchAll(/\[((?:\\.|[^\[\]\\])+)\]/g)) {
+      const label = match[1].replace(/\s+/g, " ").toLowerCase();
+      if (links[label]) continue;
+      let blocks = this.waiting.get(label);
+      if (!blocks) this.waiting.set(label, (blocks = new Set()));
+      blocks.add(token);
+    }
+  }
+
+  private resolve(links: Links) {
+    const affected = new Set<Token>();
+    for (const label of Object.keys(links)) {
+      for (const token of this.waiting.get(label) ?? []) affected.add(token);
+      this.waiting.delete(label);
+    }
+    const revisions = new Map<Token, Token>();
+    for (const token of affected) {
+      const [next] = this.lex(token.raw, links);
+      if (marked.parser([token]) === marked.parser([next])) continue;
+      revisions.set(token, next);
+      for (const blocks of this.waiting.values()) {
+        if (blocks.delete(token)) blocks.add(next);
+      }
+    }
+    return revisions;
+  }
 
   // tokens finish earlier blocks. tail is the latest safe snapshot of
   // the next block, emitted only when it advances. Its cursor lives in
@@ -153,7 +204,8 @@ export class StreamingMarkdown {
       (this.complete && source !== this.source);
     if (reset) {
       this.start = this.published = 0;
-      this.liveParagraph = false;
+      this.links = Object.create(null);
+      this.waiting.clear();
     }
     this.source = source;
     this.complete = eof;
@@ -163,11 +215,9 @@ export class StreamingMarkdown {
     const end = eof ? source.length : source.lastIndexOf("\n") + 1;
 
     const remaining = source.slice(this.start);
-    const full = marked.lexer(remaining);
+    const full = this.lex(remaining);
     const all =
-      end === source.length
-        ? full
-        : marked.lexer(source.slice(this.start, end));
+      end === source.length ? full : this.lex(source.slice(this.start, end));
     const visible = all.filter((t) => t.type !== "space" && t.type !== "def");
     const pending = full.filter((t) => t.type !== "space" && t.type !== "def");
     let limit = visible.length;
@@ -184,30 +234,11 @@ export class StreamingMarkdown {
         pending[limit]?.type === "list" &&
         /\S\s+\S/.test(pending[limit].raw);
       if (!closedTail(last, blank) && !afterList && !beforeList) limit--;
-      for (let i = this.published; i < limit; i++) {
-        if (unresolvedReference(visible[i])) {
-          limit = i;
-          break;
-        }
-      }
     }
+    const revisions = this.resolve(all.links);
     const tokens = visible.slice(this.published, limit);
-    if (tokens.length && this.liveParagraph) {
-      // Late setext syntax cannot change the geometry of published prose.
-      const first = tokens[0];
-      if (first.type === "heading") tokens[0] = { ...first, type: "paragraph" };
-      if (first.type === "table") {
-        // A pipe that arrived after prose was visible cannot retroactively
-        // put those words in a table cell. Keep the source readable inline.
-        const text = first.raw.trimEnd();
-        tokens[0] = {
-          type: "paragraph",
-          raw: first.raw,
-          text,
-          tokens: marked.Lexer.lexInline(text),
-        };
-      }
-    }
+    if (eof) this.waiting.clear();
+    else for (const token of tokens) this.remember(token, all.links);
     this.published += tokens.length;
     const candidate = pending[this.published];
     const tail = eof
@@ -217,16 +248,11 @@ export class StreamingMarkdown {
           /\s$/.test(remaining) || pending.length > this.published + 1,
         );
     // Drop settled lexer context at independent boundaries only.
-    if (
-      limit === visible.length &&
-      !Object.keys(all.links).length &&
-      all.at(-1)?.type === "space"
-    ) {
+    if (limit === visible.length && all.at(-1)?.type === "space") {
+      this.links = all.links;
       this.start = end;
       this.published = 0;
     }
-    if (tokens.length) this.liveParagraph = false;
-    if (tail?.type === "paragraph") this.liveParagraph = true;
     // Avoid sanitizing and linkifying identical output on mid-word deltas.
     const key = !tail
       ? ""
@@ -235,7 +261,7 @@ export class StreamingMarkdown {
         : tail.raw;
     const unchanged = !reset && !tokens.length && key === this.lastPreview;
     this.lastPreview = key;
-    return { reset, tokens, tail: unchanged ? undefined : tail };
+    return { reset, tokens, revisions, tail: unchanged ? undefined : tail };
   }
 }
 

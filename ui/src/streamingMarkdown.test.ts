@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { marked } from "marked";
+import { marked, type Token } from "marked";
 import { linkifyTranscriptElement } from "./links";
 import {
   StreamingMarkdown,
@@ -49,7 +49,6 @@ it.each([
   '<agent-embed src="file.html" />\n\n',
   "alpha\r\n\r\nbeta\r\n\r\n",
   "- first\n\n- second\n\nend\n\n",
-  "a [later] link\n\n[later]: https://example.org\n\nend\n\n",
 ])(
   "publishes closed blocks once, with one-shot rendering parity for %s",
   (source) => {
@@ -74,6 +73,7 @@ it("resets only on replacement and never flushes uncertain text during pacing", 
   expect(stream.update("Hello\n\nnew", false)).toEqual({
     reset: false,
     tokens: [],
+    revisions: new Map(),
   });
   expect(stream.update("Replacement", true).reset).toBe(true);
 });
@@ -147,13 +147,44 @@ it.each([
   }
 });
 
-it("keeps live paragraph styling when a later underline arrives", () => {
+it.each([
+  "- See [ref] for details\n- Next item \n\n[ref]: /docs",
+  "Use arr[0] here.\n\nSecond paragraph...",
+  "First column | Second\n--- | ---\na | b\n\n",
+  "Title line\n===",
+  "a [later] link\n\n[later]: https://example.org\n\nend\n\n",
+  "[one] and [two]\n\n[one]: /1\n\n[two]: /2\n\nSee [one]",
+])("matches a fresh parse after character deltas for %s", (source) => {
   const stream = new StreamingMarkdown();
-  expect(stream.update("Already visible ", false).tail?.raw).toBe(
-    "Already visible",
+  const blocks: Token[] = [];
+  for (let i = 1; i <= source.length + 1; i++) {
+    const { tokens, revisions } = stream.update(
+      source.slice(0, i),
+      i > source.length,
+    );
+    for (const [before, after] of revisions) {
+      const index = blocks.indexOf(before);
+      expect(index).toBeGreaterThanOrEqual(0);
+      blocks[index] = after;
+    }
+    blocks.push(...tokens);
+  }
+  expect(marked.parser(blocks)).toBe(marked.parse(source));
+});
+
+it("streams past literal brackets and revisits only matching blocks", () => {
+  const stream = new StreamingMarkdown();
+  const first = "Use arr[0] here.\n\n";
+  expect(stream.update(first, false).tokens).toHaveLength(1);
+  expect(stream.update(first + "Second paragraph ", false).tail?.raw).toBe(
+    "Second paragraph",
   );
-  expect(stream.update("Already visible \n===\n", true).tokens[0].type).toBe(
-    "paragraph",
+  const source = first + "Second paragraph [Ref].\n\n";
+  const [second] = stream.update(source, false).tokens;
+  const { revisions } = stream.update(source + "[ref]: /docs\n\n", false);
+  expect([...revisions.keys()]).toEqual([second]);
+  expect(marked.parser([...revisions.values()])).toContain(
+    '<a href="/docs">Ref</a>',
   );
 });
 
@@ -167,6 +198,18 @@ it.each([
   "```ts\nlet a = 1; ",
 ])("keeps ambiguous block %s unpublished", (source) => {
   expect(new StreamingMarkdown().update(source, false).tail).toBeUndefined();
+});
+
+it("keeps a possible list reference off its cursor while the next row grows", () => {
+  const stream = new StreamingMarkdown();
+  const first = "- See [ref] for details\n- Next item ";
+  expect(marked.parser([stream.update(first, false).tail!])).toBe(
+    "<ul>\n<li>See</li>\n<li>Next item</li>\n</ul>\n",
+  );
+  const source = first + "\n\n[ref]: /docs";
+  expect(marked.parser(stream.update(source, true).tokens)).toBe(
+    marked.parse(source),
+  );
 });
 
 it("streams completed and current list items before returning to prose", () => {
