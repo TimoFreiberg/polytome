@@ -152,7 +152,7 @@ test.describe("R20 regressions: sandbox closeTab, Xterm IME keyCodes, FileTree c
       await expect(page.getByText("Answer for Sandbox R20.")).toBeVisible();
 
       // Open artifact via Overview.
-      await page.keyboard.press("Meta+Shift+KeyO");
+      await page.keyboard.press("Meta+KeyE");
       await page.getByText("Preview.html").first().click();
       const iframe = page.locator("iframe[data-artifact-frame]");
       await expect(iframe).toBeVisible();

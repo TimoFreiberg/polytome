@@ -93,6 +93,7 @@ async function startSandboxFixtureServer(nonce: string) {
       KeyL: "focusComposer",
       KeyP: "projectPicker",
       KeyB: "toggleSidebar",
+      KeyE: "toggleOverview",
       Backslash: "toggleSidebar",
       Comma: "openAppearance",
       Slash: "shortcuts",
@@ -103,7 +104,6 @@ async function startSandboxFixtureServer(nonce: string) {
       Digit0: "zoomReset"
     };
     var primaryShiftActions = {
-      KeyO: "toggleOverview",
       KeyB: "toggleDrawer",
       KeyE: "openFiles",
       BracketLeft: "prevSession",
@@ -248,7 +248,7 @@ test.describe("Opus Tauri / Sandbox / RightSidebar / Select / Keys parity", () =
       await expect(page.locator('[role="dialog"]')).toHaveCount(0);
 
       // Open the HTML artifact directly by triggering the artifact opener via Overview or pane button.
-      await page.keyboard.press("Meta+Shift+KeyO");
+      await page.keyboard.press("Meta+KeyE");
       const artifactCard = page.getByText("Preview.html").first();
       await expect(artifactCard).toBeVisible();
       await artifactCard.click();

@@ -716,22 +716,6 @@ export function SessionPane(p: {
                     title: surface.surface_id,
                   });
                 }}
-                onOpenUpload={({
-                  turnId,
-                  attachmentId,
-                  attachmentIndex,
-                }) => {
-                  window.dispatchEvent(
-                    new CustomEvent("pt-reveal-upload", {
-                      detail: {
-                        session_key,
-                        turn_id: turnId,
-                        attachment_id: attachmentId,
-                        attachment_index: attachmentIndex,
-                      },
-                    }),
-                  );
-                }}
               />
               <Show when={stopped()}>
                 <div class="stopped-banner">

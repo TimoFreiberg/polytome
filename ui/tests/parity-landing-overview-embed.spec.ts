@@ -301,8 +301,7 @@ test("OverviewPopover stays open non-modally while stepping through plan, diff, 
   await expect(popover).toBeVisible();
   await expect(page.locator('[data-pane="jj"]')).toBeVisible();
 
-  await popover.locator('[data-overview-item="upload:att-1"]').click();
-  await expect(popover).toBeVisible();
+  await expect(popover.locator('[data-overview-group="uploads"]')).toHaveCount(0);
   await expect(trigger).toHaveAttribute("aria-expanded", "true");
 
   // Explicit dismissal via Escape closes Overview and restores focus to trigger.

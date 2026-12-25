@@ -61,7 +61,8 @@ describe("keys.ts canonical loading and per-binding validation", () => {
 });
 
 it("displays Mac modifier order while preserving canonical bindings", async () => {
-  const { chordOf, pretty } = await import("./keys");
+  const { chordOf, defaults, isMacPlatform, pretty } = await import("./keys");
+  expect(defaults.overview).toBe(isMacPlatform ? "Meta+KeyE" : "Ctrl+KeyE");
   const chord = chordOf(new KeyboardEvent("keydown", {
     code: "KeyO", metaKey: true, shiftKey: true,
   }));

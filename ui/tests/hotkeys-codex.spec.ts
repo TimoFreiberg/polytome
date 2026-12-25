@@ -479,7 +479,7 @@ test("no bare Alt+Key defaults remain, zoom chords include Shift+Equal and Numpa
   expect(audit.bareAltLetterDefaults).toEqual([]);
   expect(audit.newSession).toBe(`${keyMod}+KeyN`);
   expect(audit.composer).toBe(`${keyMod}+KeyL`);
-  expect(audit.overview).toBe(`${keyMod}+Shift+KeyO`);
+  expect(audit.overview).toBe(`${keyMod}+KeyE`);
   expect(audit.search).toBe(`${keyMod}+KeyK`);
   expect(audit.toggleSidebar).toBe(`${keyMod}+KeyB`);
   expect(audit.zoomIn).toEqual([

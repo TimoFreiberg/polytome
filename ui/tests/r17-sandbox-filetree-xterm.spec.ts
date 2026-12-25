@@ -157,7 +157,7 @@ test.describe("R17 regressions: SandboxFrame security, FileTree filter refresh, 
       await expect(page.getByText("Answer for Sandbox Guard.")).toBeVisible();
 
       // Open artifact via Overview.
-      await page.keyboard.press("Meta+Shift+KeyO");
+      await page.keyboard.press("Meta+KeyE");
       await page.getByText("Preview.html").first().click();
       const iframe = page.locator("iframe[data-artifact-frame]");
       await expect(iframe).toBeVisible();

@@ -537,18 +537,10 @@ test("#5, #6, #14: sticky code header sits flush at top of .thread, Overview ali
   const popover = page.locator("[data-overview-popover]");
   await expect(popover).toBeVisible();
 
-  // #14: 15 read-only files are collapsed into a single "Read 15 files" toggle row; Jobs remain visible.
-  const readToggle = popover.locator("[data-overview-read-toggle]");
-  await expect(readToggle).toBeVisible();
-  await expect(readToggle).toContainText("Read 15 files");
-  await expect(readToggle).toHaveAttribute("aria-expanded", "false");
-  await expect(popover.locator("[data-overview-read-list]")).toHaveCount(0);
+  // Read-only evidence files are omitted from Overview; Jobs remain visible.
+  await expect(popover.locator("[data-overview-read-toggle]")).toHaveCount(0);
+  await expect(popover.locator('[data-overview-group="files"]')).toHaveCount(0);
   await expect(popover.locator('[data-overview-group="jobs"]')).toBeVisible();
-
-  // Clicking the toggle expands all 15 read files.
-  await readToggle.click();
-  await expect(readToggle).toHaveAttribute("aria-expanded", "true");
-  await expect(popover.locator("[data-overview-read-list] li")).toHaveCount(15);
 
   // #6: Verify horizontal center alignment of transcript turn, composer, TodoBar, and jump button at 1280/1440/1728px.
   for (const width of [1280, 1440, 1728]) {

@@ -1,5 +1,5 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import { Bot, ChevronDown, ChevronRight, FileCode2, FileDiff, FileText, Globe, Image, Paperclip, Terminal, X } from "lucide-solid";
+import { For, Show, createEffect, createMemo, onCleanup } from "solid-js";
+import { Bot, FileCode2, FileDiff, FileText, Globe, Terminal, X } from "lucide-solid";
 import type {
   ArtifactEntry,
   EvidenceEntry,
@@ -52,33 +52,6 @@ type OverviewFileItem =
       entry: PluginSurfaceEntry;
     };
 
-type OverviewUploadItem = {
-  key: string;
-  itemId: string;
-  turnId: string;
-  attachmentId?: string;
-  attachmentIndex: number;
-  title: string;
-  subtitle: string;
-  isImage: boolean;
-  unavailable: boolean;
-};
-
-function formatByteSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return "";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function formatMediaType(mediaType: string): string {
-  const clean = mediaType.trim().toLowerCase();
-  if (!clean) return "FILE";
-  const slash = clean.indexOf("/");
-  if (slash >= 0) return clean.slice(slash + 1).toUpperCase();
-  return clean.toUpperCase();
-}
-
 function formatPlanDisplayPath(raw: string, projectPath?: string): string {
   if (!raw) return "";
   return resolveProjectRelativePath(raw, projectPath) ?? raw.replace(/\/{2,}/g, "/");
@@ -106,62 +79,36 @@ export function OverviewPopover(p: {
   onOpenAttachedArtifact: (artifact: ArtifactEntry) => void;
   onOpenHtmlFile: (relPath: string) => void;
   onOpenSurface: (surface: PluginSurfaceEntry) => void;
-  onOpenUpload?: (upload: {
-    turnId: string;
-    itemId: string;
-    attachmentId?: string;
-    attachmentIndex: number;
-  }) => void;
 }) {
   const activePlan = createMemo(() => p.view.attached.active_plan ?? null);
-  const reviewItems = createMemo(() => buildTurnEdits(p.evidence ?? [], p.projectPath));
-  const jobs = createMemo(() => p.view.attached.jobs ?? []);
-  const uploads = createMemo<OverviewUploadItem[]>(() => {
-    const out: OverviewUploadItem[] = [];
-    for (const item of p.view.transcript ?? []) {
-      if (item.kind !== "turn" || !item.user_prompt) continue;
-      const atts = item.user_prompt.attachments ?? [];
-      if (atts.length > 0) {
-        atts.forEach((att, idx) => {
-          const id = att.attachment_id?.trim() || `${item.turn_id}:${idx}`;
-          const isImage = att.media_type.trim().toLowerCase().startsWith("image/");
-          const title =
-            att.text_fallback?.trim() ||
-            att.attachment_id?.trim() ||
-            (isImage ? `Image ${idx + 1}` : `Attachment ${idx + 1}`);
-          const typePart = formatMediaType(att.media_type);
-          const sizePart =
-            att.byte_length != null && att.byte_length > 0
-              ? formatByteSize(att.byte_length)
-              : "";
-          out.push({
-            key: `${item.turn_id}:${id}:${idx}`,
-            itemId: `upload:${id}`,
-            turnId: item.turn_id,
-            attachmentId: att.attachment_id?.trim() || undefined,
-            attachmentIndex: idx,
-            title,
-            subtitle: [typePart, sizePart].filter(Boolean).join(" · "),
-            isImage,
-            unavailable: att.availability === "unavailable",
-          });
-        });
-      }
+  const allEditedFiles = createMemo(() => buildTurnEdits(p.evidence ?? [], p.projectPath));
+  const attachedArtifactPaths = createMemo(() => {
+    const paths = new Set<string>();
+    for (const entry of p.view.attached.artifacts ?? []) {
+      const norm = resolveProjectRelativePath(entry.path, p.projectPath);
+      if (norm) paths.add(norm);
     }
-    return out;
+    return paths;
   });
+  const reviewItems = createMemo(() => {
+    const artifactPaths = attachedArtifactPaths();
+    return allEditedFiles().filter((file) => {
+      if (artifactPaths.has(file.relPath)) return false;
+      if (file.kind !== "delete" && isHtmlRelPath(file.relPath)) return false;
+      return true;
+    });
+  });
+  const jobs = createMemo(() => p.view.attached.jobs ?? []);
 
-  const [readsExpanded, setReadsExpanded] = createSignal(false);
-
-  const fileGroups = createMemo<{ primary: OverviewFileItem[]; reads: Extract<OverviewFileItem, { source: "file" }>[] }>(() => {
-    const primary: OverviewFileItem[] = [];
-    const reads: Extract<OverviewFileItem, { source: "file" }>[] = [];
+  const fileItems = createMemo<OverviewFileItem[]>(() => {
+    const items: OverviewFileItem[] = [];
     const seenPaths = new Set<string>();
+    const reviewPaths = new Set(reviewItems().map((file) => file.relPath));
 
     for (const entry of p.view.attached.artifacts ?? []) {
       const norm = resolveProjectRelativePath(entry.path, p.projectPath);
       if (norm) seenPaths.add(norm);
-      primary.push({
+      items.push({
         key: `attached:${entry.artifact_key}`,
         itemId: `artifact:attached:${entry.artifact_key}`,
         source: "attached_artifact",
@@ -171,11 +118,11 @@ export function OverviewPopover(p: {
       });
     }
 
-    for (const file of reviewItems()) {
+    for (const file of allEditedFiles()) {
       if (file.kind === "delete" || !isHtmlRelPath(file.relPath)) continue;
       if (seenPaths.has(file.relPath)) continue;
       seenPaths.add(file.relPath);
-      primary.push({
+      items.push({
         key: `evidence:${file.relPath}`,
         itemId: `artifact:evidence:${file.relPath}`,
         source: "evidence_html",
@@ -187,10 +134,10 @@ export function OverviewPopover(p: {
 
     for (const flag of p.view.attached.flags ?? []) {
       const norm = resolveProjectRelativePath(flag.path, p.projectPath);
-      if (!norm || seenPaths.has(norm)) continue;
+      if (!norm || seenPaths.has(norm) || reviewPaths.has(norm)) continue;
       seenPaths.add(norm);
       const mode = flag.mode?.trim() || undefined;
-      primary.push({
+      items.push({
         key: `flag:${norm}`,
         itemId: `file:flag:${norm}`,
         source: "file",
@@ -201,23 +148,8 @@ export function OverviewPopover(p: {
       });
     }
 
-    for (const ev of p.evidence ?? []) {
-      if (ev.kind !== "read" || !ev.abs_path) continue;
-      const norm = resolveProjectRelativePath(ev.abs_path, p.projectPath);
-      if (!norm || seenPaths.has(norm)) continue;
-      seenPaths.add(norm);
-      reads.push({
-        key: `read:${norm}`,
-        itemId: `file:read:${norm}`,
-        source: "file",
-        title: basenameOf(norm),
-        pathSubtitle: norm,
-        relPath: norm,
-      });
-    }
-
     for (const surface of p.view.attached.surfaces ?? []) {
-      primary.push({
+      items.push({
         key: `surface:${surface.plugin}:${surface.surface_id}`,
         itemId: `surface:${surface.plugin}:${surface.surface_id}`,
         source: "surface",
@@ -227,20 +159,15 @@ export function OverviewPopover(p: {
       });
     }
 
-    return { primary, reads };
+    return items;
   });
-
-  const primaryFiles = () => fileGroups().primary;
-  const readFiles = () => fileGroups().reads;
-  const totalFilesCount = () => primaryFiles().length + readFiles().length;
 
   const isEmpty = createMemo(
     () =>
       !activePlan() &&
       !reviewItems().length &&
-      !totalFilesCount() &&
-      !jobs().length &&
-      !uploads().length,
+      !fileItems().length &&
+      !jobs().length,
   );
 
   createEffect(() => {
@@ -389,15 +316,15 @@ export function OverviewPopover(p: {
               </section>
             </Show>
 
-            <Show when={totalFilesCount() > 0}>
+            <Show when={fileItems().length > 0}>
               <section class="overview-group" data-overview-group="files">
                 <div class="overview-group-head">
                   <span class="overview-group-title">
-                    Files <span class="overview-count" data-overview-count="files">{totalFilesCount()}</span>
+                    Files <span class="overview-count" data-overview-count="files">{fileItems().length}</span>
                   </span>
                 </div>
                 <ul class="overview-list">
-                  <For each={primaryFiles()}>
+                  <For each={fileItems()}>
                     {(item) => (
                       <li>
                         <button
@@ -452,57 +379,6 @@ export function OverviewPopover(p: {
                       </li>
                     )}
                   </For>
-                  <Show when={readFiles().length > 0}>
-                    <li class="overview-read-group">
-                      <button
-                        type="button"
-                        class="overview-row overview-read-toggle"
-                        data-overview-read-toggle
-                        aria-expanded={readsExpanded()}
-                        onClick={() => setReadsExpanded((prev) => !prev)}
-                      >
-                        <Show
-                          when={readsExpanded()}
-                          fallback={<ChevronRight class="overview-icon" />}
-                        >
-                          <ChevronDown class="overview-icon" />
-                        </Show>
-                        <span class="overview-row-main truncate">
-                          {readFiles().length === 1
-                            ? "Read 1 file"
-                            : `Read ${readFiles().length} files`}
-                        </span>
-                      </button>
-                      <Show when={readsExpanded()}>
-                        <ul class="overview-list overview-read-list" data-overview-read-list>
-                          <For each={readFiles()}>
-                            {(item) => (
-                              <li>
-                                <button
-                                  type="button"
-                                  class="overview-row"
-                                  data-overview-item={item.itemId}
-                                  onClick={() => p.onOpenHtmlFile(item.relPath)}
-                                >
-                                  <FileText class="overview-icon" />
-                                  <span class="overview-row-stack">
-                                    <span class="overview-row-top">
-                                      <span class="overview-row-main truncate preserve-space">
-                                        {formatBoundaryWhitespace(item.title)}
-                                      </span>
-                                    </span>
-                                    <span class="overview-row-path mono" data-overview-path>
-                                      {formatBoundaryWhitespace(item.pathSubtitle)}
-                                    </span>
-                                  </span>
-                                </button>
-                              </li>
-                            )}
-                          </For>
-                        </ul>
-                      </Show>
-                    </li>
-                  </Show>
                 </ul>
               </section>
             </Show>
@@ -533,47 +409,6 @@ export function OverviewPopover(p: {
                           <span class={`overview-status is-${job.status}`} data-overview-job-status={job.status}>
                             {job.status}
                           </span>
-                        </button>
-                      </li>
-                    )}
-                  </For>
-                </ul>
-              </section>
-            </Show>
-
-            <Show when={uploads().length > 0}>
-              <section class="overview-group" data-overview-group="uploads">
-                <div class="overview-group-head">
-                  <span class="overview-group-title">
-                    Uploads <span class="overview-count" data-overview-count="uploads">{uploads().length}</span>
-                  </span>
-                </div>
-                <ul class="overview-list">
-                  <For each={uploads()}>
-                    {(upload) => (
-                      <li>
-                        <button
-                          type="button"
-                          class="overview-row"
-                          data-overview-item={upload.itemId}
-                          onClick={() => {
-                            p.onOpenUpload?.({
-                              turnId: upload.turnId,
-                              itemId: upload.itemId,
-                              attachmentId: upload.attachmentId,
-                              attachmentIndex: upload.attachmentIndex,
-                            });
-                          }}
-                        >
-                          <Show when={upload.isImage} fallback={<Paperclip class="overview-icon" />}>
-                            <Image class="overview-icon" />
-                          </Show>
-                          <span class="overview-row-main truncate preserve-space">
-                            {formatBoundaryWhitespace(upload.title)}
-                          </span>
-                          <Show when={upload.subtitle}>
-                            <span class="overview-badge mono truncate">{upload.subtitle}</span>
-                          </Show>
                         </button>
                       </li>
                     )}

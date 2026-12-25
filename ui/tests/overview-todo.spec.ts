@@ -345,9 +345,10 @@ test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sideba
   await expect(popover.locator("[data-overview-group]").nth(0)).toHaveAttribute("data-overview-group", "review");
   await expect(popover.locator("[data-overview-group]").nth(1)).toHaveAttribute("data-overview-group", "files");
   await expect(popover.locator("[data-overview-group]").nth(2)).toHaveAttribute("data-overview-group", "jobs");
-  await expect(popover.locator('[data-overview-count="review"]')).toHaveText("2");
+  await expect(popover.locator('[data-overview-count="review"]')).toHaveText("1");
   await expect(popover.locator('[data-overview-count="files"]')).toHaveText("2");
   await expect(popover.locator('[data-overview-count="jobs"]')).toHaveText("2");
+  await expect(popover.locator('[data-overview-item="change:preview/report.html"]')).toHaveCount(0);
   await expect(popover.locator('[data-overview-item="artifact:attached:arch-html"]')).toBeVisible();
   await expect(popover.locator('[data-overview-item="artifact:evidence:preview/report.html"]')).toBeVisible();
   await expect(popover.locator('[data-overview-item^="surface:"]')).toHaveCount(0);
@@ -363,16 +364,16 @@ test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sideba
     await p.setViewportSize({ width: 1340, height: 870 });
   }
 
-  // 3. Escape closes popover and returns focus to trigger; Cmd+Shift+O reopens; outside click in composer keeps it open (non-modal); Cmd+Shift+O closes it.
+  // 3. Escape closes popover and returns focus to trigger; Cmd+E reopens; outside click in composer keeps it open (non-modal); Cmd+E closes it.
   await p.keyboard.press("Escape");
   await expect(popover).toHaveCount(0);
   await expect(trigger).toBeFocused();
 
-  await p.keyboard.press("Meta+Shift+KeyO");
+  await p.keyboard.press("Meta+KeyE");
   await expect(popover).toBeVisible();
   await p.locator("[data-composer]").click();
   await expect(popover).toBeVisible();
-  await p.keyboard.press("Meta+Shift+KeyO");
+  await p.keyboard.press("Meta+KeyE");
   await expect(popover).toHaveCount(0);
 
   // 4. Clicking items in OverviewPopover opens their right-sidebar tabs while keeping Overview open non-modally.
@@ -757,6 +758,7 @@ test("FR 7–10 OverviewPopover: relativizes only at project directory boundary 
             artifacts: [],
             surfaces: [],
             flags: [
+              { path: "/repo/a", mode: "read" },
               { path: "/repo2/a", mode: "read" },
               { path: ".//repo2/a", mode: "read" },
             ],
@@ -767,7 +769,7 @@ test("FR 7–10 OverviewPopover: relativizes only at project directory boundary 
         data = {
           session_key: req.session_key,
           entries: [
-            { call_id: "r1", turn_index: 0, kind: "read", abs_path: "/repo/a" },
+            { call_id: "r1", turn_index: 0, kind: "read", abs_path: "/repo/read-only.ts" },
             { call_id: "r2", turn_index: 0, kind: "read", abs_path: "/repo2/a" },
           ],
         };
@@ -794,17 +796,14 @@ test("FR 7–10 OverviewPopover: relativizes only at project directory boundary 
   const popover = p.locator("[data-overview-popover]");
   await expect(popover).toBeVisible();
 
-  // Out-of-project /repo2/a (flag + read) is excluded; in-project /repo/a -> a and .//repo2/a -> repo2/a remain distinct.
+  // Out-of-project /repo2/a and read-only evidence are excluded; in-project /repo/a -> a and .//repo2/a -> repo2/a remain distinct.
   await expect(popover.locator('[data-overview-count="files"]')).toHaveText("2");
+  await expect(popover.locator("[data-overview-read-toggle]")).toHaveCount(0);
 
-  const readToggle = popover.locator("[data-overview-read-toggle]");
-  await expect(readToggle).toBeVisible();
-  await expect(readToggle).toContainText("Read 1 file");
-  await readToggle.click();
-
-  const inRepoRow = popover.locator('[data-overview-item="file:read:a"]');
+  const inRepoRow = popover.locator('[data-overview-item="file:flag:a"]');
   const externalAbsRow = popover.locator('[data-overview-item="file:flag:/repo2/a"]');
   const externalReadRow = popover.locator('[data-overview-item="file:read:/repo2/a"]');
+  const readOnlyRow = popover.locator('[data-overview-item="file:read:read-only.ts"]');
   const relativeSiblingRow = popover.locator('[data-overview-item="file:flag:repo2/a"]');
 
   await expect(inRepoRow).toBeVisible();
@@ -812,6 +811,7 @@ test("FR 7–10 OverviewPopover: relativizes only at project directory boundary 
 
   await expect(externalAbsRow).toHaveCount(0);
   await expect(externalReadRow).toHaveCount(0);
+  await expect(readOnlyRow).toHaveCount(0);
 
   await expect(relativeSiblingRow).toBeVisible();
   await expect(relativeSiblingRow.locator("[data-overview-path]")).toHaveText("repo2/a");
@@ -1529,7 +1529,7 @@ test("Overview auto-expands on first subagent, sticks closed after Esc/dismiss, 
   await expect(trigger).toHaveAttribute("data-overview-attention", "true");
   await expect(dot).toBeVisible();
 
-  // 3. First subagent arrives while pref is undefined -> auto-expands at 320px width, hides dot.
+  // 3. First subagent arrives while pref is undefined -> auto-expands in 270-320px responsive width range, hides dot.
   pushAttachedA([
     { handle: "sh-1", job_kind: "shell", status: "running", label: "cargo test" },
     { handle: "sub-1", job_kind: "subagent", status: "running", label: "Audit agent" },
@@ -1538,8 +1538,11 @@ test("Overview auto-expands on first subagent, sticks closed after Esc/dismiss, 
   await expect(trigger).toHaveAttribute("aria-expanded", "true");
   await expect(dot).toHaveCount(0);
   await expect
-    .poll(async () => Math.round((await popover.boundingBox())?.width ?? 0))
-    .toBe(320);
+    .poll(async () => {
+      const w = Math.round((await popover.boundingBox())?.width ?? 0);
+      return w >= 270 && w <= 320;
+    })
+    .toBe(true);
 
   // Non-modal: outside clicks in chat stage or composer do NOT dismiss the auto-expanded popover.
   await p.locator("[data-composer]").click();
@@ -1592,13 +1595,13 @@ test("Overview auto-expands on first subagent, sticks closed after Esc/dismiss, 
   await p.locator(".session", { hasText: "Auto Overview A" }).click();
   await expect(popover).toBeVisible();
 
-  // Explicit close via ×, ⌘⇧O, and clicking Overview trigger all close and record pref=false.
+  // Explicit close via ×, ⌘E, and clicking Overview trigger all close and record pref=false.
   await popover.locator("[data-overview-close]").click();
   await expect(popover).toHaveCount(0);
 
-  await p.keyboard.press("Meta+Shift+KeyO");
+  await p.keyboard.press("Meta+KeyE");
   await expect(popover).toBeVisible();
-  await p.keyboard.press("Meta+Shift+KeyO");
+  await p.keyboard.press("Meta+KeyE");
   await expect(popover).toHaveCount(0);
 
   await trigger.click();
@@ -1609,7 +1612,7 @@ test("Overview auto-expands on first subagent, sticks closed after Esc/dismiss, 
   expect(pageErrors).toEqual([]);
 });
 
-test("OverviewPopover renders Uploads section with user prompt attachments at 320px width", async ({
+test("OverviewPopover omits Uploads and read-only evidence, and deduplicates Review vs Files", async ({
   page: p,
 }) => {
   const pageErrors: string[] = [];
@@ -1625,11 +1628,11 @@ test("OverviewPopover renders Uploads section with user prompt attachments at 32
         data = {
           sessions: [
             {
-              session_key: "local:uploads-only",
+              session_key: "local:dedupe-clean",
               host_id: "local",
               remote_host_label: null,
-              session_id: "uploads-only",
-              title: "Uploads Session",
+              session_id: "dedupe-clean",
+              title: "Overview Dedupe Session",
               project_path: "/repo/demo",
               project_name: "demo",
               starred: false,
@@ -1658,7 +1661,7 @@ test("OverviewPopover renders Uploads section with user prompt attachments at 32
           cursor: "1",
           has_older_history: false,
           header: {
-            title: "Uploads Session",
+            title: "Overview Dedupe Session",
             title_is_manual: false,
             starred: false,
             cwd: "/repo/demo",
@@ -1706,7 +1709,7 @@ test("OverviewPopover renders Uploads section with user prompt attachments at 32
               },
               pre_answer_prose: [],
               activity_groups: [],
-              final_answer_markdown: "Reviewed both attachments.",
+              final_answer_markdown: "Updated files and reports.",
               completion: { state: "completed_collapsed", duration_ms: 800 },
             },
           ],
@@ -1715,57 +1718,68 @@ test("OverviewPopover renders Uploads section with user prompt attachments at 32
           fyi_updates: [],
           attached: {
             jobs: [],
-            artifacts: [],
+            artifacts: [
+              {
+                artifact_key: "spec-doc",
+                kind: "document",
+                path: "/repo/demo/docs/spec.md",
+                title: "Spec Doc",
+              },
+            ],
             surfaces: [],
-            flags: [],
+            flags: [
+              // Both edited and flagged -> Review wins.
+              { path: "/repo/demo/src/app.ts", mode: "read" },
+              // Unedited flagged file -> stays in Files.
+              { path: "/repo/demo/src/config.ts", mode: "read" },
+            ],
             todos: [],
           },
         };
       } else if (req.type === "session_evidence") {
-        data = { session_key: req.session_key, entries: [] };
-      } else if (req.type === "read_attachment") {
         data = {
-          artifact_id: req.artifact_id,
-          offset: 0,
-          total_bytes: 68,
-          media_type: "image/png",
-          data_base64:
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+          session_key: req.session_key,
+          entries: [
+            // Edited + flagged -> Review only.
+            { call_id: "e1", turn_index: 0, kind: "edit", abs_path: "/repo/demo/src/app.ts", added_lines: 4, removed_lines: 1 },
+            // Edited + attached artifact -> Files only.
+            { call_id: "e2", turn_index: 0, kind: "edit", abs_path: "/repo/demo/docs/spec.md", added_lines: 2, removed_lines: 0 },
+            // Edited HTML artifact -> Files only.
+            { call_id: "e3", turn_index: 0, kind: "write", abs_path: "/repo/demo/preview/report.html", added_lines: 10, removed_lines: 0 },
+            // Read-only evidence -> omitted from Overview.
+            { call_id: "r1", turn_index: 0, kind: "read", abs_path: "/repo/demo/README.md" },
+          ],
         };
       }
       ws.send(JSON.stringify({ id, res: { ok: true, data } }));
     });
   });
 
-  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.setViewportSize({ width: 1440, height: 900 });
   await p.goto("/?pt_token=test");
-  await expect(p.locator(".session", { hasText: "Uploads Session" })).toBeVisible();
+  await expect(p.locator(".session", { hasText: "Overview Dedupe Session" })).toBeVisible();
 
   await p.locator("[data-overview-trigger]").click();
   const popover = p.locator("[data-overview-popover]");
   await expect(popover).toBeVisible();
-  await expect(popover.locator("[data-overview-empty]")).toHaveCount(0);
 
-  await expect
-    .poll(async () => Math.round((await popover.boundingBox())?.width ?? 0))
-    .toBe(320);
+  // Only Review and Files groups appear (no Uploads, no Read X files toggle).
+  await expect(popover.locator('[data-overview-group="uploads"]')).toHaveCount(0);
+  await expect(popover.locator("[data-overview-read-toggle]")).toHaveCount(0);
 
-  const uploadsGroup = popover.locator('[data-overview-group="uploads"]');
-  await expect(uploadsGroup).toBeVisible();
-  await expect(uploadsGroup.locator('[data-overview-count="uploads"]')).toHaveText("2");
+  // Review contains only src/app.ts (artifacts and HTML files stay in Files).
+  await expect(popover.locator('[data-overview-count="review"]')).toHaveText("1");
+  await expect(popover.locator('[data-overview-item="change:src/app.ts"]')).toBeVisible();
+  await expect(popover.locator('[data-overview-item="change:docs/spec.md"]')).toHaveCount(0);
+  await expect(popover.locator('[data-overview-item="change:preview/report.html"]')).toHaveCount(0);
 
-  const imgRow = uploadsGroup.locator('[data-overview-item="upload:att-img-1"]');
-  const pdfRow = uploadsGroup.locator('[data-overview-item="upload:att-pdf-2"]');
-  await expect(imgRow).toBeVisible();
-  await expect(imgRow).toContainText("architecture-diagram.png");
-  await expect(imgRow).toContainText("PNG · 24 KB");
-  await expect(pdfRow).toBeVisible();
-  await expect(pdfRow).toContainText("spec.pdf");
-  await expect(pdfRow).toContainText("PDF · 1.5 MB");
-
-  // Clicking an upload row keeps the popover open (non-modal).
-  await imgRow.click();
-  await expect(popover).toBeVisible();
+  // Files contains attached artifact, HTML artifact, and unedited flagged file (not src/app.ts or README.md).
+  await expect(popover.locator('[data-overview-count="files"]')).toHaveText("3");
+  await expect(popover.locator('[data-overview-item="artifact:attached:spec-doc"]')).toBeVisible();
+  await expect(popover.locator('[data-overview-item="artifact:evidence:preview/report.html"]')).toBeVisible();
+  await expect(popover.locator('[data-overview-item="file:flag:src/config.ts"]')).toBeVisible();
+  await expect(popover.locator('[data-overview-item="file:flag:src/app.ts"]')).toHaveCount(0);
+  await expect(popover.locator('[data-overview-item="file:read:README.md"]')).toHaveCount(0);
 
   expect(pageErrors).toEqual([]);
 });
@@ -1950,182 +1964,6 @@ test("OverviewPopover latches auto-expansion when subagents clear and shows atte
     ]);
     await expect(dot, `expected no attention dot for status=${status}`).toHaveCount(0);
   }
-
-  expect(pageErrors).toEqual([]);
-});
-
-test("OverviewPopover upload click unfolds long prompt and scrolls specific attachment into view", async ({
-  page: p,
-}) => {
-  const pageErrors: string[] = [];
-  p.on("pageerror", (err) => pageErrors.push(String(err)));
-
-  const longPrompt = Array.from(
-    { length: 24 },
-    (_, i) => `Prompt requirement line ${i + 1}: verify upload navigation unfolds long prompts.`,
-  ).join("\n");
-  const longAnswer = Array.from(
-    { length: 40 },
-    (_, i) => `### Section ${i + 1}\n\nDetailed response paragraph ${i + 1} with plenty of vertical height to push the prompt far above the viewport.\n`,
-  ).join("\n");
-
-  await p.routeWebSocket("**/api/bridge*", (ws) => {
-    ws.onMessage((raw) => {
-      const msg = JSON.parse(String(raw));
-      const { req, id } = msg;
-      if (!req || !id) return;
-      let data: unknown = { applied: true };
-      if (req.type === "get_bootstrap") {
-        data = {
-          sessions: [
-            {
-              session_key: "local:upload-scroll",
-              host_id: "local",
-              remote_host_label: null,
-              session_id: "upload-scroll",
-              title: "Upload Scroll Session",
-              project_path: "/repo/demo",
-              project_name: "demo",
-              starred: false,
-              lifecycle: "live",
-              activity: {},
-              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
-              warm_cache: { state: "unknown_or_cold" },
-            },
-          ],
-          archived_recent: [],
-          slash_commands: [],
-          hosts: [],
-          themes: [],
-          client_store: {
-            prompt_drafts: {},
-            interview_drafts: {},
-            view_strips: {},
-            workbench_tabs: {},
-            preferences: { keymap_overrides: {}, ssh_hosts: [] },
-          },
-        };
-      } else if (req.type === "subscribe_session") {
-        data = {
-          session_key: req.session_key,
-          daemon_epoch: "epoch-1",
-          cursor: "1",
-          has_older_history: false,
-          header: {
-            title: "Upload Scroll Session",
-            title_is_manual: false,
-            starred: false,
-            cwd: "/repo/demo",
-            project_cwd: "/repo/demo",
-            active_facet: "execute",
-            active_model: "Model",
-            model_options: {},
-            permission_monitor: "ask",
-            notification_autodrain: false,
-          },
-          catalog: {
-            catalog_revision: "1",
-            context_clear_disabled: false,
-            facets: [],
-            models: [],
-            model_groups: [],
-            skills: [],
-            subagents: [],
-            mcp_servers: [],
-            plugins: [],
-          },
-          transcript: [
-            {
-              kind: "turn",
-              turn_id: "turn-long-1",
-              prompt_id: "p-long-1",
-              user_prompt: {
-                text: longPrompt,
-                attachments: [
-                  {
-                    attachment_id: "att-img-1",
-                    media_type: "image/png",
-                    byte_length: 24576,
-                    availability: "available",
-                    text_fallback: "architecture-diagram.png",
-                  },
-                  {
-                    attachment_id: "att-pdf-2",
-                    media_type: "application/pdf",
-                    byte_length: 1572864,
-                    availability: "available",
-                    text_fallback: "spec.pdf",
-                  },
-                ],
-              },
-              pre_answer_prose: [],
-              activity_groups: [],
-              final_answer_markdown: longAnswer,
-              completion: { state: "completed_collapsed", duration_ms: 800 },
-            },
-          ],
-          interrogatives: [],
-          queued_inputs: [],
-          fyi_updates: [],
-          attached: {
-            jobs: [],
-            artifacts: [],
-            surfaces: [],
-            flags: [],
-            todos: [],
-          },
-        };
-      } else if (req.type === "session_evidence") {
-        data = { session_key: req.session_key, entries: [] };
-      } else if (req.type === "read_attachment") {
-        data = {
-          artifact_id: req.artifact_id,
-          offset: 0,
-          total_bytes: 68,
-          media_type: "image/png",
-          data_base64:
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
-        };
-      }
-      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
-    });
-  });
-
-  await p.setViewportSize({ width: 1340, height: 760 });
-  await p.goto("/?pt_token=test");
-  await expect(p.locator(".session", { hasText: "Upload Scroll Session" })).toBeVisible();
-
-  const turn = p.locator('[data-pane="chat"] [data-turn="turn-long-1"]');
-  await expect(turn.locator(".operator.prompt-folded")).toBeVisible();
-  await expect(turn.locator(".prompt-toggle")).toHaveAttribute("aria-expanded", "false");
-
-  // Scroll transcript to the very bottom so the prompt & attachments are far offscreen.
-  await p.locator(".thread").evaluate((el) => {
-    el.scrollTop = el.scrollHeight;
-  });
-
-  await p.locator("[data-overview-trigger]").click();
-  const popover = p.locator("[data-overview-popover]");
-  await expect(popover).toBeVisible();
-  await popover.locator('[data-overview-item="upload:att-pdf-2"]').click();
-
-  await expect(popover).toBeVisible();
-  await expect(turn.locator(".operator.prompt-folded")).toHaveCount(0);
-  await expect(turn.locator(".prompt-toggle")).toHaveAttribute("aria-expanded", "true");
-
-  const targetAtt = turn.locator('[data-attachment-id="att-pdf-2"]');
-  await expect(targetAtt).toBeVisible();
-  await expect
-    .poll(async () => {
-      const threadBox = await p.locator(".thread").boundingBox();
-      const attBox = await targetAtt.boundingBox();
-      if (!threadBox || !attBox) return false;
-      return (
-        attBox.y >= threadBox.y &&
-        attBox.y + attBox.height <= threadBox.y + threadBox.height
-      );
-    })
-    .toBe(true);
 
   expect(pageErrors).toEqual([]);
 });
@@ -3052,7 +2890,7 @@ test("R35: narrow pane with stopped banner, open find bar, and open Overview has
   expect(pageErrors).toEqual([]);
 });
 
-test("Opening and closing Overview popover does not shift the transcript text column, composer, or todo bar at wide viewports", async ({
+test("Overview popover uses collision-only responsive layout across wide, nudge, overview-shrink, transcript-shrink, and narrow bands", async ({
   page: p,
 }) => {
   const pageErrors: string[] = [];
@@ -3131,13 +2969,13 @@ test("Opening and closing Overview popover does not shift the transcript text co
               prompt_id: "p-1",
               rewind_target_id: "rw-1",
               user_prompt: {
-                text: "Check that opening Overview keeps the transcript column completely stationary.",
+                text: "Check that Overview uses collision-only shifting across responsive stage widths.",
                 attachments: [],
               },
               activity_groups: [],
               pre_answer_prose: [],
               final_answer_markdown:
-                "The transcript column, composer, and todo bar should stay at the exact same horizontal coordinates when Overview opens or closes.",
+                "The transcript column, composer, and todo bar should stay stationary when wide, nudge into left dead space on laptop widths, shrink cleanly when tight, and revert to a floating overlay when narrow.",
               completion: { state: "completed_collapsed", duration_ms: 150 },
               started_at_ms: Date.now() - 10_000,
               ended_at_ms: Date.now() - 9_850,
@@ -3160,7 +2998,7 @@ test("Opening and closing Overview popover does not shift the transcript text co
             flags: [],
             todos: [
               { id: "td-1", content: "Inspect layout", status: "in_progress" },
-              { id: "td-2", content: "Verify 0px shift", status: "pending" },
+              { id: "td-2", content: "Verify responsive bands", status: "pending" },
             ],
           },
         };
@@ -3180,14 +3018,15 @@ test("Opening and closing Overview popover does not shift the transcript text co
         return { left: r.left, right: r.right, width: r.width };
       };
       return {
-        thread: rectOf(".thread"),
+        stage: rectOf(".chat-stage"),
+        overview: rectOf("[data-overview-popover]"),
         turn: rectOf(".thread article[data-turn]"),
         composeWrap: rectOf(".compose-wrap"),
         todoBar: rectOf(".todo-bar"),
       };
     });
 
-  await p.setViewportSize({ width: 1280, height: 800 });
+  await p.setViewportSize({ width: 1760, height: 900 });
   await p.goto("/?pt_token=test");
   await expect(p.locator(".thread article[data-turn]").first()).toBeVisible();
   await expect(p.locator(".todo-bar")).toBeVisible();
@@ -3195,44 +3034,105 @@ test("Opening and closing Overview popover does not shift the transcript text co
   const trigger = p.locator("[data-overview-trigger]");
   const popover = p.locator("[data-overview-popover]");
 
-  // Overview may auto-open when attached items exist; close it so each viewport starts closed.
   if ((await popover.count()) > 0) {
     await trigger.click();
     await expect(popover).toHaveCount(0);
   }
 
-  for (const vp of [
-    { width: 1280, height: 800 },
-    { width: 1440, height: 900 },
-  ]) {
-    await p.setViewportSize(vp);
-    await expect(popover).toHaveCount(0);
-    const closedBefore = await measureLayout();
-    expect(closedBefore.thread).not.toBeNull();
-    expect(closedBefore.turn).not.toBeNull();
-    expect(closedBefore.composeWrap).not.toBeNull();
-    expect(closedBefore.todoBar).not.toBeNull();
+  // 1. Wide stage (>= 1464px): Overview at 320px, 0px shift on open/close.
+  await p.setViewportSize({ width: 1760, height: 900 });
+  const wideClosed = await measureLayout();
+  expect(wideClosed.stage!.width).toBeGreaterThanOrEqual(1464);
+  await trigger.click();
+  await expect(popover).toBeVisible();
+  await expect
+    .poll(async () => Math.round((await popover.boundingBox())?.width ?? 0))
+    .toBe(320);
+  const wideOpen = await measureLayout();
+  expect(Math.round(wideOpen.overview!.width)).toBe(320);
+  expect(wideOpen.turn).toEqual(wideClosed.turn);
+  expect(wideOpen.composeWrap).toEqual(wideClosed.composeWrap);
+  expect(wideOpen.todoBar).toEqual(wideClosed.todoBar);
+  expect(wideOpen.turn!.right).toBeLessThanOrEqual(wideOpen.overview!.left - 12);
+  await trigger.click();
+  await expect(popover).toHaveCount(0);
 
-    await trigger.click();
-    await expect(popover).toBeVisible();
-    await p.waitForTimeout(200);
-    const opened = await measureLayout();
+  // 2. Nudge band (~1140–1464px, e.g. 1440px laptop with sidebar -> ~1200px stage):
+  // zero overlap, Overview at 320px, transcript full 768px nudged into left gutter.
+  await p.setViewportSize({ width: 1440, height: 900 });
+  const nudgeClosed = await measureLayout();
+  expect(nudgeClosed.stage!.width).toBeGreaterThanOrEqual(1140);
+  expect(nudgeClosed.stage!.width).toBeLessThan(1464);
+  await trigger.click();
+  await expect(popover).toBeVisible();
+  await expect
+    .poll(async () => Math.round((await popover.boundingBox())?.width ?? 0))
+    .toBe(320);
+  const nudgeOpen = await measureLayout();
+  expect(Math.round(nudgeOpen.overview!.width)).toBe(320);
+  expect(Math.round(nudgeOpen.turn!.width)).toBe(768);
+  expect(Math.round(nudgeOpen.composeWrap!.width)).toBe(768);
+  expect(Math.round(nudgeOpen.todoBar!.width)).toBe(768);
+  expect(nudgeOpen.turn!.left).toBeLessThan(nudgeClosed.turn!.left);
+  expect(nudgeOpen.turn!.left - nudgeOpen.stage!.left).toBeGreaterThanOrEqual(24);
+  expect(nudgeOpen.turn!.right).toBeLessThanOrEqual(nudgeOpen.overview!.left - 12);
+  expect(nudgeOpen.composeWrap!.right).toBeLessThanOrEqual(nudgeOpen.overview!.left - 12);
+  expect(nudgeOpen.todoBar!.right).toBeLessThanOrEqual(nudgeOpen.overview!.left - 12);
+  await trigger.click();
+  await expect(popover).toHaveCount(0);
+  await expect
+    .poll(async () => (await measureLayout()).turn)
+    .toEqual(nudgeClosed.turn);
 
-    expect(opened.thread).toEqual(closedBefore.thread);
-    expect(opened.turn).toEqual(closedBefore.turn);
-    expect(opened.composeWrap).toEqual(closedBefore.composeWrap);
-    expect(opened.todoBar).toEqual(closedBefore.todoBar);
+  // 3. Overview-shrink band (~1090–1140px stage): transcript stays full 768px at left floor, Overview shrinks in (270, 320).
+  const sidebarW = Math.round(1440 - nudgeClosed.stage!.width);
+  await p.setViewportSize({ width: sidebarW + 1115, height: 900 });
+  await trigger.click();
+  await expect(popover).toBeVisible();
+  await expect
+    .poll(async () => Math.round((await popover.boundingBox())?.width ?? 0))
+    .toBeGreaterThan(270);
+  await p.waitForTimeout(220);
+  const ovShrinkOpen = await measureLayout();
+  expect(ovShrinkOpen.overview!.width).toBeGreaterThan(270);
+  expect(ovShrinkOpen.overview!.width).toBeLessThan(320);
+  expect(Math.round(ovShrinkOpen.turn!.width)).toBe(768);
+  expect(Math.round(ovShrinkOpen.composeWrap!.left - ovShrinkOpen.stage!.left)).toBe(24);
+  expect(ovShrinkOpen.turn!.right).toBeLessThanOrEqual(ovShrinkOpen.overview!.left - 12);
+  await trigger.click();
+  await expect(popover).toHaveCount(0);
 
-    await trigger.click();
-    await expect(popover).toHaveCount(0);
-    await p.waitForTimeout(200);
-    const closedAfter = await measureLayout();
+  // 4. Transcript-shrink band (~880–1090px, e.g. 1280px laptop with sidebar -> ~1040px stage):
+  // Overview pinned at 270px, transcript/composer/todo gently shrink without overlapping.
+  await p.setViewportSize({ width: 1280, height: 800 });
+  await trigger.click();
+  await expect(popover).toBeVisible();
+  await expect
+    .poll(async () => Math.round((await popover.boundingBox())?.width ?? 0))
+    .toBe(270);
+  const txShrinkOpen = await measureLayout();
+  expect(txShrinkOpen.stage!.width).toBeGreaterThanOrEqual(880);
+  expect(txShrinkOpen.stage!.width).toBeLessThan(1090);
+  expect(Math.round(txShrinkOpen.overview!.width)).toBe(270);
+  expect(txShrinkOpen.turn!.width).toBeLessThan(768);
+  expect(txShrinkOpen.turn!.width).toBeGreaterThanOrEqual(550);
+  expect(txShrinkOpen.turn!.right).toBeLessThanOrEqual(txShrinkOpen.overview!.left - 12);
+  expect(txShrinkOpen.composeWrap!.right).toBeLessThanOrEqual(txShrinkOpen.overview!.left - 12);
+  expect(txShrinkOpen.todoBar!.right).toBeLessThanOrEqual(txShrinkOpen.overview!.left - 12);
+  await trigger.click();
+  await expect(popover).toHaveCount(0);
 
-    expect(closedAfter.thread).toEqual(closedBefore.thread);
-    expect(closedAfter.turn).toEqual(closedBefore.turn);
-    expect(closedAfter.composeWrap).toEqual(closedBefore.composeWrap);
-    expect(closedAfter.todoBar).toEqual(closedBefore.todoBar);
-  }
+  // 5. Narrow stage (< 880px): floating overlay with 0px shift.
+  await p.setViewportSize({ width: sidebarW + 820, height: 800 });
+  const narrowClosed = await measureLayout();
+  expect(narrowClosed.stage!.width).toBeLessThan(880);
+  await trigger.click();
+  await expect(popover).toBeVisible();
+  await p.waitForTimeout(220);
+  const narrowOpen = await measureLayout();
+  expect(narrowOpen.turn).toEqual(narrowClosed.turn);
+  expect(narrowOpen.composeWrap).toEqual(narrowClosed.composeWrap);
+  expect(narrowOpen.todoBar).toEqual(narrowClosed.todoBar);
 
   expect(pageErrors).toEqual([]);
 });
@@ -3536,21 +3436,16 @@ test("OverviewPopover excludes out-of-project scratch/external edits, reads, and
   await expect(popover.locator('[data-overview-item*="demo-sibling"]')).toHaveCount(0);
   await expect(popover.locator('[data-overview-item*="outside.md"]')).toHaveCount(0);
 
-  // Files section has 2 items: attached scratch HTML artifact + 1 in-project read (README.md).
-  await expect(popover.locator('[data-overview-count="files"]')).toHaveText("2");
+  // Files section has 1 item: attached scratch HTML artifact (read-only README.md is omitted).
+  await expect(popover.locator('[data-overview-count="files"]')).toHaveText("1");
   await expect(
     popover.locator('[data-overview-item="artifact:attached:scratch-report"]'),
   ).toBeVisible();
-  const readToggle = popover.locator("[data-overview-read-toggle]");
-  await expect(readToggle).toContainText("Read 1 file");
-  await readToggle.click();
+  await expect(popover.locator("[data-overview-read-toggle]")).toHaveCount(0);
   await expect(
     popover.locator('[data-overview-item="file:read:README.md"]'),
-  ).toBeVisible();
-
-  await popover.locator('[data-overview-item="file:read:README.md"]').click();
-  await expect(p.locator('[data-pane="fs:README.md"]')).toBeVisible();
-  await expect.poll(() => fsReadPaths).toEqual(["README.md"]);
+  ).toHaveCount(0);
+  expect(fsReadPaths).toEqual([]);
 
   expect(pageErrors).toEqual([]);
 });
