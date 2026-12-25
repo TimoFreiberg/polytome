@@ -1730,11 +1730,11 @@ export function SessionFooter(p: {
           aria-haspopup="dialog"
           aria-expanded={popup() === "context"}
           aria-controls={`${popupId}-context`}
-          title="Context window usage & compaction"
+          title="Context & compaction"
           aria-label={
             usageMetrics()
-              ? `Context window, ${usageMetrics()!.pctLeft}% left`
-              : "Context window"
+              ? `Context & compaction, ${usageMetrics()!.pctLeft}% left`
+              : "Context & compaction"
           }
           onClick={() => togglePopup("context")}
         >

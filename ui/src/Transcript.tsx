@@ -17,6 +17,9 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  CircleAlert,
+  CircleX,
+  Clock,
   Copy,
   Cpu,
   FileText,
@@ -76,7 +79,8 @@ import {
   isRoutineSystemNotice,
   isUnexpectedSystemNotice,
 } from "./contextNotices";
-import { NoticeDetail } from "./NoticeDetail";
+import { compactionDetail } from "./compaction";
+import { CompactionDetail, NoticeDetail } from "./NoticeDetail";
 import { copyTextWithNotice, formatRelativeTime, writeClipboard } from "./model";
 import {
   canToggleTurnActivity,
@@ -2960,6 +2964,7 @@ function isScrollableDescendantHandlingWheel(
 }
 
 export function Transcript(p: {
+  onCancelCompact?: (id: string) => Promise<unknown>;
   sessionKey?: string;
   items: TranscriptItem[];
   subscriptionReady?: boolean;
@@ -4806,6 +4811,8 @@ export function Transcript(p: {
                       />
                     ) : e().kind === "marker" ? (
                       <MarkerEntry
+                        hidden={docHidden()}
+                        onCancelCompact={p.onCancelCompact}
                         marker={() =>
                           (
                             e() as Extract<DisplayEntry, { kind: "marker" }>
@@ -5023,7 +5030,15 @@ export function Transcript(p: {
   );
 }
 
-function MarkerEntry(p: { marker: () => Marker; findOpen: () => boolean }) {
+type MarkerProps = {
+  marker: () => Marker;
+  findOpen: () => boolean;
+  hidden: boolean;
+  onCancelCompact?: (id: string) => Promise<unknown>;
+};
+
+function MarkerEntry(p: MarkerProps) {
+  if (p.marker().marker_type === "compaction") return <CompactionEntry {...p} />;
   let detailsEl: HTMLDetailsElement | undefined;
   useTemporaryDetailsOpen(() => detailsEl, p.findOpen);
   const isError = () => isUnexpectedSystemNotice(p.marker());
@@ -5050,5 +5065,84 @@ function MarkerEntry(p: { marker: () => Marker; findOpen: () => boolean }) {
         <Json value={p.marker()} />
       </Show>
     </details>
+  );
+}
+
+function CompactionEntry(p: MarkerProps) {
+  const status = () => p.marker().compaction;
+  const phase = () => status()?.state ?? "completed";
+  const running = () => phase() === "running" || phase() === "retrying";
+  const detail = createMemo(() => compactionDetail(status(), p.marker().detail));
+  const [now, setNow] = createSignal(Date.now());
+  const [pending, setPending] = createSignal(false);
+  const [error, setError] = createSignal("");
+  let disclosure: HTMLDetailsElement | undefined;
+  useTemporaryDetailsOpen(() => disclosure, p.findOpen);
+
+  createEffect(() => {
+    if (!running() || p.hidden) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    onCleanup(() => clearInterval(timer));
+  });
+
+  async function cancel() {
+    const id = status()?.compaction_id;
+    if (!id || !p.onCancelCompact || pending()) return;
+    setPending(true);
+    setError("");
+    try {
+      await p.onCancelCompact(id);
+    } catch (e) {
+      setError(formatError(e));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  const progress = () => {
+    const s = status();
+    return s?.state === "retrying"
+      ? `Compacting context · retry ${s.attempt}/${s.max_attempts}`
+      : "Compacting context…";
+  };
+
+  return (
+    <div class="compact-row" data-state={phase()}>
+      <Show when={running() || phase() === "queued"} fallback={
+        <details ref={disclosure}>
+          <summary class="tool-summary compact-line">
+            <span class="compact-chip">
+              <ChevronRight class="disclosure" />
+              {phase() === "completed" ? <Layers /> : phase() === "failed" ? <CircleAlert /> : <CircleX />}
+              <span>{p.marker().label}</span>
+              <Show when={detail().meta}>
+                <span class="compact-meta">· {detail().meta}</span>
+              </Show>
+              <Show when={status()?.elapsed_ms != null && phase() !== "failed"}>
+                <span class="compact-time">· {fmtElapsed(status()!.elapsed_ms!)}</span>
+              </Show>
+            </span>
+          </summary>
+          <CompactionDetail {...detail()} />
+        </details>
+      }>
+        <div class="compact-line">
+          <div class="compact-chip">
+            <Show when={running()} fallback={
+              <><Clock /><span>Compaction queued</span><span class="compact-meta">· runs after current turn</span></>
+            }>
+              <LoaderCircle class="compact-spin" />
+              <span class="compact-shimmer" role="status">{progress()}</span>
+              <span class="compact-time">{fmtElapsed(now() - (status()?.started_at_ms ?? now()))}</span>
+              <Show when={p.onCancelCompact && status()?.compaction_id}>
+                <button type="button" disabled={pending()} onClick={cancel}>Cancel</button>
+              </Show>
+            </Show>
+          </div>
+        </div>
+        <Show when={error()}><div role="alert" class="error">{error()}</div></Show>
+      </Show>
+    </div>
   );
 }

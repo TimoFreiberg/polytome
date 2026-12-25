@@ -812,7 +812,35 @@ pub enum SystemNoticeKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CompactionPhase {
+    Queued,
+    Running { reason: Option<String> },
+    Retrying { attempt: u32, max_attempts: u32, reason: String },
+    Completed {
+        preserved_files_count: Option<u64>,
+        todos_count: Option<u64>,
+        after_pct: Option<u32>,
+    },
+    Cancelled { reason: String },
+    Failed { reason: String, auto_retry: bool },
+    Discarded { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactionStatus {
+    pub compaction_id: Option<String>,
+    pub started_at_ms: Option<i64>,
+    pub elapsed_ms: Option<i64>,
+    pub before_pct: Option<u32>,
+    #[serde(flatten)]
+    pub phase: CompactionPhase,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LifecycleMarkerItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionStatus>,
     pub id: String,
     pub marker_type: LifecycleMarkerType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2243,6 +2271,11 @@ pub enum BridgeEvent {
     SessionQueueUpdated {
         session_key: SessionKey,
         queued_inputs: Vec<QueuedInputPreview>,
+    },
+    SessionCompactionUpdated {
+        session_key: SessionKey,
+        marker_id: String,
+        marker: Option<LifecycleMarkerItem>,
     },
     SessionTranscriptAppended {
         session_key: SessionKey,

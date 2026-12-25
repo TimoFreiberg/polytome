@@ -28,6 +28,7 @@ async function setupHarness(
   page: Page,
   opts?: {
     sessions?: Array<ReturnType<typeof makeSession>>;
+    onCancel?: (finish: () => void) => void;
     onCompact?: (finish: (error?: string) => void) => void;
     initLocalStorage?: Record<string, string>;
   },
@@ -61,6 +62,7 @@ async function setupHarness(
     notification_autodrain_known: true,
     current_goal: null,
     model_options: { temperature: 0.2 },
+    context_usage: { used_tokens: 78, limit_tokens: 100 },
   };
 
   const makeSnapshot = (sessionKey: string) => ({
@@ -118,7 +120,9 @@ async function setupHarness(
     oldest_history_token: null,
   });
 
+  let emit!: (event: unknown) => void;
   await page.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
     ws.onMessage((raw) => {
       const { req, id } = JSON.parse(String(raw));
       if (!req || typeof req.type !== "string") return;
@@ -136,6 +140,8 @@ async function setupHarness(
           });
         case "subscribe_session":
           return reply(makeSnapshot(String(req.session_key)));
+        case "cancel_compact":
+          return opts?.onCancel?.(() => reply({ applied: true }));
         case "compact_context":
           if (!opts?.onCompact) return reply({ applied: true });
           return opts.onCompact((message) => {
@@ -183,7 +189,7 @@ async function setupHarness(
       timeout: 15_000,
     });
   }
-  return { rpcCalls };
+  return { rpcCalls, emit: (event: unknown) => emit(event) };
 }
 
 test("opening Cmd+K modal dismisses open permission picker and typing Space never calls set_permission_monitor", async ({
@@ -307,7 +313,7 @@ test("draft popups inherit project settings without guessing, expose accessible 
   const model = page.getByRole("button", {
     name: "Model: inherits project settings",
   });
-  const context = page.getByRole("button", { name: "Context window" });
+  const context = page.getByRole("button", { name: "Context & compaction" });
   await expect(facet).toHaveText("Facet");
   await expect(model).toContainText("Model");
   // Permission mode button is omitted in draft view; cache pill is hidden when cache state is unknown.
@@ -567,4 +573,84 @@ test("Meta/Ctrl+Shift+Enter in Goal description triggers zoom without submitting
     type: "goal_control",
     action: { kind: "set", text: "Unfinished goal draft" },
   });
+});
+
+test("context ring expands left on hover, focus and open", async ({ page }) => {
+  await setupHarness(page);
+  const control = page.getByRole("button", { name: "Context & compaction, 22% left" });
+  const label = control.locator(".compose-bar-label");
+  await expect(control).toHaveAttribute("title", "Context & compaction");
+  await expect(label).toHaveCSS("opacity", "0");
+  const ring = control.locator("svg");
+  const before = (await ring.boundingBox())!;
+  await ring.hover();
+  await expect(label).toHaveCSS("opacity", "1");
+  await expect(control).toHaveCSS("border-top-width", "0px");
+  await expect(control).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  expect((await ring.boundingBox())!.x).toBeLessThan(before.x - 20);
+  await label.click();
+  await page.mouse.move(0, 0);
+  await expect(control).toHaveAttribute("aria-expanded", "true");
+  await expect(label).toHaveCSS("opacity", "1");
+  await page.keyboard.press("Escape");
+  await control.focus();
+  await expect(label).toHaveCSS("opacity", "1");
+});
+
+test("compaction marker progresses in place and guards cancel", async ({ page }) => {
+  let finish!: () => void;
+  const { emit, rpcCalls } = await setupHarness(page, { onCancel: (done) => { finish = done; } });
+  const session_key = "local:sess-1";
+  const compaction_id = "cmp-8f2abcde";
+  const marker = {
+    id: "compaction-a", marker_type: "compaction", label: "Compaction queued",
+    compaction: { state: "queued", compaction_id },
+  };
+  emit({ type: "session_transcript_appended", session_key, items: [{ kind: "lifecycle_marker", ...marker }] });
+  const row = page.locator(".compact-row");
+  await expect(row).toContainText("runs after current turn");
+  const started_at_ms = Date.now() - 7000;
+  function update(state: string, label: string, extra = {}) {
+    emit({
+      type: "session_compaction_updated", session_key, marker_id: marker.id,
+      marker: { ...marker, label, compaction: { state, compaction_id, started_at_ms, ...extra },
+        detail: state === "completed" ? { summary: "Kept migration decisions." } : null },
+    });
+  }
+  update("running", "Compacting context");
+  await expect(row).toContainText("Compacting context…");
+  const time = row.locator(".compact-time");
+  await expect(time).toHaveText(/\d+s/);
+  const initial = await time.textContent();
+  await expect(time).not.toHaveText(initial!);
+  update("retrying", "Compacting context", { attempt: 2, max_attempts: 3 });
+  await expect(row).toContainText("retry 2/3");
+  const cancel = row.getByRole("button", { name: "Cancel" });
+  await cancel.evaluate((button: HTMLButtonElement) => { button.click(); button.click(); });
+  await expect(cancel).toBeDisabled();
+  await expect.poll(() => rpcCalls.filter(r => r.type === "cancel_compact")).toEqual([
+    { type: "cancel_compact", session_key, compaction_id },
+  ]);
+  finish();
+  update("cancelled", "Compaction cancelled", { elapsed_ms: 9000, reason: "Cancelled by user" });
+  await expect(row).toContainText("9s");
+  await row.locator("summary").click();
+  await expect(row.locator("p")).toHaveText("Cancelled by user");
+  await row.locator("summary").click();
+  update("discarded", "Compaction discarded", { reason: "Automatic compaction already ran." });
+  await row.locator("summary").click();
+  await expect(row.locator("p")).toHaveText("Automatic compaction already ran.");
+  await row.locator("summary").click();
+  update("failed", "Compaction failed", { reason: "Provider timeout", auto_retry: true });
+  await expect(row.locator("summary")).toContainText("Provider timeout");
+  await row.locator("summary").click();
+  await expect(row.locator(".compact-body")).toContainText("Automatic retry");
+  await row.locator("summary").click();
+  update("completed", "Context compacted", { elapsed_ms: 14000, before_pct: 78, after_pct: 24, preserved_files_count: 3, todos_count: 2 });
+  await expect(row).toHaveCount(1);
+  await expect(row.locator("summary")).toContainText("78% → 24%");
+  await expect(row.locator(".compact-body")).toBeHidden();
+  await row.locator("summary").click();
+  await expect(row.locator("p")).toHaveText("Kept migration decisions.");
+  await expect(row.locator(".compact-tags span")).toHaveText(["3 preserved files", "2 todos", "cmp-8f2a"]);
 });

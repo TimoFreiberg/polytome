@@ -1,5 +1,7 @@
 //! Deterministic projection of daemon wire data into the shared bridge view model.
 
+mod compaction;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
@@ -1423,6 +1425,7 @@ pub struct SessionReducer {
     scratch_mentions: ScratchMentions,
     dirty_turns: Vec<String>,
     markers: HashMap<String, LifecycleMarkerItem>,
+    anonymous_compaction_ids: HashMap<u64, String>,
     unknown_order: Vec<String>,
     unknown_by_id: HashMap<String, UnknownWireDiagnostic>,
     history_seen: HashSet<u64>,
@@ -2559,6 +2562,7 @@ impl SessionReducer {
             scratch_mentions: ScratchMentions::default(),
             dirty_turns: Vec::new(),
             markers: HashMap::new(),
+            anonymous_compaction_ids: HashMap::new(),
             unknown_order: Vec::new(),
             unknown_by_id: HashMap::new(),
             history_seen: HashSet::new(),
@@ -3921,12 +3925,13 @@ impl SessionReducer {
         }
         self.daemon_epoch = new_epoch;
         self.cursor = sync_value.cursor.clone();
+        self.match_compaction_history(&history_items, reason);
         self.slots.clear();
         self.turns.clear();
         self.scratch_mentions = ScratchMentions::default();
         self.evicted_turns.clear();
         self.evicted_turn_count = 0;
-        self.markers.clear();
+        let previous_markers = std::mem::take(&mut self.markers);
         self.history_seen.clear();
         self.history_item_fingerprints.clear();
         self.history_item_count = 0;
@@ -3994,6 +3999,7 @@ impl SessionReducer {
                 ));
             }
         }
+        self.restore_compactions(previous_markers, &state_value, reason);
         if reason == SnapshotReplaceReason::Rewind || history_truncation.is_none() {
             self.preserved_non_success_outcomes
                 .retain(|id, _| self.turns.contains_key(id));
@@ -4816,6 +4822,7 @@ impl SessionReducer {
             PublicHistoryBodyV1::FacetSwitch(body) => {
                 let marker = LifecycleMarkerItem {
                     id: format!("marker-{}", item.raw_index),
+                    compaction: None,
                     marker_type: LifecycleMarkerType::FacetSwitch,
                     notice_kind: None,
                     rewind_target_id: item.prompt_id.clone(),
@@ -4827,6 +4834,7 @@ impl SessionReducer {
             PublicHistoryBodyV1::ModelSwitch(body) => {
                 let marker = LifecycleMarkerItem {
                     id: format!("marker-{}", item.raw_index),
+                    compaction: None,
                     marker_type: LifecycleMarkerType::ModelSwitch,
                     notice_kind: None,
                     rewind_target_id: item.prompt_id.clone(),
@@ -4836,22 +4844,12 @@ impl SessionReducer {
                 self.add_marker(marker.id.clone(), marker, emit)
             }
             PublicHistoryBodyV1::Compaction(body) => {
-                let marker = LifecycleMarkerItem {
-                    id: format!("marker-{}", item.raw_index),
-                    marker_type: LifecycleMarkerType::Compaction,
-                    notice_kind: None,
-                    rewind_target_id: item.prompt_id.clone(),
-                    label: "Context compacted".to_string(),
-                    detail: Some(serde_json::json!({
-                        "compaction_id": body.compaction_id,
-                        "summary": body.summary.text,
-                    })),
-                };
-                self.add_marker(marker.id.clone(), marker, emit)
+                self.compaction_history(item, body, emit)
             }
             PublicHistoryBodyV1::ContextCleared(body) => {
                 let marker = LifecycleMarkerItem {
                     id: format!("marker-{}", item.raw_index),
+                    compaction: None,
                     marker_type: LifecycleMarkerType::ContextCleared,
                     notice_kind: None,
                     rewind_target_id: item.prompt_id.clone(),
@@ -4863,6 +4861,7 @@ impl SessionReducer {
             PublicHistoryBodyV1::SystemReminder(body) => {
                 let marker = LifecycleMarkerItem {
                     id: format!("marker-{}", item.raw_index),
+                    compaction: None,
                     marker_type: LifecycleMarkerType::SystemNotice,
                     notice_kind: Some(SystemNoticeKind::SystemReminder),
                     rewind_target_id: item.prompt_id.clone(),
@@ -4895,6 +4894,7 @@ impl SessionReducer {
                 };
                 let marker = LifecycleMarkerItem {
                     id: format!("marker-{}", item.raw_index),
+                    compaction: None,
                     marker_type: LifecycleMarkerType::SystemNotice,
                     notice_kind: Some(if is_known_routine {
                         SystemNoticeKind::SessionLifecycle
@@ -5881,6 +5881,7 @@ impl SessionReducer {
                     let sequence = envelope.seq.unwrap_or(0);
                     let marker = LifecycleMarkerItem {
                         id: format!("rewound-{}-{sequence}", event.rewound_to_index),
+                        compaction: None,
                         marker_type: LifecycleMarkerType::SessionRewound,
                         notice_kind: None,
                         rewind_target_id: event.rewound_to_prompt_id.clone(),
@@ -5923,8 +5924,14 @@ impl SessionReducer {
             DaemonEvent::ContextCleared(_) => {
                 self.state_refresh_requested = true;
             }
-            DaemonEvent::CompactionComplete(_) => {
-                self.state_refresh_requested = true;
+            DaemonEvent::CompactionQueued(_)
+            | DaemonEvent::CompactionDiscarded(_)
+            | DaemonEvent::CompactionStarted(_)
+            | DaemonEvent::CompactionRetry(_)
+            | DaemonEvent::CompactionComplete(_)
+            | DaemonEvent::CompactionCancelled(_)
+            | DaemonEvent::CompactionFailed(_) => {
+                events.extend(self.compaction_event(&envelope.event, event_ms));
             }
             DaemonEvent::ReloadQueued(event) => {
                 self.reload_event_seq = self.reload_event_seq.saturating_add(1);
@@ -6311,8 +6318,9 @@ impl SessionReducer {
                 domain: SessionErrorDomain::Systemic,
                 message: systemic_error,
             });
+        let mut events = self.observe_compactions(&state, true);
         self.state = Some(state);
-        let mut events = self.record_unknown_diagnostics(diagnostics);
+        events.extend(self.record_unknown_diagnostics(diagnostics));
         if !incoming.is_empty() {
             let ids: HashSet<String> = incoming
                 .iter()
@@ -6385,6 +6393,7 @@ fn build_history_evicted_marker(
     let plural = if evicted_turns == 1 { "" } else { "s" };
     LifecycleMarkerItem {
         id: "history-evicted".to_string(),
+        compaction: None,
         marker_type: LifecycleMarkerType::SystemNotice,
         notice_kind: Some(SystemNoticeKind::HistoryWarning),
         rewind_target_id: None,
@@ -6412,6 +6421,7 @@ fn build_history_truncated_marker(trunc: &BaselineHistoryTruncation) -> Lifecycl
     };
     LifecycleMarkerItem {
         id: "history-truncated".to_string(),
+        compaction: None,
         marker_type: LifecycleMarkerType::SystemNotice,
         notice_kind: Some(SystemNoticeKind::HistoryWarning),
         rewind_target_id: None,
@@ -7477,6 +7487,203 @@ mod tests {
                 text_fallback: Some("shot.png".to_string()),
             }])
         );
+    }
+
+    mod compaction_tests {
+        use super::*;
+        use pt_bridge::CompactionPhase as Phase;
+        use serde_json::{json, Value};
+
+        fn send(r: &mut SessionReducer, value: Value) {
+            send_daemon(r, serde_json::from_value(value).unwrap());
+        }
+
+        fn status(r: &SessionReducer) -> &pt_bridge::CompactionStatus {
+            assert_eq!(r.snapshot().transcript.len(), 1);
+            r.markers
+                .values()
+                .next()
+                .unwrap()
+                .compaction
+                .as_ref()
+                .unwrap()
+        }
+
+        #[test]
+        fn completion_merges_history_in_either_order_and_survives_refresh() {
+            for history_first in [true, false] {
+                let mut r = test_reducer();
+                send(&mut r, json!({"type":"compaction_queued"}));
+                assert_eq!(status(&r).phase, Phase::Queued);
+                send(
+                    &mut r,
+                    json!({"type":"compaction_started","compaction_id":"a","reason":"manual"}),
+                );
+                let start = status(&r).started_at_ms.unwrap();
+                send(
+                    &mut r,
+                    json!({"type":"compaction_retry","compaction_id":"a","attempt":2,"max_attempts":3,"reason":{"type":"provider_error","detail":"timeout"}}),
+                );
+                assert_eq!(status(&r).started_at_ms, Some(start));
+                assert!(matches!(
+                    status(&r).phase,
+                    Phase::Retrying {
+                        attempt: 2,
+                        max_attempts: 3,
+                        ..
+                    }
+                ));
+                let mut item = make_user_history_item(0, "p", "", vec![]);
+                item.body = serde_json::from_value(json!({
+                    "type": "compaction", "compaction_id": "a",
+                    "summary": {"text": "Kept decisions", "truncated": false}
+                })).unwrap();
+                if history_first {
+                    r.apply_history_item(&item, true, false);
+                }
+                let mut done = envelope(serde_json::from_value(json!({
+                    "type": "compaction_complete", "compaction_id": "a",
+                    "preserved_files_count": 3, "todos_count": 2, "summary_length": 14
+                })).unwrap());
+                done.emitted_at = "2026-12-20T21:00:14Z".into();
+                r.apply_daemon_event(&done, &[]);
+                assert!(r.take_state_refresh_request());
+                assert_eq!(
+                    r.take_resync_request().unwrap().1,
+                    SnapshotReplaceReason::Compaction
+                );
+                if !history_first {
+                    r.apply_history_item(&item, true, false);
+                }
+                assert_eq!(status(&r).elapsed_ms, Some(14000));
+                let mut baseline = make_idle_baseline(0, Value::Null);
+                baseline.history_items.push(item);
+                r.replace_baseline(baseline, SnapshotReplaceReason::Compaction);
+                assert!(matches!(
+                    status(&r).phase,
+                    Phase::Completed {
+                        preserved_files_count: Some(3),
+                        todos_count: Some(2),
+                        ..
+                    }
+                ));
+                assert_eq!(
+                    r.markers["compaction-a"].detail.as_ref().unwrap()["summary"],
+                    "Kept decisions"
+                );
+            }
+        }
+
+        #[test]
+        fn anonymous_summary_rejoins_live_marker_across_baselines() {
+            for incremental in [true, false] {
+                let mut r = test_reducer();
+                let mut initial = make_idle_baseline(0, Value::Null);
+                initial.state.value.context_usage = serde_json::from_value(json!({
+                    "used_tokens": 70, "fixed_overhead_tokens": 8, "limit_tokens": 100
+                })).unwrap();
+                r.replace_baseline(initial, SnapshotReplaceReason::Initial);
+                send(&mut r, json!({"type":"compaction_started","compaction_id":"a","reason":"manual"}));
+                let mut item = make_user_history_item(0, "p", "", vec![]);
+                item.body = serde_json::from_value(json!({
+                    "type": "compaction", "summary": {"text": "Decisions", "truncated": false}
+                })).unwrap();
+                if incremental {
+                    r.apply_history_item(&item, true, false);
+                    assert_eq!(status(&r).compaction_id.as_deref(), Some("a"));
+                }
+                send(&mut r, json!({
+                    "type": "compaction_complete", "compaction_id": "a",
+                    "preserved_files_count": 1, "todos_count": 2, "summary_length": 9
+                }));
+                for reason in [SnapshotReplaceReason::Compaction, SnapshotReplaceReason::Resync] {
+                    let mut baseline = make_idle_baseline(0, Value::Null);
+                    baseline.state.value.context_usage = serde_json::from_value(json!({
+                        "used_tokens": 24, "limit_tokens": 100
+                    })).unwrap();
+                    baseline.history_items.push(item.clone());
+                    r.replace_baseline(baseline, reason);
+                    assert_eq!(status(&r).before_pct, Some(78));
+                    assert!(matches!(status(&r).phase, Phase::Completed { after_pct: Some(24), .. }));
+                    assert_eq!(r.markers["compaction-a"].detail.as_ref().unwrap()["summary"], "Decisions");
+                }
+            }
+        }
+
+        #[test]
+        fn hydrate_active_and_queued_then_settle() {
+            let mut r = test_reducer();
+            let mut baseline = make_idle_baseline(0, Value::Null);
+            baseline.state.value.compaction_observation = Some(
+                serde_json::from_value(
+                    json!({"type":"active","revision":2,"compaction_id":"a","queued_manual":"b"}),
+                )
+                .unwrap(),
+            );
+            r.replace_baseline(baseline, SnapshotReplaceReason::Resync);
+            assert!(matches!(
+                r.markers["compaction-a"].compaction.as_ref().unwrap().phase,
+                Phase::Running { .. }
+            ));
+            assert_eq!(
+                r.markers["compaction-b"].compaction.as_ref().unwrap().phase,
+                Phase::Queued
+            );
+            send(
+                &mut r,
+                json!({"type":"compaction_cancelled","compaction_id":"a","reason":"user_requested"}),
+            );
+            send(
+                &mut r,
+                json!({"type":"compaction_discarded","compaction_id":"b","reason":"satisfied_by_automatic"}),
+            );
+            assert!(matches!(
+                r.markers["compaction-a"].compaction.as_ref().unwrap().phase,
+                Phase::Cancelled { .. }
+            ));
+            assert!(
+                matches!(&r.markers["compaction-b"].compaction.as_ref().unwrap().phase,Phase::Discarded{reason} if reason.contains("Automatic"))
+            );
+            let mut state = make_idle_baseline(0, Value::Null).state.value;
+            state.compaction_observation = Some(
+                serde_json::from_value(json!({"type":"idle","revision":3,"queued_manual":"c"}))
+                    .unwrap(),
+            );
+            r.apply_state_snapshot(state, &[]);
+            assert_eq!(
+                r.markers["compaction-c"].compaction.as_ref().unwrap().phase,
+                Phase::Queued
+            );
+        }
+
+        #[test]
+        fn ignore_scoped_events_and_explain_threshold_failure() {
+            let mut r = test_reducer();
+            for mut event in [
+                json!({"type":"compaction_started","reason":"manual"}),
+                json!({"type":"compaction_complete","preserved_files_count":0,"todos_count":0,"summary_length":1}),
+                json!({"type":"compaction_retry","attempt":2,"max_attempts":3,"reason":"timeout"}),
+                json!({"type":"compaction_cancelled","reason":"user"}),
+                json!({"type":"compaction_failed","reason":"timeout"}),
+            ] {
+                event["subagent_handle"] = json!("child");
+                event["compaction_id"] = json!("a");
+                send(&mut r, event);
+            }
+            assert!(r.markers.is_empty());
+            assert!(!r.take_state_refresh_request());
+            send(
+                &mut r,
+                json!({"type":"compaction_started","compaction_id":"a","reason":"threshold"}),
+            );
+            send(
+                &mut r,
+                json!({"type":"compaction_failed","compaction_id":"a","reason":{"type":"provider_error","detail":"Provider timeout"},"threshold_retry":{"attempt_spent":true}}),
+            );
+            assert!(
+                matches!(&status(&r).phase,Phase::Failed{reason,auto_retry:true} if reason=="Provider timeout")
+            );
+        }
     }
 
     fn test_reducer() -> SessionReducer {

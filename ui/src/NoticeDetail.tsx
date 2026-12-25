@@ -1,4 +1,4 @@
-import { Show } from "solid-js";
+import { For, Show } from "solid-js";
 
 export function NoticeDetail(p: {
   detail: unknown;
@@ -45,5 +45,24 @@ export function NoticeDetail(p: {
         </>
       )}
     </Show>
+  );
+}
+
+
+export function CompactionDetail(p: {
+  text: string;
+  tags: string[];
+  note: string;
+}) {
+  return (
+    <div class="compact-body">
+      <p>{p.text}</p>
+      <Show when={p.note}><div>{p.note}</div></Show>
+      <Show when={p.tags.length}>
+        <div class="compact-tags">
+          <For each={p.tags}>{(tag) => <span>{tag}</span>}</For>
+        </div>
+      </Show>
+    </div>
   );
 }

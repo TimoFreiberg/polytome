@@ -541,6 +541,21 @@ export function createSessionViewsStore(opts?: {
           reconcile(e.queued_inputs, { key: "id", merge: true }),
         );
         break;
+      case "session_compaction_updated": {
+        const idx = views[id].transcript.findIndex(
+          (item) => item.kind === "lifecycle_marker" && item.id === e.marker_id,
+        );
+        if (idx < 0) break;
+        if (!e.marker) {
+          set(id, "transcript", (t) => t.filter((_, i) => i !== idx));
+          break;
+        }
+        const current = views[id].transcript[idx];
+        if (isReplayAfterSnapshot && current.kind === "lifecycle_marker" &&
+            current.compaction?.state === "completed" && current.detail && !e.marker.detail) break;
+        set(id, "transcript", idx, reconcile({ kind: "lifecycle_marker" as const, ...e.marker }));
+        break;
+      }
       case "session_transcript_appended": {
         set(id, "transcript", (t) => {
           if (!isReplayAfterSnapshot) return [...t, ...e.items];

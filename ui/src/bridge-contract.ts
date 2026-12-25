@@ -338,6 +338,20 @@ export type SystemNoticeKind =
   | "history_warning"
   | "unknown_lifecycle";
 
+export type CompactionStatus = {
+  compaction_id: string | null;
+  started_at_ms: number | null;
+  elapsed_ms: number | null;
+  before_pct: number | null;
+} & (
+  | { state: "queued" }
+  | { state: "running"; reason: string | null }
+  | { state: "retrying"; attempt: number; max_attempts: number; reason: string }
+  | { state: "completed"; preserved_files_count: number | null; todos_count: number | null; after_pct: number | null }
+  | { state: "cancelled" | "discarded"; reason: string }
+  | { state: "failed"; reason: string; auto_retry: boolean }
+);
+
 export type TranscriptItem =
     | {
       kind: "turn";
@@ -371,6 +385,7 @@ export type TranscriptItem =
         | "session_rewound"
         | "goal_update"
         | "system_notice";
+      compaction?: CompactionStatus;
       notice_kind?: SystemNoticeKind | null;
       rewind_target_id?: string | null;
       label: string;
@@ -1320,6 +1335,12 @@ export type BridgeEvent =
       type: "session_queue_updated";
       session_key: SessionKey;
       queued_inputs: QueuedInputPreview[];
+    }
+  | {
+      type: "session_compaction_updated";
+      session_key: SessionKey;
+      marker_id: string;
+      marker: Omit<Extract<TranscriptItem, { kind: "lifecycle_marker" }>, "kind"> | null;
     }
   | {
       type: "session_transcript_appended";

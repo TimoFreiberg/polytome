@@ -773,6 +773,9 @@ export function SessionPane(p: {
                 )}
               </Show>
               <Transcript
+                onCancelCompact={(compaction_id) =>
+                  c.call({ type: "cancel_compact", session_key, compaction_id })
+                }
                 sessionKey={session_key}
                 items={v().transcript}
                 relocateRoutineNotices
