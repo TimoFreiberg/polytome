@@ -1,4 +1,13 @@
-import { orderProjects, orderSessions, projectName, startPinDrag } from "./sidebarOrder";
+import {
+  mergeVisiblePinOrder,
+  movePinStep,
+  orderProjects,
+  orderSessions,
+  orderStarredSessions,
+  prependStarredPin,
+  projectName,
+  startPinDrag,
+} from "./sidebarOrder";
 import {
   createEffect,
   createSignal,
@@ -33,8 +42,10 @@ import {
   Search,
   SquarePen,
   PanelLeft,
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
   ArrowUpCircle,
   Ellipsis,
   WifiOff,
@@ -850,6 +861,12 @@ export function Shell(p: {
   const pinnedProjectList = createMemo(() => c.pinnedProjects?.() ?? []),
     pinnedProjectSet = createMemo(() => new Set(pinnedProjectList())),
     isProjectPinned = (g: string) => pinnedProjectSet().has(projectPinIdOf(g));
+  function savePinnedProjects(ids: string[]) {
+    if (!c.setPinnedProjects) return;
+    void c.setPinnedProjects(ids).catch((err) => {
+      note("Could not update pinned projects. " + formatError(err));
+    });
+  }
   function togglePinProject(g: string) {
     if (!c.setPinnedProjects) return;
     const pid = projectPinIdOf(g);
@@ -857,9 +874,7 @@ export function Shell(p: {
     const next = cur.includes(pid)
       ? cur.filter((p) => p !== pid)
       : [...cur, pid];
-    void c.setPinnedProjects(next).catch((err) => {
-      note("Could not update pinned projects. " + formatError(err));
-    });
+    savePinnedProjects(next);
   }
   const sessionPins = () => c.pinnedSessionOrder?.() ?? [];
   function saveSessionPins(ids: string[]) {
@@ -871,13 +886,91 @@ export function Shell(p: {
     const group = new Set(ids);
     saveSessionPins([...ids, ...sessionPins().filter((id) => !group.has(id))]);
   }
+  function groupAllSessions(g: string): Session[] {
+    return c.sessions().filter((x) => groupKeyOf(x) === g);
+  }
+  function visibleGroupStarredIds(g: string): string[] {
+    return orderedGroupSessions(g)
+      .filter((s) => s.starred)
+      .map((s) => s.id);
+  }
+  function saveVisibleGroupPins(g: string, nextVisible: string[]) {
+    const allStarred = orderStarredSessions(groupAllSessions(g), sessionPins());
+    saveGroupPins(mergeVisiblePinOrder(allStarred, nextVisible));
+  }
+  function visiblePinnedProjects(): string[] {
+    return filteredGroups()
+      .filter((g) => isProjectPinned(g))
+      .map(projectPinIdOf);
+  }
+  function saveVisibleProjectPins(nextVisible: string[]) {
+    savePinnedProjects(mergeVisiblePinOrder(pinnedProjectList(), nextVisible));
+  }
+  function focusMovedSidebarTarget(
+    invoker: HTMLElement | null | undefined,
+    fallback: () => HTMLElement | null,
+  ) {
+    const resolve = () =>
+      invoker &&
+      invoker.isConnected &&
+      invoker.matches("button, [tabindex]:not([tabindex='-1'])")
+        ? invoker
+        : fallback();
+    const target = resolve();
+    if (target) target.focus({ preventScroll: true });
+    requestAnimationFrame(() => {
+      const active = document.activeElement;
+      if (
+        !active ||
+        active === document.body ||
+        active === document.documentElement
+      ) {
+        resolve()?.focus({ preventScroll: true });
+      }
+    });
+  }
+  function movePinnedProject(
+    g: string,
+    delta: -1 | 1,
+    invoker?: HTMLElement | null,
+  ) {
+    const pinId = projectPinIdOf(g);
+    const nextVisible = movePinStep(visiblePinnedProjects(), pinId, delta);
+    if (!nextVisible) return;
+    saveVisibleProjectPins(nextVisible);
+    focusMovedSidebarTarget(
+      invoker,
+      () =>
+        shellEl?.querySelector<HTMLElement>(
+          `[data-project-group="${CSS.escape(pinId)}"] button[aria-haspopup="menu"], [data-project-group="${CSS.escape(pinId)}"] button.project`,
+        ) ?? null,
+    );
+  }
+  function movePinnedSession(
+    x: Session,
+    delta: -1 | 1,
+    invoker?: HTMLElement | null,
+  ) {
+    if (x.isDraft || !x.starred || isSessionSnoozed(x)) return;
+    const g = groupKeyOf(x);
+    const nextVisible = movePinStep(visibleGroupStarredIds(g), x.id, delta);
+    if (!nextVisible) return;
+    saveVisibleGroupPins(g, nextVisible);
+    focusMovedSidebarTarget(
+      invoker,
+      () =>
+        shellEl?.querySelector<HTMLElement>(
+          `.sidebar [data-session-id="${CSS.escape(x.id)}"] > button.fill`,
+        ) ?? null,
+    );
+  }
   function togglePinSession(x: Session) {
     if (!c.toggleStar || x.isDraft) return;
     void c.toggleStar(x.id).then((starred) => {
       if (starred) {
-        const others = orderedGroupSessions(groupKeyOf(x), "all", false)
-          .filter((s) => s.starred && s.id !== x.id).map((s) => s.id);
-        saveGroupPins([x.id, ...others]);
+        saveGroupPins(
+          prependStarredPin(groupAllSessions(groupKeyOf(x)), sessionPins(), x.id),
+        );
       } else {
         saveSessionPins(sessionPins().filter((id) => id !== x.id));
       }
@@ -1052,10 +1145,9 @@ export function Shell(p: {
     filter: ActivityFilter = activityFilter(),
     activityOnly: boolean = activityViewActive(),
   ): Session[] {
-    const inGroup = c
-      .sessions()
-      .filter((x) => groupKeyOf(x) === g && !isSessionSnoozed(x));
-    const ordered = orderSessions(inGroup, sessionPins());
+    const ordered = orderSessions(groupAllSessions(g), sessionPins()).filter(
+      (x) => !isSessionSnoozed(x),
+    );
     if (activityOnly) {
       return ordered.filter((x) => matchesActivityView(x));
     }
@@ -2268,8 +2360,11 @@ export function Shell(p: {
     setAnchor(x.id);
     go(x.id, { autoResume: true });
   }
-  function onSessionContextMenu(e: MouseEvent, x: Session) {
-    e.preventDefault();
+  function openSessionMenuFromElement(
+    rowEl: HTMLElement,
+    x: Session,
+    coords?: { x: number; y: number },
+  ) {
     const cur = selected();
     const targetIds =
       cur.length > 0 && cur.includes(x.id) ? cur : [x.id];
@@ -2280,18 +2375,24 @@ export function Shell(p: {
     }
     setProjMenu(null);
     const invokerEl =
-      e.currentTarget instanceof HTMLElement
-        ? (e.currentTarget.querySelector<HTMLButtonElement>(
-            ":scope > button.fill",
-          ) ?? e.currentTarget)
-        : null;
+      rowEl.querySelector<HTMLButtonElement>(":scope > button.fill") ?? rowEl;
+    const rect = invokerEl.getBoundingClientRect();
     setCtxMenu({
-      x: e.clientX,
-      y: e.clientY,
+      x: coords?.x ?? Math.round(rect.left + 12),
+      y: coords?.y ?? Math.round(rect.bottom + 2),
       ids: targetIds,
       invoker: invokerEl,
       temporarySelection,
     });
+  }
+  function onSessionContextMenu(e: MouseEvent, x: Session) {
+    e.preventDefault();
+    if (e.currentTarget instanceof HTMLElement) {
+      openSessionMenuFromElement(e.currentTarget, x, {
+        x: e.clientX,
+        y: e.clientY,
+      });
+    }
   }
   function go(next: string, opts?: { autoResume?: boolean }) {
     if (opts?.autoResume && next) {
@@ -3672,24 +3773,31 @@ export function Shell(p: {
       note("Could not rename session. " + formatError(err));
     }
   }
-  function onProjectContextMenu(e: MouseEvent, groupKey: string, first?: Session) {
-    e.preventDefault();
-    e.stopPropagation();
+  function openProjectMenuFromElement(
+    anchorEl: HTMLElement | null,
+    groupKey: string,
+    first?: Session,
+    coords?: { x: number; y: number },
+  ) {
     closeCtxMenu();
     const [hostId, path] = groupKey.split("\0");
     const actualPath = first?.projectPath || path;
     if (!actualPath) return;
-    const anchorEl = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
-    const anchor = anchorEl?.getBoundingClientRect();
-    const x = e.clientX || anchor?.left || 0;
-    const y = e.clientY || anchor?.bottom || 0;
+    const invokerEl =
+      anchorEl && anchorEl.matches("button, [tabindex]:not([tabindex='-1'])")
+        ? anchorEl
+        : (anchorEl?.querySelector<HTMLButtonElement>(":scope > button.project") ??
+          anchorEl);
+    const anchor = (invokerEl ?? anchorEl)?.getBoundingClientRect();
+    const x = coords?.x || anchor?.left || 0;
+    const y = coords?.y || anchor?.bottom || 0;
     setProjMenu({
       x,
       y,
       path: actualPath,
       groupKey,
       canReveal: false,
-      invoker: anchorEl,
+      invoker: invokerEl,
     });
     if (hostId === "local") {
       if (c.checkLocalPath) {
@@ -3703,6 +3811,16 @@ export function Shell(p: {
           .catch(() => {});
       }
     }
+  }
+  function onProjectContextMenu(e: MouseEvent, groupKey: string, first?: Session) {
+    e.preventDefault();
+    e.stopPropagation();
+    openProjectMenuFromElement(
+      e.currentTarget instanceof HTMLElement ? e.currentTarget : null,
+      groupKey,
+      first,
+      { x: e.clientX, y: e.clientY },
+    );
   }
   let quitSaveBtnEl: HTMLButtonElement | undefined;
   const quitCoordinator = createQuitCoordinator({
@@ -4902,15 +5020,25 @@ export function Shell(p: {
                       onContextMenu={(e) =>
                         onProjectContextMenu(e, g, firstSession())
                       }
+                      onKeyDown={(e) => {
+                        if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          openProjectMenuFromElement(e.currentTarget, g, firstSession());
+                        }
+                      }}
                     >
                       <button
                         class="project fill"
                         onPointerDown={(e) => {
                           if (!pinned()) return;
-                          startPinDrag(e, pinnedProjectList(), projPinId(), "data-project-group", (ids) => {
-                            void c.setPinnedProjects?.(ids).catch((err) =>
-                              note("Could not update pinned projects. " + formatError(err)));
-                          });
+                          startPinDrag(
+                            e,
+                            visiblePinnedProjects(),
+                            projPinId(),
+                            "data-project-group",
+                            saveVisibleProjectPins,
+                          );
                         }}
                         aria-expanded={!closed()}
                         style={{ "--folder-tint": remote() ? hostTint(hostId()) : undefined }}
@@ -5027,6 +5155,15 @@ export function Shell(p: {
                                   dismissHoverPreview();
                                   onSessionContextMenu(e, x);
                                 }}
+                                onKeyDown={(e) => {
+                                  if (renamingId() === x.id) return;
+                                  if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    dismissHoverPreview();
+                                    openSessionMenuFromElement(e.currentTarget, x);
+                                  }
+                                }}
                               >
                                 <Show
                                   when={renamingId() === x.id}
@@ -5035,9 +5172,13 @@ export function Shell(p: {
                                       class="fill"
                                       onPointerDown={(e) => {
                                         if (!x.starred) return;
-                                        const ids = orderedGroupSessions(g, "all", false)
-                                          .filter((s) => s.starred).map((s) => s.id);
-                                        startPinDrag(e, ids, x.id, "data-session-id", saveGroupPins);
+                                        startPinDrag(
+                                          e,
+                                          visibleGroupStarredIds(g),
+                                          x.id,
+                                          "data-session-id",
+                                          (nextVisible) => saveVisibleGroupPins(g, nextVisible),
+                                        );
                                       }}
                                       onClick={(e) => onSessionClick(e, x)}
                                       onDblClick={(e) => {
@@ -5220,6 +5361,15 @@ export function Shell(p: {
                           onContextMenu={(e) => {
                             dismissHoverPreview();
                             onSessionContextMenu(e, x);
+                          }}
+                          onKeyDown={(e) => {
+                            if (renamingId() === x.id) return;
+                            if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              dismissHoverPreview();
+                              openSessionMenuFromElement(e.currentTarget, x);
+                            }
                           }}
                         >
                           <Show
@@ -6837,6 +6987,7 @@ export function Shell(p: {
         {(menu) => {
           const items = (): ContextMenuItem[] => {
             const ids = menu().ids;
+            const invoker = menu().invoker;
             const single =
               ids.length === 1
                 ? c.sessions().find((s) => s.id === ids[0])
@@ -6865,6 +7016,35 @@ export function Shell(p: {
                 attrs: { "data-ctx-toggle-pin": "" },
                 onSelect: () => togglePinSession(target),
               });
+            }
+            if (
+              single &&
+              !single.isDraft &&
+              single.starred &&
+              !isSessionSnoozed(single) &&
+              c.setPinnedSessionOrder
+            ) {
+              const target = single;
+              const visibleStarred = visibleGroupStarredIds(groupKeyOf(target));
+              const idx = visibleStarred.indexOf(target.id);
+              if (visibleStarred.length > 1 && idx >= 0) {
+                list.push(
+                  {
+                    label: "Move up",
+                    icon: () => <ArrowUp />,
+                    disabled: idx === 0,
+                    attrs: { "data-ctx-move-pin-up": "" },
+                    onSelect: () => movePinnedSession(target, -1, invoker),
+                  },
+                  {
+                    label: "Move down",
+                    icon: () => <ArrowDown />,
+                    disabled: idx === visibleStarred.length - 1,
+                    attrs: { "data-ctx-move-pin-down": "" },
+                    onSelect: () => movePinnedSession(target, 1, invoker),
+                  },
+                );
+              }
             }
             if (single && !single.isDraft && c.setUnread) {
               const target = single;
@@ -7081,14 +7261,38 @@ export function Shell(p: {
           const items = (): ContextMenuItem[] => {
             const gk = menu().groupKey;
             const pth = menu().path;
+            const invoker = menu().invoker;
             const list: ContextMenuItem[] = [];
             if (c.setPinnedProjects) {
+              const pinned = isProjectPinned(gk);
               list.push({
-                label: isProjectPinned(gk) ? "Unpin project" : "Pin project",
+                label: pinned ? "Unpin project" : "Pin project",
                 icon: () => <Pin />,
                 attrs: { "data-toggle-pin-project": "" },
                 onSelect: () => togglePinProject(gk),
               });
+              if (pinned) {
+                const visiblePinned = visiblePinnedProjects();
+                const idx = visiblePinned.indexOf(projectPinIdOf(gk));
+                if (visiblePinned.length > 1 && idx >= 0) {
+                  list.push(
+                    {
+                      label: "Move up",
+                      icon: () => <ArrowUp />,
+                      disabled: idx === 0,
+                      attrs: { "data-move-project-up": "" },
+                      onSelect: () => movePinnedProject(gk, -1, invoker),
+                    },
+                    {
+                      label: "Move down",
+                      icon: () => <ArrowDown />,
+                      disabled: idx === visiblePinned.length - 1,
+                      attrs: { "data-move-project-down": "" },
+                      onSelect: () => movePinnedProject(gk, 1, invoker),
+                    },
+                  );
+                }
+              }
             }
             if (gk.startsWith("ssh:")) {
               const alias = gk.split("\0")[0].slice(4);

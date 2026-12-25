@@ -60,6 +60,39 @@ export function movePin(ids: string[], from: string, to: string) {
   return next;
 }
 
+export function movePinStep(ids: string[], id: string, delta: -1 | 1) {
+  const index = ids.indexOf(id);
+  const target = ids[index + delta];
+  return index >= 0 && target ? movePin(ids, id, target) : undefined;
+}
+
+export function mergeVisiblePinOrder(
+  allIds: string[],
+  nextVisibleIds: string[],
+): string[] {
+  const visible = new Set(nextVisibleIds);
+  let cursor = 0;
+  return allIds.map((id) => (visible.has(id) ? nextVisibleIds[cursor++]! : id));
+}
+
+export function orderStarredSessions(rows: Session[], pins: string[]) {
+  return orderSessions(
+    rows.filter((s) => s.starred),
+    pins,
+  ).map((s) => s.id);
+}
+
+export function prependStarredPin(
+  allProjectRows: Session[],
+  pins: string[],
+  id: string,
+): string[] {
+  const existing = orderStarredSessions(allProjectRows, pins).filter(
+    (sid) => sid !== id,
+  );
+  return [id, ...existing];
+}
+
 // Capture only after the threshold so ordinary clicks still select or collapse.
 export function startPinDrag(
   down: PointerEvent & { currentTarget: HTMLElement },
