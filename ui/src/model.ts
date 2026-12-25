@@ -7,6 +7,7 @@ import type {
   ProjectCandidateEntry,
   SessionReloadStatus,
   SessionViewSnapshot,
+  StorePersistenceWarning,
   StoreRecoveryWarning,
   ThemeCatalogEntry,
   UpdateStateSnapshot,
@@ -186,6 +187,7 @@ export interface Client {
   olderHistoryError?: (id: string) => string;
   configWatcherStatus?: () => ConfigWatcherStatus | null;
   storeRecoveryWarnings?: () => StoreRecoveryWarning[];
+  storePersistenceWarnings?: () => StorePersistenceWarning[];
   configure?: (
     hosts: SshHostInput[],
     opts?: { writeId?: number },

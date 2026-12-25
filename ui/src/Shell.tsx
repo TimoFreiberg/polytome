@@ -4507,10 +4507,49 @@ export function Shell(p: {
       </Show>
     );
   }
+  function renderStorePersistenceBanner() {
+    const warnings = () => c.storePersistenceWarnings?.() ?? [];
+    return (
+      <Show when={warnings().length > 0}>
+        <div
+          class="store-recovery-banner-stack"
+          data-store-persistence-banner
+          role="alert"
+        >
+          <For each={warnings()}>
+            {(warning) => (
+              <div
+                class="store-recovery-banner"
+                data-store-persistence-item
+                data-store-persistence-partition={warning.affected_data}
+              >
+                <CircleAlert
+                  class="store-recovery-banner-icon"
+                  aria-hidden="true"
+                />
+                <div class="store-recovery-banner-body">
+                  <div class="store-recovery-banner-title">
+                    Could not save{" "}
+                    <code class="store-recovery-banner-partition">
+                      {warning.affected_data}
+                    </code>
+                  </div>
+                  <div class="store-recovery-banner-message">
+                    {warning.message}
+                  </div>
+                </div>
+              </div>
+            )}
+          </For>
+        </div>
+      </Show>
+    );
+  }
   function renderTopBanners() {
     return (
       <>
         {renderStoreRecoveryBanner()}
+        {renderStorePersistenceBanner()}
         {renderConnectionBanner()}
       </>
     );

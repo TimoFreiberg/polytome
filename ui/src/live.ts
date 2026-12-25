@@ -11,6 +11,7 @@ import type {
   SessionSummary,
   HostSummary,
   ArchivedSessionEntry,
+  StorePersistenceWarning,
   StoreRecoveryWarning,
   TranscriptItem,
   UpdateStateSnapshot,
@@ -1530,6 +1531,7 @@ export async function live(): Promise<Live> {
             });
           }
         } else if (
+          prev &&
           !inFlight &&
           !waitingId &&
           !turnError &&
@@ -1660,6 +1662,9 @@ export async function live(): Promise<Live> {
     createSignal<ConfigWatcherStatus | null>(null);
   const [storeRecoveryWarnings, setStoreRecoveryWarnings] = createSignal<
     StoreRecoveryWarning[]
+  >([]);
+  const [storePersistenceWarnings, setStorePersistenceWarnings] = createSignal<
+    StorePersistenceWarning[]
   >([]);
   const [updateState, setUpdateState] =
     createSignal<UpdateStateSnapshot | null>(null);
@@ -1906,6 +1911,9 @@ export async function live(): Promise<Live> {
             if (Array.isArray(res.store_recovery_warnings)) {
               setStoreRecoveryWarnings(res.store_recovery_warnings);
             }
+            if (Array.isArray(res.store_persistence_warnings)) {
+              setStorePersistenceWarnings(res.store_persistence_warnings);
+            }
           });
           notifyArchiveSettled(settled);
           pruneStaleSessionTerminals();
@@ -2139,6 +2147,17 @@ export async function live(): Promise<Live> {
         active: e.active,
         config_path: e.config_path ?? null,
         error: e.error ?? null,
+      });
+      return;
+    }
+    if (e.type === "store_persistence_warning") {
+      const affected = e.affected_data;
+      const message = e.message?.trim() || "";
+      setStorePersistenceWarnings((prev) => {
+        const rest = prev.filter((w) => w.affected_data !== affected);
+        return message
+          ? [...rest, { affected_data: affected, message }]
+          : rest;
       });
       return;
     }
@@ -2545,6 +2564,7 @@ export async function live(): Promise<Live> {
       setConfigWatcherStatus(boot.config_watcher_status ?? null);
     }
     setStoreRecoveryWarnings(boot.store_recovery_warnings ?? []);
+    setStorePersistenceWarnings(boot.store_persistence_warnings ?? []);
   });
   hydrateClientStore(boot.client_store);
   hydrateDraftRegistry(boot.client_store, (namespace, key, value) =>
@@ -4126,6 +4146,7 @@ export async function live(): Promise<Live> {
     hosts: () => rows.hosts,
     configWatcherStatus,
     storeRecoveryWarnings,
+    storePersistenceWarnings,
     themes: () => boot.themes ?? [],
     configuredTheme: () => {
       const v = (boot.configured_theme_variant || "auto").toLowerCase();

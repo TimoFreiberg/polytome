@@ -32,6 +32,11 @@ export interface StoreRecoveryWarning {
   quarantine_path: string;
 }
 
+export interface StorePersistenceWarning {
+  affected_data: string;
+  message: string;
+}
+
 export interface BootstrapSnapshot {
   app_mode: "desktop" | "headless_dev";
   polytoken_binary_version: string;
@@ -45,6 +50,7 @@ export interface BootstrapSnapshot {
   configured_theme_variant?: string | null;
   config_watcher_status?: ConfigWatcherStatus | null;
   store_recovery_warnings?: StoreRecoveryWarning[];
+  store_persistence_warnings?: StorePersistenceWarning[];
   slash_commands: SlashCommandMeta[];
   tui_actions: TuiActionMeta[];
   tools: ToolMeta[];
@@ -1383,6 +1389,11 @@ export type BridgeEvent =
       active: boolean;
       config_path?: string | null;
       error?: string | null;
+    }
+  | {
+      type: "store_persistence_warning";
+      affected_data: string;
+      message?: string | null;
     }
   | {
       type: "update_state_changed";

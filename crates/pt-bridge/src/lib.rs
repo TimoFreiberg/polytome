@@ -153,6 +153,12 @@ pub struct StoreRecoveryWarning {
     pub quarantine_path: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorePersistenceWarning {
+    pub affected_data: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BootstrapSnapshot {
     pub app_mode: AppMode,
@@ -173,6 +179,8 @@ pub struct BootstrapSnapshot {
     pub config_watcher_status: Option<ConfigWatcherStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub store_recovery_warnings: Vec<StoreRecoveryWarning>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub store_persistence_warnings: Vec<StorePersistenceWarning>,
     pub slash_commands: Vec<SlashCommandMeta>,
     pub tui_actions: Vec<TuiActionMeta>,
     pub tools: Vec<ToolMeta>,
@@ -2314,6 +2322,11 @@ pub enum BridgeEvent {
         config_path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    StorePersistenceWarning {
+        affected_data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     UpdateStateChanged {
         state: UpdateStateSnapshot,

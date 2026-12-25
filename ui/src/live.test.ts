@@ -5633,4 +5633,162 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       client.dispose();
     }
   });
+
+  it("R51 #1: late-discovered session seeds lastCompletedTurnId without firing completion notification, then notifies on new completion", async () => {
+    let onEvent: ((ev: Record<string, unknown>) => void) | undefined;
+    connectMock.mockImplementationOnce((events?: unknown) => {
+      onEvent = events as ((ev: Record<string, unknown>) => void) | undefined;
+      return rpcCallMock;
+    });
+
+    const makeSession = (
+      sessionKey: string,
+      activityOverrides: Record<string, unknown> = {},
+    ) => ({
+      session_key: sessionKey,
+      host_id: "ssh:remote-box",
+      remote_host_label: "remote-box",
+      session_id: sessionKey.split(":").at(-1) ?? sessionKey,
+      project_path: "/work/remote",
+      project_name: "remote",
+      title: sessionKey,
+      starred: false,
+      lifecycle: "live",
+      activity: {
+        turn_in_flight: false,
+        active_job_count: 0,
+        active_service_count: 0,
+        waiting_interrogative: null,
+        read_state: "read",
+        read_revision: 1,
+        unread_completion: false,
+        unread_error: false,
+        discreet_error: null,
+        ...activityOverrides,
+      },
+      warm_cache: { state: "unknown_or_cold" },
+      archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    });
+
+    rpcCallMock.mockImplementationOnce(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 7,
+          // Remote host is offline at bootstrap, so ssh:remote-box:s1 is absent initially.
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: { notifications_turn_mode: "always" },
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      return { ok: true };
+    });
+
+    const emitted: Array<{
+      sessionKey: string;
+      kind: string;
+      subtitle?: string;
+    }> = [];
+    const win = window as Window & {
+      __PT_NOTIFICATION_SINK__?: (item: {
+        sessionKey: string;
+        kind: string;
+        subtitle?: string;
+      }) => void;
+    };
+    const prevSink = win.__PT_NOTIFICATION_SINK__;
+    win.__PT_NOTIFICATION_SINK__ = (item) => {
+      emitted.push({
+        sessionKey: item.sessionKey,
+        kind: item.kind,
+        subtitle: item.subtitle,
+      });
+    };
+
+    const client = await live();
+    try {
+      expect(onEvent).toBeTypeOf("function");
+      expect(emitted).toHaveLength(0);
+
+      // 1. Offline SSH host reconnects: session appears for the first time with an already-read
+      //    persisted last_completed_turn_id ("turn-old"). Must seed without firing a notification.
+      onEvent!({
+        type: "sessions_updated",
+        sessions: [
+          makeSession("ssh:remote-box:s1", {
+            read_state: "read",
+            read_revision: 3,
+            last_completed_turn_id: "turn-old",
+            unread_completion: false,
+          }),
+        ],
+        archived_recent: [],
+      });
+      expect(emitted).toHaveLength(0);
+
+      // 2. Repeated fleet update with the same last_completed_turn_id still does not notify.
+      onEvent!({
+        type: "sessions_updated",
+        sessions: [
+          makeSession("ssh:remote-box:s1", {
+            read_state: "read",
+            read_revision: 3,
+            last_completed_turn_id: "turn-old",
+            unread_completion: false,
+          }),
+        ],
+        archived_recent: [],
+      });
+      expect(emitted).toHaveLength(0);
+
+      // 3. A genuinely new completion ("turn-new") on that same session DOES fire a notification.
+      onEvent!({
+        type: "sessions_updated",
+        sessions: [
+          makeSession("ssh:remote-box:s1", {
+            read_state: "completion",
+            read_revision: 4,
+            last_completed_turn_id: "turn-new",
+            unread_completion: true,
+          }),
+        ],
+        archived_recent: [],
+      });
+      expect(emitted).toEqual([
+        {
+          sessionKey: "ssh:remote-box:s1",
+          kind: "completed",
+          subtitle: "Completed",
+        },
+      ]);
+
+      // 4. Store persistence warnings update and clear via store_persistence_warning BridgeEvent.
+      expect(client.storePersistenceWarnings?.()).toEqual([]);
+      onEvent!({
+        type: "store_persistence_warning",
+        affected_data: "session_read_state",
+        message: "disk full",
+      });
+      expect(client.storePersistenceWarnings?.()).toEqual([
+        { affected_data: "session_read_state", message: "disk full" },
+      ]);
+      onEvent!({
+        type: "store_persistence_warning",
+        affected_data: "session_read_state",
+        message: null,
+      });
+      expect(client.storePersistenceWarnings?.()).toEqual([]);
+    } finally {
+      win.__PT_NOTIFICATION_SINK__ = prevSink;
+      client.dispose();
+    }
+  });
 });

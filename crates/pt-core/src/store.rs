@@ -170,7 +170,13 @@ impl ReadStore {
             }
             Err(err) => {
                 self.dirty = true;
-                self.last_save_error = Some(format!("{err:#}"));
+                // Format against the stable target path and root cause so repeated identical
+                // failures (even when temp-file creation fails with a random suffix) deduplicate.
+                self.last_save_error = Some(format!(
+                    "could not persist session read state to {}: {}",
+                    self.path.display(),
+                    err.root_cause()
+                ));
                 Err(err)
             }
         }
@@ -188,7 +194,6 @@ impl ReadStore {
         self.dirty
     }
 
-    #[cfg(test)]
     pub fn last_save_error(&self) -> Option<&str> {
         self.last_save_error.as_deref()
     }

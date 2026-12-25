@@ -28,7 +28,8 @@ use pt_bridge::{
     SessionReloadStatus,
     SessionSearchEntry,
     SessionSearchEntryKind, SessionSummary, SessionViewSnapshot, ShowDesktopNotificationResponse,
-    SnapshotReplaceReason, SshHostConfig, StoreRecoveryWarning, TerminalListResponse,
+    SnapshotReplaceReason, SshHostConfig, StorePersistenceWarning, StoreRecoveryWarning,
+    TerminalListResponse,
     UndoArchiveSessionResponse, UnsubscribeSessionResponse, UpdateStateSnapshot, UpdateStatus,
     WaitingInterrogativeSummary, WarmCacheStatus,
 };
@@ -538,6 +539,7 @@ impl Core {
                 next_poll_gen: 0,
                 applied_poll_gens: HashMap::new(),
                 reads,
+                emitted_read_store_warning: None,
                 bg_trackers: HashMap::new(),
                 stopping_sessions: HashMap::new(),
                 reaping_sessions: HashMap::new(),
@@ -1938,6 +1940,7 @@ struct FleetState {
     next_poll_gen: u64,
     applied_poll_gens: HashMap<String, u64>,
     reads: ReadStore,
+    emitted_read_store_warning: Option<String>,
     bg_trackers: HashMap<String, BackgroundTracker>,
     /// Sessions whose archive was accepted optimistically and whose daemon shutdown is
     /// still being verified in the background, mapped to the archive operation that owns
@@ -2048,13 +2051,55 @@ impl FleetState {
         self.next_poll_gen
     }
 
-    fn set_read_state(&mut self, inner: &Inner, key: &str, unread: bool) -> Result<(), RpcError> {
-        let rt = self.sessions.get_mut(key).ok_or_else(|| {
-            rpc_error("unknown_session", format!("unknown session: {key}"))
-        })?;
+    fn sync_read_store_warning(&mut self, inner: &Inner) {
+        let current = self.reads.last_save_error().map(str::to_string);
+        if self.emitted_read_store_warning == current {
+            return;
+        }
+        self.emitted_read_store_warning = current.clone();
+        if let Some(ref msg) = current {
+            eprintln!("pt-core: {msg}");
+        }
+        inner.emit_event(BridgeEvent::StorePersistenceWarning {
+            affected_data: "session_read_state".to_string(),
+            message: current,
+        });
+    }
+
+    fn observe_read_state(
+        &mut self,
+        inner: &Inner,
+        key: &str,
+        activity: &mut SessionActivitySummary,
+    ) {
+        let _ = self.reads.observe(key, activity);
+        self.sync_read_store_warning(inner);
+    }
+
+    fn flush_read_store_if_dirty(&mut self, inner: &Inner) {
+        let _ = self.reads.flush_if_dirty();
+        self.sync_read_store_warning(inner);
+    }
+
+    fn store_persistence_warnings(&self) -> Vec<StorePersistenceWarning> {
         self.reads
-            .set(key, unread)
-            .map_err(|e| rpc_error("io_error", e.to_string()))?;
+            .last_save_error()
+            .map(|msg| StorePersistenceWarning {
+                affected_data: "session_read_state".to_string(),
+                message: msg.to_string(),
+            })
+            .into_iter()
+            .collect()
+    }
+
+    fn set_read_state(&mut self, inner: &Inner, key: &str, unread: bool) -> Result<(), RpcError> {
+        if !self.sessions.contains_key(key) {
+            return Err(rpc_error("unknown_session", format!("unknown session: {key}")));
+        }
+        let res = self.reads.set(key, unread);
+        self.sync_read_store_warning(inner);
+        res.map_err(|e| rpc_error("io_error", e.to_string()))?;
+        let rt = self.sessions.get_mut(key).expect("session checked above");
         if !unread {
             rt.acknowledged_error = underlying_activity_error(inner, key, rt);
         }
@@ -5503,6 +5548,8 @@ async fn run_polls_and_apply(
     poll_targets: Vec<BackgroundPollTarget>,
 ) -> bool {
     if poll_targets.is_empty() {
+        let mut fleet = inner.fleet.lock().await;
+        fleet.flush_read_store_if_dirty(inner);
         return false;
     }
     let mut poll_outcomes = Vec::new();
@@ -5517,6 +5564,8 @@ async fn run_polls_and_apply(
         }
     }
     if poll_outcomes.is_empty() {
+        let mut fleet = inner.fleet.lock().await;
+        fleet.flush_read_store_if_dirty(inner);
         return false;
     }
     let mut fleet = inner.fleet.lock().await;
@@ -5541,12 +5590,7 @@ async fn run_polls_and_apply(
         {
             continue;
         }
-        if let Err(err) = fleet.reads.observe(&outcome.session_key, &mut outcome.activity) {
-            eprintln!(
-                "pt-core: could not persist unread activity for {}: {err:#}",
-                outcome.session_key
-            );
-        }
+        fleet.observe_read_state(inner, &outcome.session_key, &mut outcome.activity);
         outcome.tracker.activity.sync_read_state(&outcome.activity);
         let mut updated = false;
         if let Some(rt) = fleet.sessions.get_mut(&outcome.session_key) {
@@ -5634,9 +5678,7 @@ async fn run_polls_and_apply(
                 .insert(outcome.session_key, outcome.tracker);
         }
     }
-    if let Err(err) = fleet.reads.flush_if_dirty() {
-        eprintln!("pt-core: could not persist unread activity: {err:#}");
-    }
+    fleet.flush_read_store_if_dirty(inner);
     let new_sessions = fleet.sessions_vec();
     new_sessions != old_sessions
 }
@@ -7211,17 +7253,21 @@ fn apply_runtime_summary_locked(
     session_key: &str,
     mut summary: SessionSummary,
 ) -> bool {
-    let Some(runtime) = fleet.sessions.get_mut(session_key) else {
+    let Some((prev_prompt_ms, prev_active_ms)) = fleet.sessions.get(session_key).map(|runtime| {
+        (
+            runtime.summary.last_user_prompt_at_ms,
+            runtime.summary.last_active_at_ms,
+        )
+    }) else {
         return false;
     };
-    summary.last_user_prompt_at_ms = summary
-        .last_user_prompt_at_ms
-        .max(runtime.summary.last_user_prompt_at_ms);
-    summary.last_active_at_ms =
-        max_optional_u64(runtime.summary.last_active_at_ms, summary.last_active_at_ms);
-    if let Err(err) = fleet.reads.observe(session_key, &mut summary.activity) {
-        eprintln!("pt-core: could not persist unread activity for {session_key}: {err:#}");
-    }
+    summary.last_user_prompt_at_ms = summary.last_user_prompt_at_ms.max(prev_prompt_ms);
+    summary.last_active_at_ms = max_optional_u64(prev_active_ms, summary.last_active_at_ms);
+    fleet.observe_read_state(inner, session_key, &mut summary.activity);
+    let runtime = fleet
+        .sessions
+        .get_mut(session_key)
+        .expect("session existence checked above");
     if summary.activity.turn_in_flight
         || summary.activity.discreet_error.is_none()
         || summary.activity.unread_error
@@ -8509,11 +8555,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 let mut seed = stop_entry_returning_seed(entry);
                 // The subscriber can finish a turn before its forwarding task runs.
                 let mut activity = seed.activity.summary(0, 0, None);
-                if let Err(err) = fleet.reads.observe(&session_key, &mut activity) {
-                    eprintln!(
-                        "pt-core: could not persist unread activity for {session_key}: {err:#}"
-                    );
-                }
+                fleet.observe_read_state(inner, &session_key, &mut activity);
                 seed.activity.sync_read_state(&activity);
                 let FleetState { reads, sessions, .. } = &mut *fleet;
                 let changed = sessions.get_mut(&session_key).is_some_and(|rt| {
@@ -10281,12 +10323,13 @@ async fn first_live_session_key(inner: &Arc<Inner>) -> Option<String> {
 }
 
 async fn build_bootstrap(inner: &Arc<Inner>) -> Result<BootstrapSnapshot, RpcError> {
-    let (hosts, sessions, archived_recent) = {
+    let (hosts, sessions, archived_recent, store_persistence_warnings) = {
         let fleet = inner.fleet.lock().await;
         (
             fleet.hosts.clone(),
             fleet.sessions_vec(),
             fleet.archived_recent.clone(),
+            fleet.store_persistence_warnings(),
         )
     };
     let client_store = inner.store.snapshot();
@@ -10315,6 +10358,7 @@ async fn build_bootstrap(inner: &Arc<Inner>) -> Result<BootstrapSnapshot, RpcErr
         configured_theme_variant: resolved_themes.configured_theme_variant,
         config_watcher_status: Some(inner.auto_reload.watcher_status()),
         store_recovery_warnings: inner.store_recovery_warnings.clone(),
+        store_persistence_warnings,
         slash_commands: pt_wire::builtin_slash_commands(),
         tui_actions: pt_wire::builtin_tui_actions(),
         tools: pt_wire::builtin_tools(),
@@ -26337,5 +26381,141 @@ mod tests {
             handle.shutdown().await;
             let _ = std::fs::remove_dir_all(&tmp);
         }
+    }
+
+    #[tokio::test]
+    async fn read_store_flush_retries_on_empty_poll_set_and_surfaces_deduplicated_persistence_warnings() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-read-store-flush-warn-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&state_dir).expect("create state_dir");
+        std::fs::create_dir_all(&data_dir).expect("create data_dir");
+
+        let core = Core::with_options(CoreOptions {
+            state_dir_override: Some(state_dir.clone()),
+            polytoken_data_dir_override: Some(data_dir),
+            polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
+            ..CoreOptions::default()
+        })
+        .await
+        .expect("create Core");
+
+        let mut events_rx = core.inner.events.subscribe();
+
+        // Block atomic writes to session-read-state.json by placing a directory at the target path.
+        let target_path = state_dir.join("session-read-state.json");
+        std::fs::create_dir(&target_path).expect("create blocking dir");
+
+        // 1. Simulate a subscribed session completion whose ReadStore save fails.
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            let mut activity = SessionActivitySummary {
+                last_outcome: Some(("turn-1".to_string(), pt_bridge::TurnResult::Completed)),
+                ..Default::default()
+            };
+            fleet.observe_read_state(&core.inner, "local:s1", &mut activity);
+            assert!(fleet.reads.is_dirty(), "ReadStore must be dirty after failed save");
+            assert!(fleet.reads.last_save_error().is_some());
+        }
+
+        // First failure surfaces an operator-visible StorePersistenceWarning event.
+        let ev1 = events_rx
+            .try_recv()
+            .expect("expected StorePersistenceWarning event on first save failure");
+        assert_eq!(ev1["type"], json!("store_persistence_warning"));
+        assert_eq!(ev1["affected_data"], json!("session_read_state"));
+        assert!(
+            ev1["message"].as_str().is_some_and(|m| !m.is_empty()),
+            "warning event must include non-empty message: {ev1}"
+        );
+
+        // Bootstrap also exposes the active persistence warning.
+        let boot_during_failure = core.rpc(json!({ "type": "get_bootstrap" })).await;
+        assert_eq!(boot_during_failure["ok"], json!(true));
+        let boot_warnings = boot_during_failure["data"]["store_persistence_warnings"]
+            .as_array()
+            .expect("store_persistence_warnings array during failure");
+        assert_eq!(boot_warnings.len(), 1);
+        assert_eq!(boot_warnings[0]["affected_data"], json!("session_read_state"));
+
+        // 2. Refresh with an EMPTY poll set while storage is still blocked retries flush_if_dirty,
+        //    stays dirty, and deduplicates the identical persistence warning (no duplicate event).
+        let changed_while_blocked = run_polls_and_apply(&core.inner, Vec::new()).await;
+        assert!(!changed_while_blocked);
+        assert!(
+            matches!(events_rx.try_recv(), Err(broadcast::error::TryRecvError::Empty)),
+            "identical repeated save failure must be deduplicated"
+        );
+
+        // 3. Storage recovers; a refresh with an EMPTY poll set retries flush_if_dirty,
+        //    persists the pending record to disk, and emits a clearing warning event.
+        std::fs::remove_dir(&target_path).expect("remove blocking dir");
+        let changed_after_recovery = run_polls_and_apply(&core.inner, Vec::new()).await;
+        assert!(!changed_after_recovery);
+
+        {
+            let fleet = core.inner.fleet.lock().await;
+            assert!(
+                !fleet.reads.is_dirty(),
+                "empty-poll refresh must clear ReadStore dirty flag after recovery"
+            );
+            assert!(fleet.reads.last_save_error().is_none());
+        }
+
+        let clear_ev = events_rx
+            .try_recv()
+            .expect("expected clearing StorePersistenceWarning event after recovery");
+        assert_eq!(clear_ev["type"], json!("store_persistence_warning"));
+        assert_eq!(clear_ev["affected_data"], json!("session_read_state"));
+        assert!(
+            clear_ev.get("message").is_none() || clear_ev["message"].is_null(),
+            "clearing event must have no message: {clear_ev}"
+        );
+
+        // Bootstrap no longer reports a persistence warning.
+        let boot_after_recovery = core.rpc(json!({ "type": "get_bootstrap" })).await;
+        assert_eq!(boot_after_recovery["ok"], json!(true));
+        assert!(
+            boot_after_recovery["data"]
+                .get("store_persistence_warnings")
+                .and_then(|v| v.as_array())
+                .is_none_or(|arr| arr.is_empty()),
+            "store_persistence_warnings must be empty after recovery"
+        );
+
+        // Reload ReadStore from disk to prove the outcome survived restart.
+        let mut reload_warnings = Vec::new();
+        let reloaded =
+            crate::store::ReadStore::load(&state_dir, &mut reload_warnings).expect("reload ReadStore");
+        assert!(reload_warnings.is_empty());
+        let mut projected = SessionActivitySummary::default();
+        reloaded.project("local:s1", &mut projected);
+        assert_eq!(projected.read_state, pt_bridge::ReadState::Completion);
+        assert!(projected.unread_completion);
+        assert_eq!(projected.last_completed_turn_id.as_deref(), Some("turn-1"));
+
+        // 4. Subsequent failure after recovery emits a fresh warning (dedupe state was reset).
+        std::fs::remove_file(&target_path).expect("remove saved file");
+        std::fs::create_dir(&target_path).expect("re-block target path");
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            let mut activity = SessionActivitySummary {
+                last_outcome: Some(("turn-2".to_string(), pt_bridge::TurnResult::Completed)),
+                ..Default::default()
+            };
+            fleet.observe_read_state(&core.inner, "local:s1", &mut activity);
+        }
+        let ev2 = events_rx
+            .try_recv()
+            .expect("expected fresh StorePersistenceWarning event after recovery + new failure");
+        assert_eq!(ev2["type"], json!("store_persistence_warning"));
+        assert_eq!(ev2["affected_data"], json!("session_read_state"));
+        assert!(ev2["message"].as_str().is_some_and(|m| !m.is_empty()));
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
