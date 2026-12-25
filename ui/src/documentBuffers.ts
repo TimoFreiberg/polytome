@@ -875,8 +875,14 @@ export function createDocumentBuffers(
     return false;
   }
 
-  function normalizeDirtyFileKey(pathOrPaneId: string): string {
-    return pathOrPaneId.replace(/^fs:/, "").replace(/^\.\//, "");
+  function normalizeDirtyRelPath(relPath: string): string {
+    return relPath.replace(/^\.\//, "");
+  }
+
+  function normalizeDirtyPaneId(paneId: string): string {
+    return normalizeDirtyRelPath(
+      paneId.startsWith("fs:") ? paneId.slice(3) : paneId,
+    );
   }
 
   function getDirtyFileKeysForSession(sessionKey: string): string[] {
@@ -884,15 +890,15 @@ export function createDocumentBuffers(
     const keys = new Set<string>();
     for (const [key, entry] of Object.entries(fileBuffers())) {
       if (key.startsWith(prefix) && (entry.dirty || !!entry.conflict)) {
-        const normalized = normalizeDirtyFileKey(
-          entry.relPath || key.slice(prefix.length),
-        );
+        const normalized = entry.relPath
+          ? normalizeDirtyRelPath(entry.relPath)
+          : normalizeDirtyPaneId(key.slice(prefix.length));
         if (normalized) keys.add(normalized);
       }
     }
     for (const [key, dirty] of Object.entries(dirtyFiles())) {
       if (dirty && key.startsWith(prefix)) {
-        const normalized = normalizeDirtyFileKey(key.slice(prefix.length));
+        const normalized = normalizeDirtyPaneId(key.slice(prefix.length));
         if (normalized) keys.add(normalized);
       }
     }

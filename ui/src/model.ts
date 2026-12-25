@@ -400,6 +400,36 @@ export function revokeArchiveActiveWork(
     unverified: false,
   };
 }
+export function narrowArchiveActiveWork(
+  warned: ArchiveRiskSnapshot,
+  now: Pick<ArchiveRiskSnapshot, "activeRisk" | "items" | "unverified">,
+): ArchiveRiskSnapshot {
+  if (!warned.activeRisk && warned.items.length === 0 && !warned.unverified) {
+    return warned;
+  }
+  const items = now.activeRisk
+    ? warned.items.filter((item) => now.items.includes(item))
+    : [];
+  const unverified = now.activeRisk && warned.unverified && now.unverified;
+  const hadSpecificWarning = warned.items.length > 0 || warned.unverified;
+  const activeRisk =
+    warned.activeRisk &&
+    now.activeRisk &&
+    (!hadSpecificWarning || items.length > 0 || unverified);
+  if (
+    activeRisk === warned.activeRisk &&
+    unverified === warned.unverified &&
+    items.length === warned.items.length
+  ) {
+    return warned;
+  }
+  return {
+    ...warned,
+    activeRisk,
+    items,
+    unverified,
+  };
+}
 export function hasUnwarnedActiveWork(
   warned: ArchiveRiskSnapshot,
   now: ArchiveRiskSnapshot,

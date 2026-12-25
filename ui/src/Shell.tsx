@@ -118,8 +118,8 @@ import {
   formatArchiveRiskPopoverText,
   hasUnwarnedActiveWork,
   hasUnwarnedArchiveRisk,
+  narrowArchiveActiveWork,
   needsArchiveConfirm,
-  revokeArchiveActiveWork,
   snapshotArchiveRisk,
   isScratchProject,
   persist,
@@ -1813,7 +1813,8 @@ export function Shell(p: {
     [navIndex, setNavIndex] = createSignal(-1);
   let api: StripActions,
     timer: number | undefined,
-    armedAt = 0;
+    armedAt = 0,
+    armedGuardId = "";
   function recentVisited(accept: (sid: string) => boolean): string | undefined {
     const stack = navStack();
     for (let k = Math.min(navIndex(), stack.length - 1); k >= 0; k -= 1) {
@@ -1865,6 +1866,7 @@ export function Shell(p: {
     notify("");
     allow("");
     toastOwnerId = "";
+    armedGuardId = "";
   }
   function findVisibleArchiveButton(sessionId: string): HTMLElement | null {
     if (!shellEl) return null;
@@ -1909,13 +1911,20 @@ export function Shell(p: {
     const armed = confirm();
     if (!armed || !armed.risk.activeRisk) return;
     const live = c.sessions().find((s) => s.id === armed.id);
-    if (!live || needsArchiveConfirm(live)) return;
+    if (!live) return;
+    const liveRisk = snapshotArchiveRisk(live, []);
+    const narrowed = narrowArchiveActiveWork(armed.risk, liveRisk);
+    if (narrowed === armed.risk) return;
+    if (!narrowed.activeRisk && narrowed.dirtyFiles.length === 0) {
+      const guardId = armed.id;
+      clear();
+      armedGuardId = guardId;
+      return;
+    }
     arm((cur) => {
-      if (!cur || cur.id !== armed.id || !cur.risk.activeRisk) return cur;
-      return {
-        ...cur,
-        risk: revokeArchiveActiveWork(cur.risk),
-      };
+      if (!cur || cur.id !== armed.id) return cur;
+      const next = narrowArchiveActiveWork(cur.risk, liveRisk);
+      return next === cur.risk ? cur : { ...cur, risk: next };
     });
   });
   createEffect(() => {
@@ -2301,6 +2310,14 @@ export function Shell(p: {
     const isArmed = armed?.id === liveSession.id;
     if (isArmed && performance.now() - armedAt < 400) return;
     const needsConfirm = nowRisk.activeRisk || nowRisk.dirtyFiles.length > 0;
+    if (
+      !isArmed &&
+      !needsConfirm &&
+      armedGuardId === liveSession.id &&
+      performance.now() - armedAt < 400
+    ) {
+      return;
+    }
     const unwarnedRisk =
       isArmed && hasUnwarnedArchiveRisk(armed.risk, nowRisk);
     if (needsConfirm && (!isArmed || unwarnedRisk)) {
@@ -2318,6 +2335,7 @@ export function Shell(p: {
         arm({ id: liveSession.id, risk: nowRisk });
         setConfirmAnchor(resolvedAnchor);
         armedAt = performance.now();
+        armedGuardId = liveSession.id;
         timer = window.setTimeout(clear, 4000);
         return;
       }
@@ -2338,6 +2356,7 @@ export function Shell(p: {
       arm({ id: liveSession.id, risk: nowRisk });
       setConfirmAnchor(null);
       armedAt = performance.now();
+      armedGuardId = liveSession.id;
       return;
     }
     const confirmedActiveWork =

@@ -1194,6 +1194,42 @@ describe("DocumentBuffers service", () => {
       "index.ts",
     ]);
   });
+
+  it("preserves literal fs:-prefixed filenames as distinct dirty keys from unprefixed ones", () => {
+    const svc = createDocumentBuffers();
+    const session = "local:s1";
+
+    svc.setFileBuffer(fileStateKey(session, "fs:plan.ts"), {
+      content: "plain",
+      baseSha256: "sha-0",
+      diskContent: "",
+      dirty: true,
+      relPath: "plan.ts",
+    });
+    svc.setFileBuffer(fileStateKey(session, "fs:fs:plan.ts"), {
+      content: "literal fs prefix",
+      baseSha256: "sha-1",
+      diskContent: "",
+      dirty: true,
+      relPath: "fs:plan.ts",
+    });
+
+    expect(svc.getDirtyFileKeysForSession(session)).toEqual([
+      "plan.ts",
+      "fs:plan.ts",
+    ]);
+    expect(svc.getDirtyFilesForSession(session)).toEqual([
+      "plan.ts",
+      "fs:plan.ts",
+    ]);
+
+    // Pane ID decoding in dirtyFiles also strips only one fs: pane marker.
+    svc.setFileDirty(fileStateKey(session, "fs:fs:plan.ts"), true);
+    expect(svc.getDirtyFileKeysForSession(session)).toEqual([
+      "plan.ts",
+      "fs:plan.ts",
+    ]);
+  });
 });
 
 describe("FileViewer word-wrap preferences", () => {

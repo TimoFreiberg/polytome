@@ -1642,6 +1642,254 @@ test("REQ-029 archive: 1->0->1 job sequence and same-basename dirty file both re
   ]);
 });
 
+test("REQ-029 archive: continuing service narrows job consent on 1->0->1 bounce and idle popover clears when work finishes", async ({
+  page: p,
+}) => {
+  const archiveCalls: Array<{
+    session_key: string;
+    confirmed_active_work: boolean;
+  }> = [];
+  let emit = (_event: unknown) => {};
+  let sessionsList: Array<Record<string, unknown>> = [
+    {
+      ...session,
+      session_key: "local:service-job-bounce",
+      session_id: "service-job-bounce",
+      title: "Service Job Bounce",
+      lifecycle: "live",
+      activity: { active_job_count: 1, active_service_count: 1 },
+      archive_risk: {
+        requires_double_confirm: true,
+        at_risk_items: ["1 active service", "1 running job"],
+      },
+    },
+    {
+      ...session,
+      session_key: "local:popover-clears",
+      session_id: "popover-clears",
+      title: "Popover Clears",
+      lifecycle: "live",
+      activity: { active_job_count: 1 },
+      archive_risk: {
+        requires_double_confirm: true,
+        at_risk_items: ["1 running job"],
+      },
+    },
+  ];
+  let archivedList: Array<Record<string, unknown>> = [];
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: sessionsList,
+          archived_recent: archivedList,
+          slash_commands: [],
+          hosts: [],
+        };
+      }
+      if (req.type === "subscribe_session") {
+        data = { ...view, session_key: req.session_key };
+      }
+      if (req.type === "archive_session") {
+        archiveCalls.push({
+          session_key: req.session_key,
+          confirmed_active_work: !!req.confirmed_active_work,
+        });
+        const target = sessionsList.find(
+          (s) => s.session_key === req.session_key,
+        );
+        sessionsList = sessionsList.filter(
+          (s) => s.session_key !== req.session_key,
+        );
+        const archivedEntry = {
+          undo_token: "u-" + req.session_key,
+          session_key: req.session_key,
+          host_id: "local",
+          session_id: target?.session_id ?? req.session_key,
+          project_path: "/work/atlas",
+          project_name: "atlas",
+          title: target?.title ?? "",
+          archived_at_ms: Date.now(),
+          stop_outcome: "stopped",
+        };
+        archivedList = [archivedEntry, ...archivedList];
+        data = {
+          accepted: true,
+          archived: archivedEntry,
+          sessions: sessionsList,
+          archived_recent: archivedList,
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await p.evaluate(async () => {
+    const keysMod = "/src/keys.ts";
+    const keys = (await import(keysMod)) as typeof import("../src/keys");
+    keys.rebind("archive", "Alt+KeyA");
+    const bufMod = "/src/documentBuffers.ts";
+    const bufs = (await import(
+      bufMod
+    )) as typeof import("../src/documentBuffers");
+    bufs.setFileDirty("local:service-job-bounce\0src/plan.ts", true);
+  });
+
+  const toast = p.locator(".toast");
+  const popover = p.locator("#archive-confirm-popover");
+
+  // 1. Arm with dirty edits + 1 active service + 1 running job.
+  //    Let the job end while the service continues, then start a new job before confirming.
+  await p.locator('[data-session-id="local:service-job-bounce"]').click();
+  await p.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await p.keyboard.press("Alt+KeyA");
+  await expect(toast).toContainText(
+    "Stop and archive “Service Job Bounce”? This stops 1 active service, 1 running job and discards unsaved edits in plan.ts.",
+  );
+  expect(archiveCalls).toHaveLength(0);
+
+  // Job ends while service continues -> consent narrows to service only.
+  sessionsList = sessionsList.map((s) =>
+    s.session_key === "local:service-job-bounce"
+      ? {
+          ...s,
+          activity: { active_job_count: 0, active_service_count: 1 },
+          archive_risk: {
+            requires_double_confirm: true,
+            at_risk_items: ["1 active service"],
+          },
+        }
+      : s,
+  );
+  emit({
+    type: "sessions_updated",
+    sessions: sessionsList,
+    archived_recent: archivedList,
+  });
+
+  await p.waitForTimeout(50);
+
+  // New job starts while service continues -> final labels match original,
+  // but narrowed consent does not include the new job.
+  sessionsList = sessionsList.map((s) =>
+    s.session_key === "local:service-job-bounce"
+      ? {
+          ...s,
+          activity: { active_job_count: 1, active_service_count: 1 },
+          archive_risk: {
+            requires_double_confirm: true,
+            at_risk_items: ["1 active service", "1 running job"],
+          },
+        }
+      : s,
+  );
+  emit({
+    type: "sessions_updated",
+    sessions: sessionsList,
+    archived_recent: archivedList,
+  });
+
+  // Next press after 400 ms must re-arm with a fresh 400 ms guard instead of archiving.
+  await p.waitForTimeout(430);
+  await p.keyboard.press("Alt+KeyA");
+  expect(archiveCalls).toHaveLength(0);
+  await expect(
+    p.locator('[data-session-id="local:service-job-bounce"]'),
+  ).toHaveCount(1);
+  await expect(toast).toContainText(
+    "Stop and archive “Service Job Bounce”? This stops 1 active service, 1 running job and discards unsaved edits in plan.ts.",
+  );
+
+  // Rapid repeat within 400 ms of the re-arm is still guarded.
+  await p.keyboard.press("Alt+KeyA");
+  expect(archiveCalls).toHaveLength(0);
+
+  // Confirming after 400 ms dispatches with confirmed_active_work: true.
+  await p.waitForTimeout(430);
+  await p.keyboard.press("Alt+KeyA");
+  await expect(
+    p.locator('[data-session-id="local:service-job-bounce"]'),
+  ).toHaveCount(0);
+  expect(archiveCalls).toEqual([
+    { session_key: "local:service-job-bounce", confirmed_active_work: true },
+  ]);
+
+  // 2. Arm via visible row archive button with 1 running job and no dirty edits.
+  //    When the job finishes, the anchored popover disappears; returning work requires a fresh warning.
+  const row = p.locator('[data-session-id="local:popover-clears"]');
+  const archiveBtn = row.locator(".archive");
+  await row.hover();
+  await archiveBtn.click();
+  await expect(popover).toBeVisible();
+  await expect(popover).toHaveText("Stops 1 running job — confirm?");
+  await expect(archiveBtn).toHaveClass(/is-confirming/);
+
+  // Job finishes -> session is idle -> popover and confirming state clear.
+  sessionsList = sessionsList.map((s) =>
+    s.session_key === "local:popover-clears"
+      ? {
+          ...s,
+          activity: { active_job_count: 0 },
+          archive_risk: {
+            requires_double_confirm: false,
+            at_risk_items: [],
+          },
+        }
+      : s,
+  );
+  emit({
+    type: "sessions_updated",
+    sessions: sessionsList,
+    archived_recent: archivedList,
+  });
+
+  await expect(popover).toHaveCount(0);
+  await expect(archiveBtn).not.toHaveClass(/is-confirming/);
+
+  // Returning work requires a fresh confirmation with a fresh 400 ms guard.
+  sessionsList = sessionsList.map((s) =>
+    s.session_key === "local:popover-clears"
+      ? {
+          ...s,
+          activity: { active_job_count: 1 },
+          archive_risk: {
+            requires_double_confirm: true,
+            at_risk_items: ["1 running job"],
+          },
+        }
+      : s,
+  );
+  emit({
+    type: "sessions_updated",
+    sessions: sessionsList,
+    archived_recent: archivedList,
+  });
+
+  await row.hover();
+  await archiveBtn.click();
+  expect(archiveCalls).toHaveLength(1);
+  await expect(popover).toBeVisible();
+  await expect(popover).toHaveText("Stops 1 running job — confirm?");
+
+  // Rapid repeat within 400 ms is guarded.
+  await archiveBtn.click();
+  expect(archiveCalls).toHaveLength(1);
+
+  // Confirming after 400 ms archives with confirmed_active_work: true.
+  await p.waitForTimeout(430);
+  await archiveBtn.click();
+  await expect(row).toHaveCount(0);
+  expect(archiveCalls).toEqual([
+    { session_key: "local:service-job-bounce", confirmed_active_work: true },
+    { session_key: "local:popover-clears", confirmed_active_work: true },
+  ]);
+});
+
 test("long shell summary clamps to one line with full hover tooltip, chip preview stays scrollable, and contextual footer popups work", async ({
   page: p,
 }) => {

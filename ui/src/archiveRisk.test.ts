@@ -6,6 +6,7 @@ import {
   formatArchiveRiskPopoverText,
   hasUnwarnedActiveWork,
   hasUnwarnedArchiveRisk,
+  narrowArchiveActiveWork,
   needsArchiveConfirm,
   revokeArchiveActiveWork,
   snapshotArchiveRisk,
@@ -266,5 +267,57 @@ describe("archive risk snapshots and escalation checks", () => {
     ]);
     expect(hasUnwarnedActiveWork(warned, secondSameBasename)).toBe(false);
     expect(hasUnwarnedArchiveRisk(warned, secondSameBasename)).toBe(true);
+  });
+
+  it("narrows armed active-work consent to surviving items only without adding new ones", () => {
+    const warned = snapshotArchiveRisk(
+      makeSession({
+        requiresArchiveConfirm: true,
+        risk: ["1 active service", "1 running job"],
+      }),
+      ["src/plan.ts"],
+    );
+    const serviceOnly = snapshotArchiveRisk(
+      makeSession({
+        requiresArchiveConfirm: true,
+        risk: ["1 active service", "active turn"],
+      }),
+      [],
+    );
+    const narrowed = narrowArchiveActiveWork(warned, serviceOnly);
+    expect(narrowed).toEqual({
+      activeRisk: true,
+      items: ["1 active service"],
+      unverified: false,
+      dirtyFiles: ["src/plan.ts"],
+    });
+
+    // Returning job alongside the continuing service is NOT re-added to consent
+    // and must be treated as unwarned active work.
+    const jobReturned = snapshotArchiveRisk(
+      makeSession({
+        requiresArchiveConfirm: true,
+        risk: ["1 active service", "1 running job"],
+      }),
+      ["src/plan.ts"],
+    );
+    expect(narrowArchiveActiveWork(narrowed, jobReturned)).toBe(narrowed);
+    expect(hasUnwarnedActiveWork(narrowed, jobReturned)).toBe(true);
+    expect(hasUnwarnedArchiveRisk(narrowed, jobReturned)).toBe(true);
+
+    // Clearing all warned items clears activeRisk even if an unwarned item is active.
+    const replacedWork = snapshotArchiveRisk(
+      makeSession({
+        requiresArchiveConfirm: true,
+        risk: ["active turn"],
+      }),
+      [],
+    );
+    expect(narrowArchiveActiveWork(narrowed, replacedWork)).toEqual({
+      activeRisk: false,
+      items: [],
+      unverified: false,
+      dirtyFiles: ["src/plan.ts"],
+    });
   });
 });
