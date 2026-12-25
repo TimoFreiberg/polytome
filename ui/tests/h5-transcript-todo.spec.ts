@@ -722,6 +722,34 @@ for (const [name, first, rest, selector, text] of [
     "ref",
   ],
   [
+    "leading list reference",
+    "- [ref] details\n- Next item ",
+    "\n\n[ref]: /docs",
+    'li a[href="/docs"]',
+    "ref",
+  ],
+  [
+    "leading list unresolved reference",
+    "- [ref] details\n- Next item ",
+    "",
+    "li:first-child",
+    "[ref] details",
+  ],
+  [
+    "leading list literal brackets",
+    "- arr[0] details\n- Next item ",
+    "",
+    "li:first-child",
+    "arr[0] details",
+  ],
+  [
+    "blockquote multiline reference",
+    "> See [foo\n> bar].\n\nNext paragraph.\n\n",
+    "[foo bar]: /docs",
+    'blockquote a[href="/docs"]',
+    "foo\nbar",
+  ],
+  [
     "late table",
     "First column ",
     "| Second\n--- | ---\na | b\n\n",
@@ -753,7 +781,15 @@ for (const [name, first, rest, selector, text] of [
     await page.goto("/?pt_token=test");
     const md = page.locator('[data-turn="live"] .answer-wrap .markdown');
     await expect(md.locator(".md-block").nth(1)).toBeVisible();
-    if (name === "list reference") await expect(md).toContainText("Next item");
+    if (
+      name === "list reference" ||
+      name === "leading list reference" ||
+      name === "leading list unresolved reference" ||
+      name === "leading list literal brackets"
+    )
+      await expect(md).toContainText("Next item");
+    if (name === "blockquote multiline reference")
+      await expect(md).toContainText("Next paragraph.");
     if (name === "literal brackets")
       await expect(md).toContainText("Second paragraph");
     if (name === "settled reference")

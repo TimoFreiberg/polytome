@@ -125,12 +125,12 @@ function preview(
       const stable = stableInline(item.text, !last || boundary);
       const body = item.tokens.at(-1);
       if (
-        !stable ||
         !body ||
         (body.type !== "text" && body.type !== "paragraph") ||
         item.tokens.length !== (item.task ? 2 : 1)
       )
         break;
+      if (!stable && last) break;
       items.push({
         ...item,
         text: stable,
@@ -140,11 +140,12 @@ function preview(
             ...body,
             raw: stable,
             text: stable,
-            tokens: marked.Lexer.lexInline(stable),
+            tokens: stable ? marked.Lexer.lexInline(stable) : [],
           },
         ],
       });
     }
+    while (items.length && !items.at(-1)!.text) items.pop();
     if (items.length) return { ...token, items };
   }
 }
@@ -164,16 +165,35 @@ export class StreamingMarkdown {
     return lexer.lex(source);
   }
 
-  // Index candidates only. Marked decides whether a matching definition
-  // actually changes the rendered block (including links inside lists).
+  // Index candidates from container-stripped inline text so multi-line labels
+  // inside blockquotes or nested containers match marked's normalized keys.
+  // Marked still decides whether a matching definition changes the rendered block.
   private remember(token: Token, links: Links) {
     if (!token.raw.includes("[") || !unresolvedReference([token])) return;
-    for (const match of token.raw.matchAll(/\[((?:\\.|[^\[\]\\])+)\]/g)) {
-      const label = match[1].replace(/\s+/g, " ").toLowerCase();
-      if (links[label]) continue;
-      let blocks = this.waiting.get(label);
-      if (!blocks) this.waiting.set(label, (blocks = new Set()));
-      blocks.add(token);
+    const sources: string[] = [];
+    marked.walkTokens([token], (t) => {
+      if (t.type === "table") {
+        for (const cell of t.header) sources.push(cell.text);
+        for (const row of t.rows) {
+          for (const cell of row) sources.push(cell.text);
+        }
+      } else if (
+        t.type === "paragraph" ||
+        t.type === "heading" ||
+        (t.type === "text" && t.tokens?.length)
+      ) {
+        sources.push(t.text);
+      }
+    });
+    for (const source of sources) {
+      if (!source.includes("[")) continue;
+      for (const match of source.matchAll(/\[((?:\\.|[^\[\]\\])+)\]/g)) {
+        const label = match[1].trim().replace(/\s+/g, " ").toLowerCase();
+        if (!label || links[label]) continue;
+        let blocks = this.waiting.get(label);
+        if (!blocks) this.waiting.set(label, (blocks = new Set()));
+        blocks.add(token);
+      }
     }
   }
 

@@ -953,6 +953,12 @@ export function Markdown(p: {
         // items tight instead of wrapping already published text in a p.
         if (list && child.firstElementChild?.tagName === "P") {
           const first = child.firstElementChild;
+          if (
+            first.nextSibling instanceof Text &&
+            first.nextSibling.data === "\n" &&
+            !first.nextSibling.nextSibling
+          )
+            first.nextSibling.remove();
           first.replaceWith(...first.childNodes);
         }
         const units = paragraphUnits(

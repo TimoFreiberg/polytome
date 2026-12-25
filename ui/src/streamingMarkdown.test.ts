@@ -149,6 +149,9 @@ it.each([
 
 it.each([
   "- See [ref] for details\n- Next item \n\n[ref]: /docs",
+  "- [ref] details\n- Next item \n\n[ref]: /docs",
+  "- arr[0] details\n- Next item ",
+  "> See [foo\n> bar].\n\nNext paragraph.\n\n[foo bar]: /docs",
   "Use arr[0] here.\n\nSecond paragraph...",
   "First column | Second\n--- | ---\na | b\n\n",
   "Title line\n===",
@@ -210,6 +213,47 @@ it("keeps a possible list reference off its cursor while the next row grows", ()
   expect(marked.parser(stream.update(source, true).tokens)).toBe(
     marked.parse(source),
   );
+});
+
+it.each([
+  ["- [ref] details\n- Next item ", "\n\n[ref]: /docs"],
+  ["- [ref] details\n- Next item ", ""],
+  ["- arr[0] details\n- Next item ", ""],
+])(
+  "previews later list rows when an earlier row has an empty safe prefix (%s + %s)",
+  (first, rest) => {
+    const stream = new StreamingMarkdown();
+    expect(marked.parser([stream.update(first, false).tail!])).toBe(
+      "<ul>\n<li></li>\n<li>Next item</li>\n</ul>\n",
+    );
+    const source = first + rest;
+    expect(marked.parser(stream.update(source, true).tokens)).toBe(
+      marked.parse(source),
+    );
+  },
+);
+
+it("suppresses list preview when all rows have empty safe prefixes", () => {
+  const stream = new StreamingMarkdown();
+  expect(stream.update("- [ref] details", false).tail).toBeUndefined();
+  expect(stream.update("- [ref] details\n- [other] ", false).tail).toBeUndefined();
+});
+
+it("revises a published blockquote with a multi-line reference label at EOF", () => {
+  const stream = new StreamingMarkdown();
+  const first = "> See [foo\n> bar].\n\nNext paragraph.\n\n";
+  const initial = stream.update(first, false);
+  expect(initial.tokens).toHaveLength(2);
+  const blocks = [...initial.tokens];
+  const source = first + "[foo bar]: /docs";
+  const final = stream.update(source, true);
+  expect([...final.revisions.keys()]).toEqual([initial.tokens[0]]);
+  for (const [before, after] of final.revisions) {
+    blocks[blocks.indexOf(before)] = after;
+  }
+  blocks.push(...final.tokens);
+  expect(marked.parser(blocks)).toBe(marked.parse(source));
+  expect(marked.parser([blocks[0]])).toContain('<a href="/docs">foo\nbar</a>');
 });
 
 it("streams completed and current list items before returning to prose", () => {
