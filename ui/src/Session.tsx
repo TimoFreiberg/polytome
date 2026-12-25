@@ -33,6 +33,7 @@ import { interviewRequestFingerprint } from "./drafts";
 import { Document } from "./Documents";
 import { OverviewPopover } from "./OverviewPopover";
 import { TodoBar } from "./TodoBar";
+import { SshHelperBanner } from "./SshHelperBanner";
 import { DiagnosticErrorFallback } from "./DiagnosticErrorFallback";
 import { formatError } from "./formatError";
 
@@ -440,6 +441,11 @@ export function SessionPane(p: {
     });
   }
   const stopped = () => c.summary(session_key)?.lifecycle === "stopped";
+  const sessionHost = createMemo(() => {
+    const hostId = c.summary(session_key)?.host_id;
+    if (!hostId || hostId === "local") return undefined;
+    return c.hosts?.().find((h) => h.host_id === hostId);
+  });
 
   const evidence = p.pane.kind === "conversation"
     ? useSessionEvidence(c, session_key)
@@ -764,6 +770,20 @@ export function SessionPane(p: {
                     </Show>
                   </Show>
                 </div>
+              </Show>
+              <Show when={sessionHost()}>
+                {(host) => (
+                  <SshHelperBanner
+                    host={host()}
+                    onInstall={async (hostId) => {
+                      if (c.installSshHelper) {
+                        await c.installSshHelper(hostId);
+                      } else {
+                        await c.call({ type: "install_ssh_helper", host_id: hostId });
+                      }
+                    }}
+                  />
+                )}
               </Show>
               <Show when={v().fyi_updates.at(-1)}>
                 {(f) => (

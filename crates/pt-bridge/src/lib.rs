@@ -197,6 +197,24 @@ pub enum HostConnectionState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SshHelperStatus {
+    Ready {
+        protocol_version: u32,
+        binary_path: String,
+    },
+    Missing,
+    Outdated {
+        remote_protocol: u32,
+        required_protocol: u32,
+    },
+    Installing,
+    Unavailable {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostSummary {
     pub host_id: HostId,
     pub label: String,
@@ -206,6 +224,8 @@ pub struct HostSummary {
     pub connection_state: HostConnectionState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_status: Option<SshHelperStatus>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1694,6 +1714,9 @@ pub enum BridgeRequest {
     ConfigureSshHosts {
         hosts: Vec<SshHostConfig>,
     },
+    InstallSshHelper {
+        host_id: HostId,
+    },
     CreateSession {
         host_id: HostId,
         project_path: String,
@@ -2346,6 +2369,12 @@ const fn bool_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigureSshHostsResponse {
     pub hosts: Vec<HostSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallSshHelperResponse {
+    pub host_id: HostId,
+    pub helper_status: SshHelperStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

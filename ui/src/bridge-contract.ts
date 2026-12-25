@@ -57,6 +57,21 @@ export interface BootstrapSnapshot {
   client_store: ClientStoreSnapshot;
 }
 
+export type SshHelperStatus =
+  | {
+      state: "ready";
+      protocol_version: number;
+      binary_path: string;
+    }
+  | { state: "missing" }
+  | {
+      state: "outdated";
+      remote_protocol: number;
+      required_protocol: number;
+    }
+  | { state: "installing" }
+  | { state: "unavailable"; reason: string };
+
 export interface HostSummary {
   host_id: HostId;
   label: string;
@@ -64,6 +79,7 @@ export interface HostSummary {
   ssh_target?: string;
   connection_state: "connected" | "connecting" | "reconnecting" | "error";
   last_error?: string | null;
+  helper_status?: SshHelperStatus | null;
 }
 
 export type InterrogativeKindTag =
@@ -856,6 +872,10 @@ export type BridgeRequest =
         polytoken_bin?: string;
         data_path?: string;
       }>;
+    }
+  | {
+      type: "install_ssh_helper";
+      host_id: HostId;
     }
   | {
       type: "create_session";

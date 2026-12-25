@@ -4456,6 +4456,66 @@ article img {
   margin-left: auto;
   flex: none;
 }
+.ssh-helper-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px auto 0;
+  padding: 8px 12px;
+  width: min(var(--thread-max-width), 94%);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--box);
+  color: var(--fg);
+  font-size: calc(13px * var(--pt-font-scale, 1));
+}
+.ssh-helper-banner.is-compact {
+  width: 100%;
+  margin: 4px 0 0;
+  padding: 7px 10px;
+  font-size: calc(12px * var(--pt-font-scale, 1));
+}
+.ssh-helper-banner.is-error {
+  border-color: color-mix(in srgb, var(--error) 40%, var(--line));
+}
+.ssh-helper-banner-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.ssh-helper-banner-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ssh-helper-banner-icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--mut);
+}
+.ssh-helper-banner-icon.error {
+  color: var(--error);
+}
+.ssh-helper-banner-copy {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ssh-helper-banner-error {
+  padding-left: 22px;
+  overflow-wrap: anywhere;
+}
+.ssh-helper-banner-btn {
+  margin-left: auto;
+  flex: none;
+}
+.host-row-group {
+  display: flex;
+  flex-direction: column;
+}
 .modal-section {
   margin: 14px 0 4px;
   font-size: calc(12px * var(--pt-font-scale, 1));
@@ -6145,6 +6205,7 @@ input.jj-rev-input,
 .workbench-main.floating .foot:not(.compose-bar),
 .workbench-main.floating .compose-draft-bar,
 .workbench-main.floating .stopped-banner,
+.workbench-main.floating .ssh-helper-banner,
 .workbench-main.floating .fyi-banner,
 .workbench-main.floating .note {
   display: none;
@@ -8456,6 +8517,7 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .interview-collapsed,
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .fyi-banner,
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .stopped-banner,
+  .workbench-main:not(.floating) .chat-stage.has-overview-open > .ssh-helper-banner,
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .empty-session-landing,
   .workbench-main:not(.floating) .chat-stage.has-overview-open .find-bar {
     --ov-width: clamp(270px, calc(100cqi - 828px), 320px);
@@ -8475,6 +8537,7 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .interview-collapsed,
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .fyi-banner,
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .stopped-banner,
+  .workbench-main:not(.floating) .chat-stage.has-overview-open > .ssh-helper-banner,
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .empty-session-landing {
     width: min(var(--ov-col-w), 94%);
     margin-left: var(--ov-col-left);

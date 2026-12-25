@@ -2462,6 +2462,14 @@ export async function live(): Promise<Live> {
     }
     void triggerLagRecovery();
   }
+  async function installSshHelper(hostId: string) {
+    const res = await call({ type: "install_ssh_helper", host_id: hostId });
+    const idx = rows.hosts.findIndex((h) => h.host_id === res.host_id);
+    if (idx >= 0) {
+      update("hosts", idx, "helper_status", res.helper_status);
+    }
+  }
+
   async function reconnectHost(hostId: string) {
     if (bridgeState() !== "connected") {
       reconnectBridgeNow();
@@ -3272,6 +3280,7 @@ export async function live(): Promise<Live> {
     bridgeState,
     reconnectNow,
     reconnectHost,
+    installSshHelper,
     dispose: () => {
       unsubDirtySession();
       unsubCommentDraftSession();

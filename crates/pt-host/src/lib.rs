@@ -8,6 +8,7 @@ pub mod artifact_policy;
 pub mod config_watch;
 pub mod file_links;
 pub mod helper_client;
+pub mod helper_install;
 pub mod helper_manifest;
 pub mod prompt_history;
 pub mod protocol;
@@ -25,6 +26,12 @@ pub use config_watch::{ConfigWatcherHandle, DEFAULT_CONFIG_WATCH_DEBOUNCE};
 pub use helper_client::{
     HelperClient, HelperClientConfig, HelperClientError, HelperConnectionError, InFlightRequest,
     InboundStream,
+};
+pub use helper_install::{
+    format_helper_binary_name, install_remote_helper, parse_helper_binary_name,
+    probe_remote_helper, HelperInstallError, InstalledHelperBinary, InstalledRemoteHelper,
+    RemoteHelperProbe, REMOTE_HELPER_FILE_PREFIX, REMOTE_HELPER_REL_DIR,
+    REMOTE_HELPER_SHORT_HASH_LEN,
 };
 pub use helper_manifest::{
     target_triple_for_uname, HelperBinaryEntry, HelperManifest, HelperManifestError,

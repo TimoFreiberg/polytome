@@ -84,6 +84,7 @@ import {
   MailOpen,
   UnfoldVertical,
 } from "lucide-solid";
+import { SshHelperBanner } from "./SshHelperBanner";
 import type {
   HistoricalSessionEntry,
   HostSummary,
@@ -6207,7 +6208,8 @@ export function Shell(p: {
                               return "error";
                             };
                             return (
-                              <div class="row host-row" data-host-row={h.host_id}>
+                              <div class="host-row-group">
+                                <div class="row host-row" data-host-row={h.host_id}>
                                 <span
                                   class={`host-status-dot is-${stateTone()}`}
                                   data-host-status-dot={stateTone()}
@@ -6284,6 +6286,14 @@ export function Shell(p: {
                                     </Show>
                                   </div>
                                 </Show>
+                                </div>
+                                <SshHelperBanner
+                                  host={h}
+                                  compact
+                                  onInstall={async (hostId) => {
+                                    await c.installSshHelper?.(hostId);
+                                  }}
+                                />
                               </div>
                             );
                           }}

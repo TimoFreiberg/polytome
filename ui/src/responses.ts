@@ -8,7 +8,9 @@ import type {
   BootstrapSnapshot,
   ExportSessionFormat,
   HistoricalSessionEntry,
+  HostId,
   HostSummary,
+  SshHelperStatus,
   VcsDiffDocument,
   VcsFileLinesResponse,
   VcsStatusResponse,
@@ -358,9 +360,15 @@ export interface AppendPromptHistoryResponse {
   notice?: string | null;
 }
 
+export interface InstallSshHelperResponse {
+  host_id: HostId;
+  helper_status: SshHelperStatus;
+}
+
 export interface BridgeResponseMap {
   get_bootstrap: BootstrapSnapshot;
   configure_ssh_hosts: { hosts: HostSummary[] };
+  install_ssh_helper: InstallSshHelperResponse;
   create_session: CreateOrResumeSessionResponse;
   resume_session: CreateOrResumeSessionResponse;
   archive_session: ArchiveSessionResponse;

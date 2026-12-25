@@ -17,8 +17,8 @@ use pt_bridge::{
     ConfigureSshHostsResponse,
     CreateOrResumeSessionResponse, DequeueNewestPromptResponse, DequeuedInputPayload,
     ExportSessionFormat, ExportSessionResponse, FsTarget, GoalControlAction, HideWindowResponse,
-    HistoricalSessionEntry, HostConnectionState, HostSummary, InterrogativeKindTag,
-    ListHistoricalSessionsResponse, ListProjectsResponse,
+    HistoricalSessionEntry, HostConnectionState, HostSummary, InstallSshHelperResponse,
+    InterrogativeKindTag, ListHistoricalSessionsResponse, ListProjectsResponse,
     McpControlAction, PartialClientPreferences, PickProjectFolderResponse,
     PreviewNotificationSoundResponse,
     ProjectCandidateEntry, PromptDisposition, ReloadDaemonResponse, RpcEnvelopeResult, RpcError,
@@ -28,7 +28,8 @@ use pt_bridge::{
     SessionReloadStatus,
     SessionSearchEntry,
     SessionSearchEntryKind, SessionSummary, SessionViewSnapshot, ShowDesktopNotificationResponse,
-    SnapshotReplaceReason, SshHostConfig, StorePersistenceWarning, StoreRecoveryWarning,
+    SnapshotReplaceReason, SshHelperStatus, SshHostConfig, StorePersistenceWarning,
+    StoreRecoveryWarning,
     TerminalListResponse,
     UndoArchiveSessionResponse, UnsubscribeSessionResponse, UpdateStateSnapshot, UpdateStatus,
     WaitingInterrogativeSummary, WarmCacheStatus,
@@ -563,6 +564,8 @@ impl Core {
                 ssh_hosts,
                 applied_ssh_prefs_gen: 0,
                 hosts: vec![local_host_summary()],
+                ssh_helper_status: HashMap::new(),
+                ssh_helper_probing: HashSet::new(),
             }),
             subscriptions: StdMutex::new(SubscriptionTable::default()),
             evidence_sync_errors: StdMutex::new(HashMap::new()),
@@ -1978,9 +1981,25 @@ struct FleetState {
     ssh_hosts: Vec<SshHostConfig>,
     applied_ssh_prefs_gen: u64,
     hosts: Vec<HostSummary>,
+    ssh_helper_status: HashMap<String, SshHelperStatus>,
+    ssh_helper_probing: HashSet<String>,
 }
 
 impl FleetState {
+    fn set_ssh_helper_status(&mut self, alias: &str, status: SshHelperStatus) -> bool {
+        let changed_map = self.ssh_helper_status.get(alias) != Some(&status);
+        self.ssh_helper_status
+            .insert(alias.to_string(), status.clone());
+        let host_id = format!("ssh:{alias}");
+        let mut changed_hosts = false;
+        for host in &mut self.hosts {
+            if host.host_id == host_id && host.helper_status.as_ref() != Some(&status) {
+                host.helper_status = Some(status.clone());
+                changed_hosts = true;
+            }
+        }
+        changed_map || changed_hosts
+    }
     fn sessions_vec(&self) -> Vec<SessionSummary> {
         self.order
             .iter()
@@ -3207,6 +3226,7 @@ fn local_host_summary() -> HostSummary {
         ssh_target: None,
         connection_state: HostConnectionState::Connected,
         last_error: None,
+        helper_status: None,
     }
 }
 
@@ -3218,6 +3238,7 @@ fn host_summary_for(alias: &str, state: HostConnectionState, error: Option<Strin
         ssh_target: Some(alias.to_string()),
         connection_state: state,
         last_error: error,
+        helper_status: None,
     }
 }
 
@@ -5451,6 +5472,13 @@ async fn commit_scope_and_collect_polls(
     let existing_keys: HashSet<String> = fleet.sessions.keys().cloned().collect();
     fleet.order.retain(|key| existing_keys.contains(key));
     if let Some(mut ssh_hosts) = ssh_host_summaries {
+        for host in &mut ssh_hosts {
+            if host.helper_status.is_none() {
+                if let Some(alias) = host.host_id.strip_prefix("ssh:") {
+                    host.helper_status = fleet.ssh_helper_status.get(alias).cloned();
+                }
+            }
+        }
         let mut combined = vec![local_host_summary()];
         combined.append(&mut ssh_hosts);
         fleet.hosts = combined;
@@ -5906,6 +5934,21 @@ async fn refresh_ssh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(),
         }
     }
 
+    let aliases_to_probe: Vec<String> = {
+        let mut fleet = inner.fleet.lock().await;
+        successful_aliases
+            .iter()
+            .filter(|alias| {
+                !fleet.ssh_helper_status.contains_key(alias.as_str())
+                    && fleet.ssh_helper_probing.insert((*alias).clone())
+            })
+            .cloned()
+            .collect()
+    };
+    for alias in aliases_to_probe {
+        spawn_ssh_helper_probe(inner, alias);
+    }
+
     let ssh_commit = commit_scope_and_collect_polls(
         inner,
         DiscoveryScope::Ssh {
@@ -5931,6 +5974,40 @@ async fn refresh_ssh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(),
         }
     }
     Ok(())
+}
+
+fn spawn_ssh_helper_probe(inner: &Arc<Inner>, alias: String) {
+    let weak = Arc::downgrade(inner);
+    let runner = inner.ssh_runner.clone();
+    tokio::spawn(async move {
+        let probe_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            pt_host::probe_remote_helper(runner.as_ref(), &alias),
+        )
+        .await;
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        let should_emit = {
+            let mut fleet = inner.fleet.lock().await;
+            fleet.ssh_helper_probing.remove(&alias);
+            if !fleet.ssh_hosts.iter().any(|h| h.alias == alias) {
+                false
+            } else if matches!(
+                fleet.ssh_helper_status.get(&alias),
+                Some(SshHelperStatus::Installing | SshHelperStatus::Ready { .. })
+            ) {
+                false
+            } else if let Ok(Ok(probe)) = probe_res {
+                fleet.set_ssh_helper_status(&alias, probe.status)
+            } else {
+                false
+            }
+        };
+        if should_emit {
+            inner.emit_hosts_updated().await;
+        }
+    });
 }
 
 async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), RpcError> {
@@ -8035,6 +8112,14 @@ async fn run_ssh_prefs_worker(
                     let mut fleet = inner.fleet.lock().await;
                     if generation > fleet.applied_ssh_prefs_gen {
                         fleet.applied_ssh_prefs_gen = generation;
+                        let valid_aliases: HashSet<&str> =
+                            req.ssh_hosts.iter().map(|h| h.alias.as_str()).collect();
+                        fleet
+                            .ssh_helper_status
+                            .retain(|alias, _| valid_aliases.contains(alias.as_str()));
+                        fleet
+                            .ssh_helper_probing
+                            .retain(|alias| valid_aliases.contains(alias.as_str()));
                         fleet.ssh_hosts = req.ssh_hosts;
                     }
                 }
@@ -8093,6 +8178,73 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             )
             .await?;
             encode(ConfigureSshHostsResponse { hosts })
+        }
+        BridgeRequest::InstallSshHelper { host_id } => {
+            let alias = host_id
+                .strip_prefix("ssh:")
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| {
+                    rpc_error(
+                        "invalid_host",
+                        format!("SSH helper can only be installed on SSH hosts (got {host_id})"),
+                    )
+                })?
+                .to_string();
+            {
+                let mut fleet = inner.fleet.lock().await;
+                if !fleet.ssh_hosts.iter().any(|h| h.alias == alias) {
+                    return Err(rpc_error(
+                        "host_not_found",
+                        format!("SSH host {alias} is not configured"),
+                    ));
+                }
+                if matches!(
+                    fleet.ssh_helper_status.get(&alias),
+                    Some(SshHelperStatus::Installing)
+                ) {
+                    return Err(rpc_error(
+                        "already_installing",
+                        format!("SSH helper installation is already in progress for {alias}"),
+                    ));
+                }
+                fleet.set_ssh_helper_status(&alias, SshHelperStatus::Installing);
+            }
+            inner.emit_hosts_updated().await;
+
+            let runner = inner.ssh_runner.clone();
+            let helper_dir = inner.helper_dir.clone();
+            match pt_host::install_remote_helper(runner.as_ref(), &alias, helper_dir.as_deref())
+                .await
+            {
+                Ok(installed) => {
+                    let status = SshHelperStatus::Ready {
+                        protocol_version: installed.protocol_version,
+                        binary_path: installed.binary_path,
+                    };
+                    {
+                        let mut fleet = inner.fleet.lock().await;
+                        fleet.set_ssh_helper_status(&alias, status.clone());
+                    }
+                    inner.emit_hosts_updated().await;
+                    encode(InstallSshHelperResponse {
+                        host_id,
+                        helper_status: status,
+                    })
+                }
+                Err(err) => {
+                    let code = err.error_code();
+                    let message = err.to_string();
+                    let status = SshHelperStatus::Unavailable {
+                        reason: message.clone(),
+                    };
+                    {
+                        let mut fleet = inner.fleet.lock().await;
+                        fleet.set_ssh_helper_status(&alias, status);
+                    }
+                    inner.emit_hosts_updated().await;
+                    Err(rpc_error(code, message))
+                }
+            }
         }
         BridgeRequest::CreateSession {
             host_id,
@@ -26807,6 +26959,205 @@ mod tests {
             .await;
         assert_eq!(term_err["ok"], json!(false));
         assert_eq!(term_err["error"]["code"], json!("unsupported_remote"));
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_ssh_helper_rpc_updates_host_status_and_preserves_agentless_fallback() {
+        use pt_fleet::{BoxFuture, SshExecStream, SshOutput, TunnelStream, sha256_hex};
+        use pt_host::{
+            format_ready_marker, HelperBinaryEntry, HelperManifest, HELPER_BINARY_NAME,
+            HELPER_MANIFEST_FILE, HELPER_PROTOCOL_VERSION,
+        };
+        use std::process::Stdio;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct LocalShSshRunner {
+            home: PathBuf,
+        }
+
+        impl SshRunner for LocalShSshRunner {
+            fn run_command<'a>(
+                &'a self,
+                _alias: &'a str,
+                command: &'a str,
+            ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+                let home = self.home.clone();
+                let cmd = command.to_string();
+                Box::pin(async move {
+                    if cmd.contains("===SESSION") {
+                        return Ok(SshOutput {
+                            status: Some(0),
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        });
+                    }
+                    let output = tokio::process::Command::new("/bin/sh")
+                        .arg("-c")
+                        .arg(&cmd)
+                        .env("HOME", &home)
+                        .output()
+                        .await
+                        .map_err(|e| FleetError::Spawn(e.to_string()))?;
+                    Ok(SshOutput {
+                        status: output.status.code(),
+                        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                    })
+                })
+            }
+
+            fn open_tunnel<'a>(
+                &'a self,
+                _alias: &'a str,
+                _remote_port: u16,
+            ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+                Box::pin(async { Err(FleetError::Ssh("unused".into())) })
+            }
+
+            fn spawn_exec_stream<'a>(
+                &'a self,
+                _alias: &'a str,
+                script: &'a str,
+            ) -> BoxFuture<'a, Result<SshExecStream, FleetError>> {
+                let home = self.home.clone();
+                let mut script_bytes = script.as_bytes().to_vec();
+                if !script_bytes.ends_with(b"\n") {
+                    script_bytes.push(b'\n');
+                }
+                Box::pin(async move {
+                    let mut child = tokio::process::Command::new("/bin/sh")
+                        .arg("-s")
+                        .env("HOME", &home)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .kill_on_drop(true)
+                        .spawn()
+                        .map_err(|e| FleetError::Spawn(e.to_string()))?;
+                    let mut stdin = child.stdin.take().unwrap();
+                    let stdout = child.stdout.take().unwrap();
+                    let mut stderr = child.stderr.take().unwrap();
+                    stdin.write_all(&script_bytes).await.map_err(FleetError::Io)?;
+                    stdin.flush().await.map_err(FleetError::Io)?;
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let _ = stderr.read_to_end(&mut buf).await;
+                        let _ = child.wait().await;
+                    });
+                    Ok(SshExecStream::from_parts(Box::new(stdout), Box::new(stdin)))
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("pt-core-ssh-helper-{}", uuid::Uuid::new_v4()));
+        let fake_home = tmp.join("remote-home");
+        let helper_dir = tmp.join("helpers");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(&helper_dir).unwrap();
+
+        let target = if cfg!(target_os = "macos") {
+            if cfg!(target_arch = "aarch64") {
+                "aarch64-apple-darwin"
+            } else {
+                "x86_64-apple-darwin"
+            }
+        } else if cfg!(target_arch = "aarch64") {
+            "aarch64-unknown-linux-musl"
+        } else {
+            "x86_64-unknown-linux-musl"
+        };
+
+        let helper_script = format!(
+            "#!/bin/sh\nprintf '%s' '{}'\ncat >/dev/null\n",
+            format_ready_marker(HELPER_PROTOCOL_VERSION)
+        );
+        let rel = format!("{target}/{HELPER_BINARY_NAME}");
+        let full = helper_dir.join(&rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, helper_script.as_bytes()).unwrap();
+        let manifest = HelperManifest {
+            protocol_version: HELPER_PROTOCOL_VERSION,
+            helpers: vec![HelperBinaryEntry {
+                target: target.to_string(),
+                path: rel,
+                size: helper_script.len() as u64,
+                sha256: sha256_hex(helper_script.as_bytes()),
+            }],
+        };
+        std::fs::write(
+            helper_dir.join(HELPER_MANIFEST_FILE),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let runner = Arc::new(LocalShSshRunner {
+            home: fake_home.clone(),
+        });
+        let core = Core::with_ssh_runner(
+            CoreOptions {
+                polytoken_data_dir_override: Some(tmp.join("data")),
+                state_dir_override: Some(tmp.join("state")),
+                helper_dir: Some(helper_dir.clone()),
+                ..CoreOptions::default()
+            },
+            runner,
+        )
+        .await
+        .expect("core");
+
+        // Configure SSH host "devbox".
+        let cfg = core
+            .rpc(json!({
+                "type": "configure_ssh_hosts",
+                "hosts": [{ "alias": "devbox" }]
+            }))
+            .await;
+        assert_eq!(cfg["ok"], json!(true), "configure_ssh_hosts failed: {cfg}");
+
+        // Wait briefly for the background probe to mark devbox as Missing.
+        let mut probed_missing = false;
+        for _ in 0..40 {
+            let boot = core.rpc(json!({ "type": "get_bootstrap" })).await;
+            let hosts = boot["data"]["hosts"].as_array().unwrap();
+            if let Some(devbox) = hosts.iter().find(|h| h["host_id"] == "ssh:devbox") {
+                if devbox["helper_status"]["state"] == "missing" {
+                    probed_missing = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(probed_missing, "expected background probe to detect missing helper");
+
+        // Trigger one-click install via bridge RPC.
+        let res = core
+            .rpc(json!({
+                "type": "install_ssh_helper",
+                "host_id": "ssh:devbox"
+            }))
+            .await;
+        assert_eq!(res["ok"], json!(true), "install_ssh_helper failed: {res}");
+        assert_eq!(res["data"]["host_id"], json!("ssh:devbox"));
+        assert_eq!(res["data"]["helper_status"]["state"], json!("ready"));
+        assert_eq!(
+            res["data"]["helper_status"]["protocol_version"],
+            json!(HELPER_PROTOCOL_VERSION)
+        );
+
+        // Bootstrap reflects Ready helper status and host remains Connected.
+        let boot_after = core.rpc(json!({ "type": "get_bootstrap" })).await;
+        let devbox = boot_after["data"]["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["host_id"] == "ssh:devbox")
+            .unwrap();
+        assert_eq!(devbox["connection_state"], json!("connected"));
+        assert_eq!(devbox["helper_status"]["state"], json!("ready"));
 
         drop(core);
         let _ = std::fs::remove_dir_all(&tmp);
