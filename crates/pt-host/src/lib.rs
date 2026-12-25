@@ -34,7 +34,8 @@ pub use prompt_history::PromptHistoryStore;
 pub use protocol::{
     format_ready_marker, read_frame, read_ready_marker, write_frame, write_ready_marker,
     ControlRequest, ControlResponse, Frame, FrameKind, FrameWriter, HelperEvent, HelperWireError,
-    OutboundStreamSender, ProtocolError, WriteQueueError, BULK_CHUNK_BYTES,
+    OutboundStreamSender, ProtocolError, WireTerminalAttachResponse, WireTerminalInfo,
+    WriteQueueError, BULK_CHUNK_BYTES,
     DEFAULT_STREAM_WINDOW_BYTES, FRAME_HEADER_LEN, HELPER_PROTOCOL_VERSION,
     HELPER_READY_MARKER_PREFIX, MAX_BANNER_BYTES, MAX_FRAME_BYTES, MAX_IN_FLIGHT_REQUESTS,
     STREAM_WINDOW_LOW_WATER,

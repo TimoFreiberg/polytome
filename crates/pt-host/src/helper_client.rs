@@ -101,10 +101,26 @@ enum InboundStreamItem {
     Error(HelperClientError),
 }
 
+struct PendingRequest {
+    tx: oneshot::Sender<Result<ControlResponse, HelperClientError>>,
+    associated_stream_id: Option<u64>,
+}
+
+struct InboundStreamEntry {
+    tx: mpsc::Sender<InboundStreamItem>,
+    abort_tx: oneshot::Sender<HelperClientError>,
+}
+
+impl InboundStreamEntry {
+    fn abort(self, err: HelperClientError) {
+        let _ = self.abort_tx.send(err);
+    }
+}
+
 struct ClientInner {
     writer: FrameWriter,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Result<ControlResponse, HelperClientError>>>>,
-    inbound_streams: Mutex<HashMap<u64, mpsc::Sender<InboundStreamItem>>>,
+    pending: Mutex<HashMap<u64, PendingRequest>>,
+    inbound_streams: Mutex<HashMap<u64, InboundStreamEntry>>,
     events_tx: broadcast::Sender<HelperEvent>,
     errors_tx: broadcast::Sender<HelperConnectionError>,
     last_error: Mutex<Option<HelperConnectionError>>,
@@ -123,6 +139,30 @@ impl ClientInner {
         let _ = self.errors_tx.send(err);
     }
 
+    fn cancel_local_stream(&self, stream_id: u64) {
+        self.writer.cancel_outbound_stream(stream_id);
+        let entry = self
+            .inbound_streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&stream_id);
+        if let Some(entry) = entry {
+            entry.abort(HelperClientError::Cancelled);
+        }
+    }
+
+    fn cancel_local_request_stream(&self, request_id: u64) {
+        let stream_id = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&request_id)
+            .and_then(|req| req.associated_stream_id);
+        if let Some(stream_id) = stream_id {
+            self.cancel_local_stream(stream_id);
+        }
+    }
+
     fn fail_all_pending(&self) {
         self.fail_all_pending_with(None);
     }
@@ -137,12 +177,12 @@ impl ClientInner {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             std::mem::take(&mut *guard)
         };
-        for (_, tx) in pending {
+        for (_, req) in pending {
             let err = match &cause {
                 Some(conn_err) => HelperClientError::ConnectionError(conn_err.clone()),
                 None => HelperClientError::Disconnected,
             };
-            let _ = tx.send(Err(err));
+            let _ = req.tx.send(Err(err));
         }
         let streams = {
             let mut guard = self
@@ -151,12 +191,12 @@ impl ClientInner {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             std::mem::take(&mut *guard)
         };
-        for (_, tx) in streams {
+        for (_, entry) in streams {
             let err = match &cause {
                 Some(conn_err) => HelperClientError::ConnectionError(conn_err.clone()),
                 None => HelperClientError::Disconnected,
             };
-            let _ = tx.try_send(InboundStreamItem::Error(err));
+            entry.abort(err);
         }
     }
 }
@@ -209,11 +249,11 @@ impl InFlightRequest {
         self.id
     }
 
-    /// Send a `CancelRequest` frame for this in-flight request (and cancel any locally
-    /// associated outbound bulk stream without affecting unrelated IDs).
+    /// Send a `CancelRequest` frame for this in-flight request and perform local stream
+    /// cleanup for any associated bulk stream without affecting unrelated IDs.
     pub async fn cancel(&self) -> Result<(), HelperClientError> {
         if let Some(stream_id) = self.associated_stream_id {
-            self.client.inner().writer.cancel_outbound_stream(stream_id);
+            self.client.inner().cancel_local_stream(stream_id);
         }
         self.client.cancel_request(self.id).await
     }
@@ -234,6 +274,7 @@ impl InFlightRequest {
 pub struct InboundStream {
     stream_id: u64,
     rx: mpsc::Receiver<InboundStreamItem>,
+    abort_rx: Option<oneshot::Receiver<HelperClientError>>,
     client: HelperClient,
     consumed_since_credit: u32,
     finished: bool,
@@ -249,35 +290,58 @@ impl InboundStream {
         if self.finished {
             return Ok(None);
         }
-        match self.rx.recv().await {
-            Some(InboundStreamItem::Data(bytes)) => {
-                let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-                self.consumed_since_credit = self.consumed_since_credit.saturating_add(len);
-                if self.consumed_since_credit >= STREAM_WINDOW_LOW_WATER {
-                    let credit = self.consumed_since_credit;
-                    self.consumed_since_credit = 0;
-                    self.client
-                        .lifecycle
-                        .inner
-                        .writer
-                        .queue_window_update(self.stream_id, credit)?;
+        loop {
+            let item = match self.abort_rx.as_mut() {
+                Some(abort_rx) => {
+                    tokio::select! {
+                        biased;
+                        res = abort_rx => {
+                            self.abort_rx = None;
+                            if let Ok(err) = res {
+                                self.finished = true;
+                                self.rx.close();
+                                while self.rx.try_recv().is_ok() {}
+                                self.client.unregister_inbound_stream(self.stream_id);
+                                return Err(err);
+                            }
+                            continue;
+                        }
+                        item = self.rx.recv() => item,
+                    }
                 }
-                Ok(Some(bytes))
-            }
-            Some(InboundStreamItem::End) => {
-                self.finished = true;
-                self.client.unregister_inbound_stream(self.stream_id);
-                Ok(None)
-            }
-            Some(InboundStreamItem::Error(err)) => {
-                self.finished = true;
-                self.client.unregister_inbound_stream(self.stream_id);
-                Err(err)
-            }
-            None => {
-                self.finished = true;
-                self.client.unregister_inbound_stream(self.stream_id);
-                Err(HelperClientError::Disconnected)
+                None => self.rx.recv().await,
+            };
+
+            match item {
+                Some(InboundStreamItem::Data(bytes)) => {
+                    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                    self.consumed_since_credit = self.consumed_since_credit.saturating_add(len);
+                    if self.consumed_since_credit >= STREAM_WINDOW_LOW_WATER {
+                        let credit = self.consumed_since_credit;
+                        self.consumed_since_credit = 0;
+                        self.client
+                            .lifecycle
+                            .inner
+                            .writer
+                            .queue_window_update(self.stream_id, credit)?;
+                    }
+                    return Ok(Some(bytes));
+                }
+                Some(InboundStreamItem::End) => {
+                    self.finished = true;
+                    self.client.unregister_inbound_stream(self.stream_id);
+                    return Ok(None);
+                }
+                Some(InboundStreamItem::Error(err)) => {
+                    self.finished = true;
+                    self.client.unregister_inbound_stream(self.stream_id);
+                    return Err(err);
+                }
+                None => {
+                    self.finished = true;
+                    self.client.unregister_inbound_stream(self.stream_id);
+                    return Err(HelperClientError::Disconnected);
+                }
             }
         }
     }
@@ -292,7 +356,7 @@ impl Drop for InboundStream {
                 .lifecycle
                 .inner
                 .writer
-                .try_send_high(Frame::cancel_stream(self.stream_id));
+                .queue_cancel_stream(self.stream_id);
         }
     }
 }
@@ -442,7 +506,13 @@ impl HelperClient {
                     max_in_flight: self.inner().config.max_in_flight,
                 });
             }
-            pending.insert(id, tx);
+            pending.insert(
+                id,
+                PendingRequest {
+                    tx,
+                    associated_stream_id,
+                },
+            );
         }
 
         if let Err(err) = self.inner().writer.send_high(frame).await {
@@ -470,8 +540,10 @@ impl HelperClient {
         self.start_request(req).await?.wait().await
     }
 
-    /// Cancel an in-flight control request by request ID.
+    /// Cancel an in-flight control request by request ID, waking any locally associated
+    /// outbound producer and terminating any locally associated inbound receiver.
     pub async fn cancel_request(&self, request_id: u64) -> Result<(), HelperClientError> {
+        self.inner().cancel_local_request_stream(request_id);
         self.inner()
             .writer
             .send_high(Frame::cancel_request(request_id))
@@ -481,11 +553,8 @@ impl HelperClient {
 
     /// Cancel an active bulk stream by stream ID without affecting control requests.
     pub async fn cancel_stream(&self, stream_id: u64) -> Result<(), HelperClientError> {
-        self.inner().writer.cancel_outbound_stream(stream_id);
-        self.inner()
-            .writer
-            .send_high(Frame::cancel_stream(stream_id))
-            .await?;
+        self.inner().cancel_local_stream(stream_id);
+        self.inner().writer.queue_cancel_stream(stream_id)?;
         Ok(())
     }
 
@@ -493,14 +562,16 @@ impl HelperClient {
     /// starts the remote stream (avoiding any race with early `StreamData` frames).
     pub fn register_inbound_stream(&self, stream_id: u64) -> InboundStream {
         let (tx, rx) = mpsc::channel(INBOUND_STREAM_QUEUE_CAPACITY);
+        let (abort_tx, abort_rx) = oneshot::channel();
         self.inner()
             .inbound_streams
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(stream_id, tx);
+            .insert(stream_id, InboundStreamEntry { tx, abort_tx });
         InboundStream {
             stream_id,
             rx,
+            abort_rx: Some(abort_rx),
             client: self.clone(),
             consumed_since_credit: 0,
             finished: false,
@@ -578,8 +649,8 @@ async fn run_reader_loop<R: AsyncRead + Unpin>(
                     .remove(&frame.id);
                 match serde_json::from_slice::<ControlResponse>(&frame.payload) {
                     Ok(resp) => {
-                        if let Some(tx) = pending {
-                            let _ = tx.send(Ok(resp));
+                        if let Some(req) = pending {
+                            let _ = req.tx.send(Ok(resp));
                         }
                     }
                     Err(err) => {
@@ -589,8 +660,8 @@ async fn run_reader_loop<R: AsyncRead + Unpin>(
                             id: frame.id,
                             detail: detail.clone(),
                         });
-                        if let Some(tx) = pending {
-                            let _ = tx.send(Err(HelperClientError::ProtocolDecode {
+                        if let Some(req) = pending {
+                            let _ = req.tx.send(Err(HelperClientError::ProtocolDecode {
                                 kind: FrameKind::ControlResponse,
                                 id: frame.id,
                                 detail,
@@ -607,8 +678,8 @@ async fn run_reader_loop<R: AsyncRead + Unpin>(
                     .remove(&frame.id);
                 match serde_json::from_slice::<HelperWireError>(&frame.payload) {
                     Ok(wire_err) => {
-                        if let Some(tx) = pending {
-                            let _ = tx.send(Err(HelperClientError::Remote(wire_err)));
+                        if let Some(req) = pending {
+                            let _ = req.tx.send(Err(HelperClientError::Remote(wire_err)));
                         }
                     }
                     Err(err) => {
@@ -618,8 +689,8 @@ async fn run_reader_loop<R: AsyncRead + Unpin>(
                             id: frame.id,
                             detail: detail.clone(),
                         });
-                        if let Some(tx) = pending {
-                            let _ = tx.send(Err(HelperClientError::ProtocolDecode {
+                        if let Some(req) = pending {
+                            let _ = req.tx.send(Err(HelperClientError::ProtocolDecode {
                                 kind: FrameKind::ControlError,
                                 id: frame.id,
                                 detail,
@@ -634,7 +705,7 @@ async fn run_reader_loop<R: AsyncRead + Unpin>(
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .get(&frame.id)
-                    .cloned();
+                    .map(|entry| entry.tx.clone());
                 if let Some(tx) = tx {
                     if tx.send(InboundStreamItem::Data(frame.payload)).await.is_err() {
                         inner
@@ -646,17 +717,17 @@ async fn run_reader_loop<R: AsyncRead + Unpin>(
                 }
             }
             FrameKind::StreamEnd => {
-                let tx = inner
+                let entry = inner
                     .inbound_streams
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .remove(&frame.id);
-                if let Some(tx) = tx {
-                    let _ = tx.send(InboundStreamItem::End).await;
+                if let Some(entry) = entry {
+                    let _ = entry.tx.send(InboundStreamItem::End).await;
                 }
             }
             FrameKind::StreamError => {
-                let tx = inner
+                let entry = inner
                     .inbound_streams
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -677,8 +748,8 @@ async fn run_reader_loop<R: AsyncRead + Unpin>(
                         }
                     }
                 };
-                if let Some(tx) = tx {
-                    let _ = tx.send(InboundStreamItem::Error(err)).await;
+                if let Some(entry) = entry {
+                    let _ = entry.tx.send(InboundStreamItem::Error(err)).await;
                 }
             }
             FrameKind::WindowUpdate => match frame.parse_window_update() {
@@ -704,15 +775,7 @@ async fn run_reader_loop<R: AsyncRead + Unpin>(
                 }
             },
             FrameKind::CancelStream => {
-                inner.writer.cancel_outbound_stream(frame.id);
-                let tx = inner
-                    .inbound_streams
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&frame.id);
-                if let Some(tx) = tx {
-                    let _ = tx.send(InboundStreamItem::Error(HelperClientError::Cancelled)).await;
-                }
+                inner.cancel_local_stream(frame.id);
             }
             FrameKind::ControlRequest | FrameKind::CancelRequest => {
                 inner.record_error(HelperConnectionError::UnexpectedFrame {
@@ -882,5 +945,141 @@ mod tests {
             client.last_error(),
             Some(HelperConnectionError::FrameRead { ref detail }) if detail.contains("250")
         ));
+    }
+
+    #[tokio::test]
+    async fn cancel_request_wakes_full_window_upload_producer() {
+        let (client_read, mut server_write) = tokio::io::duplex(4096);
+        let (mut server_read, client_write) = tokio::io::duplex(64 * 1024);
+
+        write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION)
+            .await
+            .expect("write ready marker");
+
+        let client = HelperClient::connect(client_read, client_write)
+            .await
+            .expect("connect client");
+
+        let stream_id = client.allocate_stream_id();
+        let upload_req = client
+            .start_request(ControlRequest::BulkUploadStart {
+                stream_id,
+                expected_bytes: Some(32 * 1024),
+            })
+            .await
+            .expect("start upload");
+
+        // Open outbound stream with a tiny 1 KiB window and 1 KiB chunks; the server
+        // never grants additional credit, so sending 16 KiB fills window + local queue.
+        let mut outbound = client
+            .open_outbound_stream(stream_id, 1024, 1024)
+            .expect("open outbound stream");
+
+        let producer = tokio::spawn(async move {
+            let payload = vec![0xCCu8; 16 * 1024];
+            outbound.send_bytes(&payload).await
+        });
+
+        // Wait until the ControlRequest and initial window-worth of StreamData have been written
+        // and the producer is blocked on the full outbound queue.
+        let req_frame = read_frame(&mut server_read, MAX_FRAME_BYTES)
+            .await
+            .expect("read req")
+            .expect("req frame");
+        assert_eq!(req_frame.kind, FrameKind::ControlRequest);
+        assert_eq!(req_frame.id, upload_req.id());
+
+        let data_frame = read_frame(&mut server_read, MAX_FRAME_BYTES)
+            .await
+            .expect("read first chunk")
+            .expect("data frame");
+        assert_eq!(data_frame.kind, FrameKind::StreamData);
+        assert_eq!(data_frame.id, stream_id);
+        assert_eq!(data_frame.payload.len(), 1024);
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!producer.is_finished(), "producer should be blocked on full window/queue");
+
+        // Cancel via public HelperClient::cancel_request(id), NOT InFlightRequest::cancel().
+        client
+            .cancel_request(upload_req.id())
+            .await
+            .expect("cancel_request");
+
+        let prod_res = tokio::time::timeout(Duration::from_secs(2), producer)
+            .await
+            .expect("producer must wake promptly on cancel_request")
+            .expect("producer join");
+        assert!(
+            matches!(prod_res, Err(WriteQueueError::StreamCancelled(id)) if id == stream_id),
+            "expected StreamCancelled({stream_id}), got: {prod_res:?}"
+        );
+
+        let cancel_frame = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_frame(&mut server_read, MAX_FRAME_BYTES),
+        )
+        .await
+        .expect("read cancel frame timeout")
+        .expect("read cancel frame")
+        .expect("cancel frame present");
+        assert_eq!(cancel_frame.kind, FrameKind::CancelRequest);
+        assert_eq!(cancel_frame.id, upload_req.id());
+    }
+
+    #[tokio::test]
+    async fn cancel_stream_terminates_active_download_even_when_queue_is_full() {
+        let (client_read, mut server_write) = tokio::io::duplex(64 * 1024);
+        let (mut server_read, client_write) = tokio::io::duplex(4096);
+
+        write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION)
+            .await
+            .expect("write ready marker");
+
+        let client = HelperClient::connect(client_read, client_write)
+            .await
+            .expect("connect client");
+
+        let stream_id = client.allocate_stream_id();
+        let mut inbound = client.register_inbound_stream(stream_id);
+
+        // Fill the inbound stream's bounded data queue completely with no terminal frame.
+        for i in 0..INBOUND_STREAM_QUEUE_CAPACITY {
+            let chunk = Frame::new(FrameKind::StreamData, stream_id, vec![i as u8; 64]);
+            write_frame(&mut server_write, &chunk, MAX_FRAME_BYTES)
+                .await
+                .expect("write stream chunk");
+        }
+        server_write.flush().await.expect("flush chunks");
+
+        // Give the reader loop a moment to fill the mpsc channel.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Cancel via public HelperClient::cancel_stream(stream_id).
+        client
+            .cancel_stream(stream_id)
+            .await
+            .expect("cancel_stream");
+
+        // Even though the data queue was completely full and the server sent no terminal frame,
+        // next_chunk() must immediately terminate with Cancelled.
+        let chunk_res = tokio::time::timeout(Duration::from_secs(2), inbound.next_chunk())
+            .await
+            .expect("next_chunk must not hang after cancel_stream");
+        assert!(
+            matches!(chunk_res, Err(HelperClientError::Cancelled)),
+            "expected Cancelled, got: {chunk_res:?}"
+        );
+
+        let cancel_frame = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_frame(&mut server_read, MAX_FRAME_BYTES),
+        )
+        .await
+        .expect("read CancelStream timeout")
+        .expect("read CancelStream")
+        .expect("CancelStream frame present");
+        assert_eq!(cancel_frame.kind, FrameKind::CancelStream);
+        assert_eq!(cancel_frame.id, stream_id);
     }
 }

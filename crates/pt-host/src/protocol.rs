@@ -15,7 +15,7 @@
 //! - `id: u64` — request or stream ID (`0` for connection-scoped frames)
 //! - `payload: [u8; length]`
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use pt_bridge::{
@@ -36,7 +36,7 @@ use crate::watcher::WatcherError;
 
 /// Wire protocol version checked during the opening handshake (not the app version).
 /// Bumped only on wire or required-behavior changes.
-pub const HELPER_PROTOCOL_VERSION: u32 = 1;
+pub const HELPER_PROTOCOL_VERSION: u32 = 2;
 
 /// ASCII prefix emitted on stdout by `pt-ssh-helper` before binary framing begins.
 pub const HELPER_READY_MARKER_PREFIX: &str = "PT-SSH-HELPER-READY v";
@@ -746,6 +746,73 @@ impl ControlRequest {
     }
 }
 
+/// Strict wire DTO for [`TerminalInfo`] that rejects unknown nested fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireTerminalInfo {
+    pub terminal_id: String,
+    pub stream_name: String,
+    pub cwd: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub alive: bool,
+}
+
+impl From<TerminalInfo> for WireTerminalInfo {
+    fn from(info: TerminalInfo) -> Self {
+        Self {
+            terminal_id: info.terminal_id,
+            stream_name: info.stream_name,
+            cwd: info.cwd,
+            cols: info.cols,
+            rows: info.rows,
+            alive: info.alive,
+        }
+    }
+}
+
+impl From<WireTerminalInfo> for TerminalInfo {
+    fn from(info: WireTerminalInfo) -> Self {
+        Self {
+            terminal_id: info.terminal_id,
+            stream_name: info.stream_name,
+            cwd: info.cwd,
+            cols: info.cols,
+            rows: info.rows,
+            alive: info.alive,
+        }
+    }
+}
+
+/// Strict wire DTO for [`TerminalAttachResponse`] that rejects unknown nested fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireTerminalAttachResponse {
+    pub terminal: WireTerminalInfo,
+    pub scrollback_base64: String,
+    pub scrollback_seq: u64,
+}
+
+impl From<TerminalAttachResponse> for WireTerminalAttachResponse {
+    fn from(resp: TerminalAttachResponse) -> Self {
+        Self {
+            terminal: resp.terminal.into(),
+            scrollback_base64: resp.scrollback_base64,
+            scrollback_seq: resp.scrollback_seq,
+        }
+    }
+}
+
+impl From<WireTerminalAttachResponse> for TerminalAttachResponse {
+    fn from(resp: WireTerminalAttachResponse) -> Self {
+        Self {
+            terminal: resp.terminal.into(),
+            scrollback_base64: resp.scrollback_base64,
+            scrollback_seq: resp.scrollback_seq,
+        }
+    }
+}
+
 /// Control RPC response sent from `pt-ssh-helper` to Polytome.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -791,13 +858,13 @@ pub enum ControlResponse {
 
     // --- Integrated Terminal / PTY ---
     PtySpawned {
-        terminal: TerminalInfo,
+        terminal: WireTerminalInfo,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pid: Option<u32>,
     },
-    PtyAttach(TerminalAttachResponse),
+    PtyAttach(WireTerminalAttachResponse),
     PtyList {
-        terminals: Vec<TerminalInfo>,
+        terminals: Vec<WireTerminalInfo>,
     },
 
     // --- Artifacts & Uploads ---
@@ -891,6 +958,13 @@ struct PendingWindowUpdates {
     closed: bool,
 }
 
+#[derive(Default)]
+struct PendingStreamCancels {
+    set: HashSet<u64>,
+    order: VecDeque<u64>,
+    closed: bool,
+}
+
 /// Error returned when enqueueing frames onto a closed [`FrameWriter`].
 #[derive(Debug, Error)]
 pub enum WriteQueueError {
@@ -912,6 +986,7 @@ pub enum WriteQueueError {
 #[derive(Clone)]
 pub struct FrameWriter {
     high_tx: mpsc::Sender<Frame>,
+    stream_cancels: Arc<Mutex<PendingStreamCancels>>,
     window_updates: Arc<Mutex<PendingWindowUpdates>>,
     bulk: Arc<Mutex<BulkStreamsState>>,
     wake: Arc<Notify>,
@@ -935,6 +1010,7 @@ impl FrameWriter {
         max_frame_bytes: usize,
     ) -> (Self, JoinHandle<Result<(), ProtocolError>>) {
         let (high_tx, high_rx) = mpsc::channel(HIGH_PRIORITY_QUEUE_CAPACITY);
+        let stream_cancels = Arc::new(Mutex::new(PendingStreamCancels::default()));
         let window_updates = Arc::new(Mutex::new(PendingWindowUpdates::default()));
         let bulk = Arc::new(Mutex::new(BulkStreamsState::default()));
         let wake = Arc::new(Notify::new());
@@ -942,6 +1018,7 @@ impl FrameWriter {
         let handle = tokio::spawn(run_frame_writer(
             writer,
             high_rx,
+            Arc::clone(&stream_cancels),
             Arc::clone(&window_updates),
             Arc::clone(&bulk),
             Arc::clone(&wake),
@@ -950,6 +1027,7 @@ impl FrameWriter {
 
         let fw = Self {
             high_tx,
+            stream_cancels,
             window_updates,
             bulk,
             wake,
@@ -979,6 +1057,26 @@ impl FrameWriter {
         self.high_tx
             .try_send(frame)
             .map_err(|_| WriteQueueError::Closed)?;
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Queue a `CancelStream` frame for `stream_id` without dropping under backpressure.
+    ///
+    /// Duplicate cancellations for the same stream coalesce into a single frame drained
+    /// ahead of bulk data frames.
+    pub fn queue_cancel_stream(&self, stream_id: u64) -> Result<(), WriteQueueError> {
+        let mut guard = self
+            .stream_cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.closed {
+            return Err(WriteQueueError::Closed);
+        }
+        if guard.set.insert(stream_id) {
+            guard.order.push_back(stream_id);
+        }
+        drop(guard);
         self.wake.notify_one();
         Ok(())
     }
@@ -1093,8 +1191,26 @@ impl FrameWriter {
         guard.streams.remove(&stream_id);
     }
 
+    /// Number of currently active outbound bulk streams.
+    pub fn active_outbound_stream_count(&self) -> usize {
+        self.bulk
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .streams
+            .len()
+    }
+
     /// Mark the writer closed and wake any blocked outbound stream producers.
     pub fn mark_closed(&self) {
+        {
+            let mut sc = self
+                .stream_cancels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            sc.closed = true;
+            sc.set.clear();
+            sc.order.clear();
+        }
         {
             let mut wu = self
                 .window_updates
@@ -1120,6 +1236,21 @@ impl FrameWriter {
 }
 
 impl OutboundStreamSender {
+    /// Returns `true` if this stream has already been cancelled or the writer is closed.
+    pub fn is_cancelled(&self) -> bool {
+        let guard = self
+            .bulk
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.closed {
+            return true;
+        }
+        match guard.streams.get(&self.stream_id) {
+            Some(stream) => stream.cancelled,
+            None => true,
+        }
+    }
+
     /// Send raw bytes on this stream, chunking at `chunk_size` and backpressuring when
     /// the local buffer is full.
     pub async fn send_bytes(&mut self, mut data: &[u8]) -> Result<(), WriteQueueError> {
@@ -1247,6 +1378,7 @@ impl Drop for OutboundStreamSender {
 async fn run_frame_writer<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut high_rx: mpsc::Receiver<Frame>,
+    stream_cancels: Arc<Mutex<PendingStreamCancels>>,
     window_updates: Arc<Mutex<PendingWindowUpdates>>,
     bulk: Arc<Mutex<BulkStreamsState>>,
     wake: Arc<Notify>,
@@ -1255,8 +1387,16 @@ async fn run_frame_writer<W: AsyncWrite + Unpin>(
     let mut high_closed = false;
 
     let res = 'writer: loop {
-        // 1. Always drain coalesced WindowUpdates and all ready high-priority control frames first.
+        // 1. Always drain coalesced CancelStreams, WindowUpdates, and all ready high-priority
+        //    control frames first.
         let mut wrote_any_high = false;
+        while let Some(stream_id) = pop_next_stream_cancel(&stream_cancels) {
+            let frame = Frame::cancel_stream(stream_id);
+            if let Err(err) = write_frame(&mut writer, &frame, max_frame_bytes).await {
+                break 'writer Err(err);
+            }
+            wrote_any_high = true;
+        }
         while let Some((stream_id, delta)) = pop_next_window_update(&window_updates) {
             let frame = Frame::window_update(stream_id, delta);
             if let Err(err) = write_frame(&mut writer, &frame, max_frame_bytes).await {
@@ -1301,7 +1441,13 @@ async fn run_frame_writer<W: AsyncWrite + Unpin>(
         }
 
         if high_closed {
-            // Check if any window updates or bulk streams still have pending work; if not, exit cleanly.
+            // Check if any cancels, window updates, or bulk streams still have pending work.
+            let has_pending_stream_cancels = {
+                let guard = stream_cancels
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                !guard.order.is_empty()
+            };
             let has_pending_window_updates = {
                 let guard = window_updates
                     .lock()
@@ -1314,12 +1460,12 @@ async fn run_frame_writer<W: AsyncWrite + Unpin>(
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 !guard.streams.is_empty()
             };
-            if !has_pending_window_updates && !has_active_streams {
+            if !has_pending_stream_cancels && !has_pending_window_updates && !has_active_streams {
                 break 'writer Ok(());
             }
         }
 
-        // 3. Wait for either a high-priority frame, coalesced WindowUpdate, or bulk wakeup/credit.
+        // 3. Wait for either a high-priority frame, coalesced control frame, or bulk wakeup/credit.
         let notified = wake.notified();
         tokio::select! {
             biased;
@@ -1342,7 +1488,15 @@ async fn run_frame_writer<W: AsyncWrite + Unpin>(
         }
     };
 
-    // Mark window-update and bulk state closed so any blocked producers wake up immediately.
+    // Mark cancel, window-update, and bulk state closed so any blocked producers wake up immediately.
+    {
+        let mut sc = stream_cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sc.closed = true;
+        sc.set.clear();
+        sc.order.clear();
+    }
     {
         let mut wu = window_updates
             .lock()
@@ -1364,6 +1518,18 @@ async fn run_frame_writer<W: AsyncWrite + Unpin>(
     }
     let _ = writer.shutdown().await;
     res
+}
+
+fn pop_next_stream_cancel(stream_cancels: &Arc<Mutex<PendingStreamCancels>>) -> Option<u64> {
+    let mut guard = stream_cancels
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    while let Some(stream_id) = guard.order.pop_front() {
+        if guard.set.remove(&stream_id) {
+            return Some(stream_id);
+        }
+    }
+    None
 }
 
 fn pop_next_window_update(window_updates: &Arc<Mutex<PendingWindowUpdates>>) -> Option<(u64, u32)> {
@@ -1548,6 +1714,100 @@ mod tests {
         let err = serde_json::from_str::<HelperEvent>(bad_event)
             .expect_err("HelperEvent must reject unknown fields");
         assert!(err.to_string().contains("unknown field"), "unexpected err: {err}");
+
+        // Nested unknown fields inside TerminalInfo / TerminalAttachResponse must also be rejected.
+        let bad_pty_spawned = r#"{
+            "op":"pty_spawned",
+            "terminal":{"terminal_id":"t1","stream_name":"terminal:t1","cwd":"/tmp","cols":80,"rows":24,"alive":true,"nested_extra":1}
+        }"#;
+        let err = serde_json::from_str::<ControlResponse>(bad_pty_spawned)
+            .expect_err("ControlResponse::PtySpawned must reject unknown nested terminal fields");
+        assert!(err.to_string().contains("unknown field"), "unexpected err: {err}");
+
+        let bad_pty_list = r#"{
+            "op":"pty_list",
+            "terminals":[{"terminal_id":"t1","stream_name":"terminal:t1","cwd":"/tmp","cols":80,"rows":24,"alive":true,"nested_extra":true}]
+        }"#;
+        let err = serde_json::from_str::<ControlResponse>(bad_pty_list)
+            .expect_err("ControlResponse::PtyList must reject unknown nested terminal fields");
+        assert!(err.to_string().contains("unknown field"), "unexpected err: {err}");
+
+        let bad_pty_attach = r#"{
+            "op":"pty_attach",
+            "terminal":{"terminal_id":"t1","stream_name":"terminal:t1","cwd":"/tmp","cols":80,"rows":24,"alive":true,"nested_extra":"x"},
+            "scrollback_base64":"",
+            "scrollback_seq":0
+        }"#;
+        let err = serde_json::from_str::<ControlResponse>(bad_pty_attach)
+            .expect_err("ControlResponse::PtyAttach must reject unknown nested terminal fields");
+        assert!(err.to_string().contains("unknown field"), "unexpected err: {err}");
+    }
+
+    #[tokio::test]
+    async fn protocol_version_is_v2_and_rejects_v1_ready_marker() {
+        assert_eq!(HELPER_PROTOCOL_VERSION, 2);
+        let legacy_marker = b"PT-SSH-HELPER-READY v1\n".to_vec();
+        let mut reader = BufReader::new(std::io::Cursor::new(legacy_marker));
+        let err = read_ready_marker(&mut reader, MAX_BANNER_BYTES)
+            .await
+            .expect_err("legacy v1 ready marker must be rejected");
+        assert!(matches!(
+            err,
+            ProtocolError::ProtocolMismatch {
+                expected: 2,
+                actual: 1,
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancel_stream_coalesces_and_is_never_dropped_under_outbound_backpressure() {
+        let (mut reader_end, writer_end) = tokio::io::duplex(32);
+        let (fw, writer_handle) = FrameWriter::spawn(writer_end, MAX_FRAME_BYTES);
+
+        let mut queued_pings = 0usize;
+        let payload = vec![0x42u8; 64];
+        loop {
+            let frame = Frame::new(FrameKind::ControlRequest, queued_pings as u64 + 1, payload.clone());
+            if fw.try_send_high(frame).is_err() {
+                break;
+            }
+            queued_pings += 1;
+            if queued_pings > HIGH_PRIORITY_QUEUE_CAPACITY + 64 {
+                panic!("expected high-priority queue to saturate under backpressure");
+            }
+        }
+        assert!(queued_pings >= HIGH_PRIORITY_QUEUE_CAPACITY);
+
+        // Even while high_tx is completely full, queue_cancel_stream must never drop cancellations.
+        fw.queue_cancel_stream(7)
+            .expect("first cancel_stream must succeed under backpressure");
+        fw.queue_cancel_stream(7)
+            .expect("duplicate cancel_stream must coalesce");
+        fw.queue_cancel_stream(9)
+            .expect("independent cancel_stream must succeed");
+
+        drop(fw);
+
+        let mut cancelled_ids = Vec::new();
+        let mut seen_pings = 0usize;
+        while let Some(frame) = read_frame(&mut reader_end, MAX_FRAME_BYTES)
+            .await
+            .expect("read frame")
+        {
+            match frame.kind {
+                FrameKind::CancelStream => cancelled_ids.push(frame.id),
+                FrameKind::ControlRequest => seen_pings += 1,
+                other => panic!("unexpected frame kind: {other:?}"),
+            }
+        }
+
+        writer_handle
+            .await
+            .expect("writer task join")
+            .expect("writer task ok");
+        assert_eq!(cancelled_ids, vec![7, 9]);
+        assert_eq!(seen_pings, queued_pings);
     }
 
     #[tokio::test]
