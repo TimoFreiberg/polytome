@@ -14,6 +14,9 @@ use axum::{
     Router,
 };
 use pt_bridge::SandboxContentKind;
+use pt_host::artifact_policy::{
+    check_allowed, resolve_subasset, ArtifactPolicy, SubassetError, MAX_ARTIFACT_BYTES,
+};
 
 use crate::core::Inner;
 
@@ -288,17 +291,8 @@ pub(crate) enum TicketTarget {
 
 #[derive(Debug, Clone)]
 pub(crate) enum FilePayload {
-    Local(LocalFilePolicy),
+    Local(ArtifactPolicy),
     InMemory { bytes: Vec<u8> },
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct LocalFilePolicy {
-    pub path: PathBuf,
-    pub main_roots: Vec<PathBuf>,
-    pub subasset_roots: Vec<PathBuf>,
-    pub deny_prefixes: Vec<PathBuf>,
-    pub scratch_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -540,8 +534,6 @@ fn artifact_html(state: &TicketState, html: &str, head: bool) -> Response {
     html_response(StatusCode::OK, body, head, FILE_CSP)
 }
 
-pub(crate) const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
-
 async fn read_artifact(path: PathBuf) -> Result<Vec<u8>, Response> {
     match tokio::task::spawn_blocking(move || {
         pt_fleet::host_fs::read_bounded(&path, MAX_ARTIFACT_BYTES)
@@ -640,76 +632,6 @@ async fn read_payload(payload: &FilePayload) -> Result<Vec<u8>, Response> {
             read_artifact(canonical).await
         }
     }
-}
-
-enum SubassetError {
-    Denied,
-    Missing,
-}
-
-fn resolve_subasset(policy: &LocalFilePolicy, subpath: &str) -> Result<PathBuf, SubassetError> {
-    if subpath.is_empty() || subpath.contains('\0') || subpath.contains('\\') {
-        return Err(SubassetError::Denied);
-    }
-    let relative = Path::new(subpath);
-    for component in relative.components() {
-        match component {
-            Component::Normal(name) => {
-                if name
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case("credential.json")
-                {
-                    return Err(SubassetError::Denied);
-                }
-            }
-            Component::CurDir => {}
-            _ => return Err(SubassetError::Denied),
-        }
-    }
-    let Some(root) = policy.subasset_roots.first() else {
-        return Err(SubassetError::Missing);
-    };
-    let candidate = root.join(relative);
-    let canonical = std::fs::canonicalize(&candidate).map_err(|_| SubassetError::Missing)?;
-    if !canonical.is_file() {
-        return Err(SubassetError::Missing);
-    }
-    check_allowed(
-        &canonical,
-        &policy.subasset_roots,
-        &policy.deny_prefixes,
-        policy.scratch_root.as_deref(),
-    )
-    .map_err(|_| SubassetError::Denied)?;
-    Ok(canonical)
-}
-
-pub(crate) fn check_allowed(
-    candidate: &Path,
-    roots: &[PathBuf],
-    deny_prefixes: &[PathBuf],
-    scratch_root: Option<&Path>,
-) -> Result<(), ()> {
-    if candidate.components().any(|component| match component {
-        Component::Normal(name) => name
-            .to_string_lossy()
-            .eq_ignore_ascii_case("credential.json"),
-        _ => false,
-    }) {
-        return Err(());
-    }
-    if !roots.iter().any(|root| candidate.starts_with(root)) {
-        return Err(());
-    }
-    let in_scratch = scratch_root.is_some_and(|scratch| candidate.starts_with(scratch));
-    if !in_scratch
-        && deny_prefixes
-            .iter()
-            .any(|prefix| candidate.starts_with(prefix))
-    {
-        return Err(());
-    }
-    Ok(())
 }
 
 async fn serve_plugin(
@@ -1295,7 +1217,7 @@ mod tests {
         (format!("http://127.0.0.1:{port}"), state, handle)
     }
 
-    fn html_ticket(policy: LocalFilePolicy, overlay: bool) -> TicketState {
+    fn html_ticket(policy: ArtifactPolicy, overlay: bool) -> TicketState {
         TicketState {
             frame_nonce: "nonce-test".to_string(),
             enable_pointing_overlay: overlay,
@@ -1423,7 +1345,7 @@ mod tests {
         let main_roots = vec![c_project.clone(), c_scratch.clone()];
         let mk = |path, sub_root, overlay| {
             html_ticket(
-                LocalFilePolicy {
+                ArtifactPolicy {
                     path,
                     main_roots: main_roots.clone(),
                     subasset_roots: vec![sub_root],
@@ -1523,7 +1445,7 @@ mod tests {
             std::fs::canonicalize(&sessions_v1).unwrap(),
         ];
         let main_roots = vec![c_project.clone(), c_scratch.clone()];
-        let mk_policy = |path, sub_root| LocalFilePolicy {
+        let mk_policy = |path, sub_root| ArtifactPolicy {
             path,
             main_roots: main_roots.clone(),
             subasset_roots: vec![sub_root],
@@ -1693,7 +1615,7 @@ mod tests {
         .unwrap();
 
         let c_project = std::fs::canonicalize(&project).unwrap();
-        let policy = LocalFilePolicy {
+        let policy = ArtifactPolicy {
             path: widget_html,
             main_roots: vec![c_project.clone()],
             subasset_roots: vec![c_project],

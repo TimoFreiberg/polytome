@@ -6,6 +6,7 @@ members = [
     "crates/pt-sim",
     "crates/pt-client",
     "crates/pt-fleet",
+    "crates/pt-host",
     "crates/pt-core",
     "crates/pt-headless-host",
     "crates/pt-remote-host",

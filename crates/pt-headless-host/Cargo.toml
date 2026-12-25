@@ -9,6 +9,7 @@ anyhow = "1"
 axum = { workspace = true, features = ["ws"] }
 clap.workspace = true
 pt-core = { path = "../pt-core" }
+pt-host = { path = "../pt-host" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

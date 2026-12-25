@@ -949,34 +949,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[tokio::test]
-    async fn core_rpc_watch_lifecycle_and_ssh_unsupported_remote() {
-        let (root, state_dir, data_dir) = (temp_dir("rpc"), temp_dir("state"), temp_dir("data"));
-        std::fs::write(root.join("readme.md"), "hello\n").unwrap();
-        let core = crate::Core::with_options(crate::CoreOptions {
-            state_dir_override: Some(state_dir.clone()),
-            polytoken_data_dir_override: Some(data_dir.clone()),
-            ..Default::default()
-        }).await.unwrap();
-
-        let ssh = core.rpc(serde_json::json!({ "type": "fs_watch_start", "host_id": "ssh:mac", "project_root": "/srv", "paths": [""] })).await;
-        assert_eq!((ssh["ok"].as_bool(), ssh["error"]["code"].as_str()), (Some(false), Some("unsupported_remote")));
-
-        let esc = core.rpc(serde_json::json!({ "type": "fs_watch_start", "host_id": "local", "project_root": root.to_string_lossy(), "paths": ["../x"] })).await;
-        assert_eq!((esc["ok"].as_bool(), esc["error"]["code"].as_str()), (Some(false), Some("path_outside_root")));
-
-        let start = core.rpc(serde_json::json!({ "type": "fs_watch_start", "host_id": "local", "project_root": root.to_string_lossy(), "paths": ["", "readme.md"] })).await;
-        assert_eq!(start["ok"], true);
-        let (wid, stream) = (start["data"]["watch_id"].as_str().unwrap(), start["data"]["stream_name"].as_str().unwrap());
-        let mut sub = core.streams().subscribe(stream);
-        assert_eq!(core.rpc(serde_json::json!({ "type": "fs_watch_update", "watch_id": wid, "paths": ["readme.md"] })).await["ok"], true);
-        assert_eq!(core.rpc(serde_json::json!({ "type": "fs_watch_stop", "watch_id": wid })).await["ok"], true);
-        assert!(matches!(tokio::time::timeout(Duration::from_secs(2), sub.recv()).await.unwrap(), Some(StreamFrame::Closed { .. })));
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(&state_dir);
-        let _ = std::fs::remove_dir_all(&data_dir);
-    }
-
     #[test]
     fn burst_cap_exceeded_clears_pending_and_sets_rescan() {
         let root = temp_dir("burst-cap");

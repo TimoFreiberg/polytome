@@ -164,7 +164,7 @@ impl PromptHistoryStore {
     /// blocking workers so a stalled lock in one project cannot block or drop
     /// prompts for other projects. Never hold the scheduler mutex across
     /// filesystem access or wait for space in a queue.
-    pub(crate) fn record_accepted(&self, project: PathBuf, text: String) {
+    pub fn record_accepted(&self, project: PathBuf, text: String) {
         let key = project_history_key(&project);
         let should_spawn = {
             let mut scheduler = self.pending.lock().expect("history queue");

@@ -11,11 +11,10 @@ base64 = "0.22"
 http.workspace = true
 ignore = "0.4"
 lol_html = "2"
-notify = "8"
-portable-pty = "0.9"
 pt-bridge = { path = "../pt-bridge" }
 pt-client = { path = "../pt-client" }
 pt-fleet = { path = "../pt-fleet" }
+pt-host = { path = "../pt-host" }
 pt-wire.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde.workspace = true

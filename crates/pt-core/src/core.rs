@@ -58,21 +58,26 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
 
+use pt_host::artifact_policy::{
+    self, has_credential_component, normalize_artifact_path as normalize_host_artifact_path,
+    resolve_artifact, session_scratch_root as host_session_scratch_root, ArtifactResolutionRequest,
+};
+use pt_host::config_watch::{ConfigWatcherHandle, DEFAULT_CONFIG_WATCH_DEBOUNCE};
+use pt_host::prompt_history::{ensure_local_host, PromptHistoryStore};
+use pt_host::pty::{PtyError, PtyManager};
+use pt_host::stream_hub::StreamHub;
+use pt_host::watcher::{FsWatcherManager, WatcherError};
+
 use crate::config_watch::{
-    AutoReloadCoordinator, ConfigWatcherHandle, ConfigWatcherStatus, EpochVerifyResult,
-    ManagedDaemonInstance, PendingReloadOrigin, QueuedClearOutcome, RetryOutcome,
-    DEFAULT_CONFIG_WATCH_DEBOUNCE, DEFAULT_QUEUED_RELOAD_TIMEOUT,
+    AutoReloadCoordinator, ConfigWatcherStatus, EpochVerifyResult, ManagedDaemonInstance,
+    PendingReloadOrigin, QueuedClearOutcome, RetryOutcome, DEFAULT_QUEUED_RELOAD_TIMEOUT,
 };
 
 use crate::evidence::merge_reopened_evidence;
-use crate::prompt_history::{ensure_local_host, PromptHistoryStore};
-use crate::pty::{PtyError, PtyManager};
-use crate::sandbox::{self, FilePayload, LocalFilePolicy, SandboxState, TicketState, TicketTarget};
+use crate::sandbox::{self, FilePayload, SandboxState, TicketState, TicketTarget};
 use crate::search::ConversationSearchIndex;
 use crate::store::{materialize_bundled_skills, AsyncClientStore, ReadStore, SidebarMembershipStore};
-use crate::stream_hub::StreamHub;
 use crate::themes;
-use crate::watcher::{FsWatcherManager, WatcherError};
 
 /// Payload passed to the host-registered native desktop notification handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2929,37 +2934,17 @@ async fn resolve_fs_target(
 }
 
 fn session_scratch_root(runtime: &SessionRuntime, data_dir: &Path) -> Option<PathBuf> {
-    let sessions_v1 = data_dir.join("sessions-v1");
-    runtime.session_dir.as_ref().and_then(|dir| {
-        let expected = sessions_v1
-            .canonicalize()
-            .ok()?
-            .join(&runtime.summary.session_id)
-            .join("scratch");
-        let actual = dir.join("scratch").canonicalize().ok()?;
-        (actual == expected && actual.is_dir()).then_some(actual)
-    })
+    host_session_scratch_root(
+        runtime.session_dir.as_deref(),
+        &runtime.summary.session_id,
+        data_dir,
+    )
 }
 
 async fn resolve_fs_scratch_root(inner: &Arc<Inner>, target: &FsTarget) -> Option<PathBuf> {
     let key = target.session_key.as_deref()?;
     let runtime = current_runtime(inner, key).await.ok()?;
     session_scratch_root(&runtime, &inner.polytoken_data_dir)
-}
-
-fn has_credential_component(path: &Path) -> bool {
-    path.components().any(|c| match c {
-        Component::Normal(name) => name
-            .to_string_lossy()
-            .eq_ignore_ascii_case("credential.json"),
-        _ => false,
-    })
-}
-
-fn is_html_artifact_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "html" | "htm" | "xhtml"))
 }
 
 fn resolve_local_abs_file(raw_path: &str, state_dir: &Path) -> Result<PathBuf, RpcError> {
@@ -9967,7 +9952,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             } else {
                 Vec::new()
             };
-            let resp = crate::file_links::resolve_transcript_paths(
+            let resp = pt_host::file_links::resolve_transcript_paths(
                 &host,
                 &root,
                 &evidence,
@@ -11364,17 +11349,11 @@ async fn open_artifact_ticket(
                     &path,
                 )?;
                 let (content_kind, layout, raw_text) =
-                    sandbox::classify_file(&resolved.path, &resolved.bytes);
-                let resolved_path = Some(resolved.path.to_string_lossy().into_owned());
+                    sandbox::classify_file(&resolved.policy.path, &resolved.bytes);
+                let resolved_path = Some(resolved.policy.path.to_string_lossy().into_owned());
                 let project_rel_path = resolved.project_rel_path;
                 let is_scratch = resolved.is_scratch;
-                let payload = FilePayload::Local(LocalFilePolicy {
-                    path: resolved.path,
-                    main_roots: resolved.main_roots,
-                    subasset_roots: resolved.subasset_roots,
-                    deny_prefixes: resolved.deny_prefixes,
-                    scratch_root: resolved.scratch_root,
-                });
+                let payload = FilePayload::Local(resolved.policy);
                 (
                     content_kind,
                     layout,
@@ -11468,50 +11447,8 @@ fn runtime_declared_cwds(runtime: &SessionRuntime) -> Vec<PathBuf> {
     paths
 }
 
-struct ResolvedLocalArtifact {
-    path: PathBuf,
-    project_rel_path: Option<String>,
-    is_scratch: bool,
-    main_roots: Vec<PathBuf>,
-    subasset_roots: Vec<PathBuf>,
-    deny_prefixes: Vec<PathBuf>,
-    scratch_root: Option<PathBuf>,
-    bytes: Vec<u8>,
-}
-
 fn normalize_artifact_path(raw: &str) -> Result<String, RpcError> {
-    let raw = raw.trim();
-    let trimmed = if let Some(uri) = raw
-        .get(..7)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("file://"))
-        .map(|_| &raw[7..])
-    {
-        let path = if let Some(after_localhost) = uri
-            .get(..10)
-            .filter(|prefix| prefix.eq_ignore_ascii_case("localhost/"))
-            .map(|_| &uri[10..])
-        {
-            after_localhost
-        } else if let Some(after_slash) = uri.strip_prefix('/') {
-            after_slash
-        } else {
-            return Err(artifact_error(
-                "invalid_artifact_path",
-                "expected a local file URI",
-            ));
-        };
-        let path = path.split(['?', '#']).next().unwrap_or_default();
-        format!("/{}", sandbox::percent_decode(&path.replace('+', "%2B")))
-    } else {
-        raw.to_string()
-    };
-    if trimmed.is_empty() || trimmed.contains('\0') {
-        return Err(artifact_error(
-            "invalid_artifact_path",
-            "artifact path is empty or invalid",
-        ));
-    }
-    Ok(trimmed)
+    normalize_host_artifact_path(raw).map_err(|err| artifact_error(err.code(), err.to_string()))
 }
 
 fn resolve_local_artifact(
@@ -11519,146 +11456,18 @@ fn resolve_local_artifact(
     state_dir: &Path,
     data_dir: &Path,
     raw: &str,
-) -> Result<ResolvedLocalArtifact, RpcError> {
-    let trimmed = normalize_artifact_path(raw)?;
-    let raw_path = Path::new(&trimmed);
-    for component in raw_path.components() {
-        if matches!(component, Component::ParentDir) {
-            return Err(artifact_error(
-                "artifact_access_denied",
-                "path traversal is not allowed",
-            ));
-        }
-    }
-    // Only the literal scratch directory of this session may bypass the
-    // sessions-v1 deny rule. Never promote a symlink target to a trusted root.
-    let sessions_v1 = data_dir.join("sessions-v1");
-    let scratch_root = session_scratch_root(runtime, data_dir);
-    let canonical_project_root = (!runtime.summary.project_path.trim().is_empty())
-        .then(|| PathBuf::from(&runtime.summary.project_path))
-        .and_then(|root| std::fs::canonicalize(root).ok());
-    let mut root_paths = Vec::new();
-    if !runtime.summary.project_path.trim().is_empty() {
-        root_paths.push(PathBuf::from(&runtime.summary.project_path));
-    }
-    for cwd in runtime_declared_cwds(runtime) {
-        if !root_paths.contains(&cwd) {
-            root_paths.push(cwd);
-        }
-    }
-    let mut main_roots = Vec::new();
-    for root_path in &root_paths {
-        let Ok(canonical) = std::fs::canonicalize(root_path) else {
-            continue;
-        };
-        if !main_roots.contains(&canonical) {
-            main_roots.push(canonical);
-        }
-    }
-    if let Some(scratch) = &scratch_root {
-        main_roots.push(scratch.clone());
-        root_paths.insert(0, scratch.clone());
-    }
-    let deny_prefixes = vec![
-        std::fs::canonicalize(state_dir).unwrap_or_else(|_| absolute_path(state_dir)),
-        std::fs::canonicalize(&sessions_v1).unwrap_or_else(|_| absolute_path(&sessions_v1)),
-    ];
-    let candidates: Vec<PathBuf> = if raw_path.is_absolute() {
-        vec![raw_path.to_path_buf()]
-    } else {
-        let mut paths = Vec::new();
-        if let (Some(scratch), Ok(relative)) = (&scratch_root, raw_path.strip_prefix("scratch")) {
-            if !relative.as_os_str().is_empty() {
-                paths.push(scratch.join(relative));
-            }
-        }
-        paths.extend(root_paths.iter().map(|root| root.join(raw_path)));
-        paths
+) -> Result<artifact_policy::ResolvedArtifact, RpcError> {
+    let declared_cwds = runtime_declared_cwds(runtime);
+    let req = ArtifactResolutionRequest {
+        project_path: &runtime.summary.project_path,
+        declared_cwds: &declared_cwds,
+        session_dir: runtime.session_dir.as_deref(),
+        session_id: &runtime.summary.session_id,
+        data_dir,
+        deny_dirs: &[state_dir],
+        raw_path: raw,
     };
-    let mut last_error: Option<String> = None;
-    for candidate in candidates {
-        let canonical = match std::fs::canonicalize(&candidate) {
-            Ok(path) => path,
-            Err(error) => {
-                last_error = Some(error.to_string());
-                continue;
-            }
-        };
-        if !canonical.is_file() {
-            last_error = Some("artifact is not a regular file".to_string());
-            continue;
-        }
-        if sandbox::check_allowed(
-            &canonical,
-            &main_roots,
-            &deny_prefixes,
-            scratch_root.as_deref(),
-        )
-        .is_err()
-        {
-            if raw_path.is_absolute() && is_html_artifact_path(&canonical) {
-                let mut external_roots = main_roots.clone();
-                external_roots.push(canonical.clone());
-                if sandbox::check_allowed(
-                    &canonical,
-                    &external_roots,
-                    &deny_prefixes,
-                    scratch_root.as_deref(),
-                )
-                .is_ok()
-                {
-                    main_roots = external_roots;
-                } else {
-                    return Err(artifact_error(
-                        "artifact_access_denied",
-                        "artifact path is outside allowed roots",
-                    ));
-                }
-            } else {
-                return Err(artifact_error(
-                    "artifact_access_denied",
-                    "artifact path is outside allowed roots",
-                ));
-            }
-        }
-        let bytes = pt_fleet::host_fs::read_bounded(&canonical, sandbox::MAX_ARTIFACT_BYTES)
-            .map_err(|error| artifact_error("artifact_read_failed", error.to_string()))?;
-        let is_scratch = scratch_root
-            .as_ref()
-            .is_some_and(|root| canonical.starts_with(root));
-        let project_rel_path = if is_scratch {
-            None
-        } else {
-            canonical_project_root
-                .as_ref()
-                .and_then(|root| canonical.strip_prefix(root).ok())
-                .map(|rel| {
-                    rel.components()
-                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join("/")
-                })
-                .filter(|rel| !rel.is_empty())
-        };
-        let subasset_root = canonical
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| canonical.clone());
-        return Ok(ResolvedLocalArtifact {
-            path: canonical,
-            project_rel_path,
-            is_scratch,
-            main_roots,
-            subasset_roots: vec![subasset_root],
-            deny_prefixes,
-            scratch_root,
-            bytes,
-        });
-    }
-    Err(artifact_error(
-        "artifact_not_found",
-        last_error.unwrap_or_else(|| "artifact file not found".to_string()),
-    ))
+    resolve_artifact(&req).map_err(|err| artifact_error(err.code(), err.to_string()))
 }
 
 fn shell_path_expr(path: &str) -> String {

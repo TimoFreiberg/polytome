@@ -223,7 +223,7 @@ async fn bootstrap_streaming_and_durable_client_store() {
     );
     let mut events = core.subscribe();
     // A competing history writer must not delay the daemon acknowledgement.
-    let history = pt_core::prompt_history::PromptHistoryStore::from_core_dirs(Some(&data_dir), None);
+    let history = pt_host::prompt_history::PromptHistoryStore::from_core_dirs(Some(&data_dir), None);
     let history_path = history.history_file_path(&project_dir).unwrap();
     let parent = history_path.parent().unwrap();
     std::fs::create_dir_all(parent).unwrap();
@@ -5333,4 +5333,70 @@ async fn local_live_session_enriches_missing_history_timestamps_from_log_jsonl()
     assert_eq!(transcript[0]["ended_at_ms"], json!(expected_t1));
     assert_eq!(transcript[1]["turn_id"], json!("p-ts-2"));
     assert_eq!(transcript[1]["ended_at_ms"], json!(expected_t2));
+}
+
+#[tokio::test]
+async fn core_rpc_watch_lifecycle_and_ssh_unsupported_remote() {
+    let mk_tmp = |label: &str| {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-watcher-{label}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    };
+    let (root, state_dir, data_dir) = (mk_tmp("rpc"), mk_tmp("state"), mk_tmp("data"));
+    std::fs::write(root.join("readme.md"), "hello\n").unwrap();
+    let core = Core::with_options(CoreOptions {
+        state_dir_override: Some(state_dir.clone()),
+        polytoken_data_dir_override: Some(data_dir.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let ssh = core
+        .rpc(serde_json::json!({ "type": "fs_watch_start", "host_id": "ssh:mac", "project_root": "/srv", "paths": [""] }))
+        .await;
+    assert_eq!(
+        (ssh["ok"].as_bool(), ssh["error"]["code"].as_str()),
+        (Some(false), Some("unsupported_remote"))
+    );
+
+    let esc = core
+        .rpc(serde_json::json!({ "type": "fs_watch_start", "host_id": "local", "project_root": root.to_string_lossy(), "paths": ["../x"] }))
+        .await;
+    assert_eq!(
+        (esc["ok"].as_bool(), esc["error"]["code"].as_str()),
+        (Some(false), Some("path_outside_root"))
+    );
+
+    let start = core
+        .rpc(serde_json::json!({ "type": "fs_watch_start", "host_id": "local", "project_root": root.to_string_lossy(), "paths": ["", "readme.md"] }))
+        .await;
+    assert_eq!(start["ok"], true);
+    let (wid, stream) = (
+        start["data"]["watch_id"].as_str().unwrap(),
+        start["data"]["stream_name"].as_str().unwrap(),
+    );
+    let mut sub = core.streams().subscribe(stream);
+    assert_eq!(
+        core.rpc(serde_json::json!({ "type": "fs_watch_update", "watch_id": wid, "paths": ["readme.md"] }))
+            .await["ok"],
+        true
+    );
+    assert_eq!(
+        core.rpc(serde_json::json!({ "type": "fs_watch_stop", "watch_id": wid }))
+            .await["ok"],
+        true
+    );
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .unwrap(),
+        Some(pt_core::StreamFrame::Closed { .. })
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&state_dir);
+    let _ = std::fs::remove_dir_all(&data_dir);
 }

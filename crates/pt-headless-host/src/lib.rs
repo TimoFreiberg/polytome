@@ -1,6 +1,7 @@
 //! WebSocket transport shared by the development and remote hosts.
 use axum::extract::ws::{Message, WebSocket};
-use pt_core::{Core, StreamFrame, StreamHub};
+use pt_core::{Core, StreamFrame};
+use pt_host::StreamHub;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -978,7 +979,7 @@ mod tests {
         let (out_tx, mut out_rx) = mpsc::channel::<Message>(32);
         let (_events_tx, events_rx) = broadcast::channel::<Value>(8);
         let streams = StreamHub::new();
-        let watcher = Arc::new(pt_core::FsWatcherManager::with_debounce(
+        let watcher = Arc::new(pt_host::FsWatcherManager::with_debounce(
             streams.clone(),
             Duration::from_millis(50),
         ));

@@ -3087,11 +3087,10 @@ dependencies = [
  "ignore",
  "libc",
  "lol_html",
- "notify",
- "portable-pty",
  "pt-bridge",
  "pt-client",
  "pt-fleet",
+ "pt-host",
  "pt-sim",
  "pt-wire",
  "reqwest 0.12.28",
@@ -3133,11 +3132,31 @@ dependencies = [
  "axum",
  "clap",
  "pt-core",
+ "pt-host",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tokio",
  "tower-http",
+ "uuid",
+]
+
+[[package]]
+name = "pt-host"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "libc",
+ "notify",
+ "portable-pty",
+ "pt-bridge",
+ "pt-client",
+ "pt-fleet",
+ "pt-wire",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
  "uuid",
 ]
 
