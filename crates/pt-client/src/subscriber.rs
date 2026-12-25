@@ -18,7 +18,7 @@ use crate::activity::SessionActivityMachine;
 use crate::client::{fetch_history_tail, DaemonClient, Fetched};
 use crate::error::ClientError;
 use crate::reducer::{
-    extract_log_jsonl_timestamps, needs_log_timestamp_fallback, parse_diff_preview_value,
+    extract_log_jsonl_timestamps_from_path, needs_log_timestamp_fallback, parse_diff_preview_value,
     BaselineHistoryTruncation, BaselineInput, HistoryTimestampFallbacks, LoadOlderHistoryError,
     ProjectedToolResultMeta, SessionMetadata, SessionReducer, DEFAULT_MAX_RETAINED_TURNS,
     DEFAULT_OLDER_HISTORY_PAGE_TURNS, DEFAULT_SNAPSHOT_WINDOW_TURNS,
@@ -508,14 +508,9 @@ impl SessionSubscriber {
 
         let timestamp_fallbacks = match self.local_log_path.clone() {
             Some(path) if needs_log_timestamp_fallback(&history_items) => {
-                tokio::task::spawn_blocking(move || {
-                    std::fs::read_to_string(&path)
-                        .ok()
-                        .map(|raw| extract_log_jsonl_timestamps(&raw))
-                        .unwrap_or_default()
-                })
-                .await
-                .unwrap_or_default()
+                tokio::task::spawn_blocking(move || extract_log_jsonl_timestamps_from_path(&path))
+                    .await
+                    .unwrap_or_default()
             }
             _ => HistoryTimestampFallbacks::default(),
         };

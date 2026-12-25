@@ -198,6 +198,80 @@ test("completed end-turn agent messages render bottom-left relative timestamp, h
     expect(layout.sameRow).toBe(true);
   }
 
+  // Resting copy icon must meet WCAG 3:1 non-text contrast in both dark and light themes.
+  for (const variant of ["dark", "light"] as const) {
+    await page.emulateMedia({ colorScheme: variant });
+    await expect(page.locator(".shell")).toHaveAttribute(
+      "data-variant",
+      variant,
+    );
+
+    const contrast = await page
+      .locator('[data-turn="t-mins"] .answer-meta button.msg-action[data-copy-kind="answer"]')
+      .evaluate((el) => {
+        function parseRgba(
+          str: string,
+        ): [number, number, number, number] {
+          const m = str.match(
+            /rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/,
+          );
+          if (!m) throw new Error(`Unparseable color: ${str}`);
+          return [
+            Number(m[1]),
+            Number(m[2]),
+            Number(m[3]),
+            m[4] === undefined ? 1 : Number(m[4]),
+          ];
+        }
+        function relativeLuminance(rgb: readonly [number, number, number]): number {
+          const lin = rgb.map((c) => {
+            const v = c / 255;
+            return v <= 0.04045
+              ? v / 12.92
+              : Math.pow((v + 0.055) / 1.055, 2.4);
+          });
+          return 0.2126 * lin[0]! + 0.7152 * lin[1]! + 0.0722 * lin[2]!;
+        }
+        function contrastRatio(
+          a: readonly [number, number, number],
+          b: readonly [number, number, number],
+        ): number {
+          const la = relativeLuminance(a);
+          const lb = relativeLuminance(b);
+          return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+        }
+
+        // Resolve effective opaque background by walking up ancestors.
+        let bg: [number, number, number] = [255, 255, 255];
+        for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+          const [r, g, b, a] = parseRgba(getComputedStyle(cur).backgroundColor);
+          if (a >= 0.999) {
+            bg = [r, g, b];
+            break;
+          }
+        }
+
+        const style = getComputedStyle(el);
+        const [fr, fg, fb, fa] = parseRgba(style.color);
+        const opacity = Number.parseFloat(style.opacity);
+        const effectiveAlpha = fa * opacity;
+        const composited: [number, number, number] = [
+          fr * effectiveAlpha + bg[0] * (1 - effectiveAlpha),
+          fg * effectiveAlpha + bg[1] * (1 - effectiveAlpha),
+          fb * effectiveAlpha + bg[2] * (1 - effectiveAlpha),
+        ];
+
+        return {
+          opacity,
+          ratio: contrastRatio(composited, bg),
+        };
+      });
+
+    expect(contrast.opacity).toBeGreaterThan(0);
+    expect(contrast.opacity).toBeLessThan(1);
+    expect(contrast.ratio).toBeGreaterThanOrEqual(3.0);
+  }
+
   // Hovering the answer raises the copy button to full opacity (1).
   const minsWrap = page.locator('[data-turn="t-mins"] .answer-wrap');
   await minsWrap.hover();
