@@ -352,8 +352,22 @@ function SuggestionIcon(props: { item: SuggestionItem }) {
 }
 
 function draftSignature(payload: DraftPayload): string {
+  const canonicalParts: DraftPart[] = [];
+  for (const part of payload.parts) {
+    if (typeof part === "string") {
+      if (part.length === 0) continue;
+      const prev = canonicalParts[canonicalParts.length - 1];
+      if (typeof prev === "string") {
+        canonicalParts[canonicalParts.length - 1] = prev + part;
+      } else {
+        canonicalParts.push(part);
+      }
+    } else {
+      canonicalParts.push(part);
+    }
+  }
   return JSON.stringify({
-    parts: payload.parts,
+    parts: canonicalParts,
     images: payload.images.map((i) => `${i.media_type}:${i.data_base64.length}:${i.data_base64.slice(0, 24)}`),
   });
 }
@@ -1071,12 +1085,9 @@ export function Composer(p: {
     targetOffset: number,
   ): number | null {
     if (!el || !el.contains(targetNode)) return null;
-    if (surface) {
-      [targetNode, targetOffset] = surface.sourcePoint(
-        targetNode,
-        targetOffset,
-      );
-    }
+    // Walk the live editor DOM directly (including decorated [data-composer-run]
+    // spans) rather than mapping through surface.sourcePoint, which returns the
+    // detached original Text node before surface.prepare() unwraps it.
     let total = 0;
     let found = false;
     function walk(node: Node): boolean {

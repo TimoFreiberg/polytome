@@ -1677,3 +1677,142 @@ test("IME composition inside a nested textarea does not wedge outer composer hig
   await expect(composer.locator(".cm-md-strong")).toHaveText("**bold**");
   await expect(composer.locator(".composer-ref")).toHaveText("@src/main.rs");
 });
+
+test("consecutive chip drag moves across prose undo and redo cleanly in both directions", async ({
+  page,
+}) => {
+  const { composer, sentPrompts } = await setupIgnoredMock(page);
+  const pasted = "P".repeat(900);
+  await composer.click();
+  await page.keyboard.insertText("ab");
+  await pasteText(composer, pasted);
+  await page.keyboard.insertText("cd");
+
+  const chip = composer.locator("[data-paste-chip]");
+  await expect(chip).toHaveCount(1);
+
+  const readLayout = () =>
+    composer.evaluate((el) =>
+      Array.from(el.childNodes)
+        .map((n) =>
+          n instanceof HTMLElement && n.matches("[data-paste-chip]")
+            ? "[chip]"
+            : n.textContent || "",
+        )
+        .join(""),
+    );
+
+  await expect.poll(readLayout).toBe("ab[chip]cd");
+
+  const box = (await composer.boundingBox())!;
+  const endPos = await composer.evaluate((el) => {
+    const r = document.createRange();
+    r.selectNodeContents(el.lastChild!);
+    const rect = r.getBoundingClientRect();
+    return { x: rect.right + 12, y: rect.top + rect.height / 2 };
+  });
+  await chip.dragTo(composer, {
+    targetPosition: {
+      x: Math.min(box.width - 4, endPos.x - box.x),
+      y: endPos.y - box.y,
+    },
+  });
+  await expect.poll(readLayout).toBe("abcd[chip]");
+
+  const startPos = await composer.evaluate((el) => {
+    const firstText = el.firstChild as Text;
+    const r = document.createRange();
+    r.setStart(firstText, 0);
+    r.setEnd(firstText, 1);
+    const rect = r.getBoundingClientRect();
+    return { x: rect.left + rect.width * 0.1, y: rect.top + rect.height / 2 };
+  });
+  await chip.dragTo(composer, {
+    targetPosition: {
+      x: Math.max(1, startPos.x - box.x),
+      y: startPos.y - box.y,
+    },
+  });
+  await expect.poll(readLayout).toBe("[chip]abcd");
+
+  // Undo twice: [chip]abcd -> abcd[chip] -> ab[chip]cd.
+  await composer.focus();
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect.poll(readLayout).toBe("abcd[chip]");
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect.poll(readLayout).toBe("ab[chip]cd");
+
+  // Redo twice: ab[chip]cd -> abcd[chip] -> [chip]abcd.
+  await page.keyboard.press("ControlOrMeta+Shift+z");
+  await expect.poll(readLayout).toBe("abcd[chip]");
+  await page.keyboard.press("ControlOrMeta+Shift+z");
+  await expect.poll(readLayout).toBe("[chip]abcd");
+
+  await composer.press("Enter");
+  await expect.poll(() => sentPrompts).toEqual([{ text: pasted + "abcd" }]);
+});
+
+test("undoing a chip drag-move restores a selection inside decorated Markdown text", async ({
+  page,
+}) => {
+  const { composer } = await setupIgnoredMock(page);
+  const first = "A".repeat(900);
+  const second = "B".repeat(900);
+  await composer.click();
+  await page.keyboard.insertText("Check **bold** ");
+  await pasteText(composer, first);
+  await pasteText(composer, second);
+
+  const chips = composer.locator("[data-paste-chip]");
+  await expect(chips).toHaveCount(2);
+  await expect(composer.locator(".cm-md-strong")).toHaveText("**bold**");
+
+  // Select "ol" inside the decorated **bold** run before dragging the chip.
+  const selectedInRun = await composer.evaluate((el) => {
+    const strong = el.querySelector(".cm-md-strong")!;
+    const walker = document.createTreeWalker(strong, NodeFilter.SHOW_TEXT);
+    let boldText: Text | null = null;
+    for (
+      let n = walker.nextNode() as Text | null;
+      n;
+      n = walker.nextNode() as Text | null
+    ) {
+      if (n.data === "bold") {
+        boldText = n;
+        break;
+      }
+    }
+    if (!boldText) return false;
+    const r = document.createRange();
+    r.setStart(boldText, 1);
+    r.setEnd(boldText, 3);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(r);
+    return (
+      sel.toString() === "ol" &&
+      !!boldText.parentElement?.closest("[data-composer-run]")
+    );
+  });
+  expect(selectedInRun).toBe(true);
+  await composer.dispatchEvent("keyup");
+
+  // Drag the second folded paste before the first.
+  await chips.last().dragTo(chips.first(), { targetPosition: { x: 5, y: 8 } });
+  await chips.first().locator("[data-paste-toggle]").click();
+  await expect(chips.first().locator("textarea")).toHaveValue(second);
+  await chips.first().locator("[data-paste-toggle]").click();
+
+  // Undo the drag move and verify the selection inside **bold** is restored
+  // rather than collapsing to the end of the composer.
+  await composer.focus();
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(chips).toHaveCount(2);
+  await expect
+    .poll(() => page.evaluate(() => window.getSelection()?.toString() ?? ""))
+    .toBe("ol");
+
+  // Typing replaces the restored "ol" selection inside **bold**.
+  await page.keyboard.type("X");
+  await expect(composer.locator(".cm-md-strong")).toHaveText("**bXd**");
+});
