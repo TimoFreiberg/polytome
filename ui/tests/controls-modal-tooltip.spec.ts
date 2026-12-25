@@ -228,23 +228,28 @@ test("Session Info tab displays plugins, model options, VFS inspector, and keeps
   const infoPane = page.locator("[data-session-info-pane]");
   await expect(infoPane).toBeVisible();
 
-  // Plugins and model options are visible in Session Info; Advanced is collapsed by default.
-  await expect(infoPane).toContainText("sample-plugin");
-  await expect(infoPane).toContainText('"temperature": 0.2');
+  // Plugins and Advanced are collapsed by default.
+  const plugins = infoPane.locator('[data-si-section="plugins"]');
+  await expect(plugins).toBeVisible();
+  await expect(plugins).not.toHaveAttribute("open", "");
+  await plugins.locator("> summary").click();
+  await expect(plugins).toContainText("sample-plugin");
+
   const advanced = infoPane.locator("[data-session-advanced]");
   await expect(advanced).toBeVisible();
   await expect(advanced).not.toHaveAttribute("open", "");
 
-  // Expand Advanced: Notification autodrain is present, no duplicate Permission monitor input.
+  // Expand Advanced: Notification autodrain, model options, and VFS inspector are present; no duplicate Permission monitor input.
   await advanced.locator("> summary").click();
   await expect(advanced.getByText("Notification autodrain")).toBeVisible();
+  await expect(advanced).toContainText('"temperature": 0.2');
   await expect(advanced.getByLabel("Permission monitor")).toHaveCount(0);
   await expect(
     advanced.getByRole("button", { name: "Save monitor" }),
   ).toHaveCount(0);
 
   // VFS inspector triggers read_vfs RPC.
-  await infoPane.getByRole("button", { name: "Inspect VFS" }).click();
+  await advanced.getByRole("button", { name: "Inspect VFS" }).click();
   await expect
     .poll(() => rpcCalls.filter((c) => c.type === "read_vfs").length)
     .toBe(1);

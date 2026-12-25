@@ -10377,25 +10377,76 @@ button.danger-ghost:hover:not(:disabled) {
   display: block;
   font-size: calc(11.5px * var(--pt-font-scale, 1));
 }
-.si-refresh-btn {
-  flex: none;
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-.si-refresh-btn svg.lucide {
-  width: 14px;
-  height: 14px;
-}
 .si-draft-note {
   padding: 8px 10px;
   border-radius: var(--radius);
   background: var(--box);
   border: 1px solid var(--line);
   font-size: calc(12px * var(--pt-font-scale, 1));
+}
+.si-summary-grid {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--box) 55%, transparent);
+}
+.si-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: calc(12px * var(--pt-font-scale, 1));
+  min-width: 0;
+}
+.si-summary-row dt {
+  margin: 0;
+  flex: none;
+  font-size: calc(11.5px * var(--pt-font-scale, 1));
+}
+.si-summary-row dd {
+  margin: 0;
+  min-width: 0;
+  text-align: right;
+}
+.si-copy-cell {
+  display: flex;
+  justify-content: flex-end;
+  min-width: 0;
+}
+.si-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 1px 5px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.si-copy-btn:hover {
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+  border-color: color-mix(in srgb, var(--line) 80%, transparent);
+}
+.si-copy-icon {
+  width: 12px;
+  height: 12px;
+  color: var(--mut);
+  flex: none;
+}
+.si-copy-icon.is-ok {
+  color: var(--ok, var(--accent));
+}
+.si-mono {
+  font-family: var(--mono);
+  font-size: calc(11px * var(--pt-font-scale, 1));
 }
 .si-section {
   display: flex;
@@ -10428,6 +10479,10 @@ button.danger-ghost:hover:not(:disabled) {
   padding: 1px 6px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--fg) 7%, transparent);
+}
+.si-count.is-err {
+  color: var(--warning, var(--gold));
+  background: color-mix(in srgb, var(--warning, var(--gold)) 14%, transparent);
 }
 .si-badge {
   display: inline-flex;
@@ -10498,20 +10553,11 @@ button.danger-ghost:hover:not(:disabled) {
   border-radius: 999px;
   background: color-mix(in srgb, var(--fg) 8%, transparent);
   color: var(--mut);
+  flex: none;
 }
 .si-pill.is-err {
   color: var(--error);
   background: color-mix(in srgb, var(--error) 14%, transparent);
-}
-.si-diag-list {
-  margin: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.si-diag-list dt,
-.si-diag-list dd {
-  margin: 0;
 }
 .si-kv-row {
   display: flex;
@@ -10520,18 +10566,23 @@ button.danger-ghost:hover:not(:disabled) {
   gap: 10px;
   font-size: calc(12px * var(--pt-font-scale, 1));
 }
-.si-tool-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
+.si-inline-error {
+  align-items: center;
+  gap: 8px;
 }
-.si-tool-chip {
-  font-family: var(--mono);
-  font-size: calc(11px * var(--pt-font-scale, 1));
-  padding: 2px 6px;
-  border-radius: 4px;
-  background: color-mix(in srgb, var(--fg) 6%, transparent);
-  border: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+.si-nested-details {
+  margin-top: 4px;
+}
+.si-nested-summary {
+  cursor: pointer;
+  font-size: calc(11.5px * var(--pt-font-scale, 1));
+  user-select: none;
+}
+.si-nested-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
 }
 .si-filter-input {
   width: 100%;
@@ -10550,12 +10601,19 @@ button.danger-ghost:hover:not(:disabled) {
 .si-vfs-row {
   gap: 6px;
 }
+.si-tools-diag {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.si-collapsible-summary,
 .si-advanced-summary {
   display: flex;
   cursor: pointer;
   list-style: none;
   user-select: none;
 }
+.si-collapsible-summary::-webkit-details-marker,
 .si-advanced-summary::-webkit-details-marker {
   display: none;
 }
@@ -10563,11 +10621,14 @@ button.danger-ghost:hover:not(:disabled) {
   width: 14px;
   height: 14px;
   color: var(--mut);
+  flex: none;
   transition: transform 120ms ease;
 }
+.si-collapsible[open] > .si-collapsible-summary .si-chevron,
 .si-advanced[open] > .si-advanced-summary .si-chevron {
   transform: rotate(90deg);
 }
+.si-collapsible-body,
 .si-advanced-body {
   display: flex;
   flex-direction: column;

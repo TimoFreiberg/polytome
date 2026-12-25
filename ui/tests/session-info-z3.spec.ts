@@ -11,7 +11,18 @@ type McpServer = {
 
 async function setupSessionInfoMock(
   page: Page,
-  opts?: { mcpServers?: McpServer[]; effectiveTools?: string[] },
+  opts?: {
+    mcpServers?: McpServer[];
+    effectiveTools?: string[];
+    plugins?: Array<{ name: string; state?: string; detail?: unknown }>;
+    lspStatus?: {
+      active: unknown[];
+      installed: unknown[];
+      missing: unknown[];
+      failure_history: unknown[];
+    };
+    servedModel?: string;
+  },
 ) {
   const rpcCalls: Array<Record<string, unknown>> = [];
   const sessionKey = "local:sess-z3";
@@ -30,6 +41,19 @@ async function setupSessionInfoMock(
     "run_shell",
     "mcp__github__list_issues",
   ];
+  const currentPlugins = opts?.plugins ?? [
+    {
+      name: "polytoken-git",
+      state: "active",
+      detail: { version: "1.2.0" },
+    },
+  ];
+  const currentLspStatus = opts?.lspStatus ?? {
+    active: [{ name: "rust-analyzer", language: "rust", status: "ready" }],
+    installed: [{ name: "typescript-language-server", language: "typescript" }],
+    missing: [{ name: "pyright", language: "python" }],
+    failure_history: [],
+  };
   let catalogRev = 1;
   let failDiagnostics = false;
   let failMcp = false;
@@ -65,13 +89,7 @@ async function setupSessionInfoMock(
       { name: "researcher", description: "Read-only codebase survey" },
     ],
     mcp_servers: currentMcpServers,
-    plugins: [
-      {
-        name: "polytoken-git",
-        state: "active",
-        detail: { version: "1.2.0" },
-      },
-    ],
+    plugins: currentPlugins,
   });
 
   const makeHeader = () => ({
@@ -83,6 +101,7 @@ async function setupSessionInfoMock(
     source_control: "jj",
     active_facet: "execute",
     active_model: "anthropic/claude-sonnet-4-5",
+    served_model: opts?.servedModel ?? null,
     reasoning_effort: "high",
     model_options: { temperature: 0.2 },
     permission_monitor: "standard",
@@ -168,12 +187,7 @@ async function setupSessionInfoMock(
           });
         case "lsp_status":
           if (failDiagnostics) return fail("LSP unavailable");
-          return reply({
-            active: [{ name: "rust-analyzer", language: "rust", status: "ready" }],
-            installed: [{ name: "typescript-language-server", language: "typescript" }],
-            missing: [{ name: "pyright", language: "python" }],
-            failure_history: [],
-          });
+          return reply(currentLspStatus);
         case "get_effective_tools":
           if (failDiagnostics) return fail("Tools unavailable");
           return reply({
@@ -236,6 +250,16 @@ async function setupSessionInfoMock(
         header: { ...makeHeader(), active_facet: "plan", active_model: "other" },
       });
     },
+    recoverRuntimeDiagnostics: () => {
+      failDiagnostics = false;
+    },
+    switchFacet: (active_facet: string) => {
+      sendEvent?.({
+        type: "session_header_updated",
+        session_key: sessionKey,
+        header: { ...makeHeader(), active_facet },
+      });
+    },
     failMcpActions: () => { failMcp = true; },
     setDeferMcpCatalog: (defer: boolean) => { deferMcpCatalog = defer; },
     setHoldMcpControl: (hold: boolean) => { holdMcpControl = hold; },
@@ -285,10 +309,12 @@ test.describe("Slim Composer Footer + Session Info Tab (Z3)", () => {
     await expect(compose.locator(".compose-settings-pill")).toHaveCount(0);
   });
 
-  test("Session Info tab opens from topbar menu, Right Sidebar launcher, and Cmd+K, displaying MCP/Skills/Plugins/LSP/Effective Tools/Diagnostics", async ({
+  test("Session Info tab opens from topbar menu, Right Sidebar launcher, and Cmd+K, displaying streamlined summary, MCP, collapsed Skills/LSP/Plugins, and lazy Effective Tools in Advanced", async ({
     page,
   }) => {
-    const { rpcCalls } = await setupSessionInfoMock(page);
+    const { rpcCalls } = await setupSessionInfoMock(page, {
+      servedModel: "claude-sonnet-4-5-20250929",
+    });
 
     // 1. Open from topbar ⋯ session menu
     await page.locator("[data-session-title-actions]").click();
@@ -297,24 +323,75 @@ test.describe("Slim Composer Footer + Session Info Tab (Z3)", () => {
     const infoPane = page.locator("[data-session-info-pane]");
     await expect(infoPane).toBeVisible();
 
-    // Verify all sections & data
+    // No manual header refresh button.
+    await expect(infoPane.locator(".si-refresh-btn")).toHaveCount(0);
+    await expect(infoPane.locator("[data-session-info-refresh]")).toHaveCount(0);
+
+    // Compact metadata summary grid at top with copyable directory and session key.
+    const summary = infoPane.locator('[data-si-section="summary"]');
+    await expect(summary).toBeVisible();
+    await expect(summary).toContainText("anthropic/claude-sonnet-4-5 (high)");
+    await expect(summary).toContainText("claude-sonnet-4-5-20250929");
+    await expect(summary).toContainText("execute · Standard");
+    await expect(summary.locator('[data-si-copy="cwd"]')).toContainText("/repo/polytome");
+    await expect(summary.locator('[data-si-copy="cwd"]')).toContainText("jj");
+    await expect(summary.locator('[data-si-copy="session_key"]')).toContainText("local:sess-z3");
+
+    // MCP servers visible directly below summary.
     await expect(infoPane.locator('[data-si-section="mcp"]')).toContainText("github");
     await expect(infoPane.locator('[data-si-section="mcp"]')).toContainText("14 tools");
-    await expect(infoPane.locator('[data-si-section="skills"]')).toContainText("jj-resolve");
-    await expect(infoPane.locator('[data-si-section="skills"]')).toContainText("researcher");
-    await expect(infoPane.locator('[data-si-section="plugins"]')).toContainText("polytoken-git");
-    await expect(infoPane.locator('[data-si-section="lsp"]')).toContainText("rust-analyzer");
-    await expect(infoPane.locator('[data-si-section="tools"]')).toContainText(
-      "mcp__github__list_issues",
-    );
-    await expect(infoPane.locator('[data-si-section="diagnostics"]')).toContainText(
-      "/repo/polytome",
-    );
-    await expect(infoPane.locator('[data-si-section="diagnostics"]')).toContainText(
-      '"temperature": 0.2',
-    );
 
-    // MCP reconnect & disable work from Session Info
+    // Skills & Subagents, LSP, and Plugins are collapsed by default with count badges.
+    const skillsSection = infoPane.locator('[data-si-section="skills"]');
+    await expect(skillsSection).not.toHaveAttribute("open", "");
+    await expect(skillsSection.locator("[data-si-skills-count]")).toHaveText("2 · 1");
+
+    const lspSection = infoPane.locator('[data-si-section="lsp"]');
+    await expect(lspSection).not.toHaveAttribute("open", "");
+    await expect(lspSection.locator("[data-si-lsp-count]")).toHaveText("1 active");
+
+    const pluginsSection = infoPane.locator('[data-si-section="plugins"]');
+    await expect(pluginsSection).not.toHaveAttribute("open", "");
+    await expect(pluginsSection.locator(".si-count")).toHaveText("1");
+
+    // Top-level Effective Tools & Diagnostics sections are gone; get_effective_tools is NOT called on open.
+    await expect(infoPane.locator('[data-si-section="tools"]')).toHaveCount(0);
+    await expect(infoPane.locator('[data-si-section="diagnostics"]')).toHaveCount(0);
+    expect(rpcCalls.filter((c) => c.type === "get_effective_tools")).toHaveLength(0);
+
+    // Expand Skills & Subagents and verify compact filter input.
+    await skillsSection.locator("> summary").click();
+    const skillFilter = skillsSection.locator('input[aria-label="Filter skills and subagents"]');
+    await expect(skillFilter).toBeVisible();
+    await expect(skillsSection.locator('[data-si-skill="jj-resolve"]')).toBeVisible();
+    await expect(skillsSection.locator('[data-si-subagent="researcher"]')).toBeVisible();
+    await skillFilter.fill("research");
+    await expect(skillsSection.locator('[data-si-skill="jj-resolve"]')).toHaveCount(0);
+    await expect(skillsSection.locator('[data-si-subagent="researcher"]')).toBeVisible();
+    await skillFilter.fill("");
+
+    // Expand LSP: active server is visible directly, idle/missing tucked in nested collapsed <details>.
+    await lspSection.locator("> summary").click();
+    await expect(lspSection.locator('[data-si-lsp-active="rust-analyzer"]')).toBeVisible();
+    const inactiveLsp = lspSection.locator("[data-si-lsp-inactive]");
+    await expect(inactiveLsp).not.toHaveAttribute("open", "");
+    await expect(inactiveLsp.locator("> summary")).toHaveText("Show 1 idle, 1 missing");
+    await inactiveLsp.locator("> summary").click();
+    await expect(inactiveLsp).toContainText("typescript-language-server");
+    await expect(inactiveLsp).toContainText("pyright");
+
+    // Expand Plugins: plugin details are visible.
+    await pluginsSection.locator("> summary").click();
+    await expect(pluginsSection.locator('[data-si-plugin="polytoken-git"]')).toBeVisible();
+
+    // Expand Advanced: model options, VFS inspector, and lazy Effective tools generator live here.
+    const advanced = infoPane.locator("[data-session-advanced]");
+    await expect(advanced).not.toHaveAttribute("open", "");
+    await advanced.locator("> summary").click();
+    await expect(advanced).toContainText('"temperature": 0.2');
+    await expect(advanced.locator("[data-si-vfs]")).toBeVisible();
+
+    // MCP reconnect works from Session Info
     await infoPane.locator('[data-mcp-reconnect="github"]').click();
     await expect
       .poll(() =>
@@ -403,72 +480,124 @@ test.describe("Slim Composer Footer + Session Info Tab (Z3)", () => {
     await expect(titleActions).not.toHaveAttribute("data-mcp-error", "true");
   });
 
-  test("effective-tools search input stays visible when a refresh drops tool count to <=8 with an active query", async ({
+  test("effective tools diagnostic is lazy in Advanced, copies JSON without inline blob, and resets on facet change", async ({
     page,
   }) => {
-    const { updateEffectiveTools } = await setupSessionInfoMock(page, {
+    const { rpcCalls, switchFacet } = await setupSessionInfoMock(page, {
       effectiveTools: [
         "read_file",
         "edit_file",
-        "write_file",
-        "delete_file",
         "run_shell",
-        "grep_search",
-        "find_by_name",
-        "list_dir",
-        "zeta_tool",
-        "omega_tool",
+        "mcp__github__list_issues",
       ],
     });
 
     await page.locator("[data-session-title-actions]").click();
     await page.locator("[data-ctx-session-info]").click();
+    const infoPane = page.locator("[data-session-info-pane]");
+    await expect(infoPane).toBeVisible();
 
-    const toolsSection = page.locator('[data-si-section="tools"]');
-    const filterInput = toolsSection.locator(
-      'input[aria-label="Filter effective tools"]',
+    // Opening Session Info triggers lsp_status, never get_effective_tools.
+    await expect
+      .poll(() => rpcCalls.filter((c) => c.type === "lsp_status").length)
+      .toBe(1);
+    expect(rpcCalls.filter((c) => c.type === "get_effective_tools")).toHaveLength(0);
+
+    // Expand Advanced -> Effective tools diagnostic starts with Generate JSON.
+    const advanced = infoPane.locator("[data-session-advanced]");
+    await advanced.locator("> summary").click();
+    const toolsDiag = advanced.locator("[data-si-effective-tools]");
+    const generateBtn = toolsDiag.locator("[data-si-generate-tools]");
+    await expect(generateBtn).toHaveText("Generate JSON");
+
+    // Clicking Generate JSON calls get_effective_tools once and replaces with Copy JSON (X KB).
+    await generateBtn.click();
+    await expect
+      .poll(() => rpcCalls.filter((c) => c.type === "get_effective_tools").length)
+      .toBe(1);
+
+    const copyBtn = toolsDiag.locator("[data-si-copy-tools]");
+    await expect(copyBtn).toBeVisible();
+    await expect(copyBtn).toHaveText(/^Copy JSON \(\d+(\.\d+)? KB\)$/);
+    // Raw JSON blob is NOT rendered inline.
+    await expect(toolsDiag.locator("pre")).toHaveCount(0);
+    await expect(toolsDiag).not.toContainText("mcp__github__list_issues");
+
+    // Changing facet resets the generated payload back to Generate JSON without auto-refetching.
+    switchFacet("plan");
+    await expect(toolsDiag.locator("[data-si-generate-tools]")).toBeVisible();
+    await expect(copyBtn).toHaveCount(0);
+    expect(rpcCalls.filter((c) => c.type === "get_effective_tools")).toHaveLength(1);
+  });
+
+  test("Plugins section is omitted when 0 plugins are loaded and LSP badge surfaces failure count", async ({
+    page,
+  }) => {
+    await setupSessionInfoMock(page, {
+      mcpServers: [],
+      plugins: [],
+      lspStatus: {
+        active: [
+          { name: "rust-analyzer", language: "rust", status: "ready" },
+          { name: "clangd", language: "cpp", status: "ready" },
+        ],
+        installed: [{ name: "gopls", language: "go" }],
+        missing: [],
+        failure_history: [{ name: "pyright", error: "binary crashed" }],
+      },
+    });
+
+    await page.locator("[data-session-title-actions]").click();
+    await page.locator("[data-ctx-session-info]").click();
+    const infoPane = page.locator("[data-session-info-pane]");
+    await expect(infoPane).toBeVisible();
+
+    // Omitted when 0 MCP servers / 0 plugins.
+    await expect(infoPane.locator('[data-si-section="mcp"]')).toHaveCount(0);
+    await expect(infoPane.locator('[data-si-section="plugins"]')).toHaveCount(0);
+
+    // LSP collapsed by default with active + failure count badge.
+    const lsp = infoPane.locator('[data-si-section="lsp"]');
+    await expect(lsp).not.toHaveAttribute("open", "");
+    await expect(lsp.locator("[data-si-lsp-count]")).toHaveText(
+      "2 active · 1 failed",
     );
-    await expect(filterInput).toBeVisible();
 
-    await filterInput.fill("zeta");
-    await expect(toolsSection.locator(".si-tool-chip")).toHaveText([
-      "zeta_tool",
-    ]);
-
-    // Refresh drops tool count to <=8 without matching the active query; input
-    // must remain visible so the user can see and clear the filter.
-    updateEffectiveTools(["read_file", "edit_file", "run_shell", "list_dir"]);
-    await page.locator("[data-session-info-refresh]").click();
-    await expect(toolsSection.locator(".si-count")).toHaveText("4");
-    await expect(filterInput).toBeVisible();
-    await expect(filterInput).toHaveValue("zeta");
-    await expect(toolsSection).toContainText("No matching tools.");
-
-    // Clearing the query restores all 4 tools and hides the input cleanly.
-    await filterInput.fill("");
-    await expect(toolsSection.locator(".si-tool-chip")).toHaveCount(4);
-    await expect(filterInput).toHaveCount(0);
+    // Expanding shows active and failed servers directly, and tucks idle inside nested collapsed <details>.
+    await lsp.locator("> summary").click();
+    await expect(lsp.locator('[data-si-lsp-active="rust-analyzer"]')).toBeVisible();
+    await expect(lsp.locator('[data-si-lsp-active="clangd"]')).toBeVisible();
+    await expect(lsp.locator('[data-si-lsp-failure="pyright"]')).toBeVisible();
+    const inactive = lsp.locator("[data-si-lsp-inactive]");
+    await expect(inactive).not.toHaveAttribute("open", "");
+    await expect(inactive.locator("> summary")).toHaveText("Show 1 idle");
   });
 });
 
-test("failed refresh after switching model and facet hides both previous diagnostics and counts", async ({
+test("failed LSP refresh hides previous diagnostics/counts and offers inline Retry that recovers", async ({
   page,
 }) => {
   const mock = await setupSessionInfoMock(page);
   await page.locator("[data-session-title-actions]").click();
   await page.locator("[data-ctx-session-info]").click();
-  const tools = page.locator('[data-si-section="tools"]');
   const lsp = page.locator('[data-si-section="lsp"]');
-  await expect(tools).toContainText("read_file");
+  await expect(lsp.locator("[data-si-lsp-count]")).toHaveText("1 active");
+  await lsp.locator("> summary").click();
   await expect(lsp).toContainText("rust-analyzer");
+
   mock.failRuntimeRefresh();
-  await expect(tools).toContainText("Tools unavailable");
   await expect(lsp).toContainText("LSP unavailable");
-  await expect(tools).not.toContainText("read_file");
   await expect(lsp).not.toContainText("rust-analyzer");
-  for (const section of [tools, lsp]) {
-    await expect(section.locator(".si-count")).toHaveCount(0);
-  }
+  await expect(lsp.locator(".si-count")).toHaveCount(0);
+  await expect(lsp.locator("[data-si-lsp-error-badge]")).toBeVisible();
+
+  const retryBtn = lsp.locator("[data-si-lsp-retry]");
+  await expect(retryBtn).toBeVisible();
+  mock.recoverRuntimeDiagnostics();
+  await retryBtn.click();
+  await expect(lsp.locator("[data-si-lsp-count]")).toHaveText("1 active");
+  await expect(lsp.locator('[data-si-lsp-active="rust-analyzer"]')).toBeVisible();
+  await expect(lsp.locator("[data-si-lsp-error-badge]")).toHaveCount(0);
 });
 
 test("MCP feedback stays across unrelated catalog updates, clears on authoritative state change, and announces failures", async ({

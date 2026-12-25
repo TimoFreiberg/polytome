@@ -580,6 +580,7 @@ test("real polytoken 0.10.3 daemon lifecycle through the GUI", async ({
 
     const infoPane = page.locator("[data-session-info-pane]");
     await expect(infoPane).toBeVisible({ timeout: 15_000 });
+    await infoPane.locator("[data-session-advanced] > summary").click();
     await infoPane.getByLabel("VFS path").fill("polytoken://themes");
     await infoPane.getByRole("button", { name: "Inspect VFS" }).click();
     await expect(infoPane.locator("pre.si-code").last()).toContainText(
