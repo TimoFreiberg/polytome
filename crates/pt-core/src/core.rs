@@ -10045,6 +10045,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             turn_index,
             prompt_id,
             candidates,
+            literal,
         } => {
             let (host, root) = resolve_fs_host_and_root(inner, &target).await?;
             let evidence = if let Some(session_key) = target.session_key.as_deref() {
@@ -10068,6 +10069,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 turn_index,
                 prompt_id.as_deref(),
                 &candidates,
+                literal,
             )
             .await
             .map_err(host_fs_error_to_rpc)?;

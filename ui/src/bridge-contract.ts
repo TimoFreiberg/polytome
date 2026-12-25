@@ -1180,6 +1180,7 @@ export type BridgeRequest =
       turn_index?: number;
       prompt_id?: string;
       candidates: string[];
+      literal?: boolean;
     }
   | {
       type: "search_conversations";

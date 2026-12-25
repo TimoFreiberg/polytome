@@ -2025,6 +2025,8 @@ pub enum BridgeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt_id: Option<String>,
         candidates: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        literal: bool,
     },
     SearchConversations {
         query: String,
@@ -3407,6 +3409,19 @@ mod tests {
         let req: BridgeRequest =
             serde_json::from_value(req_json.clone()).expect("decodes resolve_transcript_paths");
         assert_eq!(serde_json::to_value(&req).expect("encodes"), req_json);
+
+        let literal_req_json = json!({
+            "type": "resolve_transcript_paths",
+            "session_key": "local:0ge5z3-crate",
+            "candidates": ["/tmp/report/report.md:12"],
+            "literal": true
+        });
+        let literal_req: BridgeRequest = serde_json::from_value(literal_req_json.clone())
+            .expect("decodes literal resolve_transcript_paths");
+        assert_eq!(
+            serde_json::to_value(&literal_req).expect("encodes"),
+            literal_req_json
+        );
 
         let resp_json = json!({
             "matches": [

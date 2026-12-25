@@ -5075,7 +5075,61 @@ async fn absolute_file_links_resolve_read_preview_and_enforce_write_containment(
         assert!(resp.text().await.unwrap().contains(expected_body));
     }
 
-    // 6. Remote SSH targets still fail cleanly with unsupported_remote.
+    // 6. resolve_transcript_paths literal mode resolves filenames with `:line` literally without line-ref fallback.
+    let report_plain = external_dir.join("report.md");
+    let report_colon = external_dir.join("report.md:12");
+    std::fs::write(&report_plain, "# Plain\n").unwrap();
+    std::fs::write(&report_colon, "# Colon\n").unwrap();
+    let canon_report_plain = std::fs::canonicalize(&report_plain)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let canon_report_colon = std::fs::canonicalize(&report_colon)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let literal_both = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "resolve_transcript_paths",
+                "session_key": "local:0simabs1",
+                "candidates": [report_colon.to_string_lossy()],
+                "literal": true
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(literal_both["matches"][0]["best"]["rel_path"], canon_report_colon);
+    assert!(literal_both["matches"][0]["best"]["line"].is_null());
+
+    std::fs::remove_file(&report_colon).unwrap();
+    let literal_missing = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "resolve_transcript_paths",
+                "session_key": "local:0simabs1",
+                "candidates": [report_colon.to_string_lossy()],
+                "literal": true
+            }))
+            .await,
+    )
+    .clone();
+    assert!(literal_missing["matches"][0]["best"].is_null());
+
+    let non_literal = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "resolve_transcript_paths",
+                "session_key": "local:0simabs1",
+                "candidates": [report_colon.to_string_lossy()]
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(non_literal["matches"][0]["best"]["rel_path"], canon_report_plain);
+    assert_eq!(non_literal["matches"][0]["best"]["line"], 12);
+
+    // 7. Remote SSH targets still fail cleanly with unsupported_remote.
     let remote_read = expect_err(
         &core
             .rpc(json!({

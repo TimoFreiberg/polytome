@@ -116,7 +116,6 @@ export type MarkdownTargetResolution = {
   primary: string;
   fallback: string | null;
   primaryIsAbsolute: boolean;
-  fallbackIsAbsolute: boolean;
   line?: number;
 };
 
@@ -132,29 +131,17 @@ export function resolveMarkdownTarget(
       primary: abs,
       fallback: null,
       primaryIsAbsolute: true,
-      fallbackIsAbsolute: false,
       line: parsed.line,
     };
   }
 
   if (parsed.explicitRoot) {
     const repoRel = normalizeRepoPath("", parsed.rawPath);
-    const abs = normalizeAbsolutePath("/", parsed.rawPath);
-    if (!repoRel && !abs) return null;
-    if (repoRel) {
-      return {
-        primary: repoRel,
-        fallback: abs,
-        primaryIsAbsolute: false,
-        fallbackIsAbsolute: !!abs,
-        line: parsed.line,
-      };
-    }
+    if (!repoRel) return null;
     return {
-      primary: abs!,
+      primary: repoRel,
       fallback: null,
-      primaryIsAbsolute: true,
-      fallbackIsAbsolute: false,
+      primaryIsAbsolute: false,
       line: parsed.line,
     };
   }
@@ -172,7 +159,6 @@ export function resolveMarkdownTarget(
     primary: chosenPrimary,
     fallback: chosenFallback,
     primaryIsAbsolute: false,
-    fallbackIsAbsolute: false,
     line: parsed.line,
   };
 }
@@ -206,6 +192,7 @@ export async function resolveAndOpenMarkdownLink(opts: {
         type: "resolve_transcript_paths",
         ...opts.target,
         candidates: [absPath],
+        literal: true,
       });
       const match = res.matches[0];
       if (match?.best) {
@@ -224,25 +211,6 @@ export async function resolveAndOpenMarkdownLink(opts: {
   if (resolved.primaryIsAbsolute) {
     if (await tryOpenAbsolute(resolved.primary)) return true;
     opts.onNotFound?.(resolved.primary);
-    return false;
-  }
-
-  if (resolved.fallbackIsAbsolute && resolved.fallback) {
-    try {
-      const list = await opts.client.call({
-        type: "fs_list",
-        ...opts.target,
-        rel_path: dirOf(resolved.primary),
-      });
-      if (list.entries.some((entry) => entry.rel_path === resolved.primary)) {
-        opts.openFile(resolved.primary, { line: resolved.line });
-        return true;
-      }
-    } catch {
-      // Try absolute filesystem path next.
-    }
-    if (await tryOpenAbsolute(resolved.fallback)) return true;
-    opts.onNotFound?.(resolved.fallback);
     return false;
   }
 

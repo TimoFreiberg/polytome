@@ -42,6 +42,17 @@ pub fn parse_candidate(raw: &str) -> Option<ParsedCandidate> {
     })
 }
 
+fn parse_literal_candidate(raw: &str) -> Option<ParsedCandidate> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    Some(ParsedCandidate {
+        path: raw.to_string(),
+        line: None,
+        col: None,
+    })
+}
+
 fn split_line_col(s: &str) -> (&str, Option<u32>, Option<u32>) {
     let Some((before_last, last)) = s.rsplit_once(':') else {
         return (s, None, None);
@@ -243,6 +254,7 @@ struct ResolveCtx<'a> {
     prompt_id: Option<&'a str>,
     cwd_rel: Option<&'a str>,
     cwd_ws: Option<&'a str>,
+    literal: bool,
 }
 
 /// Resolve a batch of transcript link candidates against a host's project root and session evidence.
@@ -253,6 +265,7 @@ pub async fn resolve_transcript_paths(
     turn_index: Option<u64>,
     prompt_id: Option<&str>,
     candidates: &[String],
+    literal: bool,
 ) -> Result<ResolveTranscriptPathsResponse, HostFsError> {
     if host_id != "local" {
         return Err(HostFsError::UnsupportedRemote(host_id.to_string()));
@@ -267,8 +280,19 @@ pub async fn resolve_transcript_paths(
     if !canon_root.is_dir() {
         return Err(HostFsError::NotADirectory(project_root.display().to_string()));
     }
-    let catalog = host_fs_for_host(host_id).catalog(&canon_root, None).await?;
-    let cwd_rel = turn_cwd_rel(&canon_root, project_root, evidence, turn_index);
+    let catalog_entries = if literal {
+        Vec::new()
+    } else {
+        host_fs_for_host(host_id)
+            .catalog(&canon_root, None)
+            .await?
+            .entries
+    };
+    let cwd_rel = if literal {
+        None
+    } else {
+        turn_cwd_rel(&canon_root, project_root, evidence, turn_index)
+    };
     let cwd_ws = cwd_rel.as_deref().and_then(|c| {
         c.strip_prefix(".workspaces/")
             .map(|rest| rest.split('/').next().unwrap_or(rest))
@@ -278,11 +302,12 @@ pub async fn resolve_transcript_paths(
         canon_root: &canon_root,
         raw_root: project_root,
         evidence,
-        catalog: &catalog.entries,
+        catalog: &catalog_entries,
         turn_index,
         prompt_id,
         cwd_rel: cwd_rel.as_deref(),
         cwd_ws,
+        literal,
     };
     let matches = candidates.iter().map(|raw| resolve_one(&ctx, raw)).collect();
     Ok(ResolveTranscriptPathsResponse { matches })
@@ -316,7 +341,11 @@ fn find_retained_diff_preview(ctx: &ResolveCtx<'_>, rel_path: &str) -> Option<Di
 }
 
 fn resolve_one(ctx: &ResolveCtx<'_>, raw: &str) -> ResolvedTranscriptPath {
-    let Some(parsed) = parse_candidate(raw) else {
+    let Some(parsed) = (if ctx.literal {
+        parse_literal_candidate(raw)
+    } else {
+        parse_candidate(raw)
+    }) else {
         return resolved(raw, None, Vec::new());
     };
     let (line, col) = (parsed.line, parsed.col);
@@ -363,6 +392,15 @@ fn resolve_one(ctx: &ResolveCtx<'_>, raw: &str) -> ResolvedTranscriptPath {
             }
         }
         return resolved(raw, None, Vec::new());
+    }
+
+    if ctx.literal {
+        return match resolve_live_file(ctx.canon_root, &ctx.canon_root.join(&parsed.path)) {
+            Some((rel, canon, ws)) => {
+                resolved(raw, Some(make_target(rel, canon, None, None, FileLinkSource::Explicit, ws)), Vec::new())
+            }
+            None => resolved(raw, None, Vec::new()),
+        };
     }
 
     // Reject parent-dir traversal escaping project root.
@@ -564,6 +602,7 @@ mod tests {
         let res = resolve_transcript_paths(
             "local", &root, &evidence, Some(1), Some("p1"),
             &["docs/notes.md".into(), ".workspaces/b/notes.md:7".into(), abs_ts],
+            false,
         ).await.unwrap();
         assert_eq!(res.matches[0].best.as_ref().unwrap().rel_path, "docs/notes.md");
         assert_eq!(res.matches[0].best.as_ref().unwrap().source, FileLinkSource::Explicit);
@@ -574,25 +613,25 @@ mod tests {
         assert_eq!((res.matches[2].best.as_ref().unwrap().line, res.matches[2].best.as_ref().unwrap().col), (Some(40), Some(3)));
 
         // 2. Originating turn write_target beats root notes.md and earlier session evidence.
-        let res1 = resolve_transcript_paths("local", &root, &evidence, Some(1), Some("p1"), &["notes.md:12:5".into()]).await.unwrap();
+        let res1 = resolve_transcript_paths("local", &root, &evidence, Some(1), Some("p1"), &["notes.md:12:5".into()], false).await.unwrap();
         let b1 = res1.matches[0].best.as_ref().unwrap();
         assert_eq!((b1.rel_path.as_str(), b1.source, b1.line, b1.col), (".workspaces/a/notes.md", FileLinkSource::TurnWriteTarget, Some(12), Some(5)));
         assert!(res1.matches[0].alternatives.iter().any(|a| a.rel_path == "notes.md"));
 
         // 3. Earlier session evidence beats catalog when originating turn has no write_target.
-        let res0 = resolve_transcript_paths("local", &root, &evidence, Some(0), Some("p0"), &["notes.md".into()]).await.unwrap();
+        let res0 = resolve_transcript_paths("local", &root, &evidence, Some(0), Some("p0"), &["notes.md".into()], false).await.unwrap();
         assert_eq!(res0.matches[0].best.as_ref().unwrap().rel_path, ".workspaces/b/notes.md");
         assert_eq!(res0.matches[0].best.as_ref().unwrap().source, FileLinkSource::SessionEvidence);
 
         // 4a. Catalog tie broken by originating turn's tracked cwd.
         let cwd_only = vec![ev(0, "p0", EvidenceKind::Cwd, canon.join(".workspaces/b"))];
-        let res_cwd = resolve_transcript_paths("local", &root, &cwd_only, Some(0), Some("p0"), &["notes.md".into()]).await.unwrap();
+        let res_cwd = resolve_transcript_paths("local", &root, &cwd_only, Some(0), Some("p0"), &["notes.md".into()], false).await.unwrap();
         assert_eq!(res_cwd.matches[0].best.as_ref().unwrap().rel_path, ".workspaces/b/notes.md");
         assert_eq!(res_cwd.matches[0].best.as_ref().unwrap().source, FileLinkSource::Catalog);
         assert_eq!(res_cwd.matches[0].alternatives.len(), 3);
 
         // 4b. Catalog tie with no cwd prefers repo root over workspaces.
-        let res_root = resolve_transcript_paths("local", &root, &[], None, None, &["notes.md".into()]).await.unwrap();
+        let res_root = resolve_transcript_paths("local", &root, &[], None, None, &["notes.md".into()], false).await.unwrap();
         assert_eq!(res_root.matches[0].best.as_ref().unwrap().rel_path, "notes.md");
         assert_eq!(res_root.matches[0].best.as_ref().unwrap().source, FileLinkSource::Catalog);
         assert_eq!(res_root.matches[0].alternatives.len(), 3);
@@ -618,6 +657,7 @@ mod tests {
                 format!("{}/../secret.txt", root.display()),
                 secret.to_string_lossy().into_owned(),
             ],
+            false,
         ).await.unwrap();
         // Relative `..` traversal, relative symlink escapes, and absolute paths with `..` are rejected.
         assert!(res.matches[0].best.is_none());
@@ -650,6 +690,7 @@ mod tests {
                 outside.to_string_lossy().into_owned(),
                 cred_file.to_string_lossy().into_owned(),
             ],
+            false,
         )
         .await
         .unwrap();
@@ -680,6 +721,7 @@ mod tests {
             Some(0),
             Some("p0"),
             &["notes.md".into(), ".workspaces/a/notes.md".into()],
+            false,
         )
         .await
         .unwrap();
@@ -700,6 +742,7 @@ mod tests {
             Some(0),
             Some("p0"),
             &["notes.md".into(), ".workspaces/a/notes.md".into()],
+            false,
         )
         .await
         .unwrap();
@@ -730,6 +773,7 @@ mod tests {
             Some(1),
             Some("p1"),
             &["src/obsolete.ts".into()],
+            false,
         )
         .await
         .unwrap();
@@ -750,6 +794,7 @@ mod tests {
             Some(2),
             Some("p2"),
             &["src/ws_deleted.ts".into()],
+            false,
         )
         .await
         .unwrap();
@@ -770,6 +815,7 @@ mod tests {
             Some(3),
             Some("p3"),
             &["long_file.ts".into()],
+            false,
         )
         .await
         .unwrap();
@@ -789,6 +835,7 @@ mod tests {
             None,
             None,
             &[abs_missing],
+            false,
         )
         .await
         .unwrap();
@@ -808,6 +855,7 @@ mod tests {
             Some(1),
             Some("p1"),
             &[abs_deleted_root],
+            false,
         )
         .await
         .unwrap();
@@ -818,8 +866,103 @@ mod tests {
         assert!(adm.deleted_workspace.is_none());
         assert!(adm.retained_diff_preview.is_some());
 
-        let err = resolve_transcript_paths("ssh:mac-mini", Path::new("/srv/repo"), &[], None, None, &["notes.md".into()]).await.unwrap_err();
+        let err = resolve_transcript_paths("ssh:mac-mini", Path::new("/srv/repo"), &[], None, None, &["notes.md".into()], false).await.unwrap_err();
         assert!(matches!(err, HostFsError::UnsupportedRemote(ref h) if h == "ssh:mac-mini"));
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[tokio::test]
+    async fn literal_mode_preserves_colons_and_quotes_without_line_parsing() {
+        let root = temp_repo("literal");
+        let outside = std::env::temp_dir().join(format!("pt-file-links-lit-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let report_plain = outside.join("report.md");
+        let report_colon = outside.join("report.md:12");
+        let quoted_name = outside.join("quote'name'");
+        std::fs::write(&report_plain, "# Plain Report\n").unwrap();
+        std::fs::write(&report_colon, "# Colon Report\n").unwrap();
+        std::fs::write(&quoted_name, "# Quoted Name\n").unwrap();
+
+        let canon_plain = std::fs::canonicalize(&report_plain).unwrap();
+        let canon_colon = std::fs::canonicalize(&report_colon).unwrap();
+        let canon_quoted = std::fs::canonicalize(&quoted_name).unwrap();
+
+        // 1. Both report.md and report.md:12 exist: literal=true resolves report.md:12 literally.
+        let both_lit = resolve_transcript_paths(
+            "local",
+            &root,
+            &[],
+            None,
+            None,
+            &[
+                report_colon.to_string_lossy().into_owned(),
+                quoted_name.to_string_lossy().into_owned(),
+            ],
+            true,
+        )
+        .await
+        .unwrap();
+        let b_colon = both_lit.matches[0].best.as_ref().expect("report.md:12 should resolve");
+        assert_eq!(b_colon.rel_path, canon_colon.to_string_lossy());
+        assert_eq!((b_colon.line, b_colon.col), (None, None));
+        let b_quoted = both_lit.matches[1].best.as_ref().expect("quote'name' should resolve");
+        assert_eq!(b_quoted.rel_path, canon_quoted.to_string_lossy());
+        assert_eq!((b_quoted.line, b_quoted.col), (None, None));
+
+        // Non-literal mode (default) still parses `:12` as line 12 of report.md.
+        let both_transcript = resolve_transcript_paths(
+            "local",
+            &root,
+            &[],
+            None,
+            None,
+            &[report_colon.to_string_lossy().into_owned()],
+            false,
+        )
+        .await
+        .unwrap();
+        let b_tx = both_transcript.matches[0].best.as_ref().expect("transcript ref should resolve");
+        assert_eq!(b_tx.rel_path, canon_plain.to_string_lossy());
+        assert_eq!((b_tx.line, b_tx.col), (Some(12), None));
+
+        // 2. Only report.md:12 exists: literal=true resolves report.md:12.
+        std::fs::remove_file(&report_plain).unwrap();
+        let only_colon = resolve_transcript_paths(
+            "local",
+            &root,
+            &[],
+            None,
+            None,
+            &[report_colon.to_string_lossy().into_owned()],
+            true,
+        )
+        .await
+        .unwrap();
+        let oc = only_colon.matches[0].best.as_ref().expect("only report.md:12 should resolve");
+        assert_eq!(oc.rel_path, canon_colon.to_string_lossy());
+        assert_eq!((oc.line, oc.col), (None, None));
+
+        // 3. Only report.md exists: literal=true for report.md:12 returns best=None (never opens report.md:L12).
+        std::fs::write(&report_plain, "# Plain Report\n").unwrap();
+        std::fs::remove_file(&report_colon).unwrap();
+        let only_plain = resolve_transcript_paths(
+            "local",
+            &root,
+            &[],
+            None,
+            None,
+            &[report_colon.to_string_lossy().into_owned()],
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            only_plain.matches[0].best.is_none(),
+            "literal lookup for missing report.md:12 must not fall back to report.md line 12"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
