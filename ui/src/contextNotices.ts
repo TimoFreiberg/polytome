@@ -39,7 +39,9 @@ function asPlainRecord(value: unknown): Record<string, unknown> | null {
  * `marker_type: "system_notice"` that must stay visible in the main transcript.
  */
 export function isHistoryLossNotice(item: LifecycleMarker): boolean {
-  if (item.notice_kind === "history_warning") return true;
+  if (item.notice_kind != null) {
+    return item.notice_kind === "history_warning";
+  }
   if (HISTORY_LOSS_NOTICE_IDS.has(item.id)) return true;
   const rec = asPlainRecord(item.detail);
   if (rec) {

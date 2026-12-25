@@ -60,6 +60,16 @@ describe("contextNotices classification", () => {
     const evictedByKind = makeMarker("custom-evict", "system_notice", "Evicted", {
       detail: { kind: "history_evicted" },
     });
+    const legacyEvictedById = makeMarker(
+      "history-evicted",
+      "system_notice",
+      "Older history evicted",
+    );
+    const legacyTruncatedById = makeMarker(
+      "history-truncated",
+      "system_notice",
+      "History truncated",
+    );
     const routineReminder = makeMarker("marker-1", "system_notice", "Repository status", {
       notice_kind: "system_reminder",
       detail: { reason: "git_status", body: "Branch: main" },
@@ -73,18 +83,25 @@ describe("contextNotices classification", () => {
     expect(isHistoryLossNotice(evicted)).toBe(true);
     expect(isHistoryLossNotice(truncated)).toBe(true);
     expect(isHistoryLossNotice(evictedByKind)).toBe(true);
+    expect(isHistoryLossNotice(legacyEvictedById)).toBe(true);
+    expect(isHistoryLossNotice(legacyTruncatedById)).toBe(true);
     expect(isHistoryLossNotice(routineReminder)).toBe(false);
     expect(isHistoryLossNotice(routineCreated)).toBe(false);
 
     expect(isRoutineSystemNotice(evicted)).toBe(false);
     expect(isRoutineSystemNotice(truncated)).toBe(false);
     expect(isRoutineSystemNotice(evictedByKind)).toBe(false);
+    expect(isRoutineSystemNotice(legacyEvictedById)).toBe(false);
+    expect(isRoutineSystemNotice(legacyTruncatedById)).toBe(false);
     expect(isRoutineSystemNotice(routineReminder)).toBe(true);
     expect(isRoutineSystemNotice(routineCreated)).toBe(true);
     expect(isRoutineSystemNotice(compaction)).toBe(false);
 
     expect(isUnexpectedSystemNotice(evicted)).toBe(false);
     expect(isUnexpectedSystemNotice(truncated)).toBe(false);
+    expect(isUnexpectedSystemNotice(evictedByKind)).toBe(false);
+    expect(isUnexpectedSystemNotice(legacyEvictedById)).toBe(false);
+    expect(isUnexpectedSystemNotice(legacyTruncatedById)).toBe(false);
     expect(isUnexpectedSystemNotice(routineReminder)).toBe(false);
     expect(isUnexpectedSystemNotice(routineCreated)).toBe(false);
     expect(isUnexpectedSystemNotice(compaction)).toBe(false);
@@ -102,8 +119,22 @@ describe("contextNotices classification", () => {
       notice_kind: "unknown_lifecycle",
       detail: { kind: "created" },
     });
+    const unknownCollidingTruncated = makeMarker("m-unk-4", "system_notice", "history_truncated", {
+      notice_kind: "unknown_lifecycle",
+      detail: { kind: "history_truncated", text: "Server truncated history", session_id: "s1" },
+    });
+    const unknownCollidingEvicted = makeMarker("m-unk-5", "system_notice", "history_evicted", {
+      notice_kind: "unknown_lifecycle",
+      detail: { kind: "history_evicted", text: "Server evicted history", session_id: "s1" },
+    });
 
-    for (const marker of [unknownWithKind, unknownWithoutTag, unknownMismatchTag]) {
+    for (const marker of [
+      unknownWithKind,
+      unknownWithoutTag,
+      unknownMismatchTag,
+      unknownCollidingTruncated,
+      unknownCollidingEvicted,
+    ]) {
       expect(isHistoryLossNotice(marker)).toBe(false);
       expect(isRoutineSystemNotice(marker)).toBe(false);
       expect(isUnexpectedSystemNotice(marker)).toBe(true);
@@ -114,6 +145,12 @@ describe("contextNotices classification", () => {
     );
     expect(formatUnexpectedSystemNoticeLabel(unknownWithoutTag)).toBe(
       "Unrecognized session lifecycle notice: forked",
+    );
+    expect(formatUnexpectedSystemNoticeLabel(unknownCollidingTruncated)).toBe(
+      "Unrecognized session lifecycle notice: history_truncated",
+    );
+    expect(formatUnexpectedSystemNoticeLabel(unknownCollidingEvicted)).toBe(
+      "Unrecognized session lifecycle notice: history_evicted",
     );
   });
 
