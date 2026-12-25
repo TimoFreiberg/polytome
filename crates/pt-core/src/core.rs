@@ -147,6 +147,13 @@ pub type CommitUpdateInstallHandler =
 pub type AbortUpdateInstallHandler =
     Arc<dyn Fn(Option<String>) -> Result<UpdateStateSnapshot, RpcError> + Send + Sync>;
 
+/// Default idle duration before an unviewed, truly idle local daemon is automatically stopped
+/// without archiving (15 minutes).
+pub const DEFAULT_IDLE_DAEMON_REAP_THRESHOLD: Duration = Duration::from_secs(15 * 60);
+
+/// Default interval between periodic background auto-reap sweeps (60 seconds).
+pub const DEFAULT_IDLE_DAEMON_REAP_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Options controlling how [`Core`] locates state, data and the Polytoken binary.
 #[derive(Clone)]
 pub struct CoreOptions {
@@ -157,6 +164,8 @@ pub struct CoreOptions {
     pub polytoken_bin_override: Option<PathBuf>,
     pub config_watch_debounce_override: Option<Duration>,
     pub config_reload_queued_timeout_override: Option<Duration>,
+    pub idle_daemon_reap_threshold_override: Option<Duration>,
+    pub idle_daemon_reap_interval_override: Option<Duration>,
     pub on_desktop_notification: Option<DesktopNotificationHandler>,
     pub on_clear_session_notifications: Option<ClearSessionNotificationsHandler>,
     pub on_preview_notification_sound: Option<PreviewNotificationSoundHandler>,
@@ -192,6 +201,14 @@ impl std::fmt::Debug for CoreOptions {
             .field(
                 "config_reload_queued_timeout_override",
                 &self.config_reload_queued_timeout_override,
+            )
+            .field(
+                "idle_daemon_reap_threshold_override",
+                &self.idle_daemon_reap_threshold_override,
+            )
+            .field(
+                "idle_daemon_reap_interval_override",
+                &self.idle_daemon_reap_interval_override,
             )
             .field(
                 "on_desktop_notification",
@@ -237,6 +254,8 @@ impl Default for CoreOptions {
             polytoken_bin_override: None,
             config_watch_debounce_override: None,
             config_reload_queued_timeout_override: None,
+            idle_daemon_reap_threshold_override: None,
+            idle_daemon_reap_interval_override: None,
             on_desktop_notification: None,
             on_clear_session_notifications: None,
             on_preview_notification_sound: None,
@@ -365,6 +384,7 @@ pub struct Core {
     ssh_watcher: JoinHandle<()>,
     sandbox_task: JoinHandle<()>,
     auto_reload_task: JoinHandle<()>,
+    auto_reap_task: JoinHandle<()>,
     ssh_prefs_task: JoinHandle<()>,
     _config_watcher: Option<ConfigWatcherHandle>,
 }
@@ -375,6 +395,7 @@ impl Drop for Core {
         self.ssh_watcher.abort();
         self.sandbox_task.abort();
         self.auto_reload_task.abort();
+        self.auto_reap_task.abort();
         self.ssh_prefs_task.abort();
         if let Ok(mut subscriptions) = self.inner.subscriptions.lock() {
             subscriptions.abort_all();
@@ -523,6 +544,13 @@ impl Core {
             reload_locks: StdMutex::new(HashMap::new()),
             auto_reload: AutoReloadCoordinator::new(initial_watcher_status),
             queued_reload_timeout,
+            idle_daemon_reap_threshold: options
+                .idle_daemon_reap_threshold_override
+                .unwrap_or(DEFAULT_IDLE_DAEMON_REAP_THRESHOLD),
+            idle_daemon_reap_interval: options
+                .idle_daemon_reap_interval_override
+                .unwrap_or(DEFAULT_IDLE_DAEMON_REAP_INTERVAL),
+            reap_activity: StdMutex::new(HashMap::new()),
             sandbox: SandboxState::new(sandbox_port),
             external_url_opener: StdMutex::new(None),
             folder_picker_override: StdMutex::new(None),
@@ -604,6 +632,7 @@ impl Core {
         let local_watcher = tokio::spawn(watch_local_fleet(Arc::downgrade(&inner)));
         let ssh_watcher = tokio::spawn(watch_ssh_fleet(Arc::downgrade(&inner)));
         let auto_reload_task = tokio::spawn(run_auto_reload_scheduler(Arc::downgrade(&inner)));
+        let auto_reap_task = tokio::spawn(run_idle_daemon_reaper(Arc::downgrade(&inner)));
         let ssh_prefs_task = tokio::spawn(run_ssh_prefs_worker(Arc::downgrade(&inner), ssh_prefs_rx));
         Ok(Self {
             inner,
@@ -611,6 +640,7 @@ impl Core {
             ssh_watcher,
             sandbox_task,
             auto_reload_task,
+            auto_reap_task,
             ssh_prefs_task,
             _config_watcher: config_watcher,
         })
@@ -1103,6 +1133,19 @@ impl SubagentHistoryCache {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SessionReapTimestamps {
+    last_viewed_at: std::time::Instant,
+    last_busy_at: std::time::Instant,
+}
+
+fn is_activity_busy(activity: &SessionActivitySummary) -> bool {
+    activity.turn_in_flight
+        || activity.active_job_count > 0
+        || activity.active_service_count > 0
+        || activity.waiting_interrogative.is_some()
+}
+
 pub type ExternalLauncher = Arc<dyn Fn(&str, &[String]) -> Result<(), String> + Send + Sync>;
 
 pub(crate) struct Inner {
@@ -1150,6 +1193,9 @@ pub(crate) struct Inner {
     reload_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     auto_reload: AutoReloadCoordinator,
     queued_reload_timeout: Duration,
+    idle_daemon_reap_threshold: Duration,
+    idle_daemon_reap_interval: Duration,
+    reap_activity: StdMutex<HashMap<String, SessionReapTimestamps>>,
     sandbox: SandboxState,
     external_url_opener: StdMutex<Option<PathBuf>>,
     folder_picker_override: StdMutex<Option<PathBuf>>,
@@ -1197,6 +1243,57 @@ impl Inner {
     pub(crate) fn clear_evidence_sync_error(&self, session_key: &str) {
         if let Ok(mut errors) = self.evidence_sync_errors.lock() {
             errors.remove(session_key);
+        }
+    }
+
+    fn record_session_viewed(&self, session_key: &str) {
+        let now = std::time::Instant::now();
+        if let Ok(mut map) = self.reap_activity.lock() {
+            map.entry(session_key.to_string())
+                .and_modify(|ts| ts.last_viewed_at = now)
+                .or_insert(SessionReapTimestamps {
+                    last_viewed_at: now,
+                    last_busy_at: now,
+                });
+        }
+    }
+
+    fn record_session_busy(&self, session_key: &str) {
+        let now = std::time::Instant::now();
+        if let Ok(mut map) = self.reap_activity.lock() {
+            map.entry(session_key.to_string())
+                .and_modify(|ts| ts.last_busy_at = now)
+                .or_insert(SessionReapTimestamps {
+                    last_viewed_at: now,
+                    last_busy_at: now,
+                });
+        }
+    }
+
+    fn ensure_live_reap_tracking(&self, session_key: &str, reset: bool) {
+        let now = std::time::Instant::now();
+        if let Ok(mut map) = self.reap_activity.lock() {
+            if reset {
+                map.insert(
+                    session_key.to_string(),
+                    SessionReapTimestamps {
+                        last_viewed_at: now,
+                        last_busy_at: now,
+                    },
+                );
+            } else {
+                map.entry(session_key.to_string())
+                    .or_insert(SessionReapTimestamps {
+                        last_viewed_at: now,
+                        last_busy_at: now,
+                    });
+            }
+        }
+    }
+
+    fn clear_reap_tracking(&self, session_key: &str) {
+        if let Ok(mut map) = self.reap_activity.lock() {
+            map.remove(session_key);
         }
     }
 
@@ -3889,6 +3986,171 @@ async fn watch_ssh_fleet(weak: Weak<Inner>) {
     }
 }
 
+async fn run_idle_daemon_reaper(weak: Weak<Inner>) {
+    let Some(interval_dur) = weak
+        .upgrade()
+        .map(|inner| inner.idle_daemon_reap_interval.max(Duration::from_millis(10)))
+    else {
+        return;
+    };
+    let mut interval = tokio::time::interval(interval_dur);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+    loop {
+        interval.tick().await;
+        let Some(inner) = weak.upgrade() else {
+            break;
+        };
+        let _ = sweep_idle_local_daemons(&inner).await;
+    }
+}
+
+struct AutoReapCandidate {
+    session_key: String,
+    runtime: SessionRuntime,
+    daemon_sig: Option<String>,
+}
+
+async fn sweep_idle_local_daemons(inner: &Arc<Inner>) -> usize {
+    let threshold = inner.idle_daemon_reap_threshold;
+    let now = std::time::Instant::now();
+
+    let candidates: Vec<AutoReapCandidate> = {
+        let fleet = inner.fleet.lock().await;
+        let subscribed_keys: HashSet<String> = inner
+            .subscriptions
+            .lock()
+            .map(|subs| subs.subscribed_or_starting_keys())
+            .unwrap_or_default();
+
+        let mut out = Vec::new();
+        for (key, rt) in &fleet.sessions {
+            if rt.ssh_alias.is_some() || rt.summary.lifecycle != SessionLifecycleState::Live {
+                continue;
+            }
+            if fleet.stopping_sessions.contains_key(key) || subscribed_keys.contains(key) {
+                continue;
+            }
+            if is_activity_busy(&rt.summary.activity) {
+                inner.record_session_busy(key);
+                continue;
+            }
+            let eligible = if let Ok(mut map) = inner.reap_activity.lock() {
+                let ts = map.entry(key.clone()).or_insert(SessionReapTimestamps {
+                    last_viewed_at: now,
+                    last_busy_at: now,
+                });
+                now.saturating_duration_since(ts.last_viewed_at) >= threshold
+                    && now.saturating_duration_since(ts.last_busy_at) >= threshold
+            } else {
+                false
+            };
+            if eligible {
+                out.push(AutoReapCandidate {
+                    session_key: key.clone(),
+                    runtime: rt.clone(),
+                    daemon_sig: daemon_signature(rt),
+                });
+            }
+        }
+        out
+    };
+
+    if candidates.is_empty() {
+        return 0;
+    }
+
+    let mut reaped = 0usize;
+    for candidate in candidates {
+        let Ok(Ok(connection)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_runtime(inner, &candidate.runtime),
+        )
+        .await
+        else {
+            continue;
+        };
+
+        let client = connection.client;
+        let _tunnel = connection.tunnel;
+
+        // Pre-reap live verification: query /state, /jobs, and /tui-attachment right before
+        // stopping. Any probe error, active turn, active job/service, pending interrogative,
+        // or active interactive TUI lease aborts reaping for this daemon.
+        let Ok((Ok(state), Ok(jobs), Ok(tui_attachment))) = tokio::time::timeout(
+            Duration::from_secs(3),
+            async {
+                tokio::join!(
+                    client.get_state(),
+                    client.get_jobs(),
+                    client.get_tui_attachment(),
+                )
+            },
+        )
+        .await
+        else {
+            continue;
+        };
+
+        let has_live_work = state.value.turn_in_flight
+            || !state.value.pending_interrogatives.is_empty()
+            || jobs.iter().any(|job| job_is_active(&job.status));
+        if has_live_work {
+            inner.record_session_busy(&candidate.session_key);
+            continue;
+        }
+        if tui_attachment.value.active.is_some() {
+            continue;
+        }
+
+        // Re-check subscription and fleet identity immediately before terminating.
+        let still_eligible = {
+            let fleet = inner.fleet.lock().await;
+            let subscribed_now = inner
+                .subscriptions
+                .lock()
+                .map(|subs| subs.subscribed_or_starting_keys().contains(&candidate.session_key))
+                .unwrap_or(true);
+            let same_live = fleet
+                .sessions
+                .get(&candidate.session_key)
+                .is_some_and(|rt| {
+                    rt.ssh_alias.is_none()
+                        && rt.summary.lifecycle == SessionLifecycleState::Live
+                        && daemon_signature(rt) == candidate.daemon_sig
+                        && !is_activity_busy(&rt.summary.activity)
+                });
+            let not_stopping = !fleet.stopping_sessions.contains_key(&candidate.session_key);
+            let check_now = std::time::Instant::now();
+            let timestamps_ok = inner
+                .reap_activity
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&candidate.session_key).copied())
+                .is_some_and(|ts| {
+                    check_now.saturating_duration_since(ts.last_viewed_at) >= threshold
+                        && check_now.saturating_duration_since(ts.last_busy_at) >= threshold
+                });
+            !subscribed_now && same_live && not_stopping && timestamps_ok
+        };
+
+        if !still_eligible {
+            continue;
+        }
+
+        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(3), client.terminate()).await {
+            inner.clear_reap_tracking(&candidate.session_key);
+            reaped += 1;
+        }
+    }
+
+    if reaped > 0 {
+        let _ = refresh_local_fleet(inner, true).await;
+    }
+
+    reaped
+}
+
 enum DiscoveryScope {
     Local {
         scan_gen: u64,
@@ -4128,6 +4390,11 @@ async fn commit_scope_and_collect_polls(
         }
     }
 
+    let invalidated_keys: HashSet<String> = invalidated_subscription_keys
+        .iter()
+        .map(|(k, _)| k.clone())
+        .collect();
+
     // Claim all subscription reconciliations atomically under `fleet -> subscriptions`
     // BEFORE releasing `fleet` or yielding, so caller cancellation cannot lose invalidations
     // and newly claimed `Starting` slots are visible to `subscribed_or_starting_keys()`.
@@ -4141,6 +4408,24 @@ async fn commit_scope_and_collect_polls(
         .unwrap_or_default();
 
     let is_local_scope = matches!(scope, DiscoveryScope::Local { .. });
+    if is_local_scope {
+        for key in &removed_keys {
+            inner.clear_reap_tracking(key);
+        }
+        for (key, rt) in &fleet.sessions {
+            if rt.ssh_alias.is_some() {
+                continue;
+            }
+            if rt.summary.lifecycle == SessionLifecycleState::Live {
+                inner.ensure_live_reap_tracking(key, invalidated_keys.contains(key));
+                if is_activity_busy(&rt.summary.activity) {
+                    inner.record_session_busy(key);
+                }
+            } else {
+                inner.clear_reap_tracking(key);
+            }
+        }
+    }
     if matches!(scope, DiscoveryScope::Local { complete: true, .. }) {
         inner.reconcile_managed_local_daemons(&fleet);
     }
@@ -4271,6 +4556,9 @@ async fn run_polls_and_apply(
                     .cloned()
                     .collect();
                 let previous_error = rt.summary.activity.discreet_error.clone();
+                if is_activity_busy(&outcome.activity) {
+                    inner.record_session_busy(&outcome.session_key);
+                }
                 rt.summary.activity = outcome.activity;
                 rt.summary.archive_risk = outcome.archive_risk;
                 if !unconfirmed_items.is_empty() {
@@ -5897,6 +6185,9 @@ async fn update_runtime_summary_for_gen(
     } else {
         runtime.acknowledged_error = summary.activity.discreet_error.clone();
     }
+    if is_activity_busy(&summary.activity) {
+        inner.record_session_busy(session_key);
+    }
     if runtime.summary == summary {
         return false;
     }
@@ -6966,11 +7257,13 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                         ));
                     }
                     AcquireOutcome::Reuse(sub) => {
+                        inner.record_session_viewed(&session_key);
                         let snapshot = sub.snapshot();
                         report_client_context(sub.client()).await;
                         return encode(snapshot);
                     }
                     AcquireOutcome::Start { gen, prev_entry } => {
+                        inner.record_session_viewed(&session_key);
                         let mut start_guard = SubscriptionStartGuard::new(
                             Arc::clone(inner),
                             session_key.clone(),
@@ -7043,6 +7336,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 Err(_) => ReleaseOutcome::Stale,
             };
             if let ReleaseOutcome::Released(Some(entry)) = release {
+                inner.record_session_viewed(&session_key);
                 let mut seed = stop_entry_returning_seed(entry);
                 let mut fleet = inner.fleet.lock().await;
                 if let Some(rt) = fleet.sessions.get(&session_key) {
@@ -21283,5 +21577,293 @@ mod tests {
                 UNVERIFIED_DAEMON_RISK.to_string(),
             ]
         );
+    }
+
+    async fn setup_reap_test_core(
+        session_id: &str,
+        threshold: Duration,
+        interval: Duration,
+    ) -> (PathBuf, Core, pt_sim::SimDaemonHandle, String) {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-auto-reap-{}-{}",
+            session_id,
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let handle = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id(session_id)
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Reap test session"),
+        )
+        .await
+        .expect("start sim");
+        handle
+            .write_session_files(&sessions_v1)
+            .expect("write session files");
+
+        let core = Core::with_options(CoreOptions {
+            state_dir_override: Some(state_dir),
+            polytoken_data_dir_override: Some(data_dir),
+            idle_daemon_reap_threshold_override: Some(threshold),
+            idle_daemon_reap_interval_override: Some(interval),
+            ..CoreOptions::default()
+        })
+        .await
+        .expect("start core");
+
+        let session_key = format!("local:{session_id}");
+        (tmp, core, handle, session_key)
+    }
+
+    #[tokio::test]
+    async fn auto_reap_stops_idle_unviewed_local_daemon_without_archiving() {
+        let (tmp, core, handle, session_key) = setup_reap_test_core(
+            "0reapidle01",
+            Duration::from_millis(60),
+            Duration::from_millis(20),
+        )
+        .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !handle.controller().terminated() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            handle.controller().terminated(),
+            "idle unviewed local daemon should be auto-reaped after threshold"
+        );
+
+        // Give local fleet refresh a moment to observe stopped daemon state.
+        let _ = refresh_local_fleet(&core.inner, false).await;
+        let boot = core.rpc(json!({ "type": "get_bootstrap" })).await;
+        assert_eq!(boot["ok"], json!(true));
+        let sessions = boot["data"]["sessions"].as_array().expect("sessions array");
+        let entry = sessions
+            .iter()
+            .find(|s| s["session_key"] == json!(session_key))
+            .expect("reaped session must remain unarchived in sidebar working set");
+        assert_eq!(entry["lifecycle"], json!("stopped"));
+        let archived = boot["data"]["archived_recent"]
+            .as_array()
+            .expect("archived_recent array");
+        assert!(
+            !archived.iter().any(|s| s["session_key"] == json!(session_key)),
+            "auto-reap must never archive the session"
+        );
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn auto_reap_does_not_reap_currently_subscribed_session() {
+        let (tmp, core, handle, session_key) = setup_reap_test_core(
+            "0reapsub01",
+            Duration::from_millis(60),
+            Duration::from_millis(20),
+        )
+        .await;
+
+        let sub = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(sub["ok"], json!(true), "subscribe failed: {sub}");
+
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        let reaped = sweep_idle_local_daemons(&core.inner).await;
+        assert_eq!(reaped, 0);
+        assert!(
+            !handle.controller().terminated(),
+            "currently subscribed/viewed daemon must never be reaped"
+        );
+
+        let unsub = core
+            .rpc(json!({
+                "type": "unsubscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(unsub["ok"], json!(true), "unsubscribe failed: {unsub}");
+
+        // Wait for threshold after unsubscribe; daemon should now be reaped.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !handle.controller().terminated() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            handle.controller().terminated(),
+            "daemon should be reaped after unsubscribing and waiting past threshold"
+        );
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn auto_reap_does_not_reap_daemon_with_active_turn_job_service_or_interrogative() {
+        // 1. Active turn
+        {
+            let (tmp, core, handle, _key) = setup_reap_test_core(
+                "0reapturn01",
+                Duration::from_millis(50),
+                Duration::from_secs(60),
+            )
+            .await;
+            handle
+                .controller()
+                .run_scripted_turn(pt_sim::ScriptedTurn::from("working").leave_open());
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+            assert!(
+                !handle.controller().terminated(),
+                "active turn must prevent auto-reap"
+            );
+            drop(core);
+            handle.shutdown().await;
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        // 2. Active background job
+        {
+            let (tmp, core, handle, _key) = setup_reap_test_core(
+                "0reapjob01",
+                Duration::from_millis(50),
+                Duration::from_secs(60),
+            )
+            .await;
+            handle.controller().add_job("job-1", "shell", "running", "");
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+            assert!(
+                !handle.controller().terminated(),
+                "active job must prevent auto-reap"
+            );
+            drop(core);
+            handle.shutdown().await;
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        // 3. Active background service
+        {
+            let (tmp, core, handle, _key) = setup_reap_test_core(
+                "0reapsvc01",
+                Duration::from_millis(50),
+                Duration::from_secs(60),
+            )
+            .await;
+            handle
+                .controller()
+                .add_job("svc-1", "service", "running", "");
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+            assert!(
+                !handle.controller().terminated(),
+                "active service must prevent auto-reap"
+            );
+            drop(core);
+            handle.shutdown().await;
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        // 4. Pending interrogative
+        {
+            let (tmp, core, handle, _key) = setup_reap_test_core(
+                "0reapint01",
+                Duration::from_millis(50),
+                Duration::from_secs(60),
+            )
+            .await;
+            handle
+                .controller()
+                .register_interrogative(pt_sim::ScriptedInterrogative::ask_user_question(
+                    "Proceed?",
+                ));
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+            assert!(
+                !handle.controller().terminated(),
+                "pending interrogative must prevent auto-reap"
+            );
+            drop(core);
+            handle.shutdown().await;
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_reap_does_not_reap_daemon_with_active_tui_attachment() {
+        let (tmp, core, handle, _key) = setup_reap_test_core(
+            "0reaptui01",
+            Duration::from_millis(50),
+            Duration::from_secs(60),
+        )
+        .await;
+
+        handle.controller().set_tui_attachment(Some(pt_wire::TuiAttachmentSnapshot {
+            active_pid: 4242,
+            active_process_start_token: Some(99),
+            active_terminal_label: Some("ttys001".to_string()),
+            expires_at: "2099-01-01T00:00:00Z".to_string(),
+            last_seen_at: "2026-12-25T00:00:00Z".to_string(),
+            unknown_fields: BTreeMap::new(),
+        }));
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+        assert!(
+            !handle.controller().terminated(),
+            "active /tui-attachment lease must prevent auto-reap"
+        );
+
+        // Once the TUI attachment lease is released, the next sweep reaps the idle daemon.
+        handle.controller().set_tui_attachment(None);
+        assert_eq!(sweep_idle_local_daemons(&core.inner).await, 1);
+        assert!(
+            handle.controller().terminated(),
+            "idle daemon should be reaped once TUI attachment lease is cleared"
+        );
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn auto_reap_does_not_reap_when_pre_reap_probe_fails() {
+        let (tmp, core, handle, _key) = setup_reap_test_core(
+            "0reapfail01",
+            Duration::from_millis(50),
+            Duration::from_secs(60),
+        )
+        .await;
+
+        handle.controller().fail_next_tui_attachment_reads(10);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+        assert!(
+            !handle.controller().terminated(),
+            "failed pre-reap verification probe must never reap the daemon"
+        );
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

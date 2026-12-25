@@ -670,6 +670,41 @@ impl WireStrict for WireModelReasoningCapability {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TuiAttachmentSnapshot {
+    pub active_pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_process_start_token: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_terminal_label: Option<String>,
+    pub expires_at: String,
+    pub last_seen_at: String,
+    #[serde(flatten, default)]
+    pub unknown_fields: BTreeMap<String, Value>,
+}
+
+impl WireStrict for TuiAttachmentSnapshot {
+    fn collect_issues(&self, prefix: &str, collector: &mut WireIssueCollector) {
+        collector.record_unknown_fields(prefix, &self.unknown_fields);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TuiAttachmentSnapshotResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<TuiAttachmentSnapshot>,
+    #[serde(flatten, default)]
+    pub unknown_fields: BTreeMap<String, Value>,
+}
+
+impl WireStrict for TuiAttachmentSnapshotResponse {
+    fn collect_issues(&self, prefix: &str, collector: &mut WireIssueCollector) {
+        collector.record_unknown_fields(prefix, &self.unknown_fields);
+        self.active
+            .collect_issues(&join_field_path(prefix, "active"), collector);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

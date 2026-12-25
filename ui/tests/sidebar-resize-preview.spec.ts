@@ -184,9 +184,7 @@ test.describe("FR #28, #29, #30: sidebar resizing and session hover preview", ()
     await expect(card.locator("[data-session-preview-meta]")).toContainText(
       "atlas",
     );
-    await expect(card.locator("[data-session-preview-status]")).toHaveText(
-      "Live",
-    );
+    await expect(card.locator("[data-session-preview-status]")).toHaveCount(0);
     await expect(card.locator("[data-session-preview-fyi]")).toBeVisible();
     await expect(card.locator("[data-session-preview-fyi]")).toContainText(
       "Verified plugin manifest cache; benchmarking warm startup delta across 3 runs.",
@@ -241,6 +239,154 @@ test.describe("FR #28, #29, #30: sidebar resizing and session hover preview", ()
     expect(resizedBox!.y + resizedBox!.height).toBeLessThanOrEqual(600);
     await p.keyboard.press("Escape");
     await expect(card).toHaveCount(0);
+  });
+
+  test("sidebar status distinguishes active turns, background jobs, and omits Live/Stopped badges on settled sessions", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    const sessions = [
+      {
+        session_key: "local:turn",
+        session_id: "turn",
+        host_id: "local",
+        title: "Active turn session",
+        project_name: "atlas",
+        activity: {
+          turn_in_flight: true,
+          active_job_count: 0,
+          active_service_count: 0,
+        },
+        archive_risk: {
+          requires_double_confirm: true,
+          at_risk_items: ["active turn"],
+        },
+        warm_cache: { state: "unknown_or_cold" },
+        lifecycle: "live",
+      },
+      {
+        session_key: "local:job",
+        session_id: "job",
+        host_id: "local",
+        title: "Background job session",
+        project_name: "atlas",
+        activity: {
+          turn_in_flight: false,
+          active_job_count: 1,
+          active_service_count: 0,
+        },
+        archive_risk: {
+          requires_double_confirm: true,
+          at_risk_items: ["1 running job"],
+        },
+        warm_cache: { state: "unknown_or_cold" },
+        lifecycle: "live",
+      },
+      {
+        session_key: "local:idle-live",
+        session_id: "idle-live",
+        host_id: "local",
+        title: "Settled live session",
+        project_name: "atlas",
+        activity: {
+          turn_in_flight: false,
+          active_job_count: 0,
+          active_service_count: 0,
+        },
+        archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+        warm_cache: { state: "unknown_or_cold" },
+        lifecycle: "live",
+      },
+      {
+        session_key: "local:idle-stopped",
+        session_id: "idle-stopped",
+        host_id: "local",
+        title: "Settled stopped session",
+        project_name: "atlas",
+        activity: {
+          turn_in_flight: false,
+          active_job_count: 0,
+          active_service_count: 0,
+        },
+        archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+        warm_cache: { state: "unknown_or_cold" },
+        lifecycle: "stopped",
+      },
+    ];
+    const baseView = {
+      header: {
+        active_model: "Model",
+        permission_monitor: "ask",
+        active_facet: "execute",
+      },
+      catalog: { models: [], facets: [], mcp_servers: [] },
+      transcript: [],
+      interrogatives: [],
+      attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+      queued_inputs: [],
+    };
+    await p.routeWebSocket("**/api/bridge*", (ws) => {
+      ws.onMessage((m) => {
+        const { req, id } = JSON.parse(String(m));
+        let data: unknown = { applied: true };
+        if (req.type === "get_bootstrap") {
+          data = {
+            sessions,
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+          };
+        } else if (req.type === "subscribe_session") {
+          data = { ...baseView, session_key: req.session_key };
+        }
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      });
+    });
+
+    await p.setViewportSize({ width: 1340, height: 870 });
+    await p.goto("/?pt_token=test");
+
+    const rowTurn = p.locator('aside.sidebar .session.row[data-session-id="local:turn"]');
+    const rowJob = p.locator('aside.sidebar .session.row[data-session-id="local:job"]');
+    const rowIdleLive = p.locator('aside.sidebar .session.row[data-session-id="local:idle-live"]');
+    const rowIdleStopped = p.locator('aside.sidebar .session.row[data-session-id="local:idle-stopped"]');
+    const card = p.locator("[data-session-preview-card]");
+
+    // Active turn: spinner only.
+    await expect(rowTurn.locator(".state svg.spin")).toHaveCount(1);
+    await expect(rowTurn.locator("[data-jobs-indicator]")).toHaveCount(0);
+    await rowTurn.hover();
+    await expect(card.locator("[data-session-preview-status]")).toHaveText("Working");
+
+    // Job-only: subtle 3-dot indicator, no spinner.
+    await expect(rowJob.locator(".state svg.spin")).toHaveCount(0);
+    await expect(rowJob.locator("[data-jobs-indicator]")).toHaveCount(1);
+    await expect(rowJob.locator("[data-jobs-indicator] span")).toHaveCount(3);
+    await rowJob.hover();
+    await expect(card.locator("[data-session-preview-status]")).toHaveText("Background job");
+
+    // Settled & read live session: no icon in .state, no Live badge in hover preview.
+    await expect(rowIdleLive.locator(".state > *")).toHaveCount(0);
+    await rowIdleLive.hover();
+    await expect(card).toBeVisible();
+    await expect(card.locator("[data-session-preview-status]")).toHaveCount(0);
+
+    // Settled & read stopped session: no icon in .state, no Stopped badge in hover preview.
+    await expect(rowIdleStopped.locator(".state > *")).toHaveCount(0);
+    await rowIdleStopped.hover();
+    await expect(card).toBeVisible();
+    await expect(card.locator("[data-session-preview-status]")).toHaveCount(0);
+
+    // Running filter includes both active turn and background job sessions, excluding idle ones.
+    await p.keyboard.press("Escape");
+    await p.locator("[data-sidebar-filter-trigger]").click();
+    await p.locator('[data-filter-option="running"]').click();
+    await expect(rowTurn).toBeVisible();
+    await expect(rowJob).toBeVisible();
+    await expect(rowIdleLive).toHaveCount(0);
+    await expect(rowIdleStopped).toHaveCount(0);
   });
 
   test("switching A -> B does not show stale cached FYI after sessions_updated replaces or clears A's latest_fyi", async ({

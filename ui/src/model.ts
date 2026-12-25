@@ -66,6 +66,7 @@ export type Session = {
   waiting?: boolean;
   busy?: boolean;
   turnInFlight?: boolean;
+  hasActiveJobs?: boolean;
   requiresArchiveConfirm?: boolean;
   risk?: string[];
   unread?: boolean;
@@ -319,9 +320,21 @@ export function persist(key: string, value: unknown) {
     return false;
   }
 }
+export function isSessionTurnInFlight(x: Session): boolean {
+  if (x.disconnected || x.error || x.waiting) return false;
+  return x.turnInFlight !== undefined
+    ? x.turnInFlight
+    : !x.hasActiveJobs && !!x.busy;
+}
 export function isSessionWorking(x: Session): boolean {
   if (x.disconnected || x.error || x.waiting) return false;
-  return x.turnInFlight !== undefined ? x.turnInFlight : !!x.busy;
+  return (
+    x.turnInFlight === true ||
+    x.hasActiveJobs === true ||
+    (x.turnInFlight === undefined &&
+      x.hasActiveJobs === undefined &&
+      !!x.busy)
+  );
 }
 export function busy(x: Session) {
   return isSessionWorking(x) || !!x.waiting;
@@ -335,6 +348,7 @@ export function needsArchiveConfirm(x: Session) {
   if (x.isDraft) return !!x.launching;
   return (
     x.turnInFlight === true ||
+    x.hasActiveJobs === true ||
     isSessionWorking(x) ||
     !!x.waiting ||
     !!x.requiresArchiveConfirm
@@ -352,8 +366,11 @@ export function archiveRiskItems(x: Session): {
     return { items: concrete, unverified };
   }
   const inferred: string[] = [];
-  if (x.turnInFlight === true || isSessionWorking(x)) {
+  if (x.turnInFlight === true || isSessionTurnInFlight(x)) {
     inferred.push("active turn");
+  }
+  if (x.hasActiveJobs === true) {
+    inferred.push("running background job");
   }
   if (x.waiting) {
     inferred.push("pending interview");

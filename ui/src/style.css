@@ -763,6 +763,44 @@ small svg.lucide {
   height: 6px;
   border-radius: 50%;
 }
+.state-jobs-dots {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  width: 14px;
+  height: 14px;
+}
+.state-jobs-dots span {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: var(--mut);
+  opacity: 0.35;
+  animation: jobs-dot-pulse 1.6s ease-in-out infinite;
+}
+.state-jobs-dots span:nth-child(2) {
+  animation-delay: 0.2s;
+}
+.state-jobs-dots span:nth-child(3) {
+  animation-delay: 0.4s;
+}
+@keyframes jobs-dot-pulse {
+  0%,
+  80%,
+  100% {
+    opacity: 0.3;
+  }
+  40% {
+    opacity: 0.85;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .state-jobs-dots span {
+    animation: none;
+    opacity: 0.7;
+  }
+}
 .session {
   border-radius: var(--radius);
   margin-bottom: 2px;
@@ -5452,13 +5490,13 @@ input.jj-rev-input,
   background: var(--hover);
   color: var(--mut);
 }
-.session-preview-status[data-tone="live"] {
-  background: color-mix(in srgb, var(--ok) 16%, transparent);
-  color: var(--ok);
-}
 .session-preview-status[data-tone="busy"] {
   background: color-mix(in srgb, var(--info) 16%, transparent);
   color: var(--info);
+}
+.session-preview-status[data-tone="jobs"] {
+  background: var(--hover);
+  color: var(--mut);
 }
 .session-preview-status[data-tone="waiting"] {
   background: color-mix(in srgb, var(--gold) 18%, transparent);

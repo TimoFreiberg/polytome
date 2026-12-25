@@ -1038,6 +1038,8 @@ struct SimState {
     state_delay_ms: u64,
     fail_permission_monitor_gets: usize,
     fail_autodrain_gets: usize,
+    tui_attachment: Option<pt_wire::TuiAttachmentSnapshot>,
+    fail_tui_attachment_gets: usize,
     written_record_path: Option<PathBuf>,
     companion: Option<CompanionProcess>,
 }
@@ -1476,6 +1478,18 @@ impl SimController {
         let mut st = self.shared.state();
         st.fail_permission_monitor_gets = count;
         st.fail_autodrain_gets = count;
+    }
+
+    /// Sets or clears the simulated interactive TUI attachment lease returned by `GET /tui-attachment`.
+    pub fn set_tui_attachment(&self, attachment: Option<pt_wire::TuiAttachmentSnapshot>) {
+        let mut st = self.shared.state();
+        st.tui_attachment = attachment;
+    }
+
+    /// Causes the next `count` `GET /tui-attachment` reads to fail with HTTP 503.
+    pub fn fail_next_tui_attachment_reads(&self, count: usize) {
+        let mut st = self.shared.state();
+        st.fail_tui_attachment_gets = count;
     }
 
     /// Runs a deterministic scripted turn, emitting sync records and live daemon events.
@@ -2525,6 +2539,8 @@ impl SimDaemon {
             state_delay_ms: 0,
             fail_permission_monitor_gets: 0,
             fail_autodrain_gets: 0,
+            tui_attachment: None,
+            fail_tui_attachment_gets: 0,
             written_record_path: None,
             companion,
         };
@@ -2591,6 +2607,7 @@ fn build_router(shared: Arc<SimShared>) -> Router {
         .route("/sync", get(get_sync))
         .route("/sync/summary", get(get_sync_summary))
         .route("/state", get(get_state))
+        .route("/tui-attachment", get(get_tui_attachment))
         .route("/daemon-state", get(get_daemon_state))
         .route("/history", get(get_history))
         .route("/events", get(get_events))
@@ -3277,6 +3294,23 @@ async fn get_state(State(shared): State<Arc<SimShared>>) -> Response {
         unknown_fields: BTreeMap::new(),
     };
     json_response(StatusCode::OK, &snapshot)
+}
+
+async fn get_tui_attachment(State(shared): State<Arc<SimShared>>) -> Response {
+    let mut st = shared.state();
+    if st.fail_tui_attachment_gets > 0 {
+        st.fail_tui_attachment_gets -= 1;
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tui_attachment_unavailable",
+            "simulated /tui-attachment failure",
+        );
+    }
+    let response = pt_wire::TuiAttachmentSnapshotResponse {
+        active: st.tui_attachment.clone(),
+        unknown_fields: BTreeMap::new(),
+    };
+    json_response(StatusCode::OK, &response)
 }
 
 async fn get_daemon_state(State(shared): State<Arc<SimShared>>) -> Response {

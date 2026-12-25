@@ -7,6 +7,8 @@ import {
   formatArchiveRiskToastText,
   hasUnwarnedActiveWork,
   hasUnwarnedArchiveRisk,
+  isSessionTurnInFlight,
+  isSessionWorking,
   narrowArchiveActiveWork,
   needsArchiveConfirm,
   revokeArchiveActiveWork,
@@ -36,8 +38,20 @@ describe("needsArchiveConfirm", () => {
 
   it("requires confirmation for active turns, pending interviews, jobs, services, and unverified daemons", () => {
     expect(needsArchiveConfirm(makeSession({ turnInFlight: true }))).toBe(true);
+    expect(needsArchiveConfirm(makeSession({ hasActiveJobs: true }))).toBe(true);
     expect(needsArchiveConfirm(makeSession({ busy: true }))).toBe(true);
     expect(needsArchiveConfirm(makeSession({ waiting: true }))).toBe(true);
+    expect(isSessionTurnInFlight(makeSession({ turnInFlight: true }))).toBe(true);
+    expect(
+      isSessionTurnInFlight(
+        makeSession({ turnInFlight: false, hasActiveJobs: true, busy: true }),
+      ),
+    ).toBe(false);
+    expect(
+      isSessionWorking(
+        makeSession({ turnInFlight: false, hasActiveJobs: true, busy: true }),
+      ),
+    ).toBe(true);
     expect(
       needsArchiveConfirm(
         makeSession({

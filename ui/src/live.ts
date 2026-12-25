@@ -293,8 +293,10 @@ function attachments(v?: SessionViewSnapshot): Pane[] {
   return out;
 }
 function row(x: SessionSummary, v?: SessionViewSnapshot): Session {
-  const working =
-    !!x.activity?.turn_in_flight || (x.activity?.active_job_count ?? 0) > 0;
+  const turnInFlight = !!x.activity?.turn_in_flight;
+  const hasActiveJobs =
+    (x.activity?.active_job_count ?? 0) > 0 ||
+    (x.activity?.active_service_count ?? 0) > 0;
   return {
     id: x.session_key,
     sessionId: x.session_id,
@@ -309,8 +311,9 @@ function row(x: SessionSummary, v?: SessionViewSnapshot): Session {
     waiting: !!x.activity?.waiting_interrogative,
     risk: x.archive_risk?.at_risk_items,
     requiresArchiveConfirm: !!x.archive_risk?.requires_double_confirm,
-    busy: working,
-    turnInFlight: working,
+    busy: turnInFlight || hasActiveJobs,
+    turnInFlight,
+    hasActiveJobs,
     unread: !!x.activity?.unread_completion,
     unreadError: !!x.activity?.unread_error,
     error:

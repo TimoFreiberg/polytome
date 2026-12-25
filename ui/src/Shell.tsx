@@ -113,6 +113,7 @@ import {
   type Session,
   type Pane,
   type SshHostInput,
+  isSessionTurnInFlight,
   isSessionWorking,
   formatArchiveRiskPopoverText,
   formatArchiveRiskToastText,
@@ -484,14 +485,16 @@ function clampLeftSidebarWidth(
   return Math.round(Math.max(LEFT_SIDEBAR_MIN, Math.min(maxWidth, width)));
 }
 
-function sessionStatusBadge(x: Session): { label: string; tone: string } {
+function sessionStatusBadge(
+  x: Session,
+): { label: string; tone: string } | null {
   if (x.disconnected) return { label: "Disconnected", tone: "error" };
   if (x.error) return { label: "Error", tone: "error" };
   if (x.waiting) return { label: "Waiting", tone: "waiting" };
-  if (isSessionWorking(x)) return { label: "Working", tone: "busy" };
+  if (isSessionTurnInFlight(x)) return { label: "Working", tone: "busy" };
+  if (x.hasActiveJobs) return { label: "Background job", tone: "jobs" };
   if (x.unread) return { label: "Unread", tone: "unread" };
-  if (x.running) return { label: "Live", tone: "live" };
-  return { label: "Stopped", tone: "stopped" };
+  return null;
 }
 
 export function Shell(p: {
@@ -1506,22 +1509,19 @@ export function Shell(p: {
   }
   function renderSessionStatus(x: Session, snoozed = false) {
     const hostStatus = () => sessionHostOffline(x);
+    const label = () => {
+      if (hostStatus().offline) return hostStatus().detail;
+      const badge = sessionStatusBadge(x);
+      if (badge) return badge.label;
+      if (snoozed) return "Snoozed";
+      return undefined;
+    };
     return (
       <span
         class="state"
-        role="img"
-        aria-label={
-          hostStatus().offline
-            ? hostStatus().detail
-            : snoozed &&
-                !x.disconnected &&
-                !x.error &&
-                !x.waiting &&
-                !isSessionWorking(x) &&
-                !x.unread
-              ? "Snoozed"
-              : sessionStatusBadge(x).label
-        }
+        role={label() ? "img" : undefined}
+        aria-label={label()}
+        aria-hidden={label() ? undefined : "true"}
       >
         {hostStatus().offline || x.disconnected ? (
           <WifiOff />
@@ -1529,8 +1529,18 @@ export function Shell(p: {
           <CircleAlert class="error" />
         ) : x.waiting ? (
           <CircleHelp class="gold" />
-        ) : isSessionWorking(x) ? (
+        ) : isSessionTurnInFlight(x) ? (
           <LoaderCircle class="spin" />
+        ) : x.hasActiveJobs ? (
+          <span
+            class="state-jobs-dots"
+            data-jobs-indicator
+            aria-hidden="true"
+          >
+            <span />
+            <span />
+            <span />
+          </span>
         ) : x.unread ? (
           <i />
         ) : snoozed ? (
@@ -6753,13 +6763,17 @@ export function Shell(p: {
                         Draft
                       </span>
                     </Show>
-                    <span
-                      class="session-preview-status"
-                      data-tone={badge().tone}
-                      data-session-preview-status
-                    >
-                      {badge().label}
-                    </span>
+                    <Show when={badge()}>
+                      {(b) => (
+                        <span
+                          class="session-preview-status"
+                          data-tone={b().tone}
+                          data-session-preview-status
+                        >
+                          {b().label}
+                        </span>
+                      )}
+                    </Show>
                   </div>
                 </div>
                 <Show when={sess().lastActiveAtMs}>

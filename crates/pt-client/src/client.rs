@@ -16,7 +16,8 @@ use pt_wire::{
     ClientOperationContextV1, DaemonCatalogV1, GoalStatusResponse, HealthResponse,
     InterrogativeResponse, PluginStatusEntry, PluginsStatusResponse, PromptAccepted,
     PromptImagePart, PublicHistoryItemV1, PublicHistoryPageV1, SessionStateSnapshot,
-    SessionSyncSnapshotV1, SyncSummaryV1, VersionResponse, WireStrict,
+    SessionSyncSnapshotV1, SyncSummaryV1, TuiAttachmentSnapshotResponse, VersionResponse,
+    WireStrict,
 };
 use reqwest::{Method, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -754,6 +755,17 @@ impl DaemonClient {
     pub async fn get_state(&self) -> Result<Fetched<SessionStateSnapshot>, ClientError> {
         self.strict_get("/state", &Vec::new(), pt_wire::WireStreamKind::HttpResponse)
             .await
+    }
+
+    pub async fn get_tui_attachment(
+        &self,
+    ) -> Result<Fetched<TuiAttachmentSnapshotResponse>, ClientError> {
+        self.strict_get(
+            "/tui-attachment",
+            &Vec::new(),
+            pt_wire::WireStreamKind::HttpResponse,
+        )
+        .await
     }
 
     pub async fn get_daemon_state(&self) -> Result<Fetched<DaemonCatalogV1>, ClientError> {
