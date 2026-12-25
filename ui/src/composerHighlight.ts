@@ -127,6 +127,22 @@ export function paintComposer(editor: HTMLElement, layer: HTMLElement) {
   layer.replaceChildren(fragment);
 }
 
+export function composerClientWidth(editor: HTMLElement): number {
+  const rect = editor.getBoundingClientRect();
+  if (rect.width > 0) {
+    const style = getComputedStyle(editor);
+    const borderX =
+      (parseFloat(style.borderLeftWidth) || 0) +
+      (parseFloat(style.borderRightWidth) || 0);
+    const scrollbar = Math.max(
+      0,
+      editor.offsetWidth - editor.clientWidth - Math.round(borderX),
+    );
+    return Math.max(0, rect.width - borderX - scrollbar);
+  }
+  return editor.clientWidth;
+}
+
 export function mountComposerHighlight(
   editor: HTMLElement,
   layer: HTMLElement,
@@ -140,7 +156,7 @@ export function mountComposerHighlight(
     if (composing) return;
     paintComposer(editor, layer);
     if (layer.hidden) return;
-    layer.style.width = editor.clientWidth + "px";
+    layer.style.width = composerClientWidth(editor) + "px";
     scroll();
   }
   function start() {

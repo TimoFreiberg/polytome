@@ -1443,3 +1443,70 @@ test("wrapped source stays aligned with the editable selection after scrolling",
   await page.keyboard.press("ControlOrMeta+a");
   expect(await page.evaluate(() => getSelection()?.toString())).toBe(source);
 });
+
+test("highlight mirror preserves fractional width at wrap boundaries", async ({
+  page,
+}) => {
+  const { composer } = await setupIgnoredMock(page);
+  const layer = page.locator(".composer-highlight");
+  const ref = "@src/" + "a".repeat(24) + ".rs";
+  const source = `**bold** ${ref}`;
+  await composer.click();
+  await page.keyboard.insertText(source);
+  await expect(layer.locator(".composer-ref")).toHaveText(ref);
+
+  const fitWidth = await composer.evaluate((el) => {
+    const node = el.firstChild!;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const style = getComputedStyle(el);
+    return (
+      range.getBoundingClientRect().width +
+      parseFloat(style.paddingLeft) +
+      parseFloat(style.paddingRight)
+    );
+  });
+
+  // Straddle the wrap threshold with fractional widths (plus a fixed fractional
+  // width) so whole-pixel rounding would misalign the wrapped final character.
+  for (const width of [
+    fitWidth - 0.45,
+    fitWidth - 0.2,
+    fitWidth + 0.2,
+    fitWidth + 0.45,
+    317.4,
+  ]) {
+    await composer.evaluate((el, w) => {
+      el.parentElement!.style.width = `${w}px`;
+    }, width);
+    await expect
+      .poll(() =>
+        composer.evaluate((el) => {
+          const mirror = el.previousElementSibling as HTMLElement;
+          const editorWidth = el.getBoundingClientRect().width;
+          const mirrorWidth = mirror.getBoundingClientRect().width;
+
+          const editorNode = el.firstChild!;
+          const editorLen = editorNode.textContent!.length;
+          const editorRange = document.createRange();
+          editorRange.setStart(editorNode, editorLen - 1);
+          editorRange.setEnd(editorNode, editorLen);
+          const editorChar = editorRange.getBoundingClientRect();
+
+          const refNode = mirror.querySelector(".composer-ref")!.firstChild!;
+          const refLen = refNode.textContent!.length;
+          const refRange = document.createRange();
+          refRange.setStart(refNode, refLen - 1);
+          refRange.setEnd(refNode, refLen);
+          const mirrorChar = refRange.getBoundingClientRect();
+
+          return Math.max(
+            Math.abs(editorWidth - mirrorWidth),
+            Math.abs(editorChar.x - mirrorChar.x),
+            Math.abs(editorChar.y - mirrorChar.y),
+          );
+        }),
+      )
+      .toBeLessThan(0.5);
+  }
+});

@@ -1,5 +1,10 @@
-import { expect, it } from "vitest";
-import { composerMarks, paintComposer } from "./composerHighlight";
+import { expect, it, vi } from "vitest";
+import {
+  composerClientWidth,
+  composerMarks,
+  mountComposerHighlight,
+  paintComposer,
+} from "./composerHighlight";
 
 function tokens(source: string, cls: string) {
   return composerMarks(source)
@@ -85,4 +90,61 @@ it("keeps split source nodes byte-for-byte intact and treats widgets as opaque",
       (n) => n.textContent,
     ).join(""),
   ).toBe("**bold**");
+});
+
+it("preserves fractional layout width with and without scrollbars or borders", () => {
+  const editor = document.createElement("div");
+  const layer = document.createElement("div");
+  editor.textContent = "**bold**";
+
+  const mockMetrics = (
+    rectWidth: number,
+    offsetWidth: number,
+    clientWidth: number,
+    border = "",
+  ) => {
+    editor.style.borderLeft = border;
+    editor.style.borderRight = border;
+    editor.getBoundingClientRect = () =>
+      ({ width: rectWidth }) as DOMRect;
+    Object.defineProperty(editor, "offsetWidth", {
+      configurable: true,
+      get: () => offsetWidth,
+    });
+    Object.defineProperty(editor, "clientWidth", {
+      configurable: true,
+      get: () => clientWidth,
+    });
+  };
+
+  // Fractional width without scrollbar (including subpixel edge-snap where
+  // rect.width rounds to 318 while offsetWidth/clientWidth are both 317).
+  mockMetrics(317.6, 317, 317);
+  expect(composerClientWidth(editor)).toBeCloseTo(317.6, 5);
+
+  // Fractional width with a 15px vertical scrollbar.
+  mockMetrics(317.4, 317, 302);
+  expect(composerClientWidth(editor)).toBeCloseTo(302.4, 5);
+
+  // Fractional width with horizontal borders and scrollbar.
+  mockMetrics(319.4, 319, 302, "1px solid transparent");
+  expect(composerClientWidth(editor)).toBeCloseTo(302.4, 5);
+
+  // mountComposerHighlight applies the fractional width to the mirror layer.
+  mockMetrics(317.4, 317, 317, "0px solid transparent");
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+  let stop: (() => void) | undefined;
+  try {
+    stop = mountComposerHighlight(editor, layer, false);
+    expect(layer.style.width).toBe("317.4px");
+  } finally {
+    stop?.();
+    vi.unstubAllGlobals();
+  }
 });
