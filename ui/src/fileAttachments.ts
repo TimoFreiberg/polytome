@@ -22,6 +22,32 @@ const [pendingAttachmentsMap, setPendingAttachmentsMap] = createSignal<
   Map<string, PendingFileAttachment[]>
 >(new Map());
 
+const [inFlightUploadsMap, setInFlightUploadsMap] = createSignal<
+  Map<string, number>
+>(new Map());
+
+export function isAttachmentUploadInFlight(sessionKey: string): boolean {
+  return (inFlightUploadsMap().get(sessionKey) ?? 0) > 0;
+}
+
+function beginAttachmentUpload(sessionKey: string): void {
+  setInFlightUploadsMap((prev) => {
+    const next = new Map(prev);
+    next.set(sessionKey, (next.get(sessionKey) ?? 0) + 1);
+    return next;
+  });
+}
+
+function endAttachmentUpload(sessionKey: string): void {
+  setInFlightUploadsMap((prev) => {
+    const count = prev.get(sessionKey) ?? 0;
+    const next = new Map(prev);
+    if (count <= 1) next.delete(sessionKey);
+    else next.set(sessionKey, count - 1);
+    return next;
+  });
+}
+
 export function getPendingFileAttachments(
   sessionKey: string,
 ): PendingFileAttachment[] {
@@ -51,14 +77,18 @@ export function addPendingFileAttachments(
   if (valid.length === 0) {
     return { added: [], errors };
   }
-  const existing = getPendingFileAttachments(sessionKey);
   const added: PendingFileAttachment[] = valid.map((file) => ({
     id: crypto.randomUUID(),
     file,
     name: file.name || "attachment",
     size: file.size,
   }));
-  setPendingFileAttachments(sessionKey, [...existing, ...added]);
+  setPendingAttachmentsMap((prev) => {
+    const next = new Map(prev);
+    const existing = next.get(sessionKey) ?? [];
+    next.set(sessionKey, [...existing, ...added]);
+    return next;
+  });
   return { added, errors };
 }
 
@@ -66,9 +96,53 @@ export function removePendingFileAttachment(
   sessionKey: string,
   attachmentId: string,
 ): void {
-  const existing = getPendingFileAttachments(sessionKey);
-  const next = existing.filter((item) => item.id !== attachmentId);
-  setPendingFileAttachments(sessionKey, next);
+  removePendingFileAttachmentsByIds(sessionKey, [attachmentId]);
+}
+
+export function removePendingFileAttachmentsByIds(
+  sessionKey: string,
+  attachmentIds: Iterable<string>,
+): void {
+  const idSet = new Set(attachmentIds);
+  if (idSet.size === 0) return;
+  setPendingAttachmentsMap((prev) => {
+    const existing = prev.get(sessionKey);
+    if (!existing || existing.length === 0) return prev;
+    const nextList = existing.filter((item) => !idSet.has(item.id));
+    if (nextList.length === existing.length) return prev;
+    const next = new Map(prev);
+    if (nextList.length === 0) {
+      next.delete(sessionKey);
+    } else {
+      next.set(sessionKey, nextList);
+    }
+    return next;
+  });
+}
+
+function markPendingFileAttachmentUploaded(
+  sessionKey: string,
+  attachmentId: string,
+  uploadedRelPath: string,
+): boolean {
+  let found = false;
+  setPendingAttachmentsMap((prev) => {
+    const existing = prev.get(sessionKey);
+    if (!existing) return prev;
+    const idx = existing.findIndex((item) => item.id === attachmentId);
+    if (idx === -1) return prev;
+    found = true;
+    const nextList = existing.slice();
+    nextList[idx] = {
+      ...existing[idx],
+      uploadedRelPath,
+      uploadedForSessionKey: sessionKey,
+    };
+    const next = new Map(prev);
+    next.set(sessionKey, nextList);
+    return next;
+  });
+  return found;
 }
 
 export function clearPendingFileAttachments(sessionKey: string): void {
@@ -96,6 +170,7 @@ export function migratePendingFileAttachments(
 
 export function resetAllPendingFileAttachments(): void {
   setPendingAttachmentsMap(new Map());
+  setInFlightUploadsMap(new Map());
 }
 
 export function formatFileSize(bytes: number): string {
@@ -207,25 +282,47 @@ export async function uploadPendingAttachments(
 ): Promise<string[]> {
   if (attachments.length === 0) return [];
   const relPaths: string[] = [];
-  const updated = attachments.map((item) => ({ ...item }));
+  const trackedInStore = new Set(
+    getPendingFileAttachments(sessionKey).map((item) => item.id),
+  );
 
-  for (let i = 0; i < updated.length; i++) {
-    const item = updated[i];
-    if (
-      item.uploadedRelPath &&
-      item.uploadedForSessionKey === sessionKey
-    ) {
-      relPaths.push(item.uploadedRelPath);
-      continue;
+  beginAttachmentUpload(sessionKey);
+  try {
+    for (const item of attachments) {
+      let effective = item;
+      if (trackedInStore.has(item.id)) {
+        const liveItem = getPendingFileAttachments(sessionKey).find(
+          (entry) => entry.id === item.id,
+        );
+        if (!liveItem) {
+          // Attachment was removed before its upload started; never upload or submit it.
+          continue;
+        }
+        effective = liveItem;
+      }
+      if (
+        effective.uploadedRelPath &&
+        effective.uploadedForSessionKey === sessionKey
+      ) {
+        relPaths.push(effective.uploadedRelPath);
+        continue;
+      }
+      const res = await uploadFileAttachment(call, sessionKey, effective.file);
+      if (trackedInStore.has(item.id)) {
+        const stillPresent = markPendingFileAttachmentUploaded(
+          sessionKey,
+          item.id,
+          res.rel_path,
+        );
+        if (!stillPresent) {
+          // Attachment was removed while uploading; do not resurrect or submit it.
+          continue;
+        }
+      }
+      relPaths.push(res.rel_path);
     }
-    const res = await uploadFileAttachment(call, sessionKey, item.file);
-    updated[i] = {
-      ...item,
-      uploadedRelPath: res.rel_path,
-      uploadedForSessionKey: sessionKey,
-    };
-    setPendingFileAttachments(sessionKey, updated);
-    relPaths.push(res.rel_path);
+  } finally {
+    endAttachmentUpload(sessionKey);
   }
 
   return relPaths;

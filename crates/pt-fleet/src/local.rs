@@ -863,7 +863,21 @@ impl LocalHostProvider {
     ) -> Result<PathBuf, FleetError> {
         let extra_env = self.resolve_missing_child_env().await?;
         std::fs::create_dir_all(out_dir)?;
-        let output_path = out_dir.join(format!("{session_id}.{}", format.file_extension()));
+        let ext = format.file_extension();
+        let tmp_path = out_dir.join(format!(
+            ".{session_id}.{ext}.tmp-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        struct LocalTmpGuard(Option<PathBuf>);
+        impl Drop for LocalTmpGuard {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        let mut tmp_guard = LocalTmpGuard(Some(tmp_path.clone()));
+
         let bin = self.resolved_polytoken_bin();
         let mut command = tokio::process::Command::new(&bin);
         self.apply_env(&mut command, &extra_env);
@@ -873,7 +887,7 @@ impl LocalHostProvider {
             .arg("--format")
             .arg(format.as_cli_arg())
             .arg("--output-file")
-            .arg(&output_path)
+            .arg(&tmp_path)
             .arg("--force");
         let output = command.output().await.map_err(|error| {
             FleetError::Spawn(format!(
@@ -887,20 +901,88 @@ impl LocalHostProvider {
                     "{} export-session {session_id} --format {} --output-file {}",
                     bin.display(),
                     format.as_cli_arg(),
-                    output_path.display()
+                    tmp_path.display()
                 ),
                 status: output.status.code(),
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             });
         }
-        if !output_path.is_file() {
+        if !tmp_path.is_file() {
             return Err(FleetError::Spawn(format!(
                 "export-session did not produce {}",
-                output_path.display()
+                tmp_path.display()
             )));
         }
-        Ok(output_path)
+        let final_path = publish_unique_export_file(&tmp_path, out_dir, session_id, ext)?;
+        tmp_guard.0 = None;
+        Ok(final_path)
     }
+}
+
+/// Sanitize a `host_id` (e.g. `"local"`, `"ssh:devbox"`) into a single safe directory name
+/// for scoping exported session artifacts under `<state_dir>/exports/<host_dir>/`.
+pub fn sanitize_export_host_dir(host_id: &str) -> String {
+    let mut sanitized = String::with_capacity(host_id.len());
+    for ch in host_id.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_' {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('_');
+        }
+    }
+    while sanitized.contains("..") {
+        sanitized = sanitized.replace("..", "_");
+    }
+    let sanitized = sanitized.trim_start_matches('.').to_string();
+    if sanitized.is_empty() {
+        "host".to_string()
+    } else {
+        sanitized
+    }
+}
+
+/// Atomically publish a completed temp export file into `out_dir` without clobbering
+/// existing files, appending `-2`, `-3`, ... (and finally a random suffix) on collision.
+pub fn publish_unique_export_file(
+    tmp_path: &Path,
+    out_dir: &Path,
+    stem: &str,
+    ext: &str,
+) -> std::io::Result<PathBuf> {
+    let candidate_name = |attempt: u32| -> String {
+        if attempt == 0 {
+            format!("{stem}.{ext}")
+        } else if attempt <= 1000 {
+            format!("{stem}-{}.{ext}", attempt + 1)
+        } else {
+            let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            format!("{stem}-{suffix}.{ext}")
+        }
+    };
+
+    for attempt in 0..1005 {
+        let dest = out_dir.join(candidate_name(attempt));
+        match std::fs::hard_link(tmp_path, &dest) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(tmp_path);
+                return Ok(dest);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                if std::fs::symlink_metadata(&dest).is_ok() {
+                    continue;
+                }
+                std::fs::rename(tmp_path, &dest)?;
+                return Ok(dest);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique filename for session export",
+    ))
 }
 
 fn is_subsequence(needle: &str, haystack: &str) -> bool {
@@ -1232,6 +1314,15 @@ printf 'exported\n' > "$OUT"
         assert_eq!(html_path, export_dir.join("sess-exp-1.html"));
         assert!(html_path.is_file());
 
+        // Second HTML export of the same session must not clobber the first.
+        let html_path_2 = provider
+            .export_session("sess-exp-1", &export_dir, ExportSessionFormat::Html)
+            .await
+            .expect("second html export should succeed");
+        assert_eq!(html_path_2, export_dir.join("sess-exp-1-2.html"));
+        assert!(html_path.is_file());
+        assert!(html_path_2.is_file());
+
         let tar_path = provider
             .export_session("sess-exp-1", &export_dir, ExportSessionFormat::Tar)
             .await
@@ -1241,17 +1332,24 @@ printf 'exported\n' > "$OUT"
 
         let logged = std::fs::read_to_string(&args_log).expect("read args log");
         let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("export-session sess-exp-1 --format html --output-file "));
+        assert!(lines[0].ends_with(" --force"));
+        assert!(lines[1].starts_with("export-session sess-exp-1 --format html --output-file "));
+        assert!(lines[2].starts_with("export-session sess-exp-1 --format tar --output-file "));
+        // Ensure no temp files remain in export_dir.
+        let mut names: Vec<String> = std::fs::read_dir(&export_dir)
+            .expect("read export_dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
         assert_eq!(
-            lines,
+            names,
             vec![
-                format!(
-                    "export-session sess-exp-1 --format html --output-file {} --force",
-                    html_path.display()
-                ),
-                format!(
-                    "export-session sess-exp-1 --format tar --output-file {} --force",
-                    tar_path.display()
-                ),
+                "sess-exp-1-2.html".to_string(),
+                "sess-exp-1.html".to_string(),
+                "sess-exp-1.tar.gz".to_string(),
             ]
         );
     }

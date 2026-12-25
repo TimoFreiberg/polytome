@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
@@ -57,7 +57,7 @@ use pt_wire::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, Mutex as AsyncMutex, Notify};
 use tokio::task::{JoinHandle, JoinSet};
 
 use pt_host::artifact_policy::{
@@ -72,7 +72,7 @@ use pt_host::watcher::{FsWatcherManager, WatcherError};
 use pt_host::{
     AttachmentUploadError, ControlRequest, ControlResponse, HelperClient, HelperClientError,
     HelperWireError, InFlightRequest, LocalAttachmentWriter, OutboundStreamSender, RemoteHostFs,
-    BRIDGE_UPLOAD_CHUNK_BYTES, BULK_CHUNK_BYTES, DEFAULT_STREAM_WINDOW_BYTES,
+    WriteQueueError, BRIDGE_UPLOAD_CHUNK_BYTES, BULK_CHUNK_BYTES, DEFAULT_STREAM_WINDOW_BYTES,
     MAX_ATTACHMENT_UPLOAD_BYTES, MAX_BRIDGE_UPLOAD_CHUNK_BYTES,
 };
 
@@ -205,6 +205,8 @@ pub struct CoreOptions {
     pub idle_daemon_reap_threshold_override: Option<Duration>,
     pub idle_daemon_reap_interval_override: Option<Duration>,
     pub idle_daemon_reap_probe_timeout_override: Option<Duration>,
+    pub attachment_upload_idle_ttl_override: Option<Duration>,
+    pub attachment_upload_reap_interval_override: Option<Duration>,
     pub on_desktop_notification: Option<DesktopNotificationHandler>,
     pub on_clear_session_notifications: Option<ClearSessionNotificationsHandler>,
     pub on_preview_notification_sound: Option<PreviewNotificationSoundHandler>,
@@ -263,6 +265,14 @@ impl std::fmt::Debug for CoreOptions {
                 &self.idle_daemon_reap_probe_timeout_override,
             )
             .field(
+                "attachment_upload_idle_ttl_override",
+                &self.attachment_upload_idle_ttl_override,
+            )
+            .field(
+                "attachment_upload_reap_interval_override",
+                &self.attachment_upload_reap_interval_override,
+            )
+            .field(
                 "on_desktop_notification",
                 &self.on_desktop_notification.is_some(),
             )
@@ -313,6 +323,8 @@ impl Default for CoreOptions {
             idle_daemon_reap_threshold_override: None,
             idle_daemon_reap_interval_override: None,
             idle_daemon_reap_probe_timeout_override: None,
+            attachment_upload_idle_ttl_override: None,
+            attachment_upload_reap_interval_override: None,
             on_desktop_notification: None,
             on_clear_session_notifications: None,
             on_preview_notification_sound: None,
@@ -442,6 +454,7 @@ pub struct Core {
     sandbox_task: JoinHandle<()>,
     auto_reload_task: JoinHandle<()>,
     auto_reap_task: JoinHandle<()>,
+    upload_reaper_task: JoinHandle<()>,
     ssh_prefs_task: JoinHandle<()>,
     _config_watcher: Option<ConfigWatcherHandle>,
 }
@@ -453,6 +466,7 @@ impl Drop for Core {
         self.sandbox_task.abort();
         self.auto_reload_task.abort();
         self.auto_reap_task.abort();
+        self.upload_reaper_task.abort();
         self.ssh_prefs_task.abort();
         if let Ok(mut subscriptions) = self.inner.subscriptions.lock() {
             subscriptions.abort_all();
@@ -635,6 +649,12 @@ impl Core {
             idle_daemon_reap_probe_timeout: options
                 .idle_daemon_reap_probe_timeout_override
                 .unwrap_or(DEFAULT_IDLE_DAEMON_REAP_PROBE_TIMEOUT),
+            attachment_upload_idle_ttl: options
+                .attachment_upload_idle_ttl_override
+                .unwrap_or(DEFAULT_ATTACHMENT_UPLOAD_IDLE_TTL),
+            attachment_upload_reap_interval: options
+                .attachment_upload_reap_interval_override
+                .unwrap_or(DEFAULT_ATTACHMENT_UPLOAD_REAP_INTERVAL),
             reap_activity: StdMutex::new(HashMap::new()),
             reap_diagnostics: StdMutex::new(HashMap::new()),
             reap_blocked_sessions: StdMutex::new(HashMap::new()),
@@ -776,6 +796,7 @@ impl Core {
         let ssh_watcher = tokio::spawn(watch_ssh_fleet(Arc::downgrade(&inner)));
         let auto_reload_task = tokio::spawn(run_auto_reload_scheduler(Arc::downgrade(&inner)));
         let auto_reap_task = tokio::spawn(run_idle_daemon_reaper(Arc::downgrade(&inner)));
+        let upload_reaper_task = tokio::spawn(run_attachment_upload_reaper(Arc::downgrade(&inner)));
         let ssh_prefs_task = tokio::spawn(run_ssh_prefs_worker(Arc::downgrade(&inner), ssh_prefs_rx));
         Ok(Self {
             inner,
@@ -784,6 +805,7 @@ impl Core {
             sandbox_task,
             auto_reload_task,
             auto_reap_task,
+            upload_reaper_task,
             ssh_prefs_task,
             _config_watcher: config_watcher,
         })
@@ -1370,7 +1392,7 @@ pub(crate) struct Inner {
     watcher: Arc<FsWatcherManager>,
     search: Arc<ConversationSearchIndex>,
     prompt_history: PromptHistoryStore,
-    uploads: AsyncMutex<HashMap<String, ActiveAttachmentUpload>>,
+    uploads: AsyncMutex<HashMap<String, Arc<AttachmentUploadEntry>>>,
     fleet: AsyncMutex<FleetState>,
     subscriptions: StdMutex<SubscriptionTable>,
     evidence_sync_errors: StdMutex<HashMap<String, String>>,
@@ -1410,6 +1432,8 @@ pub(crate) struct Inner {
     idle_daemon_reap_threshold: Duration,
     idle_daemon_reap_interval: Duration,
     idle_daemon_reap_probe_timeout: Duration,
+    attachment_upload_idle_ttl: Duration,
+    attachment_upload_reap_interval: Duration,
     reap_activity: StdMutex<HashMap<String, SessionReapTimestamps>>,
     reap_diagnostics: StdMutex<HashMap<String, ReapDiagnosticEntry>>,
     reap_blocked_sessions: StdMutex<HashMap<String, usize>>,
@@ -1441,16 +1465,152 @@ pub(crate) struct Inner {
     external_launcher: StdMutex<Option<ExternalLauncher>>,
 }
 
+const DEFAULT_ATTACHMENT_UPLOAD_IDLE_TTL: Duration = Duration::from_secs(120);
+const DEFAULT_ATTACHMENT_UPLOAD_REAP_INTERVAL: Duration = Duration::from_secs(15);
+
+#[derive(Clone)]
+struct RemoteUploadCancelHandle {
+    client: HelperClient,
+    request_id: u64,
+    stream_id: u64,
+}
+
+impl RemoteUploadCancelHandle {
+    async fn cancel(&self) {
+        let _ = self.client.cancel_request(self.request_id).await;
+        let _ = self.client.cancel_stream(self.stream_id).await;
+    }
+}
+
+struct AttachmentUploadEntry {
+    session_key: String,
+    last_activity: StdMutex<std::time::Instant>,
+    cancelled: AtomicBool,
+    cancel_notify: Arc<Notify>,
+    remote_cancel: Option<RemoteUploadCancelHandle>,
+    state: AsyncMutex<Option<ActiveAttachmentUpload>>,
+}
+
+impl AttachmentUploadEntry {
+    fn new(
+        session_key: String,
+        upload: ActiveAttachmentUpload,
+        remote_cancel: Option<RemoteUploadCancelHandle>,
+    ) -> Self {
+        Self {
+            session_key,
+            last_activity: StdMutex::new(std::time::Instant::now()),
+            cancelled: AtomicBool::new(false),
+            cancel_notify: Arc::new(Notify::new()),
+            remote_cancel,
+            state: AsyncMutex::new(Some(upload)),
+        }
+    }
+
+    fn touch(&self) {
+        if let Ok(mut ts) = self.last_activity.lock() {
+            *ts = std::time::Instant::now();
+        }
+    }
+
+    fn last_activity(&self) -> std::time::Instant {
+        self.last_activity
+            .lock()
+            .map(|ts| *ts)
+            .unwrap_or_else(|e| *e.into_inner())
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(AtomicOrdering::SeqCst)
+    }
+}
+
 enum ActiveAttachmentUpload {
     Local {
         writer: LocalAttachmentWriter,
     },
     Remote {
+        stream_id: u64,
         sender: OutboundStreamSender,
         request: InFlightRequest,
         bytes_sent: u64,
         expected_bytes: Option<u64>,
     },
+}
+
+async fn abort_upload_entry(entry: Arc<AttachmentUploadEntry>) {
+    entry.cancelled.store(true, AtomicOrdering::SeqCst);
+    entry.cancel_notify.notify_waiters();
+    if let Some(remote_cancel) = &entry.remote_cancel {
+        remote_cancel.cancel().await;
+    }
+    let taken = {
+        let mut guard = entry.state.lock().await;
+        guard.take()
+    };
+    if let Some(ActiveAttachmentUpload::Remote { request, .. }) = taken {
+        let _ = request.cancel().await;
+        let _ = tokio::time::timeout(Duration::from_millis(500), request.wait()).await;
+    }
+    // Dropping ActiveAttachmentUpload::Local invokes LocalAttachmentWriter::drop,
+    // which removes the partial .uploading-*.tmp file.
+}
+
+async fn abort_uploads_for_session(inner: &Arc<Inner>, session_key: &str) {
+    let entries: Vec<Arc<AttachmentUploadEntry>> = {
+        let mut uploads = inner.uploads.lock().await;
+        let ids: Vec<String> = uploads
+            .iter()
+            .filter(|(_, entry)| entry.session_key == session_key)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| uploads.remove(&id))
+            .collect()
+    };
+    for entry in entries {
+        abort_upload_entry(entry).await;
+    }
+}
+
+async fn sweep_expired_attachment_uploads(inner: &Arc<Inner>) -> usize {
+    let ttl = inner.attachment_upload_idle_ttl;
+    let now = std::time::Instant::now();
+    let expired: Vec<Arc<AttachmentUploadEntry>> = {
+        let mut uploads = inner.uploads.lock().await;
+        let ids: Vec<String> = uploads
+            .iter()
+            .filter(|(_, entry)| now.saturating_duration_since(entry.last_activity()) >= ttl)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| uploads.remove(&id))
+            .collect()
+    };
+    let count = expired.len();
+    for entry in expired {
+        abort_upload_entry(entry).await;
+    }
+    count
+}
+
+async fn run_attachment_upload_reaper(weak: Weak<Inner>) {
+    let Some(interval_dur) = weak
+        .upgrade()
+        .map(|inner| inner.attachment_upload_reap_interval.max(Duration::from_millis(10)))
+    else {
+        return;
+    };
+    let mut interval = tokio::time::interval(interval_dur);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+    loop {
+        interval.tick().await;
+        let Some(inner) = weak.upgrade() else {
+            break;
+        };
+        let _ = sweep_expired_attachment_uploads(&inner).await;
+    }
 }
 
 fn attachment_upload_error_to_rpc(err: AttachmentUploadError) -> RpcError {
@@ -10281,7 +10441,10 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 ExportSessionFormat::Html => pt_fleet::ExportSessionFormat::Html,
                 ExportSessionFormat::Tar => pt_fleet::ExportSessionFormat::Tar,
             };
-            let out_dir = inner.state_dir.join("exports");
+            let out_dir = inner
+                .state_dir
+                .join("exports")
+                .join(pt_fleet::sanitize_export_host_dir(&runtime.summary.host_id));
             let path = if runtime.summary.host_id != "local" {
                 let ssh_cfg = match runtime.summary.host_id.strip_prefix("ssh:") {
                     Some(alias) => ssh_config_opt(inner, alias).await,
@@ -10480,7 +10643,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 )
             };
 
-            let upload = if host_id == "local" {
+            let (upload, remote_cancel) = if host_id == "local" {
                 let session_dir = local_session_dir.unwrap_or_else(|| {
                     inner
                         .polytoken_data_dir
@@ -10494,7 +10657,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .await
                 .map_err(|err| rpc_error("internal_error", err.to_string()))?
                 .map_err(attachment_upload_error_to_rpc)?;
-                ActiveAttachmentUpload::Local { writer }
+                (ActiveAttachmentUpload::Local { writer }, None)
             } else if let Some(alias) = host_id.strip_prefix("ssh:") {
                 let config = ssh_config(inner, alias).await.map_err(|_| {
                     rpc_error(
@@ -10526,12 +10689,21 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 let sender = client
                     .open_outbound_stream(stream_id, DEFAULT_STREAM_WINDOW_BYTES, BULK_CHUNK_BYTES)
                     .map_err(helper_client_error_to_upload_rpc)?;
-                ActiveAttachmentUpload::Remote {
-                    sender,
-                    request,
-                    bytes_sent: 0,
-                    expected_bytes,
-                }
+                let remote_cancel = RemoteUploadCancelHandle {
+                    client: client.clone(),
+                    request_id: request.id(),
+                    stream_id,
+                };
+                (
+                    ActiveAttachmentUpload::Remote {
+                        stream_id,
+                        sender,
+                        request,
+                        bytes_sent: 0,
+                        expected_bytes,
+                    },
+                    Some(remote_cancel),
+                )
             } else {
                 return Err(rpc_error(
                     "invalid_host",
@@ -10540,7 +10712,12 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             };
 
             let upload_id = uuid::Uuid::new_v4().to_string();
-            inner.uploads.lock().await.insert(upload_id.clone(), upload);
+            let entry = Arc::new(AttachmentUploadEntry::new(
+                session_key,
+                upload,
+                remote_cancel,
+            ));
+            inner.uploads.lock().await.insert(upload_id.clone(), entry);
             encode(AttachmentUploadStartResponse {
                 upload_id,
                 chunk_bytes: BRIDGE_UPLOAD_CHUNK_BYTES,
@@ -10565,12 +10742,45 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 ));
             }
 
-            let upload = inner.uploads.lock().await.remove(&upload_id).ok_or_else(|| {
-                rpc_error("not_found", format!("unknown upload_id: {upload_id}"))
-            })?;
+            let entry = inner
+                .uploads
+                .lock()
+                .await
+                .get(&upload_id)
+                .cloned()
+                .ok_or_else(|| {
+                    rpc_error("not_found", format!("unknown upload_id: {upload_id}"))
+                })?;
+            if entry.is_cancelled() {
+                inner.uploads.lock().await.remove(&upload_id);
+                return Err(rpc_error(
+                    "cancelled",
+                    format!("upload {upload_id} was aborted"),
+                ));
+            }
+            entry.touch();
 
-            match upload {
-                ActiveAttachmentUpload::Local { mut writer } => {
+            let mut guard = entry.state.lock().await;
+            if entry.is_cancelled() {
+                let _ = guard.take();
+                drop(guard);
+                inner.uploads.lock().await.remove(&upload_id);
+                return Err(rpc_error(
+                    "cancelled",
+                    format!("upload {upload_id} was aborted"),
+                ));
+            }
+
+            match guard.as_mut() {
+                None => {
+                    drop(guard);
+                    inner.uploads.lock().await.remove(&upload_id);
+                    Err(rpc_error("not_found", format!("unknown upload_id: {upload_id}")))
+                }
+                Some(ActiveAttachmentUpload::Local { .. }) => {
+                    let Some(ActiveAttachmentUpload::Local { mut writer }) = guard.take() else {
+                        unreachable!();
+                    };
                     let write_res = tokio::task::spawn_blocking(move || {
                         writer.write_chunk(&bytes).map(|()| writer)
                     })
@@ -10578,30 +10788,49 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     .map_err(|err| rpc_error("internal_error", err.to_string()))?;
                     match write_res {
                         Ok(writer) => {
+                            if entry.is_cancelled() {
+                                drop(writer);
+                                drop(guard);
+                                inner.uploads.lock().await.remove(&upload_id);
+                                return Err(rpc_error(
+                                    "cancelled",
+                                    format!("upload {upload_id} was aborted"),
+                                ));
+                            }
                             let bytes_received = writer.bytes_written();
-                            inner
-                                .uploads
-                                .lock()
-                                .await
-                                .insert(upload_id.clone(), ActiveAttachmentUpload::Local { writer });
+                            *guard = Some(ActiveAttachmentUpload::Local { writer });
+                            entry.touch();
                             encode(AttachmentUploadChunkResponse {
                                 upload_id,
                                 bytes_received,
                             })
                         }
-                        Err(err) => Err(attachment_upload_error_to_rpc(err)),
+                        Err(err) => {
+                            entry.cancelled.store(true, AtomicOrdering::SeqCst);
+                            drop(guard);
+                            inner.uploads.lock().await.remove(&upload_id);
+                            Err(attachment_upload_error_to_rpc(err))
+                        }
                     }
                 }
-                ActiveAttachmentUpload::Remote {
-                    mut sender,
-                    request,
-                    mut bytes_sent,
+                Some(ActiveAttachmentUpload::Remote {
+                    stream_id,
+                    sender,
+                    bytes_sent,
                     expected_bytes,
-                } => {
+                    ..
+                }) => {
+                    let stream_id = *stream_id;
                     let next_total = bytes_sent.saturating_add(bytes.len() as u64);
                     if next_total > MAX_ATTACHMENT_UPLOAD_BYTES {
-                        let _ = request.cancel().await;
-                        let _ = tokio::time::timeout(Duration::from_millis(500), request.wait()).await;
+                        entry.cancelled.store(true, AtomicOrdering::SeqCst);
+                        let taken = guard.take();
+                        drop(guard);
+                        inner.uploads.lock().await.remove(&upload_id);
+                        if let Some(ActiveAttachmentUpload::Remote { request, .. }) = taken {
+                            let _ = request.cancel().await;
+                            let _ = tokio::time::timeout(Duration::from_millis(500), request.wait()).await;
+                        }
                         return Err(attachment_upload_error_to_rpc(
                             AttachmentUploadError::FileTooLarge {
                                 size: next_total,
@@ -10609,10 +10838,16 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                             },
                         ));
                     }
-                    if let Some(expected) = expected_bytes {
+                    if let Some(expected) = *expected_bytes {
                         if next_total > expected {
-                            let _ = request.cancel().await;
-                            let _ = tokio::time::timeout(Duration::from_millis(500), request.wait()).await;
+                            entry.cancelled.store(true, AtomicOrdering::SeqCst);
+                            let taken = guard.take();
+                            drop(guard);
+                            inner.uploads.lock().await.remove(&upload_id);
+                            if let Some(ActiveAttachmentUpload::Remote { request, .. }) = taken {
+                                let _ = request.cancel().await;
+                                let _ = tokio::time::timeout(Duration::from_millis(500), request.wait()).await;
+                            }
                             return Err(attachment_upload_error_to_rpc(
                                 AttachmentUploadError::SizeMismatch {
                                     expected,
@@ -10621,37 +10856,77 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                             ));
                         }
                     }
-                    if let Err(send_err) = sender.send_bytes(&bytes).await {
+                    let notified = entry.cancel_notify.notified();
+                    tokio::pin!(notified);
+                    let send_res = if entry.is_cancelled() {
+                        Err(WriteQueueError::StreamCancelled(stream_id))
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = &mut notified => Err(WriteQueueError::StreamCancelled(stream_id)),
+                            res = sender.send_bytes(&bytes) => res,
+                        }
+                    };
+                    if entry.is_cancelled() {
+                        let taken = guard.take();
+                        drop(guard);
+                        inner.uploads.lock().await.remove(&upload_id);
+                        if let Some(ActiveAttachmentUpload::Remote { request, .. }) = taken {
+                            let _ = request.cancel().await;
+                            let _ = tokio::time::timeout(Duration::from_millis(500), request.wait()).await;
+                        }
+                        return Err(rpc_error(
+                            "cancelled",
+                            format!("upload {upload_id} was aborted"),
+                        ));
+                    }
+                    if let Err(send_err) = send_res {
+                        entry.cancelled.store(true, AtomicOrdering::SeqCst);
+                        let taken = guard.take();
+                        drop(guard);
+                        inner.uploads.lock().await.remove(&upload_id);
                         // Prefer the helper's structured ControlError (e.g. FileTooLarge,
                         // PathOutsideRoot, NotFound) if it already rejected the stream.
-                        if let Ok(Err(remote_err)) =
-                            tokio::time::timeout(Duration::from_secs(2), request.wait()).await
-                        {
-                            return Err(helper_client_error_to_upload_rpc(remote_err));
+                        if let Some(ActiveAttachmentUpload::Remote { request, .. }) = taken {
+                            if let Ok(Err(remote_err)) =
+                                tokio::time::timeout(Duration::from_secs(2), request.wait()).await
+                            {
+                                return Err(helper_client_error_to_upload_rpc(remote_err));
+                            }
                         }
                         return Err(helper_client_error_to_upload_rpc(send_err.into()));
                     }
-                    bytes_sent = next_total;
-                    inner.uploads.lock().await.insert(
-                        upload_id.clone(),
-                        ActiveAttachmentUpload::Remote {
-                            sender,
-                            request,
-                            bytes_sent,
-                            expected_bytes,
-                        },
-                    );
+                    *bytes_sent = next_total;
+                    entry.touch();
                     encode(AttachmentUploadChunkResponse {
                         upload_id,
-                        bytes_received: bytes_sent,
+                        bytes_received: *bytes_sent,
                     })
                 }
             }
         }
         BridgeRequest::AttachmentUploadFinish { upload_id } => {
-            let upload = inner.uploads.lock().await.remove(&upload_id).ok_or_else(|| {
+            let entry = inner
+                .uploads
+                .lock()
+                .await
+                .remove(&upload_id)
+                .ok_or_else(|| {
+                    rpc_error("not_found", format!("unknown upload_id: {upload_id}"))
+                })?;
+            let mut guard = entry.state.lock().await;
+            if entry.is_cancelled() {
+                let _ = guard.take();
+                return Err(rpc_error(
+                    "cancelled",
+                    format!("upload {upload_id} was aborted"),
+                ));
+            }
+            let upload = guard.take().ok_or_else(|| {
                 rpc_error("not_found", format!("unknown upload_id: {upload_id}"))
             })?;
+            entry.cancelled.store(true, AtomicOrdering::SeqCst);
+            drop(guard);
 
             match upload {
                 ActiveAttachmentUpload::Local { writer } => {
@@ -10699,11 +10974,8 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             }
         }
         BridgeRequest::AttachmentUploadAbort { upload_id } => {
-            if let Some(ActiveAttachmentUpload::Remote { request, .. }) =
-                inner.uploads.lock().await.remove(&upload_id)
-            {
-                let _ = request.cancel().await;
-                let _ = tokio::time::timeout(Duration::from_millis(500), request.wait()).await;
+            if let Some(entry) = inner.uploads.lock().await.remove(&upload_id) {
+                abort_upload_entry(entry).await;
             }
             encode(AckResponse::default())
         }
@@ -12328,6 +12600,7 @@ async fn archive_session(
             )
         };
         stop_subscription(inner, session_key);
+        abort_uploads_for_session(inner, session_key).await;
         inner.retire_managed_local_daemon(session_key);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let inner_task = Arc::clone(inner);
@@ -12405,6 +12678,7 @@ async fn archive_session(
         )
     };
     stop_subscription(inner, session_key);
+    abort_uploads_for_session(inner, session_key).await;
     inner.retire_managed_local_daemon(session_key);
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let inner_task = Arc::clone(inner);
@@ -30357,6 +30631,668 @@ mod tests {
         local_sim.shutdown().await;
         host_a_sim.shutdown().await;
         host_b_sim.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn chunked_attachment_upload_concurrent_abort_during_backpressure_never_reinserts() {
+        use pt_fleet::{BoxFuture, SshExecStream, SshOutput, SshRunner, TunnelStream};
+        use pt_host::{
+            read_frame, write_ready_marker, ControlRequest, ControlResponse, Frame, FrameKind,
+            FrameWriter, HelperWireError, LocalAttachmentWriter, HELPER_PROTOCOL_VERSION,
+            MAX_FRAME_BYTES,
+        };
+        use tokio::io::BufReader;
+
+        /// In-process SSH helper that intentionally never sends `WindowUpdate` so outbound
+        /// `send_bytes().await` hits backpressure, while recording `CancelRequest`/`CancelStream`.
+        struct BackpressureAttachmentRunner {
+            remote_home: PathBuf,
+            got_first_data: Arc<tokio::sync::watch::Sender<bool>>,
+            got_cancel: Arc<tokio::sync::watch::Sender<bool>>,
+        }
+
+        impl SshRunner for BackpressureAttachmentRunner {
+            fn run_command<'a>(
+                &'a self,
+                _alias: &'a str,
+                _remote_script: &'a str,
+            ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+                Box::pin(async {
+                    Ok(SshOutput {
+                        status: Some(0),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    })
+                })
+            }
+
+            fn open_tunnel<'a>(
+                &'a self,
+                _alias: &'a str,
+                _remote_port: u16,
+            ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+                Box::pin(async { Err(FleetError::Ssh("unused".to_string())) })
+            }
+
+            fn spawn_exec_stream<'a>(
+                &'a self,
+                _alias: &'a str,
+                _remote_script: &'a str,
+            ) -> BoxFuture<'a, Result<SshExecStream, FleetError>> {
+                let remote_home = self.remote_home.clone();
+                let got_first_data = Arc::clone(&self.got_first_data);
+                let got_cancel = Arc::clone(&self.got_cancel);
+                Box::pin(async move {
+                    let (client_read, mut server_write) = tokio::io::duplex(256 * 1024);
+                    let (server_read, client_write) = tokio::io::duplex(256 * 1024);
+
+                    tokio::spawn(async move {
+                        let _ = write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION).await;
+                        let (writer, _wh) = FrameWriter::spawn(server_write, MAX_FRAME_BYTES);
+                        let mut stdin = BufReader::new(server_read);
+                        let mut active_streams: HashMap<u64, (u64, LocalAttachmentWriter)> =
+                            HashMap::new();
+                        let mut notified_data = false;
+
+                        while let Ok(Some(frame)) = read_frame(&mut stdin, MAX_FRAME_BYTES).await {
+                            match frame.kind {
+                                FrameKind::ControlRequest => {
+                                    let req_id = frame.id;
+                                    let Ok(req) =
+                                        serde_json::from_slice::<ControlRequest>(&frame.payload)
+                                    else {
+                                        continue;
+                                    };
+                                    match req {
+                                        ControlRequest::Hello { .. } => {
+                                            let resp = ControlResponse::Hello {
+                                                protocol_version: HELPER_PROTOCOL_VERSION,
+                                                pid: std::process::id(),
+                                                os: std::env::consts::OS.to_string(),
+                                                arch: std::env::consts::ARCH.to_string(),
+                                                home_dir: Some(
+                                                    remote_home.to_string_lossy().into_owned(),
+                                                ),
+                                                config_root: None,
+                                            };
+                                            if let Ok(f) = Frame::json(
+                                                FrameKind::ControlResponse,
+                                                req_id,
+                                                &resp,
+                                            ) {
+                                                let _ = writer.send_high(f).await;
+                                            }
+                                        }
+                                        ControlRequest::UploadAttachmentStart {
+                                            stream_id,
+                                            session_dir,
+                                            filename,
+                                            expected_bytes,
+                                        } => {
+                                            let resolved =
+                                                if let Some(rest) = session_dir.strip_prefix("~/") {
+                                                    remote_home.join(rest)
+                                                } else {
+                                                    PathBuf::from(session_dir)
+                                                };
+                                            if let Ok(w) = LocalAttachmentWriter::create(
+                                                &resolved,
+                                                &filename,
+                                                expected_bytes,
+                                            ) {
+                                                active_streams.insert(stream_id, (req_id, w));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                FrameKind::StreamData => {
+                                    if let Some((_, w)) = active_streams.get_mut(&frame.id) {
+                                        let _ = w.write_chunk(&frame.payload);
+                                        // Intentionally do NOT send WindowUpdate so the client
+                                        // fills its send window and blocks in send_bytes().await.
+                                        if !notified_data {
+                                            notified_data = true;
+                                            let _ = got_first_data.send(true);
+                                        }
+                                    }
+                                }
+                                FrameKind::CancelRequest => {
+                                    active_streams.retain(|_, (rid, _)| *rid != frame.id);
+                                    let wire_err = HelperWireError::Cancelled {
+                                        message: format!("request {} cancelled", frame.id),
+                                    };
+                                    if let Ok(f) = Frame::json(
+                                        FrameKind::ControlError,
+                                        frame.id,
+                                        &wire_err,
+                                    ) {
+                                        let _ = writer.send_high(f).await;
+                                    }
+                                    let _ = got_cancel.send(true);
+                                }
+                                FrameKind::CancelStream => {
+                                    active_streams.remove(&frame.id);
+                                    let _ = got_cancel.send(true);
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+
+                    Ok(SshExecStream::from_parts(
+                        Box::new(client_read),
+                        Box::new(client_write),
+                    ))
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-r61-upload-abort-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let local_data_dir = tmp.join("local-data");
+        let remote_home = tmp.join("remote-home");
+        let remote_session_dir = remote_home.join(".local/share/polytoken/sessions-v1/remote-bp");
+        for dir in [&state_dir, &local_data_dir, &remote_session_dir] {
+            std::fs::create_dir_all(dir).expect("create test dir");
+        }
+
+        let (got_first_data_tx, mut got_first_data_rx) = tokio::sync::watch::channel(false);
+        let got_first_data = Arc::new(got_first_data_tx);
+        let (got_cancel_tx, mut got_cancel_rx) = tokio::sync::watch::channel(false);
+        let got_cancel = Arc::new(got_cancel_tx);
+        let core = Arc::new(
+            Core::with_ssh_runner(
+                CoreOptions {
+                    state_dir_override: Some(state_dir),
+                    polytoken_data_dir_override: Some(local_data_dir),
+                    ..CoreOptions::default()
+                },
+                Arc::new(BackpressureAttachmentRunner {
+                    remote_home: remote_home.clone(),
+                    got_first_data: Arc::clone(&got_first_data),
+                    got_cancel: Arc::clone(&got_cancel),
+                }),
+            )
+            .await
+            .expect("core"),
+        );
+
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            fleet.ssh_hosts.push(SshHostConfig {
+                alias: "devbox".to_string(),
+                data_path: None,
+                polytoken_bin: None,
+                config_path: None,
+            });
+            let remote_rt = runtime_from_archived(&ArchivedSessionEntry {
+                undo_token: "u-bp".to_string(),
+                session_key: "ssh:devbox:remote-bp".to_string(),
+                session_id: "remote-bp".to_string(),
+                host_id: "ssh:devbox".to_string(),
+                project_path: "/remote/proj".to_string(),
+                project_name: "proj".to_string(),
+                title: "Remote BP".to_string(),
+                archived_at_ms: 1_700_000_000_000,
+                stop_outcome: pt_bridge::ArchiveStopOutcome::Stopped,
+                stop_detail: None,
+            });
+            fleet
+                .sessions
+                .insert("ssh:devbox:remote-bp".to_string(), remote_rt);
+        }
+
+        let start = core
+            .rpc(json!({
+                "type": "attachment_upload_start",
+                "session_key": "ssh:devbox:remote-bp",
+                "filename": "big.bin"
+            }))
+            .await;
+        assert_eq!(start["ok"], json!(true), "start failed: {start}");
+        let upload_id = start["data"]["upload_id"].as_str().unwrap().to_string();
+
+        // Send 1 MiB chunks sequentially in a spawned task until send_bytes().await blocks
+        // in backpressure (because the helper never returns WindowUpdate).
+        let one_mb = BASE64.encode(vec![0xABu8; 1024 * 1024]);
+        let core_sender = Arc::clone(&core);
+        let uid_sender = upload_id.clone();
+        let blocked_chunk_task = tokio::spawn(async move {
+            let mut last_resp = Value::Null;
+            for _ in 0..8 {
+                last_resp = core_sender
+                    .rpc(json!({
+                        "type": "attachment_upload_chunk",
+                        "upload_id": &uid_sender,
+                        "data_base64": &one_mb
+                    }))
+                    .await;
+                if last_resp["ok"] != json!(true) {
+                    return last_resp;
+                }
+            }
+            last_resp
+        });
+
+        // Wait until the helper has received stream data and the sender task has filled
+        // the outbound queue and is blocked in send_bytes().await.
+        tokio::time::timeout(Duration::from_secs(5), got_first_data_rx.wait_for(|v| *v))
+            .await
+            .expect("helper should receive initial stream data")
+            .expect("first data watch open");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !blocked_chunk_task.is_finished(),
+            "chunk task must be blocked in outbound backpressure before abort"
+        );
+
+        // Concurrently abort the upload while send_bytes().await is blocked.
+        let abort_resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            core.rpc(json!({
+                "type": "attachment_upload_abort",
+                "upload_id": &upload_id
+            })),
+        )
+        .await
+        .expect("abort must not deadlock");
+        assert_eq!(abort_resp["ok"], json!(true), "abort failed: {abort_resp}");
+
+        // The blocked chunk call must wake up promptly with an error and NEVER reinsert the upload.
+        let chunk_resp = tokio::time::timeout(Duration::from_secs(5), blocked_chunk_task)
+            .await
+            .expect("blocked chunk task must unblock after abort")
+            .expect("chunk task join");
+        assert_eq!(
+            chunk_resp["ok"],
+            json!(false),
+            "aborted chunk must fail, not succeed: {chunk_resp}"
+        );
+
+        // Upload map must be empty and subsequent finish must return not_found.
+        assert!(
+            core.inner.uploads.lock().await.is_empty(),
+            "aborted upload must never be reinserted into inner.uploads"
+        );
+        let fin_after_abort = core
+            .rpc(json!({
+                "type": "attachment_upload_finish",
+                "upload_id": &upload_id
+            }))
+            .await;
+        assert_eq!(fin_after_abort["ok"], json!(false));
+        assert_eq!(fin_after_abort["error"]["code"], json!("not_found"));
+
+        // Helper must have received cancellation and cleaned up its partial temp file.
+        tokio::time::timeout(Duration::from_secs(5), got_cancel_rx.wait_for(|v| *v))
+            .await
+            .expect("helper should receive cancel notification")
+            .expect("cancel watch open");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let leftover: Vec<String> = std::fs::read_dir(remote_session_dir.join("scratch/uploads"))
+            .expect("read remote uploads dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "remote partial temp file must be cleaned up on abort, found: {leftover:?}"
+        );
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn chunked_attachment_upload_idle_ttl_reaper_expires_abandoned_upload_and_cleans_temp_file() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-r61-upload-ttl-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let local_data_dir = tmp.join("local-data");
+        let local_session_dir = local_data_dir.join("sessions-v1/local-ttl-s1");
+        for dir in [&state_dir, &local_session_dir] {
+            std::fs::create_dir_all(dir).expect("create test dir");
+        }
+
+        let core = Core::with_options(CoreOptions {
+            state_dir_override: Some(state_dir),
+            polytoken_data_dir_override: Some(local_data_dir),
+            attachment_upload_idle_ttl_override: Some(Duration::from_millis(80)),
+            attachment_upload_reap_interval_override: Some(Duration::from_millis(20)),
+            ..CoreOptions::default()
+        })
+        .await
+        .expect("core");
+
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            let mut local_rt = runtime_from_archived(&ArchivedSessionEntry {
+                undo_token: "u-ttl".to_string(),
+                session_key: "local:local-ttl-s1".to_string(),
+                session_id: "local-ttl-s1".to_string(),
+                host_id: "local".to_string(),
+                project_path: tmp.to_string_lossy().into_owned(),
+                project_name: "proj".to_string(),
+                title: "Local TTL".to_string(),
+                archived_at_ms: 1_700_000_000_000,
+                stop_outcome: pt_bridge::ArchiveStopOutcome::Stopped,
+                stop_detail: None,
+            });
+            local_rt.session_dir = Some(local_session_dir.clone());
+            fleet
+                .sessions
+                .insert("local:local-ttl-s1".to_string(), local_rt);
+        }
+
+        // Start upload and send one partial chunk, then abandon it without finish/abort.
+        let start = core
+            .rpc(json!({
+                "type": "attachment_upload_start",
+                "session_key": "local:local-ttl-s1",
+                "filename": "abandoned.bin",
+                "expected_bytes": 1024
+            }))
+            .await;
+        assert_eq!(start["ok"], json!(true), "start failed: {start}");
+        let upload_id = start["data"]["upload_id"].as_str().unwrap().to_string();
+
+        let chunk = core
+            .rpc(json!({
+                "type": "attachment_upload_chunk",
+                "upload_id": &upload_id,
+                "data_base64": BASE64.encode(b"partial-payload")
+            }))
+            .await;
+        assert_eq!(chunk["ok"], json!(true), "chunk failed: {chunk}");
+
+        // Partial temp file should exist right after the chunk.
+        let uploads_dir = local_session_dir.join("scratch/uploads");
+        let before_entries: Vec<String> = std::fs::read_dir(&uploads_dir)
+            .expect("read uploads dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(before_entries.len(), 1, "expected 1 partial .tmp file");
+        assert!(before_entries[0].starts_with(".uploading-"));
+
+        // Wait for the background idle TTL reaper to expire the abandoned upload.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if core.inner.uploads.lock().await.is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "abandoned upload was not reaped within timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Partial temp file must be removed and subsequent finish must fail with not_found.
+        let after_entries: Vec<String> = std::fs::read_dir(&uploads_dir)
+            .expect("read uploads dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            after_entries.is_empty(),
+            "abandoned partial temp file must be removed on TTL expiry, found: {after_entries:?}"
+        );
+        let fin = core
+            .rpc(json!({
+                "type": "attachment_upload_finish",
+                "upload_id": &upload_id
+            }))
+            .await;
+        assert_eq!(fin["ok"], json!(false));
+        assert_eq!(fin["error"]["code"], json!("not_found"));
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn export_session_scopes_by_host_and_preserves_duplicate_exports_without_clobbering() {
+        use pt_fleet::{BoxFuture, SshExecStream, SshOutput, SshRunner, TunnelStream};
+        use pt_host::{
+            read_frame, write_ready_marker, ControlRequest, ControlResponse, Frame, FrameKind,
+            FrameWriter, BULK_CHUNK_BYTES, DEFAULT_STREAM_WINDOW_BYTES, HELPER_PROTOCOL_VERSION,
+            MAX_FRAME_BYTES,
+        };
+        use tokio::io::BufReader;
+
+        struct MultiHostExportRunner {
+            counters: Arc<StdMutex<HashMap<String, usize>>>,
+        }
+
+        impl SshRunner for MultiHostExportRunner {
+            fn run_command<'a>(
+                &'a self,
+                _alias: &'a str,
+                _remote_script: &'a str,
+            ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+                Box::pin(async {
+                    Ok(SshOutput {
+                        status: Some(0),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    })
+                })
+            }
+
+            fn open_tunnel<'a>(
+                &'a self,
+                _alias: &'a str,
+                _remote_port: u16,
+            ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+                Box::pin(async { Err(FleetError::Ssh("unused".to_string())) })
+            }
+
+            fn spawn_exec_stream<'a>(
+                &'a self,
+                alias: &'a str,
+                _remote_script: &'a str,
+            ) -> BoxFuture<'a, Result<SshExecStream, FleetError>> {
+                let alias = alias.to_string();
+                let counters = Arc::clone(&self.counters);
+                Box::pin(async move {
+                    let (client_read, mut server_write) = tokio::io::duplex(256 * 1024);
+                    let (server_read, client_write) = tokio::io::duplex(256 * 1024);
+
+                    tokio::spawn(async move {
+                        let _ = write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION).await;
+                        let (writer, _wh) = FrameWriter::spawn(server_write, MAX_FRAME_BYTES);
+                        let mut stdin = BufReader::new(server_read);
+
+                        while let Ok(Some(frame)) = read_frame(&mut stdin, MAX_FRAME_BYTES).await {
+                            if frame.kind != FrameKind::ControlRequest {
+                                continue;
+                            }
+                            let Ok(req) = serde_json::from_slice::<ControlRequest>(&frame.payload)
+                            else {
+                                continue;
+                            };
+                            match req {
+                                ControlRequest::Hello { .. } => {
+                                    let resp = ControlResponse::Hello {
+                                        protocol_version: HELPER_PROTOCOL_VERSION,
+                                        pid: std::process::id(),
+                                        os: std::env::consts::OS.to_string(),
+                                        arch: std::env::consts::ARCH.to_string(),
+                                        home_dir: Some("/home/test".to_string()),
+                                        config_root: None,
+                                    };
+                                    if let Ok(f) = Frame::json(
+                                        FrameKind::ControlResponse,
+                                        frame.id,
+                                        &resp,
+                                    ) {
+                                        let _ = writer.send_high(f).await;
+                                    }
+                                }
+                                ControlRequest::ExportSessionStart {
+                                    stream_id,
+                                    session_id,
+                                    ..
+                                } => {
+                                    let seq = {
+                                        let mut map = counters.lock().unwrap();
+                                        let entry = map.entry(alias.clone()).or_insert(0);
+                                        *entry += 1;
+                                        *entry
+                                    };
+                                    let payload = format!("export:{alias}:{session_id}:v{seq}");
+                                    let mut sender = writer
+                                        .open_outbound_stream(
+                                            stream_id,
+                                            DEFAULT_STREAM_WINDOW_BYTES,
+                                            BULK_CHUNK_BYTES,
+                                        )
+                                        .unwrap();
+                                    let _ = writer
+                                        .send_high(
+                                            Frame::json(
+                                                FrameKind::ControlResponse,
+                                                frame.id,
+                                                &ControlResponse::StreamStarted {
+                                                    stream_id,
+                                                    initial_window: DEFAULT_STREAM_WINDOW_BYTES,
+                                                },
+                                            )
+                                            .unwrap(),
+                                        )
+                                        .await;
+                                    sender.send_bytes(payload.as_bytes()).await.unwrap();
+                                    sender.finish(Vec::new()).unwrap();
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+
+                    Ok(SshExecStream::from_parts(
+                        Box::new(client_read),
+                        Box::new(client_write),
+                    ))
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-r61-export-noclobs-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let local_data_dir = tmp.join("local-data");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&local_data_dir).unwrap();
+
+        let core = Core::with_ssh_runner(
+            CoreOptions {
+                state_dir_override: Some(state_dir.clone()),
+                polytoken_data_dir_override: Some(local_data_dir),
+                ..CoreOptions::default()
+            },
+            Arc::new(MultiHostExportRunner {
+                counters: Arc::new(StdMutex::new(HashMap::new())),
+            }),
+        )
+        .await
+        .expect("core");
+
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            for alias in ["host-a", "host-b"] {
+                fleet.ssh_hosts.push(SshHostConfig {
+                    alias: alias.to_string(),
+                    data_path: None,
+                    polytoken_bin: None,
+                    config_path: None,
+                });
+                let key = format!("ssh:{alias}:copied-sess-1");
+                let rt = runtime_from_archived(&ArchivedSessionEntry {
+                    undo_token: format!("u-{alias}"),
+                    session_key: key.clone(),
+                    session_id: "copied-sess-1".to_string(),
+                    host_id: format!("ssh:{alias}"),
+                    project_path: "/remote/proj".to_string(),
+                    project_name: "proj".to_string(),
+                    title: format!("Copied on {alias}"),
+                    archived_at_ms: 1_700_000_000_000,
+                    stop_outcome: pt_bridge::ArchiveStopOutcome::Stopped,
+                    stop_detail: None,
+                });
+                fleet.sessions.insert(key, rt);
+            }
+        }
+
+        // 1. Export copied-sess-1 from host-a.
+        let exp_a1 = core
+            .rpc(json!({
+                "type": "export_session",
+                "session_key": "ssh:host-a:copied-sess-1",
+                "format": "tar"
+            }))
+            .await;
+        assert_eq!(exp_a1["ok"], json!(true), "exp_a1 failed: {exp_a1}");
+        let path_a1 = PathBuf::from(exp_a1["data"]["saved_path"].as_str().unwrap());
+
+        // 2. Export same session ID from host-b (must go to a separate host dir and not clobber host-a).
+        let exp_b1 = core
+            .rpc(json!({
+                "type": "export_session",
+                "session_key": "ssh:host-b:copied-sess-1",
+                "format": "tar"
+            }))
+            .await;
+        assert_eq!(exp_b1["ok"], json!(true), "exp_b1 failed: {exp_b1}");
+        let path_b1 = PathBuf::from(exp_b1["data"]["saved_path"].as_str().unwrap());
+
+        // 3. Export copied-sess-1 from host-a a second time (must allocate -2 suffix without clobbering v1).
+        let exp_a2 = core
+            .rpc(json!({
+                "type": "export_session",
+                "session_key": "ssh:host-a:copied-sess-1",
+                "format": "tar"
+            }))
+            .await;
+        assert_eq!(exp_a2["ok"], json!(true), "exp_a2 failed: {exp_a2}");
+        let path_a2 = PathBuf::from(exp_a2["data"]["saved_path"].as_str().unwrap());
+
+        assert_eq!(
+            path_a1,
+            state_dir.join("exports/ssh_host-a/copied-sess-1.tar.gz")
+        );
+        assert_eq!(
+            path_b1,
+            state_dir.join("exports/ssh_host-b/copied-sess-1.tar.gz")
+        );
+        assert_eq!(
+            path_a2,
+            state_dir.join("exports/ssh_host-a/copied-sess-1-2.tar.gz")
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(&path_a1).unwrap(),
+            "export:host-a:copied-sess-1:v1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path_b1).unwrap(),
+            "export:host-b:copied-sess-1:v1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path_a2).unwrap(),
+            "export:host-a:copied-sess-1:v2"
+        );
+
+        drop(core);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

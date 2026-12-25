@@ -75,11 +75,12 @@ import {
 } from "./imageAttachments";
 import {
   addPendingFileAttachments,
-  clearPendingFileAttachments,
   formatFileSize,
   getPendingFileAttachments,
   insertAttachmentRefs,
+  isAttachmentUploadInFlight,
   removePendingFileAttachment,
+  removePendingFileAttachmentsByIds,
   uploadPendingAttachments,
 } from "./fileAttachments";
 import { ImageLightbox, type LightboxImage } from "./ImageLightbox";
@@ -751,6 +752,7 @@ export function Composer(p: {
     return { generation, prompt_id };
   };
   const pendingFiles = () => getPendingFileAttachments(id);
+  const attachmentsLocked = () => sending() || isAttachmentUploadInFlight(id);
   const hasPendingImages = () => pendingImageCount() > 0;
   const hasPendingFileImports = () => pendingFileImportCount() > 0;
   const hasPendingUploads = () => hasPendingImages() || hasPendingFileImports();
@@ -2743,6 +2745,7 @@ export function Composer(p: {
     window.addEventListener("keydown", onWindowKey);
     const disposeCommands = registerCommandHandlers({
       attachImage: () => {
+        if (attachmentsLocked()) return;
         file?.click();
       },
     });
@@ -3060,6 +3063,7 @@ export function Composer(p: {
   ) {
     const gen = draftGeneration;
     if (!isDraftGenerationActive(gen)) return;
+    if (attachmentsLocked()) return;
     if (!files.length) return;
     setPendingFileImportCount((n) => n + 1);
     try {
@@ -3123,6 +3127,7 @@ export function Composer(p: {
     }
     placeCaretAtPoint(e.clientX, e.clientY);
     const files = Array.from(dt.files || []);
+    if (files.length && attachmentsLocked()) return;
     const parsedUris = parseFileUriList(dt.getData("text/uri-list"));
     if (!files.length) {
       if (parsedUris.kind === "invalid") {
@@ -4824,7 +4829,10 @@ export function Composer(p: {
           images: images(),
         });
         await submitPrompt(draft, finalText, images(), submittedBasePayload);
-        clearPendingFileAttachments(id);
+        removePendingFileAttachmentsByIds(
+          id,
+          filesToUpload.map((f) => f.id),
+        );
       }
       if (text) {
         const prevHist =
@@ -5383,7 +5391,9 @@ export function Composer(p: {
                     data-composer-image-remove
                     title="Remove image"
                     aria-label={`Remove attached image ${i() + 1}`}
+                    disabled={attachmentsLocked()}
                     onClick={() => {
+                      if (attachmentsLocked()) return;
                       const next = images().filter((x) => x !== img);
                       setImages(next);
                       clearPasteUndoHistory();
@@ -5431,7 +5441,11 @@ export function Composer(p: {
                   data-composer-file-remove
                   title="Remove file"
                   aria-label={`Remove attached file ${att.name}`}
-                  onClick={() => removePendingFileAttachment(id, att.id)}
+                  disabled={attachmentsLocked()}
+                  onClick={() => {
+                    if (attachmentsLocked()) return;
+                    removePendingFileAttachment(id, att.id);
+                  }}
                 >
                   <X size={12} />
                 </button>
@@ -5796,6 +5810,7 @@ export function Composer(p: {
           }
           e.preventDefault();
           if (e.clipboardData?.files.length) {
+            if (attachmentsLocked()) return;
             void processIncomingFiles(
               Array.from(e.clipboardData.files),
               "paste",
@@ -6147,8 +6162,13 @@ export function Composer(p: {
               type="file"
               hidden
               multiple
+              disabled={attachmentsLocked()}
               ref={file}
               onChange={() => {
+                if (attachmentsLocked()) {
+                  file.value = "";
+                  return;
+                }
                 void processIncomingFiles(
                   Array.from(file.files || []),
                   "picker",
@@ -6160,6 +6180,7 @@ export function Composer(p: {
               type="button"
               class="compose-attach"
               data-composer-attach
+              disabled={attachmentsLocked()}
               title={(() => {
                 const chord = pretty(binding("attachImage"));
                 return chord
@@ -6167,7 +6188,10 @@ export function Composer(p: {
                   : "Attach file or image";
               })()}
               aria-label="Attach file or image"
-              onClick={() => file.click()}
+              onClick={() => {
+                if (attachmentsLocked()) return;
+                file.click();
+              }}
             >
               <Plus />
             </button>

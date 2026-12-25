@@ -2414,10 +2414,9 @@ impl HelperManager {
             ));
         }
 
-        let final_path = out_dir.join(format!("{session_id}.{}", format.file_extension()));
+        let ext = format.file_extension();
         let tmp_path = out_dir.join(format!(
-            ".{session_id}.{}.tmp-{}",
-            format.file_extension(),
+            ".{session_id}.{ext}.tmp-{}",
             Uuid::new_v4().simple()
         ));
 
@@ -2451,12 +2450,15 @@ impl HelperManager {
             .map_err(|err| RemoteExportError::Failed(format!("flush export file: {err}")))?;
         drop(out_file);
 
-        std::fs::rename(&tmp_path, &final_path).map_err(|err| {
-            RemoteExportError::Failed(format!(
-                "finalize export file {}: {err}",
-                final_path.display()
-            ))
-        })?;
+        let final_path =
+            pt_fleet::publish_unique_export_file(&tmp_path, out_dir, session_id, ext).map_err(
+                |err| {
+                    RemoteExportError::Failed(format!(
+                        "finalize export file in {}: {err}",
+                        out_dir.display()
+                    ))
+                },
+            )?;
         tmp_guard.0 = None;
         Ok(final_path)
     }

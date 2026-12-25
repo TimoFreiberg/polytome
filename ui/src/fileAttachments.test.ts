@@ -48,6 +48,9 @@ import {
   clearPendingFileAttachments,
   getPendingFileAttachments,
   insertAttachmentRefs,
+  isAttachmentUploadInFlight,
+  removePendingFileAttachment,
+  removePendingFileAttachmentsByIds,
   resetAllPendingFileAttachments,
   uploadFileAttachment,
   uploadPendingAttachments,
@@ -400,5 +403,164 @@ describe("fileAttachments", () => {
       .filter((r) => r.type === "attachment_upload_start")
       .map((r) => r.filename);
     expect(startNames).toEqual(["first.txt", "second.txt", "second.txt"]);
+  });
+
+  it("tracks in-flight upload state and reconciles by ID so removed files are never resurrected and concurrent additions are preserved", async () => {
+    const sessionKey = "local:reconcile-1";
+    const file1 = new File([new Uint8Array(12)], "one.txt", {
+      type: "text/plain",
+    });
+    const file2 = new File([new Uint8Array(12)], "two.txt", {
+      type: "text/plain",
+    });
+    const file3 = new File([new Uint8Array(12)], "three.txt", {
+      type: "text/plain",
+    });
+
+    const { added } = addPendingFileAttachments(sessionKey, [file1, file2]);
+    expect(added).toHaveLength(2);
+    const snapshot = getPendingFileAttachments(sessionKey);
+
+    let releaseFirstChunk!: () => void;
+    const firstChunkGate = new Promise<void>((resolve) => {
+      releaseFirstChunk = resolve;
+    });
+    let firstChunkEntered!: () => void;
+    const firstChunkStarted = new Promise<void>((resolve) => {
+      firstChunkEntered = resolve;
+    });
+
+    const startedFiles: string[] = [];
+    const mockCall: Rpc = (async (req: BridgeRequest) => {
+      if (req.type === "attachment_upload_start") {
+        startedFiles.push(req.filename);
+        return {
+          upload_id: `u-${req.filename}`,
+          chunk_bytes: 1024,
+          max_bytes: MAX_FILE_ATTACHMENT_BYTES,
+        };
+      }
+      if (req.type === "attachment_upload_chunk") {
+        if (req.upload_id === "u-one.txt") {
+          firstChunkEntered();
+          await firstChunkGate;
+        }
+        return { upload_id: req.upload_id, bytes_received: 12 };
+      }
+      if (req.type === "attachment_upload_finish") {
+        const fname = String(req.upload_id).replace(/^u-/, "");
+        return {
+          rel_path: `scratch/uploads/${fname}`,
+          bytes_written: 12,
+          sha256: "abc",
+        };
+      }
+      return { ok: true };
+    }) as Rpc;
+
+    expect(isAttachmentUploadInFlight(sessionKey)).toBe(false);
+    const uploadPromise = uploadPendingAttachments(
+      mockCall,
+      sessionKey,
+      snapshot,
+    );
+
+    await firstChunkStarted;
+    expect(isAttachmentUploadInFlight(sessionKey)).toBe(true);
+
+    // Concurrently remove file2 and add file3 while file1 is uploading.
+    removePendingFileAttachment(sessionKey, added[1].id);
+    const { added: added3 } = addPendingFileAttachments(sessionKey, [file3]);
+    expect(added3).toHaveLength(1);
+
+    releaseFirstChunk();
+    const relPaths = await uploadPromise;
+
+    expect(isAttachmentUploadInFlight(sessionKey)).toBe(false);
+    // Only one.txt was uploaded and returned; two.txt was removed and never uploaded or resurrected.
+    expect(startedFiles).toEqual(["one.txt"]);
+    expect(relPaths).toEqual(["scratch/uploads/one.txt"]);
+
+    // Store contains one.txt (marked uploaded) and three.txt (untouched), NOT two.txt.
+    const afterUpload = getPendingFileAttachments(sessionKey);
+    expect(afterUpload.map((a) => a.name)).toEqual(["one.txt", "three.txt"]);
+    expect(afterUpload[0].uploadedRelPath).toBe("scratch/uploads/one.txt");
+    expect(afterUpload[1].uploadedRelPath).toBeUndefined();
+
+    // Clearing by submitted IDs removes only the submitted snapshot IDs, preserving three.txt.
+    removePendingFileAttachmentsByIds(
+      sessionKey,
+      snapshot.map((a) => a.id),
+    );
+    const afterClear = getPendingFileAttachments(sessionKey);
+    expect(afterClear.map((a) => a.name)).toEqual(["three.txt"]);
+  });
+
+  it("does not resurrect or submit a file removed while its own upload is in flight, and clears in-flight state on error", async () => {
+    const sessionKey = "local:reconcile-2";
+    const file1 = new File([new Uint8Array(8)], "vanishing.txt", {
+      type: "text/plain",
+    });
+    const { added } = addPendingFileAttachments(sessionKey, [file1]);
+    const snapshot = getPendingFileAttachments(sessionKey);
+
+    let releaseFinish!: () => void;
+    const finishGate = new Promise<void>((resolve) => {
+      releaseFinish = resolve;
+    });
+    let finishEntered!: () => void;
+    const finishStarted = new Promise<void>((resolve) => {
+      finishEntered = resolve;
+    });
+
+    const mockCall: Rpc = (async (req: BridgeRequest) => {
+      if (req.type === "attachment_upload_start") {
+        return {
+          upload_id: "u-vanish",
+          chunk_bytes: 1024,
+          max_bytes: MAX_FILE_ATTACHMENT_BYTES,
+        };
+      }
+      if (req.type === "attachment_upload_chunk") {
+        return { upload_id: req.upload_id, bytes_received: 8 };
+      }
+      if (req.type === "attachment_upload_finish") {
+        finishEntered();
+        await finishGate;
+        return {
+          rel_path: "scratch/uploads/vanishing.txt",
+          bytes_written: 8,
+          sha256: "def",
+        };
+      }
+      return { ok: true };
+    }) as Rpc;
+
+    const uploadPromise = uploadPendingAttachments(
+      mockCall,
+      sessionKey,
+      snapshot,
+    );
+    await finishStarted;
+    removePendingFileAttachment(sessionKey, added[0].id);
+    releaseFinish();
+
+    const relPaths = await uploadPromise;
+    expect(relPaths).toEqual([]);
+    expect(getPendingFileAttachments(sessionKey)).toEqual([]);
+    expect(isAttachmentUploadInFlight(sessionKey)).toBe(false);
+
+    // Also verify in-flight state resets on error.
+    const { added: addedErr } = addPendingFileAttachments(sessionKey, [file1]);
+    const failingCall: Rpc = (async (req: BridgeRequest) => {
+      if (req.type === "attachment_upload_start") {
+        throw new Error("boom");
+      }
+      return { ok: true };
+    }) as Rpc;
+    await expect(
+      uploadPendingAttachments(failingCall, sessionKey, addedErr),
+    ).rejects.toThrow("boom");
+    expect(isAttachmentUploadInFlight(sessionKey)).toBe(false);
   });
 });

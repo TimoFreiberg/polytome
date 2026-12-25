@@ -19,9 +19,9 @@ import type {
 import type { ArchiveSessionResponse } from "./responses";
 import { formatError } from "./formatError";
 import {
-  clearPendingFileAttachments,
   insertAttachmentRefs,
   migratePendingFileAttachments,
+  removePendingFileAttachmentsByIds,
   setPendingFileAttachments,
   uploadPendingAttachments,
   type PendingFileAttachment,
@@ -3686,7 +3686,10 @@ export async function live(): Promise<Live> {
           throw Error("Unconfirmed prompt. Check the session before retrying.");
         }
         ack = res;
-        clearPendingFileAttachments(realKey);
+        removePendingFileAttachmentsByIds(
+          realKey,
+          filesToUpload.map((f) => f.id),
+        );
       } catch (e) {
         const uncertain = unconfirmedAck || isTransportDisconnectError(e);
         // Preserve intact first payload (directly if empty, or alongside newer draft if user already started typing).
