@@ -48,9 +48,13 @@ import {
   clearPendingFileAttachments,
   getPendingFileAttachments,
   insertAttachmentRefs,
+  isAttachmentReserved,
+  isAttachmentSendInFlight,
   isAttachmentUploadInFlight,
+  releaseAttachmentSend,
   removePendingFileAttachment,
   removePendingFileAttachmentsByIds,
+  reserveAttachmentSend,
   resetAllPendingFileAttachments,
   uploadFileAttachment,
   uploadPendingAttachments,
@@ -562,5 +566,296 @@ describe("fileAttachments", () => {
       uploadPendingAttachments(failingCall, sessionKey, addedErr),
     ).rejects.toThrow("boom");
     expect(isAttachmentUploadInFlight(sessionKey)).toBe(false);
+  });
+
+  it("draft promotion reserves attachments across composer remount through prompt acknowledgement and blocks duplicate submission", async () => {
+    let releaseSendPrompt!: () => void;
+    const sendPromptGate = new Promise<void>((resolve) => {
+      releaseSendPrompt = resolve;
+    });
+    let sendPromptEntered!: () => void;
+    const sendPromptStarted = new Promise<void>((resolve) => {
+      sendPromptEntered = resolve;
+    });
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [
+            {
+              host_id: "local",
+              label: "local",
+              is_local: true,
+              connection_state: "connected",
+            },
+          ],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "create_session") {
+        return {
+          session: {
+            session_key: "local:promoted-ack-1",
+            host_id: "local",
+            session_id: "promoted-ack-1",
+            project_path: "/repo",
+            project_name: "repo",
+            title: "New conversation",
+            starred: false,
+            lifecycle: "live",
+            activity: {
+              turn_in_flight: false,
+              active_job_count: 0,
+              active_service_count: 0,
+              waiting_interrogative: null,
+              unread_completion: false,
+              discreet_error: null,
+            },
+            warm_cache: { state: "unknown_or_cold" },
+            archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+          },
+        };
+      }
+      if (req.type === "attachment_upload_start") {
+        return {
+          upload_id: "u-ack-1",
+          chunk_bytes: 1024,
+          max_bytes: MAX_FILE_ATTACHMENT_BYTES,
+        };
+      }
+      if (req.type === "attachment_upload_chunk") {
+        return { upload_id: req.upload_id, bytes_received: 8 };
+      }
+      if (req.type === "attachment_upload_finish") {
+        return {
+          rel_path: "scratch/uploads/doc.txt",
+          bytes_written: 8,
+          sha256: "abc",
+        };
+      }
+      if (req.type === "send_prompt") {
+        sendPromptEntered();
+        await sendPromptGate;
+        return {
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+          prompt_id: "p-ack-1",
+        };
+      }
+      if (req.type === "subscribe_session") {
+        return makeSnapshot(String(req.session_key));
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    let inFlightAtRemount = false;
+    let reservedAtRemount = false;
+    const draftId = client.createDraft!({
+      hostId: "local",
+      hostLabel: "local",
+      projectPath: "/repo",
+      projectName: "repo",
+    });
+    const file = new File([new Uint8Array(8)], "doc.txt", {
+      type: "text/plain",
+    });
+    const { added } = addPendingFileAttachments(draftId, [file]);
+    expect(added).toHaveLength(1);
+    const attachmentId = added[0].id;
+
+    client.onDraftPromoted?.((_from, to) => {
+      // Simulate newly mounted Composer inspecting session attachment state immediately on remount.
+      inFlightAtRemount = isAttachmentSendInFlight(to);
+      reservedAtRemount = isAttachmentReserved(to, attachmentId);
+    });
+
+    const launchPromise = client.launchDraft(draftId, {
+      text: "Check doc",
+      images: [],
+      files: getPendingFileAttachments(draftId),
+      client_draft_id: "draft-ack-1",
+    });
+
+    // Wait until upload has completed and send_prompt is awaiting acknowledgement.
+    await sendPromptStarted;
+    expect(inFlightAtRemount).toBe(true);
+    expect(reservedAtRemount).toBe(true);
+    // Upload finished, but prompt ack is still pending: Send must remain blocked!
+    expect(isAttachmentUploadInFlight("local:promoted-ack-1")).toBe(false);
+    expect(isAttachmentSendInFlight("local:promoted-ack-1")).toBe(true);
+    expect(isAttachmentReserved("local:promoted-ack-1", attachmentId)).toBe(true);
+
+    // Even if a duplicate submit attempt runs, already-reserved IDs are skipped.
+    const dupAttempt = reserveAttachmentSend(
+      "local:promoted-ack-1",
+      getPendingFileAttachments("local:promoted-ack-1"),
+    );
+    expect(dupAttempt.reserved).toEqual([]);
+    releaseAttachmentSend(dupAttempt.reservation);
+
+    // Release send_prompt ack: files are cleared and reservation is released.
+    releaseSendPrompt();
+    await launchPromise;
+
+    expect(getPendingFileAttachments("local:promoted-ack-1")).toEqual([]);
+    expect(isAttachmentSendInFlight("local:promoted-ack-1")).toBe(false);
+    expect(isAttachmentReserved("local:promoted-ack-1", attachmentId)).toBe(false);
+  });
+
+  it("clears attachment send reservation on send_prompt failure so retry works cleanly", async () => {
+    let failSendOnce = true;
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [
+            {
+              host_id: "local",
+              label: "local",
+              is_local: true,
+              connection_state: "connected",
+            },
+          ],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "create_session") {
+        return {
+          session: {
+            session_key: "local:promoted-fail-1",
+            host_id: "local",
+            session_id: "promoted-fail-1",
+            project_path: "/repo",
+            project_name: "repo",
+            title: "New conversation",
+            starred: false,
+            lifecycle: "live",
+            activity: {
+              turn_in_flight: false,
+              active_job_count: 0,
+              active_service_count: 0,
+              waiting_interrogative: null,
+              unread_completion: false,
+              discreet_error: null,
+            },
+            warm_cache: { state: "unknown_or_cold" },
+            archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+          },
+        };
+      }
+      if (req.type === "attachment_upload_start") {
+        return {
+          upload_id: "u-fail-1",
+          chunk_bytes: 1024,
+          max_bytes: MAX_FILE_ATTACHMENT_BYTES,
+        };
+      }
+      if (req.type === "attachment_upload_chunk") {
+        return { upload_id: req.upload_id, bytes_received: 8 };
+      }
+      if (req.type === "attachment_upload_finish") {
+        return {
+          rel_path: "scratch/uploads/retry.txt",
+          bytes_written: 8,
+          sha256: "xyz",
+        };
+      }
+      if (req.type === "send_prompt") {
+        if (failSendOnce) {
+          failSendOnce = false;
+          throw new Error("backend busy");
+        }
+        return {
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+          prompt_id: "p-retry-1",
+        };
+      }
+      if (req.type === "subscribe_session") {
+        return makeSnapshot(String(req.session_key));
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    const draftId = client.createDraft!({
+      hostId: "local",
+      hostLabel: "local",
+      projectPath: "/repo",
+      projectName: "repo",
+    });
+    const file = new File([new Uint8Array(8)], "retry.txt", {
+      type: "text/plain",
+    });
+    const { added } = addPendingFileAttachments(draftId, [file]);
+    const attachmentId = added[0].id;
+
+    await expect(
+      client.launchDraft(draftId, {
+        text: "Retry me",
+        images: [],
+        files: getPendingFileAttachments(draftId),
+        client_draft_id: "draft-fail-1",
+      }),
+    ).rejects.toThrow("backend busy");
+
+    // Reservation and in-flight state must be cleared on failure, while preserving the attachment.
+    expect(isAttachmentSendInFlight("local:promoted-fail-1")).toBe(false);
+    expect(isAttachmentReserved("local:promoted-fail-1", attachmentId)).toBe(false);
+    const remaining = getPendingFileAttachments("local:promoted-fail-1");
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0].uploadedRelPath).toBe("scratch/uploads/retry.txt");
+
+    // Retry reserves and submits cleanly without re-uploading.
+    const retryRes = reserveAttachmentSend("local:promoted-fail-1", remaining);
+    expect(retryRes.reserved).toHaveLength(1);
+    expect(isAttachmentSendInFlight("local:promoted-fail-1")).toBe(true);
+    try {
+      const relPaths = await uploadPendingAttachments(
+        rpcCallMock as unknown as Rpc,
+        "local:promoted-fail-1",
+        retryRes.reserved,
+      );
+      expect(relPaths).toEqual(["scratch/uploads/retry.txt"]);
+      await (rpcCallMock as unknown as Rpc)({
+        type: "send_prompt",
+        session_key: "local:promoted-fail-1",
+        client_draft_id: "draft-fail-2",
+        text: insertAttachmentRefs("Retry me", relPaths),
+        images: [],
+      });
+      removePendingFileAttachmentsByIds(
+        "local:promoted-fail-1",
+        retryRes.reserved.map((f) => f.id),
+      );
+    } finally {
+      releaseAttachmentSend(retryRes.reservation);
+    }
+
+    expect(isAttachmentSendInFlight("local:promoted-fail-1")).toBe(false);
+    expect(getPendingFileAttachments("local:promoted-fail-1")).toEqual([]);
   });
 });

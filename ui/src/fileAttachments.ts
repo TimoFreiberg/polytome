@@ -26,8 +26,116 @@ const [inFlightUploadsMap, setInFlightUploadsMap] = createSignal<
   Map<string, number>
 >(new Map());
 
+const [attachmentSendInFlightMap, setAttachmentSendInFlightMap] = createSignal<
+  Map<string, number>
+>(new Map());
+
+const [reservedAttachmentIdsMap, setReservedAttachmentIdsMap] = createSignal<
+  Map<string, Set<string>>
+>(new Map());
+
+export interface AttachmentSendReservation {
+  sessionKey: string;
+  ids: string[];
+  released: boolean;
+}
+
 export function isAttachmentUploadInFlight(sessionKey: string): boolean {
   return (inFlightUploadsMap().get(sessionKey) ?? 0) > 0;
+}
+
+export function isAttachmentSendInFlight(sessionKey: string): boolean {
+  return (
+    (attachmentSendInFlightMap().get(sessionKey) ?? 0) > 0 ||
+    isAttachmentUploadInFlight(sessionKey)
+  );
+}
+
+export function isAttachmentReserved(
+  sessionKey: string,
+  attachmentId: string,
+): boolean {
+  return reservedAttachmentIdsMap().get(sessionKey)?.has(attachmentId) ?? false;
+}
+
+/**
+ * Reserve attachment IDs for an in-flight send on `sessionKey` (spanning draft
+ * promotion, chunked upload, and prompt acknowledgement/failure). Any IDs
+ * already reserved on `sessionKey` are skipped so concurrent submits cannot
+ * upload or submit the same attachments twice.
+ */
+export function reserveAttachmentSend(
+  sessionKey: string,
+  attachments: PendingFileAttachment[],
+): {
+  reservation: AttachmentSendReservation;
+  reserved: PendingFileAttachment[];
+} {
+  const currentlyReserved = reservedAttachmentIdsMap().get(sessionKey);
+  const seen = new Set<string>();
+  const reserved: PendingFileAttachment[] = [];
+  for (const item of attachments) {
+    if (seen.has(item.id)) continue;
+    if (currentlyReserved?.has(item.id)) continue;
+    seen.add(item.id);
+    reserved.push(item);
+  }
+  if (reserved.length === 0) {
+    return {
+      reservation: { sessionKey, ids: [], released: true },
+      reserved: [],
+    };
+  }
+  const ids = reserved.map((item) => item.id);
+  setReservedAttachmentIdsMap((prev) => {
+    const next = new Map(prev);
+    const nextSet = new Set(next.get(sessionKey) ?? []);
+    for (const id of ids) {
+      nextSet.add(id);
+    }
+    next.set(sessionKey, nextSet);
+    return next;
+  });
+  setAttachmentSendInFlightMap((prev) => {
+    const next = new Map(prev);
+    next.set(sessionKey, (next.get(sessionKey) ?? 0) + 1);
+    return next;
+  });
+  return {
+    reservation: { sessionKey, ids, released: false },
+    reserved,
+  };
+}
+
+/**
+ * Release a reservation created by `reserveAttachmentSend`. Safe to call
+ * multiple times (idempotent).
+ */
+export function releaseAttachmentSend(
+  reservation: AttachmentSendReservation | null | undefined,
+): void {
+  if (!reservation || reservation.released) return;
+  reservation.released = true;
+  const { sessionKey, ids } = reservation;
+  setReservedAttachmentIdsMap((prev) => {
+    const existing = prev.get(sessionKey);
+    if (!existing) return prev;
+    const nextSet = new Set(existing);
+    for (const id of ids) {
+      nextSet.delete(id);
+    }
+    const next = new Map(prev);
+    if (nextSet.size === 0) next.delete(sessionKey);
+    else next.set(sessionKey, nextSet);
+    return next;
+  });
+  setAttachmentSendInFlightMap((prev) => {
+    const count = prev.get(sessionKey) ?? 0;
+    const next = new Map(prev);
+    if (count <= 1) next.delete(sessionKey);
+    else next.set(sessionKey, count - 1);
+    return next;
+  });
 }
 
 function beginAttachmentUpload(sessionKey: string): void {
@@ -171,6 +279,8 @@ export function migratePendingFileAttachments(
 export function resetAllPendingFileAttachments(): void {
   setPendingAttachmentsMap(new Map());
   setInFlightUploadsMap(new Map());
+  setAttachmentSendInFlightMap(new Map());
+  setReservedAttachmentIdsMap(new Map());
 }
 
 export function formatFileSize(bytes: number): string {

@@ -21,9 +21,12 @@ import { formatError } from "./formatError";
 import {
   insertAttachmentRefs,
   migratePendingFileAttachments,
+  releaseAttachmentSend,
   removePendingFileAttachmentsByIds,
+  reserveAttachmentSend,
   setPendingFileAttachments,
   uploadPendingAttachments,
+  type AttachmentSendReservation,
   type PendingFileAttachment,
 } from "./fileAttachments";
 
@@ -3601,48 +3604,29 @@ export async function live(): Promise<Live> {
       if (filesToUpload.length > 0) {
         setPendingFileAttachments(realKey, filesToUpload);
       }
+      // Reserve submitted attachment IDs on realKey BEFORE promotedCb mounts the
+      // new Composer so Send and attachment mutations remain blocked across the
+      // remount all the way through prompt acknowledgement or failure.
+      let attachmentReservation: AttachmentSendReservation | null = null;
+      let reservedFiles: PendingFileAttachment[] = [];
+      if (filesToUpload.length > 0 && !configError) {
+        const res = reserveAttachmentSend(realKey, filesToUpload);
+        attachmentReservation = res.reservation;
+        reservedFiles = res.reserved;
+      }
       setDrafts((prev) => prev.filter((d) => d.id !== draftId));
       disposeSessionTerminal(draftId, call);
       promotedCb?.(draftId, realKey);
 
-      if (configError) {
-        const msg =
-          "Session started, but initial settings failed before sending: " +
-          configError;
-        recordRejectedFirstPrompt(
-          realKey,
-          intactFirstPayload,
-          msg,
-          writeDraftStore,
-          preservedRecallStash,
-          preservedFailedPrompt,
-        );
-        const rejectedSeq = getLatestDraftWriteSeq("prompt_drafts", realKey);
-        await finalizeDraftMigrationSource(
-          draftId,
-          realKey,
-          sourceEntry,
-          commentsPersisted,
-          true,
-          rejectedSeq,
-        );
-        throw Error(msg);
-      }
-
-      let finalPromptText = payload.text;
-      if (filesToUpload.length > 0) {
-        try {
-          const uploadedRelPaths = await uploadPendingAttachments(
-            call,
-            realKey,
-            filesToUpload,
-          );
-          finalPromptText = insertAttachmentRefs(
-            payload.text,
-            uploadedRelPaths,
-          );
-        } catch (e) {
-          const msg = "Attachment upload failed: " + formatError(e);
+      let ack!: {
+        client_draft_id: string;
+        disposition: "accepted" | "queued";
+      };
+      try {
+        if (configError) {
+          const msg =
+            "Session started, but initial settings failed before sending: " +
+            configError;
           recordRejectedFirstPrompt(
             realKey,
             intactFirstPayload,
@@ -3650,7 +3634,92 @@ export async function live(): Promise<Live> {
             writeDraftStore,
             preservedRecallStash,
             preservedFailedPrompt,
-            false,
+          );
+          const rejectedSeq = getLatestDraftWriteSeq("prompt_drafts", realKey);
+          await finalizeDraftMigrationSource(
+            draftId,
+            realKey,
+            sourceEntry,
+            commentsPersisted,
+            true,
+            rejectedSeq,
+          );
+          throw Error(msg);
+        }
+
+        let finalPromptText = payload.text;
+        if (reservedFiles.length > 0) {
+          try {
+            const uploadedRelPaths = await uploadPendingAttachments(
+              call,
+              realKey,
+              reservedFiles,
+            );
+            finalPromptText = insertAttachmentRefs(
+              payload.text,
+              uploadedRelPaths,
+            );
+          } catch (e) {
+            const msg = "Attachment upload failed: " + formatError(e);
+            recordRejectedFirstPrompt(
+              realKey,
+              intactFirstPayload,
+              msg,
+              writeDraftStore,
+              preservedRecallStash,
+              preservedFailedPrompt,
+              false,
+            );
+            const rejectedSeq = getLatestDraftWriteSeq("prompt_drafts", realKey);
+            await finalizeDraftMigrationSource(
+              draftId,
+              realKey,
+              sourceEntry,
+              commentsPersisted,
+              true,
+              rejectedSeq,
+            );
+            throw e;
+          }
+        }
+
+        let unconfirmedAck = false;
+        try {
+          const res = await callWithPromptTime({
+            type: "send_prompt",
+            session_key: realKey,
+            client_draft_id: payload.client_draft_id,
+            text: finalPromptText,
+            images: payload.images,
+          });
+          if (
+            res.client_draft_id !== payload.client_draft_id ||
+            !["accepted", "queued"].includes(res.disposition)
+          ) {
+            unconfirmedAck = true;
+            throw Error("Unconfirmed prompt. Check the session before retrying.");
+          }
+          ack = res;
+          if (reservedFiles.length > 0) {
+            removePendingFileAttachmentsByIds(
+              realKey,
+              reservedFiles.map((f) => f.id),
+            );
+          }
+        } catch (e) {
+          const uncertain = unconfirmedAck || isTransportDisconnectError(e);
+          // Preserve intact first payload (directly if empty, or alongside newer draft if user already started typing).
+          const msg = uncertain
+            ? "First prompt delivery was not confirmed. Check the session before retrying."
+            : "First prompt was not sent: " + formatError(e);
+          recordRejectedFirstPrompt(
+            realKey,
+            intactFirstPayload,
+            msg,
+            writeDraftStore,
+            preservedRecallStash,
+            preservedFailedPrompt,
+            uncertain,
           );
           const rejectedSeq = getLatestDraftWriteSeq("prompt_drafts", realKey);
           await finalizeDraftMigrationSource(
@@ -3663,58 +3732,8 @@ export async function live(): Promise<Live> {
           );
           throw e;
         }
-      }
-
-      let ack: {
-        client_draft_id: string;
-        disposition: "accepted" | "queued";
-      };
-      let unconfirmedAck = false;
-      try {
-        const res = await callWithPromptTime({
-          type: "send_prompt",
-          session_key: realKey,
-          client_draft_id: payload.client_draft_id,
-          text: finalPromptText,
-          images: payload.images,
-        });
-        if (
-          res.client_draft_id !== payload.client_draft_id ||
-          !["accepted", "queued"].includes(res.disposition)
-        ) {
-          unconfirmedAck = true;
-          throw Error("Unconfirmed prompt. Check the session before retrying.");
-        }
-        ack = res;
-        removePendingFileAttachmentsByIds(
-          realKey,
-          filesToUpload.map((f) => f.id),
-        );
-      } catch (e) {
-        const uncertain = unconfirmedAck || isTransportDisconnectError(e);
-        // Preserve intact first payload (directly if empty, or alongside newer draft if user already started typing).
-        const msg = uncertain
-          ? "First prompt delivery was not confirmed. Check the session before retrying."
-          : "First prompt was not sent: " + formatError(e);
-        recordRejectedFirstPrompt(
-          realKey,
-          intactFirstPayload,
-          msg,
-          writeDraftStore,
-          preservedRecallStash,
-          preservedFailedPrompt,
-          uncertain,
-        );
-        const rejectedSeq = getLatestDraftWriteSeq("prompt_drafts", realKey);
-        await finalizeDraftMigrationSource(
-          draftId,
-          realKey,
-          sourceEntry,
-          commentsPersisted,
-          true,
-          rejectedSeq,
-        );
-        throw e;
+      } finally {
+        releaseAttachmentSend(attachmentReservation);
       }
 
       // Prompt is authoritatively accepted/queued — reconcile recovery slots onto realKey

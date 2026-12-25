@@ -941,14 +941,94 @@ pub fn sanitize_export_host_dir(host_id: &str) -> String {
     }
 }
 
-/// Atomically publish a completed temp export file into `out_dir` without clobbering
-/// existing files, appending `-2`, `-3`, ... (and finally a random suffix) on collision.
-pub fn publish_unique_export_file(
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn path_to_cstring(path: &Path) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains interior NUL byte",
+        )
+    })
+}
+
+/// Atomically rename `src` to `dst` without replacing an existing file.
+/// Returns `ErrorKind::AlreadyExists` (`EEXIST`) if `dst` already exists,
+/// or an unsupported error if the OS/filesystem does not support atomic
+/// no-replace rename.
+fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let src_c = path_to_cstring(src)?;
+        let dst_c = path_to_cstring(dst)?;
+        // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings.
+        let rc = unsafe { libc::renamex_np(src_c.as_ptr(), dst_c.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let src_c = path_to_cstring(src)?;
+        let dst_c = path_to_cstring(dst)?;
+        // Linux UAPI `RENAME_NOREPLACE` is 1 across all architectures.
+        const RENAME_NOREPLACE: libc::c_uint = 1;
+        // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings and
+        // `SYS_renameat2` accepts `(olddirfd, oldpath, newdirfd, newpath, flags)`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                src_c.as_ptr(),
+                libc::AT_FDCWD,
+                dst_c.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (src, dst);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "atomic no-replace rename is not supported on this platform",
+        ))
+    }
+}
+
+fn is_unsupported_rename_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        return code == libc::ENOSYS
+            || code == libc::ENOTSUP
+            || code == libc::EOPNOTSUPP
+            || code == libc::EINVAL;
+    }
+    false
+}
+
+fn publish_unique_export_file_with<H, R>(
     tmp_path: &Path,
     out_dir: &Path,
     stem: &str,
     ext: &str,
-) -> std::io::Result<PathBuf> {
+    mut try_hard_link: H,
+    mut try_rename_noreplace: R,
+) -> std::io::Result<PathBuf>
+where
+    H: FnMut(&Path, &Path) -> std::io::Result<()>,
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
     let candidate_name = |attempt: u32| -> String {
         if attempt == 0 {
             format!("{stem}.{ext}")
@@ -960,20 +1040,33 @@ pub fn publish_unique_export_file(
         }
     };
 
+    let mut hard_link_unsupported = false;
     for attempt in 0..1005 {
         let dest = out_dir.join(candidate_name(attempt));
-        match std::fs::hard_link(tmp_path, &dest) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(tmp_path);
-                return Ok(dest);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
-                if std::fs::symlink_metadata(&dest).is_ok() {
-                    continue;
+        if !hard_link_unsupported {
+            match try_hard_link(tmp_path, &dest) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(tmp_path);
+                    return Ok(dest);
                 }
-                std::fs::rename(tmp_path, &dest)?;
-                return Ok(dest);
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                    hard_link_unsupported = true;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        match try_rename_noreplace(tmp_path, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) if is_unsupported_rename_error(&err) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!(
+                        "filesystem does not support atomic non-clobbering export publish (hard_link and atomic no-replace rename both unsupported: {err})"
+                    ),
+                ));
             }
             Err(err) => return Err(err),
         }
@@ -983,6 +1076,24 @@ pub fn publish_unique_export_file(
         std::io::ErrorKind::AlreadyExists,
         "could not allocate unique filename for session export",
     ))
+}
+
+/// Atomically publish a completed temp export file into `out_dir` without clobbering
+/// existing files, appending `-2`, `-3`, ... (and finally a random suffix) on collision.
+pub fn publish_unique_export_file(
+    tmp_path: &Path,
+    out_dir: &Path,
+    stem: &str,
+    ext: &str,
+) -> std::io::Result<PathBuf> {
+    publish_unique_export_file_with(
+        tmp_path,
+        out_dir,
+        stem,
+        ext,
+        |src, dst| std::fs::hard_link(src, dst),
+        rename_noreplace,
+    )
 }
 
 fn is_subsequence(needle: &str, haystack: &str) -> bool {
@@ -1418,6 +1529,88 @@ printf 'exported\n' > "$OUT"
             std::fs::set_permissions(&sessions_v1, std::fs::Permissions::from_mode(0o755))
                 .expect("restore sessions-v1 perms");
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_session_publish_fallback_uses_atomic_noreplace_rename_and_fails_closed_when_unsupported() {
+        use uuid::Uuid;
+
+        let root = std::env::temp_dir().join(format!(
+            "pt-fleet-export-fallback-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).expect("create root");
+
+        let unsupported_hard_link = |_src: &Path, _dst: &Path| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "hard links unsupported",
+            ))
+        };
+
+        // 1. When hard_link returns Unsupported, atomic no-replace rename publishes
+        //    to the first free candidate and retries on EEXIST without clobbering.
+        let tmp1 = root.join(".export-1.tmp");
+        std::fs::write(&tmp1, b"first-export").expect("write tmp1");
+        let dest1 = publish_unique_export_file_with(
+            &tmp1,
+            &root,
+            "sess-fb",
+            "html",
+            unsupported_hard_link,
+            rename_noreplace,
+        )
+        .expect("first fallback publish should succeed");
+        assert_eq!(dest1, root.join("sess-fb.html"));
+        assert!(!tmp1.exists());
+        assert_eq!(std::fs::read(&dest1).unwrap(), b"first-export");
+
+        let tmp2 = root.join(".export-2.tmp");
+        std::fs::write(&tmp2, b"second-export").expect("write tmp2");
+        let dest2 = publish_unique_export_file_with(
+            &tmp2,
+            &root,
+            "sess-fb",
+            "html",
+            unsupported_hard_link,
+            rename_noreplace,
+        )
+        .expect("second fallback publish should retry on EEXIST");
+        assert_eq!(dest2, root.join("sess-fb-2.html"));
+        assert!(!tmp2.exists());
+        assert_eq!(
+            std::fs::read(&dest1).unwrap(),
+            b"first-export",
+            "existing export must not be clobbered"
+        );
+        assert_eq!(std::fs::read(&dest2).unwrap(), b"second-export");
+
+        // 2. When both hard_link and atomic no-replace rename are unsupported,
+        //    publish must fail closed rather than falling back to a racy rename.
+        let tmp3 = root.join(".export-3.tmp");
+        std::fs::write(&tmp3, b"third-export").expect("write tmp3");
+        let err = publish_unique_export_file_with(
+            &tmp3,
+            &root,
+            "sess-fail-closed",
+            "html",
+            unsupported_hard_link,
+            |_src, _dst| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "rename_noreplace unsupported",
+                ))
+            },
+        )
+        .expect_err("must fail closed when both primitives are unsupported");
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(
+            !root.join("sess-fail-closed.html").exists(),
+            "destination must not be created on fail-closed"
+        );
+        assert!(tmp3.exists(), "temp file remains untouched on fail-closed");
 
         let _ = std::fs::remove_dir_all(&root);
     }

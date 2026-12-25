@@ -207,6 +207,7 @@ pub struct CoreOptions {
     pub idle_daemon_reap_probe_timeout_override: Option<Duration>,
     pub attachment_upload_idle_ttl_override: Option<Duration>,
     pub attachment_upload_reap_interval_override: Option<Duration>,
+    pub attachment_upload_finish_timeout_override: Option<Duration>,
     pub on_desktop_notification: Option<DesktopNotificationHandler>,
     pub on_clear_session_notifications: Option<ClearSessionNotificationsHandler>,
     pub on_preview_notification_sound: Option<PreviewNotificationSoundHandler>,
@@ -273,6 +274,10 @@ impl std::fmt::Debug for CoreOptions {
                 &self.attachment_upload_reap_interval_override,
             )
             .field(
+                "attachment_upload_finish_timeout_override",
+                &self.attachment_upload_finish_timeout_override,
+            )
+            .field(
                 "on_desktop_notification",
                 &self.on_desktop_notification.is_some(),
             )
@@ -325,6 +330,7 @@ impl Default for CoreOptions {
             idle_daemon_reap_probe_timeout_override: None,
             attachment_upload_idle_ttl_override: None,
             attachment_upload_reap_interval_override: None,
+            attachment_upload_finish_timeout_override: None,
             on_desktop_notification: None,
             on_clear_session_notifications: None,
             on_preview_notification_sound: None,
@@ -656,6 +662,9 @@ impl Core {
             attachment_upload_reap_interval: options
                 .attachment_upload_reap_interval_override
                 .unwrap_or(DEFAULT_ATTACHMENT_UPLOAD_REAP_INTERVAL),
+            attachment_upload_finish_timeout: options
+                .attachment_upload_finish_timeout_override
+                .unwrap_or(DEFAULT_ATTACHMENT_UPLOAD_FINISH_TIMEOUT),
             reap_activity: StdMutex::new(HashMap::new()),
             reap_diagnostics: StdMutex::new(HashMap::new()),
             reap_blocked_sessions: StdMutex::new(HashMap::new()),
@@ -1435,6 +1444,7 @@ pub(crate) struct Inner {
     idle_daemon_reap_probe_timeout: Duration,
     attachment_upload_idle_ttl: Duration,
     attachment_upload_reap_interval: Duration,
+    attachment_upload_finish_timeout: Duration,
     reap_activity: StdMutex<HashMap<String, SessionReapTimestamps>>,
     reap_diagnostics: StdMutex<HashMap<String, ReapDiagnosticEntry>>,
     reap_blocked_sessions: StdMutex<HashMap<String, usize>>,
@@ -1468,6 +1478,7 @@ pub(crate) struct Inner {
 
 const DEFAULT_ATTACHMENT_UPLOAD_IDLE_TTL: Duration = Duration::from_secs(120);
 const DEFAULT_ATTACHMENT_UPLOAD_REAP_INTERVAL: Duration = Duration::from_secs(15);
+const DEFAULT_ATTACHMENT_UPLOAD_FINISH_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 struct RemoteUploadCancelHandle {
@@ -1487,6 +1498,7 @@ struct AttachmentUploadEntry {
     session_key: String,
     last_activity: StdMutex<std::time::Instant>,
     cancelled: AtomicBool,
+    finishing: AtomicBool,
     cancel_notify: Arc<Notify>,
     remote_cancel: Option<RemoteUploadCancelHandle>,
     state: AsyncMutex<Option<ActiveAttachmentUpload>>,
@@ -1502,6 +1514,7 @@ impl AttachmentUploadEntry {
             session_key,
             last_activity: StdMutex::new(std::time::Instant::now()),
             cancelled: AtomicBool::new(false),
+            finishing: AtomicBool::new(false),
             cancel_notify: Arc::new(Notify::new()),
             remote_cancel,
             state: AsyncMutex::new(Some(upload)),
@@ -1523,6 +1536,10 @@ impl AttachmentUploadEntry {
 
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(AtomicOrdering::SeqCst)
+    }
+
+    fn is_finishing(&self) -> bool {
+        self.finishing.load(AtomicOrdering::SeqCst)
     }
 }
 
@@ -11006,6 +11023,12 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     format!("upload {upload_id} was aborted"),
                 ));
             }
+            if entry.is_finishing() {
+                return Err(rpc_error(
+                    "conflict",
+                    format!("upload {upload_id} is already finishing"),
+                ));
+            }
             entry.touch();
 
             let mut guard = entry.state.lock().await;
@@ -11016,6 +11039,12 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 return Err(rpc_error(
                     "cancelled",
                     format!("upload {upload_id} was aborted"),
+                ));
+            }
+            if entry.is_finishing() {
+                return Err(rpc_error(
+                    "conflict",
+                    format!("upload {upload_id} is already finishing"),
                 ));
             }
 
@@ -11158,30 +11187,71 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .uploads
                 .lock()
                 .await
-                .remove(&upload_id)
+                .get(&upload_id)
+                .cloned()
                 .ok_or_else(|| {
                     rpc_error("not_found", format!("unknown upload_id: {upload_id}"))
                 })?;
-            let mut guard = entry.state.lock().await;
             if entry.is_cancelled() {
-                let _ = guard.take();
+                inner.uploads.lock().await.remove(&upload_id);
                 return Err(rpc_error(
                     "cancelled",
                     format!("upload {upload_id} was aborted"),
                 ));
             }
-            let upload = guard.take().ok_or_else(|| {
-                rpc_error("not_found", format!("unknown upload_id: {upload_id}"))
-            })?;
-            entry.cancelled.store(true, AtomicOrdering::SeqCst);
+            if entry
+                .finishing
+                .compare_exchange(
+                    false,
+                    true,
+                    AtomicOrdering::SeqCst,
+                    AtomicOrdering::SeqCst,
+                )
+                .is_err()
+            {
+                return Err(rpc_error(
+                    "conflict",
+                    format!("upload {upload_id} is already finishing"),
+                ));
+            }
+            entry.touch();
+
+            let mut guard = entry.state.lock().await;
+            if entry.is_cancelled() {
+                let _ = guard.take();
+                drop(guard);
+                inner.uploads.lock().await.remove(&upload_id);
+                return Err(rpc_error(
+                    "cancelled",
+                    format!("upload {upload_id} was aborted"),
+                ));
+            }
+            let Some(upload) = guard.take() else {
+                drop(guard);
+                inner.uploads.lock().await.remove(&upload_id);
+                return Err(rpc_error(
+                    "not_found",
+                    format!("unknown upload_id: {upload_id}"),
+                ));
+            };
+            entry.touch();
             drop(guard);
 
             match upload {
                 ActiveAttachmentUpload::Local { writer } => {
+                    if entry.is_cancelled() {
+                        drop(writer);
+                        inner.uploads.lock().await.remove(&upload_id);
+                        return Err(rpc_error(
+                            "cancelled",
+                            format!("upload {upload_id} was aborted"),
+                        ));
+                    }
                     let res = tokio::task::spawn_blocking(move || writer.finish())
                         .await
-                        .map_err(|err| rpc_error("internal_error", err.to_string()))?
-                        .map_err(attachment_upload_error_to_rpc)?;
+                        .map_err(|err| rpc_error("internal_error", err.to_string()));
+                    inner.uploads.lock().await.remove(&upload_id);
+                    let res = res?.map_err(attachment_upload_error_to_rpc)?;
                     encode(AttachmentUploadFinishResponse {
                         rel_path: res.rel_path,
                         bytes_written: res.bytes_written,
@@ -11191,7 +11261,24 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 ActiveAttachmentUpload::Remote {
                     sender, request, ..
                 } => {
+                    if entry.is_cancelled() {
+                        if let Some(remote_cancel) = &entry.remote_cancel {
+                            remote_cancel.cancel().await;
+                        }
+                        inner.uploads.lock().await.remove(&upload_id);
+                        return Err(rpc_error(
+                            "cancelled",
+                            format!("upload {upload_id} was aborted"),
+                        ));
+                    }
                     if let Err(err) = sender.finish(Vec::new()) {
+                        inner.uploads.lock().await.remove(&upload_id);
+                        if entry.is_cancelled() {
+                            return Err(rpc_error(
+                                "cancelled",
+                                format!("upload {upload_id} was aborted"),
+                            ));
+                        }
                         if let Ok(Err(remote_err)) =
                             tokio::time::timeout(Duration::from_secs(2), request.wait()).await
                         {
@@ -11199,24 +11286,84 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                         }
                         return Err(helper_client_error_to_upload_rpc(err.into()));
                     }
-                    let resp = request
-                        .wait()
-                        .await
-                        .map_err(helper_client_error_to_upload_rpc)?;
-                    match resp {
-                        ControlResponse::UploadAttachmentComplete {
-                            rel_path,
-                            bytes_written,
-                            sha256,
-                        } => encode(AttachmentUploadFinishResponse {
-                            rel_path,
-                            bytes_written,
-                            sha256,
-                        }),
-                        other => Err(rpc_error(
-                            "protocol_error",
-                            format!("unexpected helper response for attachment upload: {other:?}"),
-                        )),
+
+                    enum FinishWaitOutcome {
+                        Response(Result<ControlResponse, pt_host::HelperClientError>),
+                        Cancelled,
+                        TimedOut,
+                    }
+
+                    let finish_timeout = inner.attachment_upload_finish_timeout;
+                    let notified = entry.cancel_notify.notified();
+                    tokio::pin!(notified);
+                    let outcome = if entry.is_cancelled() {
+                        FinishWaitOutcome::Cancelled
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = &mut notified => FinishWaitOutcome::Cancelled,
+                            res = tokio::time::timeout(finish_timeout, request.wait()) => {
+                                match res {
+                                    Ok(resp) => FinishWaitOutcome::Response(resp),
+                                    Err(_) => FinishWaitOutcome::TimedOut,
+                                }
+                            }
+                        }
+                    };
+
+                    match outcome {
+                        FinishWaitOutcome::Cancelled => {
+                            if let Some(remote_cancel) = &entry.remote_cancel {
+                                remote_cancel.cancel().await;
+                            }
+                            inner.uploads.lock().await.remove(&upload_id);
+                            Err(rpc_error(
+                                "cancelled",
+                                format!("upload {upload_id} was aborted"),
+                            ))
+                        }
+                        FinishWaitOutcome::TimedOut => {
+                            entry.cancelled.store(true, AtomicOrdering::SeqCst);
+                            entry.cancel_notify.notify_waiters();
+                            if let Some(remote_cancel) = &entry.remote_cancel {
+                                remote_cancel.cancel().await;
+                            }
+                            inner.uploads.lock().await.remove(&upload_id);
+                            Err(rpc_error(
+                                "timeout",
+                                format!(
+                                    "attachment upload finish timed out after {}s",
+                                    finish_timeout.as_secs_f64()
+                                ),
+                            ))
+                        }
+                        FinishWaitOutcome::Response(resp_res) => {
+                            inner.uploads.lock().await.remove(&upload_id);
+                            if entry.is_cancelled() {
+                                return Err(rpc_error(
+                                    "cancelled",
+                                    format!("upload {upload_id} was aborted"),
+                                ));
+                            }
+                            let resp = resp_res.map_err(helper_client_error_to_upload_rpc)?;
+                            match resp {
+                                ControlResponse::UploadAttachmentComplete {
+                                    rel_path,
+                                    bytes_written,
+                                    sha256,
+                                } => encode(AttachmentUploadFinishResponse {
+                                    rel_path,
+                                    bytes_written,
+                                    sha256,
+                                }),
+                                other => Err(rpc_error(
+                                    "protocol_error",
+                                    format!(
+                                        "unexpected helper response for attachment upload: {other:?}"
+                                    ),
+                                )),
+                            }
+                        }
                     }
                 }
             }
@@ -31566,6 +31713,424 @@ mod tests {
 
         drop(core);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn chunked_attachment_upload_concurrent_abort_during_finish_and_hung_finish_timeout() {
+        use pt_fleet::{BoxFuture, SshExecStream, SshOutput, SshRunner, TunnelStream};
+        use pt_host::{
+            read_frame, write_ready_marker, ControlRequest, ControlResponse, Frame, FrameKind,
+            FrameWriter, HelperWireError, LocalAttachmentWriter, HELPER_PROTOCOL_VERSION,
+            MAX_FRAME_BYTES,
+        };
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        struct StalledFinishRunner {
+            remote_home: PathBuf,
+            got_stream_end: Arc<tokio::sync::watch::Sender<bool>>,
+            got_cancel: Arc<tokio::sync::watch::Sender<bool>>,
+        }
+
+        impl SshRunner for StalledFinishRunner {
+            fn run_command<'a>(
+                &'a self,
+                _alias: &'a str,
+                _command: &'a str,
+            ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+                Box::pin(async { Err(FleetError::Ssh("unused".to_string())) })
+            }
+
+            fn open_tunnel<'a>(
+                &'a self,
+                _alias: &'a str,
+                _remote_port: u16,
+            ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+                Box::pin(async { Err(FleetError::Ssh("unused".to_string())) })
+            }
+
+            fn spawn_exec_stream<'a>(
+                &'a self,
+                _alias: &'a str,
+                _command: &'a str,
+            ) -> BoxFuture<'a, Result<SshExecStream, FleetError>> {
+                let remote_home = self.remote_home.clone();
+                let got_stream_end = Arc::clone(&self.got_stream_end);
+                let got_cancel = Arc::clone(&self.got_cancel);
+                Box::pin(async move {
+                    let (client_read, mut server_write) = tokio::io::duplex(256 * 1024);
+                    let (server_read, client_write) = tokio::io::duplex(256 * 1024);
+
+                    tokio::spawn(async move {
+                        let _ = write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION).await;
+                        let _ = server_write.flush().await;
+                        let (writer, _wh) = FrameWriter::spawn(server_write, MAX_FRAME_BYTES);
+                        let mut stdin = BufReader::new(server_read);
+                        let mut active_streams: HashMap<u64, (u64, LocalAttachmentWriter)> =
+                            HashMap::new();
+
+                        while let Ok(Some(frame)) = read_frame(&mut stdin, MAX_FRAME_BYTES).await {
+                            match frame.kind {
+                                FrameKind::ControlRequest => {
+                                    let req_id = frame.id;
+                                    let Ok(req) =
+                                        serde_json::from_slice::<ControlRequest>(&frame.payload)
+                                    else {
+                                        continue;
+                                    };
+                                    match req {
+                                        ControlRequest::Hello { .. } => {
+                                            let resp = ControlResponse::Hello {
+                                                protocol_version: HELPER_PROTOCOL_VERSION,
+                                                pid: std::process::id(),
+                                                os: std::env::consts::OS.to_string(),
+                                                arch: std::env::consts::ARCH.to_string(),
+                                                home_dir: Some(
+                                                    remote_home.to_string_lossy().into_owned(),
+                                                ),
+                                                config_root: None,
+                                            };
+                                            if let Ok(f) = Frame::json(
+                                                FrameKind::ControlResponse,
+                                                req_id,
+                                                &resp,
+                                            ) {
+                                                let _ = writer.send_high(f).await;
+                                            }
+                                        }
+                                        ControlRequest::UploadAttachmentStart {
+                                            stream_id,
+                                            session_dir,
+                                            filename,
+                                            expected_bytes,
+                                        } => {
+                                            let resolved =
+                                                if let Some(rest) = session_dir.strip_prefix("~/") {
+                                                    remote_home.join(rest)
+                                                } else {
+                                                    PathBuf::from(session_dir)
+                                                };
+                                            if let Ok(w) = LocalAttachmentWriter::create(
+                                                &resolved,
+                                                &filename,
+                                                expected_bytes,
+                                            ) {
+                                                active_streams.insert(stream_id, (req_id, w));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                FrameKind::StreamData => {
+                                    if let Some((_, w)) = active_streams.get_mut(&frame.id) {
+                                        let _ = w.write_chunk(&frame.payload);
+                                    }
+                                }
+                                FrameKind::StreamEnd => {
+                                    if let Some((_, w)) = active_streams.get_mut(&frame.id) {
+                                        if !frame.payload.is_empty() {
+                                            let _ = w.write_chunk(&frame.payload);
+                                        }
+                                    }
+                                    // Intentionally stall: never send UploadAttachmentComplete.
+                                    let _ = got_stream_end.send(true);
+                                }
+                                FrameKind::CancelRequest => {
+                                    active_streams.retain(|_, (rid, _)| *rid != frame.id);
+                                    let wire_err = HelperWireError::Cancelled {
+                                        message: format!("request {} cancelled", frame.id),
+                                    };
+                                    if let Ok(f) = Frame::json(
+                                        FrameKind::ControlError,
+                                        frame.id,
+                                        &wire_err,
+                                    ) {
+                                        let _ = writer.send_high(f).await;
+                                    }
+                                    let _ = got_cancel.send(true);
+                                }
+                                FrameKind::CancelStream => {
+                                    active_streams.remove(&frame.id);
+                                    let _ = got_cancel.send(true);
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+
+                    Ok(SshExecStream::from_parts(
+                        Box::new(client_read),
+                        Box::new(client_write),
+                    ))
+                })
+            }
+        }
+
+        // Case (a): Concurrent abort during AttachmentUploadFinish + overlapping finish rejected.
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "pt-core-r62-finish-abort-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let state_dir = tmp.join("state");
+            let local_data_dir = tmp.join("local-data");
+            let remote_home = tmp.join("remote-home");
+            let remote_session_dir =
+                remote_home.join(".local/share/polytoken/sessions-v1/remote-fin-abort");
+            for dir in [&state_dir, &local_data_dir, &remote_session_dir] {
+                std::fs::create_dir_all(dir).expect("create test dir");
+            }
+
+            let (got_end_tx, mut got_end_rx) = tokio::sync::watch::channel(false);
+            let (got_cancel_tx, mut got_cancel_rx) = tokio::sync::watch::channel(false);
+            let core = Arc::new(
+                Core::with_ssh_runner(
+                    CoreOptions {
+                        state_dir_override: Some(state_dir),
+                        polytoken_data_dir_override: Some(local_data_dir),
+                        attachment_upload_finish_timeout_override: Some(Duration::from_secs(10)),
+                        ..CoreOptions::default()
+                    },
+                    Arc::new(StalledFinishRunner {
+                        remote_home: remote_home.clone(),
+                        got_stream_end: Arc::new(got_end_tx),
+                        got_cancel: Arc::new(got_cancel_tx),
+                    }),
+                )
+                .await
+                .expect("core"),
+            );
+
+            {
+                let mut fleet = core.inner.fleet.lock().await;
+                fleet.ssh_hosts.push(SshHostConfig {
+                    alias: "devbox".to_string(),
+                    data_path: None,
+                    polytoken_bin: None,
+                    config_path: None,
+                });
+                let remote_rt = runtime_from_archived(&ArchivedSessionEntry {
+                    undo_token: "u-fin-abort".to_string(),
+                    session_key: "ssh:devbox:remote-fin-abort".to_string(),
+                    session_id: "remote-fin-abort".to_string(),
+                    host_id: "ssh:devbox".to_string(),
+                    project_path: "/remote/proj".to_string(),
+                    project_name: "proj".to_string(),
+                    title: "Remote Finish Abort".to_string(),
+                    archived_at_ms: 1_700_000_000_000,
+                    stop_outcome: pt_bridge::ArchiveStopOutcome::Stopped,
+                    stop_detail: None,
+                });
+                fleet
+                    .sessions
+                    .insert("ssh:devbox:remote-fin-abort".to_string(), remote_rt);
+            }
+
+            let start = core
+                .rpc(json!({
+                    "type": "attachment_upload_start",
+                    "session_key": "ssh:devbox:remote-fin-abort",
+                    "filename": "stalled.bin"
+                }))
+                .await;
+            assert_eq!(start["ok"], json!(true), "start failed: {start}");
+            let upload_id = start["data"]["upload_id"].as_str().unwrap().to_string();
+
+            let chunk = core
+                .rpc(json!({
+                    "type": "attachment_upload_chunk",
+                    "upload_id": &upload_id,
+                    "data_base64": BASE64.encode(b"payload-for-finish")
+                }))
+                .await;
+            assert_eq!(chunk["ok"], json!(true), "chunk failed: {chunk}");
+
+            // Start finish in background; helper receives StreamEnd and stalls.
+            let core_fin = Arc::clone(&core);
+            let uid_fin = upload_id.clone();
+            let finish_task = tokio::spawn(async move {
+                core_fin
+                    .rpc(json!({
+                        "type": "attachment_upload_finish",
+                        "upload_id": &uid_fin
+                    }))
+                    .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(5), got_end_rx.wait_for(|v| *v))
+                .await
+                .expect("helper should receive StreamEnd")
+                .expect("stream end watch open");
+
+            // Entry must still be registered while finish is awaiting the helper.
+            assert!(
+                core.inner.uploads.lock().await.contains_key(&upload_id),
+                "upload entry must remain registered until finish reaches terminal state"
+            );
+
+            // Overlapping AttachmentUploadFinish must be rejected cleanly with conflict.
+            let overlap_fin = core
+                .rpc(json!({
+                    "type": "attachment_upload_finish",
+                    "upload_id": &upload_id
+                }))
+                .await;
+            assert_eq!(overlap_fin["ok"], json!(false));
+            assert_eq!(overlap_fin["error"]["code"], json!("conflict"));
+
+            // Concurrent abort cancels the in-flight finish promptly.
+            let abort_resp = tokio::time::timeout(
+                Duration::from_secs(5),
+                core.rpc(json!({
+                    "type": "attachment_upload_abort",
+                    "upload_id": &upload_id
+                })),
+            )
+            .await
+            .expect("abort must not deadlock");
+            assert_eq!(abort_resp["ok"], json!(true), "abort failed: {abort_resp}");
+
+            let fin_resp = tokio::time::timeout(Duration::from_secs(2), finish_task)
+                .await
+                .expect("finish must unblock immediately on abort")
+                .expect("finish task join");
+            assert_eq!(fin_resp["ok"], json!(false));
+            assert_eq!(fin_resp["error"]["code"], json!("cancelled"));
+
+            assert!(core.inner.uploads.lock().await.is_empty());
+            tokio::time::timeout(Duration::from_secs(5), got_cancel_rx.wait_for(|v| *v))
+                .await
+                .expect("helper should receive cancel")
+                .expect("cancel watch open");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let leftover: Vec<String> =
+                std::fs::read_dir(remote_session_dir.join("scratch/uploads"))
+                    .expect("read remote uploads dir")
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect();
+            assert!(
+                leftover.is_empty(),
+                "remote partial temp file must be cleaned up on finish abort, found: {leftover:?}"
+            );
+
+            drop(core);
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        // Case (b): Hung helper during AttachmentUploadFinish times out cleanly and cleans up.
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "pt-core-r62-finish-timeout-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let state_dir = tmp.join("state");
+            let local_data_dir = tmp.join("local-data");
+            let remote_home = tmp.join("remote-home");
+            let remote_session_dir =
+                remote_home.join(".local/share/polytoken/sessions-v1/remote-fin-timeout");
+            for dir in [&state_dir, &local_data_dir, &remote_session_dir] {
+                std::fs::create_dir_all(dir).expect("create test dir");
+            }
+
+            let (got_end_tx, _got_end_rx) = tokio::sync::watch::channel(false);
+            let (got_cancel_tx, mut got_cancel_rx) = tokio::sync::watch::channel(false);
+            let core = Arc::new(
+                Core::with_ssh_runner(
+                    CoreOptions {
+                        state_dir_override: Some(state_dir),
+                        polytoken_data_dir_override: Some(local_data_dir),
+                        attachment_upload_finish_timeout_override: Some(Duration::from_millis(120)),
+                        ..CoreOptions::default()
+                    },
+                    Arc::new(StalledFinishRunner {
+                        remote_home: remote_home.clone(),
+                        got_stream_end: Arc::new(got_end_tx),
+                        got_cancel: Arc::new(got_cancel_tx),
+                    }),
+                )
+                .await
+                .expect("core"),
+            );
+
+            {
+                let mut fleet = core.inner.fleet.lock().await;
+                fleet.ssh_hosts.push(SshHostConfig {
+                    alias: "devbox".to_string(),
+                    data_path: None,
+                    polytoken_bin: None,
+                    config_path: None,
+                });
+                let remote_rt = runtime_from_archived(&ArchivedSessionEntry {
+                    undo_token: "u-fin-timeout".to_string(),
+                    session_key: "ssh:devbox:remote-fin-timeout".to_string(),
+                    session_id: "remote-fin-timeout".to_string(),
+                    host_id: "ssh:devbox".to_string(),
+                    project_path: "/remote/proj".to_string(),
+                    project_name: "proj".to_string(),
+                    title: "Remote Finish Timeout".to_string(),
+                    archived_at_ms: 1_700_000_000_000,
+                    stop_outcome: pt_bridge::ArchiveStopOutcome::Stopped,
+                    stop_detail: None,
+                });
+                fleet
+                    .sessions
+                    .insert("ssh:devbox:remote-fin-timeout".to_string(), remote_rt);
+            }
+
+            let start = core
+                .rpc(json!({
+                    "type": "attachment_upload_start",
+                    "session_key": "ssh:devbox:remote-fin-timeout",
+                    "filename": "hung.bin"
+                }))
+                .await;
+            assert_eq!(start["ok"], json!(true), "start failed: {start}");
+            let upload_id = start["data"]["upload_id"].as_str().unwrap().to_string();
+
+            let chunk = core
+                .rpc(json!({
+                    "type": "attachment_upload_chunk",
+                    "upload_id": &upload_id,
+                    "data_base64": BASE64.encode(b"payload-for-timeout")
+                }))
+                .await;
+            assert_eq!(chunk["ok"], json!(true), "chunk failed: {chunk}");
+
+            let fin_resp = tokio::time::timeout(
+                Duration::from_secs(3),
+                core.rpc(json!({
+                    "type": "attachment_upload_finish",
+                    "upload_id": &upload_id
+                })),
+            )
+            .await
+            .expect("finish must time out cleanly rather than hanging indefinitely");
+            assert_eq!(fin_resp["ok"], json!(false));
+            assert_eq!(fin_resp["error"]["code"], json!("timeout"));
+
+            assert!(
+                core.inner.uploads.lock().await.is_empty(),
+                "timed-out upload entry must be removed from inner.uploads"
+            );
+            tokio::time::timeout(Duration::from_secs(5), got_cancel_rx.wait_for(|v| *v))
+                .await
+                .expect("helper should receive cancel on finish timeout")
+                .expect("cancel watch open");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let leftover: Vec<String> =
+                std::fs::read_dir(remote_session_dir.join("scratch/uploads"))
+                    .expect("read remote uploads dir")
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect();
+            assert!(
+                leftover.is_empty(),
+                "remote partial temp file must be cleaned up on finish timeout, found: {leftover:?}"
+            );
+
+            drop(core);
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 
     #[tokio::test]

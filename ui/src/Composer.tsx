@@ -78,10 +78,15 @@ import {
   formatFileSize,
   getPendingFileAttachments,
   insertAttachmentRefs,
+  isAttachmentSendInFlight,
   isAttachmentUploadInFlight,
+  releaseAttachmentSend,
   removePendingFileAttachment,
   removePendingFileAttachmentsByIds,
+  reserveAttachmentSend,
   uploadPendingAttachments,
+  type AttachmentSendReservation,
+  type PendingFileAttachment,
 } from "./fileAttachments";
 import { ImageLightbox, type LightboxImage } from "./ImageLightbox";
 import { Modal, hasOpenModal } from "./Modal";
@@ -752,7 +757,7 @@ export function Composer(p: {
     return { generation, prompt_id };
   };
   const pendingFiles = () => getPendingFileAttachments(id);
-  const attachmentsLocked = () => sending() || isAttachmentUploadInFlight(id);
+  const attachmentsLocked = () => sending() || isAttachmentSendInFlight(id);
   const hasPendingImages = () => pendingImageCount() > 0;
   const hasPendingFileImports = () => pendingFileImportCount() > 0;
   const hasPendingUploads = () => hasPendingImages() || hasPendingFileImports();
@@ -764,7 +769,7 @@ export function Composer(p: {
   const isInterruptBlocked = () =>
     cancelling() || recallingQueue() || sending() || !!activeDialog();
   const isSubmissionBlocked = () =>
-    hasPendingUploads() || isInterruptBlocked();
+    hasPendingUploads() || isInterruptBlocked() || isAttachmentSendInFlight(id);
   const canSubmit = () => hasDraft() && !isSubmissionBlocked();
   const showStop = () => !hasDraftOrPendingImages() && !!cancellableTurn();
   const willQueueSubmission = () => {
@@ -781,6 +786,12 @@ export function Composer(p: {
     }
     if (hasPendingFileImports()) {
       return "Importing file…";
+    }
+    if (isAttachmentUploadInFlight(id)) {
+      return "Uploading…";
+    }
+    if (isAttachmentSendInFlight(id)) {
+      return "Sending…";
     }
     return willQueueSubmission() ? "Queue" : "Send";
   };
@@ -4815,24 +4826,37 @@ export function Composer(p: {
         info(result.stdout + result.stderr);
       } else {
         const filesToUpload = pendingFiles();
+        let reservation: AttachmentSendReservation | null = null;
+        let reservedFiles: PendingFileAttachment[] = [];
         let finalText = text;
-        if (filesToUpload.length > 0) {
-          const uploadedRelPaths = await uploadPendingAttachments(
-            call,
-            id,
-            filesToUpload,
-          );
-          finalText = insertAttachmentRefs(text, uploadedRelPaths);
+        try {
+          if (filesToUpload.length > 0) {
+            const res = reserveAttachmentSend(id, filesToUpload);
+            reservation = res.reservation;
+            reservedFiles = res.reserved;
+            if (reservedFiles.length > 0) {
+              const uploadedRelPaths = await uploadPendingAttachments(
+                call,
+                id,
+                reservedFiles,
+              );
+              finalText = insertAttachmentRefs(text, uploadedRelPaths);
+            }
+          }
+          const submittedBasePayload = cloneDraftBasePayload({
+            parts: parts(),
+            images: images(),
+          });
+          await submitPrompt(draft, finalText, images(), submittedBasePayload);
+          if (reservedFiles.length > 0) {
+            removePendingFileAttachmentsByIds(
+              id,
+              reservedFiles.map((f) => f.id),
+            );
+          }
+        } finally {
+          releaseAttachmentSend(reservation);
         }
-        const submittedBasePayload = cloneDraftBasePayload({
-          parts: parts(),
-          images: images(),
-        });
-        await submitPrompt(draft, finalText, images(), submittedBasePayload);
-        removePendingFileAttachmentsByIds(
-          id,
-          filesToUpload.map((f) => f.id),
-        );
       }
       if (text) {
         const prevHist =
@@ -6249,7 +6273,10 @@ export function Composer(p: {
                   aria-label={submitLabel()}
                   onClick={send}
                 >
-                  <Show when={hasPendingUploads()} fallback={<ArrowUp />}>
+                  <Show
+                    when={hasPendingUploads() || isAttachmentSendInFlight(id)}
+                    fallback={<ArrowUp />}
+                  >
                     <Loader2 class="spin" size={16} aria-hidden="true" />
                   </Show>
                 </button>
