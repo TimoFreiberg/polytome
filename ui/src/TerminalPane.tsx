@@ -881,6 +881,7 @@ async function attachTerminalStream(
         continue;
       }
       applyTerminalFrame(entry, attached.terminal.terminal_id, ptyGen, streamGen, frame);
+      if (isStale()) break;
     }
     if (
       !isStale() &&

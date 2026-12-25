@@ -1489,8 +1489,20 @@ struct RemoteUploadCancelHandle {
 
 impl RemoteUploadCancelHandle {
     async fn cancel(&self) {
-        let _ = self.client.cancel_request(self.request_id).await;
+        // Queue CancelStream synchronously/non-blockingly and wake any local stream producer.
         let _ = self.client.cancel_stream(self.stream_id).await;
+        // CancelRequest uses the bounded high-priority control queue and can stall if the
+        // helper stops reading; dispatch it in the background with a short timeout so
+        // Finish timeout/abort and Abort RPCs always return promptly.
+        let client = self.client.clone();
+        let request_id = self.request_id;
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.cancel_request(request_id),
+            )
+            .await;
+        });
     }
 }
 
@@ -1567,7 +1579,8 @@ async fn abort_upload_entry(entry: Arc<AttachmentUploadEntry>) {
         guard.take()
     };
     if let Some(ActiveAttachmentUpload::Remote { request, .. }) = taken {
-        let _ = request.cancel().await;
+        // remote_cancel.cancel() already queued CancelStream non-blockingly and dispatched
+        // CancelRequest in the background; avoid blocking on send_high here too.
         let _ = tokio::time::timeout(Duration::from_millis(500), request.wait()).await;
     }
     // Dropping ActiveAttachmentUpload::Local invokes LocalAttachmentWriter::drop,
@@ -11340,10 +11353,10 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     sender, request, ..
                 } => {
                     if entry.is_cancelled() {
+                        inner.uploads.lock().await.remove(&upload_id);
                         if let Some(remote_cancel) = &entry.remote_cancel {
                             remote_cancel.cancel().await;
                         }
-                        inner.uploads.lock().await.remove(&upload_id);
                         return Err(rpc_error(
                             "cancelled",
                             format!("upload {upload_id} was aborted"),
@@ -11391,10 +11404,10 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
 
                     match outcome {
                         FinishWaitOutcome::Cancelled => {
+                            inner.uploads.lock().await.remove(&upload_id);
                             if let Some(remote_cancel) = &entry.remote_cancel {
                                 remote_cancel.cancel().await;
                             }
-                            inner.uploads.lock().await.remove(&upload_id);
                             Err(rpc_error(
                                 "cancelled",
                                 format!("upload {upload_id} was aborted"),
@@ -11403,10 +11416,10 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                         FinishWaitOutcome::TimedOut => {
                             entry.cancelled.store(true, AtomicOrdering::SeqCst);
                             entry.cancel_notify.notify_waiters();
+                            inner.uploads.lock().await.remove(&upload_id);
                             if let Some(remote_cancel) = &entry.remote_cancel {
                                 remote_cancel.cancel().await;
                             }
-                            inner.uploads.lock().await.remove(&upload_id);
                             Err(rpc_error(
                                 "timeout",
                                 format!(
@@ -32228,6 +32241,426 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chunked_attachment_upload_finish_timeout_and_abort_return_promptly_when_control_queue_full()
+    {
+        use pt_fleet::{BoxFuture, SshExecStream, SshOutput, SshRunner, TunnelStream};
+        use pt_host::{
+            read_frame, write_ready_marker, ControlRequest, ControlResponse, Frame, FrameKind,
+            FrameWriter, LocalAttachmentWriter, HELPER_PROTOCOL_VERSION, MAX_FRAME_BYTES,
+        };
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        struct StalledWriterRunner {
+            remote_home: PathBuf,
+            got_stream_end: Arc<tokio::sync::watch::Sender<bool>>,
+            // Keep the server_read half alive without reading after StreamEnd so the client
+            // writer stalls on the duplex pipe and the high-priority control queue fills up.
+            parked_readers: Arc<StdMutex<Vec<Box<dyn std::any::Any + Send>>>>,
+        }
+
+        impl SshRunner for StalledWriterRunner {
+            fn run_command<'a>(
+                &'a self,
+                _alias: &'a str,
+                _command: &'a str,
+            ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+                Box::pin(async { Err(FleetError::Ssh("unused".to_string())) })
+            }
+
+            fn open_tunnel<'a>(
+                &'a self,
+                _alias: &'a str,
+                _remote_port: u16,
+            ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+                Box::pin(async { Err(FleetError::Ssh("unused".to_string())) })
+            }
+
+            fn spawn_exec_stream<'a>(
+                &'a self,
+                _alias: &'a str,
+                _command: &'a str,
+            ) -> BoxFuture<'a, Result<SshExecStream, FleetError>> {
+                let remote_home = self.remote_home.clone();
+                let got_stream_end = Arc::clone(&self.got_stream_end);
+                let parked_readers = Arc::clone(&self.parked_readers);
+                Box::pin(async move {
+                    // Small duplex pipe so the client's FrameWriter stalls quickly once the
+                    // helper stops reading after StreamEnd.
+                    let (client_read, mut server_write) = tokio::io::duplex(64 * 1024);
+                    let (server_read, client_write) = tokio::io::duplex(256);
+
+                    tokio::spawn(async move {
+                        let _ = write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION).await;
+                        let _ = server_write.flush().await;
+                        let (writer, _wh) = FrameWriter::spawn(server_write, MAX_FRAME_BYTES);
+                        let mut stdin = BufReader::new(server_read);
+                        let mut active_streams: HashMap<u64, (u64, LocalAttachmentWriter)> =
+                            HashMap::new();
+
+                        while let Ok(Some(frame)) = read_frame(&mut stdin, MAX_FRAME_BYTES).await {
+                            match frame.kind {
+                                FrameKind::ControlRequest => {
+                                    let req_id = frame.id;
+                                    let Ok(req) =
+                                        serde_json::from_slice::<ControlRequest>(&frame.payload)
+                                    else {
+                                        continue;
+                                    };
+                                    match req {
+                                        ControlRequest::Hello { .. } => {
+                                            let resp = ControlResponse::Hello {
+                                                protocol_version: HELPER_PROTOCOL_VERSION,
+                                                pid: std::process::id(),
+                                                os: std::env::consts::OS.to_string(),
+                                                arch: std::env::consts::ARCH.to_string(),
+                                                home_dir: Some(
+                                                    remote_home.to_string_lossy().into_owned(),
+                                                ),
+                                                config_root: None,
+                                            };
+                                            if let Ok(f) = Frame::json(
+                                                FrameKind::ControlResponse,
+                                                req_id,
+                                                &resp,
+                                            ) {
+                                                let _ = writer.send_high(f).await;
+                                            }
+                                        }
+                                        ControlRequest::UploadAttachmentStart {
+                                            stream_id,
+                                            session_dir,
+                                            filename,
+                                            expected_bytes,
+                                        } => {
+                                            let resolved =
+                                                if let Some(rest) = session_dir.strip_prefix("~/") {
+                                                    remote_home.join(rest)
+                                                } else {
+                                                    PathBuf::from(session_dir)
+                                                };
+                                            if let Ok(w) = LocalAttachmentWriter::create(
+                                                &resolved,
+                                                &filename,
+                                                expected_bytes,
+                                            ) {
+                                                active_streams.insert(stream_id, (req_id, w));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                FrameKind::StreamData => {
+                                    if let Some((_, w)) = active_streams.get_mut(&frame.id) {
+                                        let _ = w.write_chunk(&frame.payload);
+                                    }
+                                }
+                                FrameKind::StreamEnd => {
+                                    let _ = got_stream_end.send(true);
+                                    // Stop reading completely while keeping stdin & writer alive!
+                                    parked_readers
+                                        .lock()
+                                        .unwrap()
+                                        .push(Box::new((stdin, writer, _wh, active_streams)));
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+
+                    Ok(SshExecStream::from_parts(
+                        Box::new(client_read),
+                        Box::new(client_write),
+                    ))
+                })
+            }
+        }
+
+        async fn fill_high_priority_queue(client: &pt_host::HelperClient) {
+            for i in 0..700u64 {
+                if tokio::time::timeout(
+                    Duration::from_millis(20),
+                    client.cancel_request(900_000 + i),
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
+            }
+            panic!("expected high-priority control queue to fill and block");
+        }
+
+        // Case (a): Timeout while high-priority queue is full and helper stopped reading.
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "pt-core-r64-fullq-timeout-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let state_dir = tmp.join("state");
+            let local_data_dir = tmp.join("local-data");
+            let remote_home = tmp.join("remote-home");
+            let remote_session_dir =
+                remote_home.join(".local/share/polytoken/sessions-v1/remote-fullq-to");
+            for dir in [&state_dir, &local_data_dir, &remote_session_dir] {
+                std::fs::create_dir_all(dir).expect("create test dir");
+            }
+
+            let (got_end_tx, mut got_end_rx) = tokio::sync::watch::channel(false);
+            let parked = Arc::new(StdMutex::new(Vec::new()));
+            let core = Arc::new(
+                Core::with_ssh_runner(
+                    CoreOptions {
+                        state_dir_override: Some(state_dir),
+                        polytoken_data_dir_override: Some(local_data_dir),
+                        attachment_upload_finish_timeout_override: Some(Duration::from_millis(150)),
+                        ..CoreOptions::default()
+                    },
+                    Arc::new(StalledWriterRunner {
+                        remote_home: remote_home.clone(),
+                        got_stream_end: Arc::new(got_end_tx),
+                        parked_readers: Arc::clone(&parked),
+                    }),
+                )
+                .await
+                .expect("core"),
+            );
+
+            {
+                let mut fleet = core.inner.fleet.lock().await;
+                fleet.ssh_hosts.push(SshHostConfig {
+                    alias: "devbox".to_string(),
+                    data_path: None,
+                    polytoken_bin: None,
+                    config_path: None,
+                });
+                let remote_rt = runtime_from_archived(&ArchivedSessionEntry {
+                    undo_token: "u-fullq-to".to_string(),
+                    session_key: "ssh:devbox:remote-fullq-to".to_string(),
+                    session_id: "remote-fullq-to".to_string(),
+                    host_id: "ssh:devbox".to_string(),
+                    project_path: "/remote/proj".to_string(),
+                    project_name: "proj".to_string(),
+                    title: "Remote FullQ Timeout".to_string(),
+                    archived_at_ms: 1_700_000_000_000,
+                    stop_outcome: pt_bridge::ArchiveStopOutcome::Stopped,
+                    stop_detail: None,
+                });
+                fleet
+                    .sessions
+                    .insert("ssh:devbox:remote-fullq-to".to_string(), remote_rt);
+            }
+
+            let start = core
+                .rpc(json!({
+                    "type": "attachment_upload_start",
+                    "session_key": "ssh:devbox:remote-fullq-to",
+                    "filename": "stalled.bin",
+                    "expected_bytes": 4,
+                }))
+                .await;
+            assert_eq!(start["ok"], json!(true), "start: {start}");
+            let upload_id = start["data"]["upload_id"].as_str().unwrap().to_string();
+
+            let chunk = core
+                .rpc(json!({
+                    "type": "attachment_upload_chunk",
+                    "upload_id": upload_id,
+                    "data_base64": BASE64.encode(b"abcd"),
+                }))
+                .await;
+            assert_eq!(chunk["ok"], json!(true), "chunk: {chunk}");
+
+            let helper_client = {
+                let uploads = core.inner.uploads.lock().await;
+                uploads
+                    .get(&upload_id)
+                    .unwrap()
+                    .remote_cancel
+                    .as_ref()
+                    .unwrap()
+                    .client
+                    .clone()
+            };
+
+            let core_finish = Arc::clone(&core);
+            let uid_finish = upload_id.clone();
+            let finish_task = tokio::spawn(async move {
+                core_finish
+                    .rpc(json!({
+                        "type": "attachment_upload_finish",
+                        "upload_id": uid_finish,
+                    }))
+                    .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !*got_end_rx.borrow() {
+                    got_end_rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("helper must receive StreamEnd before stalling");
+
+            // Fill the high-priority control queue so any blocking send_high would hang forever.
+            fill_high_priority_queue(&helper_client).await;
+
+            let finish_resp = tokio::time::timeout(Duration::from_secs(1), finish_task)
+                .await
+                .expect("finish timeout must return promptly even when control queue is full")
+                .expect("finish task join");
+            assert_eq!(finish_resp["ok"], json!(false), "finish: {finish_resp}");
+            assert_eq!(finish_resp["error"]["code"], json!("timeout"));
+            assert!(
+                core.inner.uploads.lock().await.is_empty(),
+                "timed-out upload entry must be removed from uploads map"
+            );
+
+            parked.lock().unwrap().clear();
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        // Case (b): Abort while high-priority queue is full and helper stopped reading.
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "pt-core-r64-fullq-abort-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let state_dir = tmp.join("state");
+            let local_data_dir = tmp.join("local-data");
+            let remote_home = tmp.join("remote-home");
+            let remote_session_dir =
+                remote_home.join(".local/share/polytoken/sessions-v1/remote-fullq-ab");
+            for dir in [&state_dir, &local_data_dir, &remote_session_dir] {
+                std::fs::create_dir_all(dir).expect("create test dir");
+            }
+
+            let (got_end_tx, mut got_end_rx) = tokio::sync::watch::channel(false);
+            let parked = Arc::new(StdMutex::new(Vec::new()));
+            let core = Arc::new(
+                Core::with_ssh_runner(
+                    CoreOptions {
+                        state_dir_override: Some(state_dir),
+                        polytoken_data_dir_override: Some(local_data_dir),
+                        attachment_upload_finish_timeout_override: Some(Duration::from_secs(10)),
+                        ..CoreOptions::default()
+                    },
+                    Arc::new(StalledWriterRunner {
+                        remote_home: remote_home.clone(),
+                        got_stream_end: Arc::new(got_end_tx),
+                        parked_readers: Arc::clone(&parked),
+                    }),
+                )
+                .await
+                .expect("core"),
+            );
+
+            {
+                let mut fleet = core.inner.fleet.lock().await;
+                fleet.ssh_hosts.push(SshHostConfig {
+                    alias: "devbox".to_string(),
+                    data_path: None,
+                    polytoken_bin: None,
+                    config_path: None,
+                });
+                let remote_rt = runtime_from_archived(&ArchivedSessionEntry {
+                    undo_token: "u-fullq-ab".to_string(),
+                    session_key: "ssh:devbox:remote-fullq-ab".to_string(),
+                    session_id: "remote-fullq-ab".to_string(),
+                    host_id: "ssh:devbox".to_string(),
+                    project_path: "/remote/proj".to_string(),
+                    project_name: "proj".to_string(),
+                    title: "Remote FullQ Abort".to_string(),
+                    archived_at_ms: 1_700_000_000_000,
+                    stop_outcome: pt_bridge::ArchiveStopOutcome::Stopped,
+                    stop_detail: None,
+                });
+                fleet
+                    .sessions
+                    .insert("ssh:devbox:remote-fullq-ab".to_string(), remote_rt);
+            }
+
+            let start = core
+                .rpc(json!({
+                    "type": "attachment_upload_start",
+                    "session_key": "ssh:devbox:remote-fullq-ab",
+                    "filename": "stalled-abort.bin",
+                    "expected_bytes": 4,
+                }))
+                .await;
+            assert_eq!(start["ok"], json!(true), "start: {start}");
+            let upload_id = start["data"]["upload_id"].as_str().unwrap().to_string();
+
+            let chunk = core
+                .rpc(json!({
+                    "type": "attachment_upload_chunk",
+                    "upload_id": upload_id,
+                    "data_base64": BASE64.encode(b"wxyz"),
+                }))
+                .await;
+            assert_eq!(chunk["ok"], json!(true), "chunk: {chunk}");
+
+            let helper_client = {
+                let uploads = core.inner.uploads.lock().await;
+                uploads
+                    .get(&upload_id)
+                    .unwrap()
+                    .remote_cancel
+                    .as_ref()
+                    .unwrap()
+                    .client
+                    .clone()
+            };
+
+            let core_finish = Arc::clone(&core);
+            let uid_finish = upload_id.clone();
+            let finish_task = tokio::spawn(async move {
+                core_finish
+                    .rpc(json!({
+                        "type": "attachment_upload_finish",
+                        "upload_id": uid_finish,
+                    }))
+                    .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !*got_end_rx.borrow() {
+                    got_end_rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("helper must receive StreamEnd before stalling");
+
+            fill_high_priority_queue(&helper_client).await;
+
+            let abort_resp = tokio::time::timeout(
+                Duration::from_secs(1),
+                core.rpc(json!({
+                    "type": "attachment_upload_abort",
+                    "upload_id": upload_id,
+                })),
+            )
+            .await
+            .expect("abort must return promptly even when control queue is full");
+            assert_eq!(abort_resp["ok"], json!(true), "abort: {abort_resp}");
+
+            let finish_resp = tokio::time::timeout(Duration::from_secs(1), finish_task)
+                .await
+                .expect("finish after abort must return promptly even when control queue is full")
+                .expect("finish task join");
+            assert_eq!(finish_resp["ok"], json!(false), "finish: {finish_resp}");
+            assert_eq!(finish_resp["error"]["code"], json!("cancelled"));
+            assert!(
+                core.inner.uploads.lock().await.is_empty(),
+                "aborted upload entry must be removed from uploads map"
+            );
+
+            parked.lock().unwrap().clear();
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+
+    #[tokio::test]
     async fn chunked_attachment_upload_concurrent_abort_during_finish_and_hung_finish_timeout() {
         use pt_fleet::{BoxFuture, SshExecStream, SshOutput, SshRunner, TunnelStream};
         use pt_host::{
@@ -32978,7 +33411,7 @@ mod tests {
         // Case A: Resume external already-live SSH session when fleet cache is empty (missing entry).
         mock.set_continue_session_stdout(
             "devbox",
-            "PT_PRE_ALIVE=1\nsession_id=ssh-ext-live\npid=5101\nport=4501\n",
+            "session_id=ssh-ext-live\npid=5101\nport=4501\nPT_LAUNCH_VERDICT_{NONCE} pre_alive=1 match=0 pid=\n",
         );
         let resp_ext = core
             .rpc(json!({
@@ -33002,7 +33435,7 @@ mod tests {
             "ssh-uncorr",
             6102,
             4502,
-            "PT_PRE_ALIVE=0\nsession_id=ssh-uncorr\npid=6102\nport=4502\nPT_LAUNCH_TOKEN_MATCH=0\n",
+            "session_id=ssh-uncorr\npid=6102\nport=4502\nPT_LAUNCH_VERDICT_{NONCE} pre_alive=0 match=0 pid=\n",
         );
         let resp_uncorr = core
             .rpc(json!({
@@ -33029,7 +33462,7 @@ mod tests {
             "ssh-owned",
             6103,
             4503,
-            "PT_PRE_ALIVE=0\nsession_id=ssh-owned\npid=6103\nport=4503\nPT_LAUNCH_TOKEN_MATCH=1\nPT_LAUNCH_OWNED_PID=6103\n",
+            "session_id=ssh-owned\npid=6103\nport=4503\nPT_LAUNCH_VERDICT_{NONCE} pre_alive=0 match=1 pid=6103\n",
         );
         let resp_owned = core
             .rpc(json!({
