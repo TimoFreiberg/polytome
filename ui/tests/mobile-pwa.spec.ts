@@ -1048,6 +1048,71 @@ test("uncertain first-send delivery with follow-up uses neutral label and keeps 
   );
 });
 
+test("desktop composer edit preserves failed_prompt.uncertain across round-trip back to mobile", async ({
+  page,
+}) => {
+  const bridge = await installBridge(page, (s) => {
+    s.store[RUN] = {
+      parts: ["Follow-up draft"],
+      images: [],
+      recall_stash: null,
+      failed_prompt: {
+        payload: { parts: ["Uncertain first prompt"], images: [] },
+        error: "Delivery could not be confirmed",
+        uncertain: true,
+      },
+    };
+  });
+
+  // Load and edit the follow-up in the desktop composer.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/");
+  const row = page.locator(`aside.sidebar [data-session-id="${RUN}"] > button.fill`);
+  await expect(row).toBeVisible({ timeout: 15_000 });
+  await row.click();
+
+  const rejectedBar = page.locator("[data-rejected-first-prompt]");
+  await expect(rejectedBar).toBeVisible();
+  const desktopComposer = page.locator("[data-composer]");
+  await expect(desktopComposer).toContainText("Follow-up draft");
+  await desktopComposer.click();
+  await page.keyboard.press("End");
+  await page.keyboard.type(" edited on desktop");
+
+  await expect
+    .poll(() => {
+      const saved = bridge.state.store[RUN] as
+        | { parts?: unknown[]; failed_prompt?: { uncertain?: boolean } | null }
+        | undefined;
+      return saved?.parts?.join("") ?? "";
+    })
+    .toContain("edited on desktop");
+
+  const savedAfterDesktop = bridge.state.store[RUN] as {
+    failed_prompt?: { uncertain?: boolean; payload?: { parts?: unknown[] } } | null;
+  };
+  expect(savedAfterDesktop.failed_prompt?.uncertain).toBe(true);
+  expect(savedAfterDesktop.failed_prompt?.payload?.parts).toEqual(["Uncertain first prompt"]);
+
+  // Reopen on mobile and confirm the neutral heading and check-before-retrying warning remain.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/mobile.html");
+  await expect(page.locator("[data-mobile-app]")).toBeVisible();
+  await openThread(page, RUN);
+
+  const card = active(page).locator("[data-failed-prompt]");
+  await expect(card).toBeVisible();
+  await expect(card.locator("[data-failed-prompt-title]")).toHaveText("Saved first prompt");
+  await expect(card).not.toContainText("Unsent first prompt");
+  await expect(card.locator("[data-failed-prompt-note]")).toContainText(
+    "Check the session before retrying",
+  );
+  await expect(card.locator("[data-failed-prompt-text]")).toHaveText("Uncertain first prompt");
+  await expect(active(page).locator("[data-mobile-composer]")).toHaveValue(
+    /Follow-up draft.*edited on desktop|edited on desktop.*Follow-up draft/,
+  );
+});
+
 // ─── Thread ─────────────────────────────────────────────────────────────────
 
 test("thread shows host once, bubbles, edited card, inline artifact and Overview tabs", async ({ page }) => {

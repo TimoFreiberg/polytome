@@ -9,6 +9,7 @@ import {
   clearInterviewDraft,
   prepareQueueWithdrawal,
   clearRecallRecoveryPayload,
+  cloneRejectedFirstPrompt,
   combineDraftPayloads,
   deletePromptDraft,
   extractCommentDraftSessionKey,
@@ -2290,5 +2291,43 @@ describe("R50 durable draft retry, legacy conflict merging, and deferred legacy 
     pruneQueuedItemPayloads(session, [], writeStore);
     await Promise.all(getPendingDraftWritePromises());
     expect(disk[journalKey2]).toBeUndefined();
+  });
+
+  it("cloneRejectedFirstPrompt and recall helpers preserve failed_prompt.uncertain", () => {
+    const uncertain = {
+      payload: { parts: ["Uncertain first prompt"], images: [] },
+      error: "Delivery could not be confirmed",
+      uncertain: true,
+    };
+    const cloned = cloneRejectedFirstPrompt(uncertain);
+    expect(cloned).toEqual(uncertain);
+    expect(cloned).not.toBe(uncertain);
+    expect(cloned?.payload).not.toBe(uncertain.payload);
+
+    const definite = {
+      payload: { parts: ["Rejected prompt"], images: [] },
+      error: "Rejected",
+    };
+    expect(cloneRejectedFirstPrompt(definite)).toEqual(definite);
+    expect("uncertain" in (cloneRejectedFirstPrompt(definite) ?? {})).toBe(false);
+    expect(cloneRejectedFirstPrompt(null)).toBeNull();
+
+    const recall = beginPromptRecall(
+      {
+        parts: ["Follow-up"],
+        images: [],
+        recall_stash: null,
+        failed_prompt: uncertain,
+      },
+      "Recalled history prompt",
+    );
+    expect(recall.accepted).toBe(true);
+    expect(recall.next.failed_prompt).toEqual(uncertain);
+
+    const swapped = swapStashedRecallDraft(recall.next);
+    expect(swapped?.failed_prompt).toEqual(uncertain);
+
+    const finished = finishPromptRecallPastNewest(recall.next, recall.createdStash);
+    expect(finished.failed_prompt).toEqual(uncertain);
   });
 });

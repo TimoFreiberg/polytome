@@ -91,6 +91,7 @@ import {
   clearQueueWithdrawal,
   prepareQueueWithdrawal,
   cloneDraftBasePayload,
+  cloneRejectedFirstPrompt,
   combineDraftPayloads,
   finishPromptRecallPastNewest,
   getLatestDraftWriteOpId,
@@ -500,12 +501,7 @@ export function Composer(p: {
       ),
     [rejectedFirstPrompt, setRejectedFirstPrompt] =
       createSignal<RejectedFirstPrompt | null>(
-        initial.failed_prompt
-          ? {
-              payload: cloneDraftBasePayload(initial.failed_prompt.payload),
-              error: initial.failed_prompt.error,
-            }
-          : null,
+        cloneRejectedFirstPrompt(initial.failed_prompt),
       ),
     [preview, peek] = createSignal(""),
     [snapshotPreview, setSnapshotPreview] = createSignal<ReferenceItem | null>(
@@ -1944,12 +1940,7 @@ export function Composer(p: {
         recall_stash: existingStash
           ? cloneDraftBasePayload(existingStash)
           : null,
-        failed_prompt: failed
-          ? {
-              payload: cloneDraftBasePayload(failed.payload),
-              error: failed.error,
-            }
-          : null,
+        failed_prompt: cloneRejectedFirstPrompt(failed),
       };
       const res = beginPromptRecall(currentForRecall, matched);
       if (!res.accepted) {
@@ -2162,12 +2153,7 @@ export function Composer(p: {
       parts: parts(),
       images: images(),
       recall_stash: stash ? cloneDraftBasePayload(stash) : null,
-      failed_prompt: failed
-        ? {
-            payload: cloneDraftBasePayload(failed.payload),
-            error: failed.error,
-          }
-        : null,
+      failed_prompt: cloneRejectedFirstPrompt(failed),
     };
     update(
       value.parts
@@ -2368,14 +2354,7 @@ export function Composer(p: {
       opts?: { notice?: string; preserveDom?: boolean },
     ) => {
       if (!isMounted || !el) return;
-      setRejectedFirstPrompt(
-        next.failed_prompt
-          ? {
-              payload: cloneDraftBasePayload(next.failed_prompt.payload),
-              error: next.failed_prompt.error,
-            }
-          : null,
-      );
+      setRejectedFirstPrompt(cloneRejectedFirstPrompt(next.failed_prompt));
       setStashedForRecall(
         next.recall_stash ? cloneDraftBasePayload(next.recall_stash) : null,
       );
@@ -2404,12 +2383,7 @@ export function Composer(p: {
         parts: parts(),
         images: images().map((img) => ({ ...img })),
         recall_stash: stash ? cloneDraftBasePayload(stash) : null,
-        failed_prompt: failed
-          ? {
-              payload: cloneDraftBasePayload(failed.payload),
-              error: failed.error,
-            }
-          : null,
+        failed_prompt: cloneRejectedFirstPrompt(failed),
       };
     };
     const current = getPromptDraft(id) ?? { parts: [], images: [] };
@@ -2417,14 +2391,7 @@ export function Composer(p: {
     setStashedForRecall(
       current.recall_stash ? cloneDraftBasePayload(current.recall_stash) : null,
     );
-    setRejectedFirstPrompt(
-      current.failed_prompt
-        ? {
-            payload: cloneDraftBasePayload(current.failed_prompt.payload),
-            error: current.failed_prompt.error,
-          }
-        : null,
-    );
+    setRejectedFirstPrompt(cloneRejectedFirstPrompt(current.failed_prompt));
     const initialDraftRefs = extractDraftRefs(current.parts ?? []);
     syncSessionReferencesFromDraft(id, initialDraftRefs);
     appendDraftPartsToDom(current.parts ?? []);
@@ -5089,14 +5056,7 @@ export function Composer(p: {
                     : null,
                 );
                 setRejectedFirstPrompt(
-                  next.failed_prompt
-                    ? {
-                        payload: cloneDraftBasePayload(
-                          next.failed_prompt.payload,
-                        ),
-                        error: next.failed_prompt.error,
-                      }
-                    : null,
+                  cloneRejectedFirstPrompt(next.failed_prompt),
                 );
                 applyDraftToDom(next, false);
                 save();
