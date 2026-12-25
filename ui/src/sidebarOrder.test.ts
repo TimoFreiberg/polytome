@@ -345,11 +345,21 @@ describe("startPinDrag cleanup", () => {
   });
 });
 
-test(".sidebar sets overflow: hidden so overflow-y does not compute to auto", () => {
+test("body, .shell, and .sidebar use overflow: clip so they never become scroll containers", () => {
   const css = readFileSync(resolve(__dirname, "style.css"), "utf8");
-  const match = css.match(/^\.sidebar\s*\{([^}]*)\}/m);
-  expect(match).not.toBeNull();
-  const block = match![1]!;
-  expect(block).toMatch(/\boverflow:\s*hidden\s*;/);
-  expect(block).not.toMatch(/\boverflow-x:\s*hidden\s*;/);
+  for (const [label, pattern] of [
+    ["body", /^body\s*\{([^}]*)\}/m],
+    [".shell", /^\.shell\s*\{([^}]*)\}/m],
+    [".sidebar", /^\.sidebar\s*\{([^}]*)\}/m],
+  ] as const) {
+    const match = css.match(pattern);
+    expect(match, `${label} rule should exist`).not.toBeNull();
+    const block = match![1]!;
+    expect(block, `${label} should use overflow: clip`).toMatch(
+      /\boverflow:\s*clip\s*;/,
+    );
+    expect(block, `${label} must not use overflow-x: hidden`).not.toMatch(
+      /\boverflow-x:\s*hidden\s*;/,
+    );
+  }
 });

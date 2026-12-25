@@ -18,7 +18,7 @@ body {
   line-height: 1.5;
   color: #dcdcdc;
   background: #181818;
-  overflow-x: hidden;
+  overflow: clip;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -105,7 +105,7 @@ html[data-variant="dark"] body {
   color: var(--fg);
   background: var(--bg);
   color-scheme: dark;
-  overflow: hidden;
+  overflow: clip;
 }
 .shell[data-sidebar-open="false"] {
   --chrome-left-w: 172px;
@@ -466,7 +466,7 @@ small svg.lucide {
   min-width: 120px;
   padding: 8px 10px 12px;
   background: var(--sidebar-bg);
-  overflow: hidden;
+  overflow: clip;
   container-type: inline-size;
   container-name: sidebar;
   user-select: none;

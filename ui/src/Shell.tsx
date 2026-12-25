@@ -1,3 +1,7 @@
+import {
+  installSidebarGeometryDiagnostics,
+  revealRowInSidebar,
+} from "./sidebarGeometry";
 import { trackViewedSession } from "./unread";
 import {
   mergeVisiblePinOrder,
@@ -4023,12 +4027,14 @@ export function Shell(p: {
       const el = document.querySelector<HTMLElement>(
         `aside.sidebar .session.row[data-session-id="${CSS.escape(activeId)}"]`,
       );
-      el?.scrollIntoView({ block: "nearest" });
+      revealRowInSidebar(el);
     });
     onCleanup(() => window.cancelAnimationFrame(raf));
   });
 
   onMount(() => {
+    const disposeSidebarDiagnostics = installSidebarGeometryDiagnostics();
+    onCleanup(disposeSidebarDiagnostics);
     const openPickerEvent = () => dialog("Open project");
     const onUiCommand = (ev: Event) => {
       const detail = (ev as CustomEvent<{ cmd?: string }>).detail;
