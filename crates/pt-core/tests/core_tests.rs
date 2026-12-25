@@ -748,10 +748,23 @@ async fn artifact_ticket_isolation_security_and_plugin_proxy() {
     std::fs::create_dir_all(&other).unwrap();
     let outside = temp.path().join("outside.html");
     let sibling = other.join("review-brief.html");
-    for path in [&outside, &sibling] {
-        std::fs::write(path, "private").unwrap();
-        expect_err(&open(path.to_string_lossy().into_owned(), false).await);
-    }
+    std::fs::write(&outside, "<h1>External HTML</h1>").unwrap();
+    std::fs::write(&sibling, "private").unwrap();
+    // Sibling session's scratch inside sessions-v1 remains denied.
+    expect_err(&open(sibling.to_string_lossy().into_owned(), false).await);
+    // Explicit local absolute `.html` file outside sessions-v1/state_dir can preview in the isolated sandbox.
+    let ext_ticket = expect_ok(&open(outside.to_string_lossy().into_owned(), false).await).clone();
+    let ext_resp = http
+        .get(ext_ticket["sandbox_url"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ext_resp.status(), 200);
+    assert!(ext_resp.text().await.unwrap().contains("<h1>External HTML</h1>"));
+    // Non-HTML external absolute files remain denied by open_artifact_ticket.
+    let outside_txt = temp.path().join("outside.txt");
+    std::fs::write(&outside_txt, "plain text").unwrap();
+    expect_err(&open(outside_txt.to_string_lossy().into_owned(), false).await);
     expect_err(
         &open(
             "scratch/artifacts/../artifacts/review-brief.html".into(),
@@ -4831,4 +4844,248 @@ echo session_id=model-test
         assert_eq!(state["active_model"], "neon");
         assert_eq!(state["active_reasoning_effort"], "high");
     }
+}
+
+#[tokio::test]
+async fn absolute_file_links_resolve_read_preview_and_enforce_write_containment() {
+    let temp = TempDir::new("abs-file-links");
+    let data_dir = temp.path().join("polytoken-data");
+    let state_dir = temp.path().join("polytome-state");
+    let project_dir = temp.path().join("project");
+    let sessions_v1 = data_dir.join("sessions-v1");
+    let external_dir = temp.path().join("external");
+    for dir in [&data_dir, &state_dir, &project_dir, &sessions_v1, &external_dir] {
+        std::fs::create_dir_all(dir).expect("create dir");
+    }
+    std::fs::write(project_dir.join("in_repo.txt"), "repo content\n").unwrap();
+
+    let handle = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simabs1")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Absolute links session"),
+    )
+    .await
+    .expect("start sim");
+    let session_dir = handle
+        .write_session_files(&sessions_v1)
+        .expect("write session files");
+    let scratch_dir = session_dir.join("scratch");
+    std::fs::create_dir_all(&scratch_dir).expect("scratch dir");
+
+    let scratch_html = scratch_dir.join("erde-jahreszeiten.html");
+    std::fs::write(
+        &scratch_html,
+        "<!doctype html><html><body><h1>Jahreszeiten</h1></body></html>",
+    )
+    .unwrap();
+    let external_html = external_dir.join("report.html");
+    std::fs::write(
+        &external_html,
+        "<!doctype html><html><body><h1>External Report</h1></body></html>",
+    )
+    .unwrap();
+    let external_md = external_dir.join("notes.md");
+    std::fs::write(&external_md, "# External Notes\n").unwrap();
+    let external_png = external_dir.join("pixel.png");
+    let png_bytes: [u8; 67] = [
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    std::fs::write(&external_png, png_bytes).unwrap();
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("create core");
+    let _ = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await);
+
+    let canon_scratch_html = std::fs::canonicalize(&scratch_html)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let canon_ext_html = std::fs::canonicalize(&external_html)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let canon_ext_md = std::fs::canonicalize(&external_md)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let canon_ext_png = std::fs::canonicalize(&external_png)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // 1. resolve_transcript_paths resolves both session scratch and external absolute files.
+    let resolved = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "resolve_transcript_paths",
+                "session_key": "local:0simabs1",
+                "candidates": [
+                    scratch_html.to_string_lossy(),
+                    external_html.to_string_lossy(),
+                    external_md.to_string_lossy(),
+                    "../external/notes.md",
+                ]
+            }))
+            .await,
+    )
+    .clone();
+    let matches = resolved["matches"].as_array().expect("matches");
+    assert_eq!(matches[0]["best"]["rel_path"], canon_scratch_html);
+    assert_eq!(matches[1]["best"]["rel_path"], canon_ext_html);
+    assert_eq!(matches[2]["best"]["rel_path"], canon_ext_md);
+    assert!(matches[3]["best"].is_null(), "relative .. traversal must not resolve");
+
+    // 2. fs_read succeeds for session scratch (writable: read_only omitted/false) and external (read_only: true).
+    let scratch_read = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "fs_read",
+                "session_key": "local:0simabs1",
+                "rel_path": canon_scratch_html
+            }))
+            .await,
+    )
+    .clone();
+    assert!(scratch_read["content"].as_str().unwrap().contains("Jahreszeiten"));
+    assert_ne!(scratch_read.get("read_only").and_then(Value::as_bool), Some(true));
+
+    let ext_read = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "fs_read",
+                "session_key": "local:0simabs1",
+                "rel_path": canon_ext_md
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(ext_read["content"], "# External Notes\n");
+    assert_eq!(ext_read["read_only"], true);
+
+    // 3. fs_write allows writing session scratch, rejects external non-scratch absolute files, and rejects relative .. traversal.
+    let scratch_write = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "fs_write",
+                "session_key": "local:0simabs1",
+                "rel_path": canon_scratch_html,
+                "content": "<!doctype html><html><body><h1>Updated Jahreszeiten</h1></body></html>",
+                "expected_sha256": scratch_read["sha256"]
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(scratch_write["rel_path"], canon_scratch_html);
+
+    let ext_write_err = expect_err(
+        &core
+            .rpc(json!({
+                "type": "fs_write",
+                "session_key": "local:0simabs1",
+                "rel_path": canon_ext_md,
+                "content": "hacked",
+                "expected_sha256": ext_read["sha256"]
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(ext_write_err["code"], "path_outside_root");
+    assert_eq!(std::fs::read_to_string(&external_md).unwrap(), "# External Notes\n");
+
+    let rel_traversal_read = expect_err(
+        &core
+            .rpc(json!({
+                "type": "fs_read",
+                "session_key": "local:0simabs1",
+                "rel_path": "../external/notes.md"
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(rel_traversal_read["code"], "path_outside_root");
+
+    let rel_traversal_write = expect_err(
+        &core
+            .rpc(json!({
+                "type": "fs_write",
+                "session_key": "local:0simabs1",
+                "rel_path": "../external/notes.md",
+                "content": "hacked",
+                "expected_sha256": null
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(rel_traversal_write["code"], "path_outside_root");
+
+    // 4. fs_read_image succeeds for external absolute image paths.
+    let img = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "fs_read_image",
+                "session_key": "local:0simabs1",
+                "rel_path": canon_ext_png
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(img["mime"], "image/png");
+    assert_eq!(img["rel_path"], canon_ext_png);
+
+    // 5. open_artifact_ticket serves both scratch and external absolute .html files with full CSP isolation.
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client");
+    for (path, expected_body) in [
+        (&canon_scratch_html, "Updated Jahreszeiten"),
+        (&canon_ext_html, "External Report"),
+    ] {
+        let ticket = expect_ok(
+            &core
+                .rpc(json!({
+                    "type": "open_artifact_ticket",
+                    "session_key": "local:0simabs1",
+                    "target": { "kind": "file", "path": path },
+                    "enable_pointing_overlay": true
+                }))
+                .await,
+        )
+        .clone();
+        assert_eq!(ticket["content_kind"], "html");
+        let resp = http
+            .get(ticket["sandbox_url"].as_str().unwrap())
+            .send()
+            .await
+            .expect("fetch sandbox html");
+        assert_eq!(resp.status(), 200);
+        let csp = resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(csp.contains("default-src 'none'"), "strict CSP required: {csp}");
+        assert!(csp.contains("connect-src 'none'"), "strict CSP required: {csp}");
+        assert!(resp.text().await.unwrap().contains(expected_body));
+    }
+
+    // 6. Remote SSH targets still fail cleanly with unsupported_remote.
+    let remote_read = expect_err(
+        &core
+            .rpc(json!({
+                "type": "fs_read",
+                "host_id": "ssh:devbox",
+                "project_root": "/srv/repo",
+                "rel_path": canon_ext_md
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(remote_read["code"], "unsupported_remote");
 }

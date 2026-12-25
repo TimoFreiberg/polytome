@@ -277,6 +277,7 @@ export interface FsReadResponse {
   sha256: string;
   size: number;
   truncated: boolean;
+  read_only?: boolean;
 }
 
 export interface FsWriteResponse {

@@ -2806,6 +2806,8 @@ pub struct FsReadResponse {
     pub sha256: String,
     pub size: u64,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

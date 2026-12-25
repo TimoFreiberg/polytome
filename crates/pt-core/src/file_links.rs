@@ -321,7 +321,7 @@ fn resolve_one(ctx: &ResolveCtx<'_>, raw: &str) -> ResolvedTranscriptPath {
     };
     let (line, col) = (parsed.line, parsed.col);
 
-    // Priority 1a: Absolute path (must remain inside project root; never fall back to basename).
+    // Priority 1a: Absolute path (inside project root -> repo-relative; outside project root -> canonical abs path if regular file).
     if parsed.path.starts_with('/') {
         if let Some((rel, canon, ws)) = resolve_live_file(ctx.canon_root, Path::new(&parsed.path)) {
             return resolved(raw, Some(make_target(rel, canon, line, col, FileLinkSource::Explicit, ws)), Vec::new());
@@ -342,6 +342,25 @@ fn resolve_one(ctx: &ResolveCtx<'_>, raw: &str) -> ResolvedTranscriptPath {
                 deleted_workspace: None,
                 retained_diff_preview: preview,
             };
+        }
+        let abs_candidate = Path::new(&parsed.path);
+        if !abs_candidate.components().any(|c| matches!(c, Component::ParentDir)) {
+            if let Ok(canon) = std::fs::canonicalize(abs_candidate) {
+                let is_credential = canon.components().any(|c| match c {
+                    Component::Normal(name) => name
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case("credential.json"),
+                    _ => false,
+                });
+                if canon.is_file() && !is_credential {
+                    let abs_str = canon.to_string_lossy().into_owned();
+                    return resolved(
+                        raw,
+                        Some(make_target(abs_str, canon, line, col, FileLinkSource::Explicit, None)),
+                        Vec::new(),
+                    );
+                }
+            }
         }
         return resolved(raw, None, Vec::new());
     }
@@ -593,9 +612,54 @@ mod tests {
 
         let res = resolve_transcript_paths(
             "local", &root, &[], None, None,
-            &["../secret.txt".into(), secret.to_string_lossy().into_owned(), "escape_link.txt".into()],
+            &[
+                "../secret.txt".into(),
+                "escape_link.txt".into(),
+                format!("{}/../secret.txt", root.display()),
+                secret.to_string_lossy().into_owned(),
+            ],
         ).await.unwrap();
-        assert!(res.matches.iter().all(|m| m.best.is_none()));
+        // Relative `..` traversal, relative symlink escapes, and absolute paths with `..` are rejected.
+        assert!(res.matches[0].best.is_none());
+        assert!(res.matches[1].best.is_none());
+        assert!(res.matches[2].best.is_none());
+        // Direct existing local absolute path outside project_root resolves to its canonical absolute path.
+        let canon_secret = std::fs::canonicalize(&secret).unwrap();
+        let best_ext = res.matches[3].best.as_ref().expect("external absolute file should resolve");
+        assert_eq!(best_ext.rel_path, canon_secret.to_string_lossy());
+        assert_eq!(best_ext.abs_path, canon_secret.to_string_lossy());
+        assert_eq!(best_ext.source, FileLinkSource::Explicit);
+        assert!(best_ext.workspace.is_none());
+
+        // Absolute paths to session scratch HTML and missing/directory/credential external paths.
+        let scratch_dir = outside.join("sessions-v1/s1/scratch");
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let scratch_html = scratch_dir.join("erde-jahreszeiten.html");
+        std::fs::write(&scratch_html, "<html><body>Seasons</body></html>").unwrap();
+        let cred_file = outside.join("credential.json");
+        std::fs::write(&cred_file, "{}").unwrap();
+        let ext_res = resolve_transcript_paths(
+            "local",
+            &root,
+            &[],
+            None,
+            None,
+            &[
+                format!("{}:14:2", scratch_html.display()),
+                outside.join("does-not-exist.html").to_string_lossy().into_owned(),
+                outside.to_string_lossy().into_owned(),
+                cred_file.to_string_lossy().into_owned(),
+            ],
+        )
+        .await
+        .unwrap();
+        let canon_scratch_html = std::fs::canonicalize(&scratch_html).unwrap();
+        let sb = ext_res.matches[0].best.as_ref().expect("scratch html should resolve");
+        assert_eq!(sb.rel_path, canon_scratch_html.to_string_lossy());
+        assert_eq!((sb.line, sb.col), (Some(14), Some(2)));
+        assert!(ext_res.matches[1].best.is_none());
+        assert!(ext_res.matches[2].best.is_none());
+        assert!(ext_res.matches[3].best.is_none());
 
         let canon = std::fs::canonicalize(&root).unwrap();
         let mut edit_ev = ev(0, "p0", EvidenceKind::Edit, canon.join(".workspaces/a/notes.md"));

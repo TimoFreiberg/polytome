@@ -2890,6 +2890,88 @@ async fn resolve_fs_target(
     Ok((host_fs_for_host(&host), root))
 }
 
+fn session_scratch_root(runtime: &SessionRuntime, data_dir: &Path) -> Option<PathBuf> {
+    let sessions_v1 = data_dir.join("sessions-v1");
+    runtime.session_dir.as_ref().and_then(|dir| {
+        let expected = sessions_v1
+            .canonicalize()
+            .ok()?
+            .join(&runtime.summary.session_id)
+            .join("scratch");
+        let actual = dir.join("scratch").canonicalize().ok()?;
+        (actual == expected && actual.is_dir()).then_some(actual)
+    })
+}
+
+async fn resolve_fs_scratch_root(inner: &Arc<Inner>, target: &FsTarget) -> Option<PathBuf> {
+    let key = target.session_key.as_deref()?;
+    let runtime = current_runtime(inner, key).await.ok()?;
+    session_scratch_root(&runtime, &inner.polytoken_data_dir)
+}
+
+fn has_credential_component(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        Component::Normal(name) => name
+            .to_string_lossy()
+            .eq_ignore_ascii_case("credential.json"),
+        _ => false,
+    })
+}
+
+fn is_html_artifact_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "html" | "htm" | "xhtml"))
+}
+
+fn resolve_local_abs_file(raw_path: &str, state_dir: &Path) -> Result<PathBuf, RpcError> {
+    if raw_path.contains('\0') {
+        return Err(rpc_error("invalid_path", "path contains NUL byte"));
+    }
+    let path = Path::new(raw_path);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(rpc_error(
+            "path_outside_root",
+            format!("path traversal is not allowed: {raw_path}"),
+        ));
+    }
+    let canon = std::fs::canonicalize(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            rpc_error("not_found", format!("path not found: {raw_path}"))
+        } else {
+            rpc_error("io_error", e.to_string())
+        }
+    })?;
+    if !canon.is_file() {
+        return Err(rpc_error(
+            "not_a_file",
+            format!("not a regular file: {raw_path}"),
+        ));
+    }
+    let canon_state = std::fs::canonicalize(state_dir).unwrap_or_else(|_| absolute_path(state_dir));
+    if has_credential_component(&canon) || canon.starts_with(&canon_state) {
+        return Err(rpc_error(
+            "path_outside_root",
+            format!("path is not accessible: {raw_path}"),
+        ));
+    }
+    Ok(canon)
+}
+
+fn rel_slash_string(path: &Path) -> String {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn watcher_error_to_rpc(err: WatcherError) -> RpcError {
     match err {
         WatcherError::UnsupportedRemote(host) => RpcError {
@@ -8919,8 +9001,13 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     "Not available over SSH yet",
                 ));
             }
-            let (_canon_root, canon_target) =
-                resolve_contained_local_path(&root, &rel_path, true)?;
+            let canon_target = if rel_path.starts_with('/') {
+                resolve_local_abs_file(&rel_path, &inner.state_dir)?
+            } else {
+                let (_canon_root, target) =
+                    resolve_contained_local_path(&root, &rel_path, true)?;
+                target
+            };
             let (program, args) = resolve_editor_command(
                 &canon_target,
                 line,
@@ -9699,7 +9786,28 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             rel_path,
             max_bytes,
         } => {
-            let (fs, root) = resolve_fs_target(inner, &target).await?;
+            let (host, root) = resolve_fs_host_and_root(inner, &target).await?;
+            if host == "local" && rel_path.starts_with('/') {
+                let canon = resolve_local_abs_file(&rel_path, &inner.state_dir)?;
+                let canon_root = std::fs::canonicalize(&root).ok();
+                let scratch_root = resolve_fs_scratch_root(inner, &target).await;
+                let writable = canon_root
+                    .as_ref()
+                    .is_some_and(|r| canon.starts_with(r))
+                    || scratch_root
+                        .as_ref()
+                        .is_some_and(|s| canon.starts_with(s));
+                let display = canon.to_string_lossy().into_owned();
+                let max = max_bytes.map(|v| v as usize);
+                let resp = tokio::task::spawn_blocking(move || {
+                    pt_fleet::host_fs::read_local_text_canonical(&canon, display, max, !writable)
+                })
+                .await
+                .map_err(|err| rpc_error("io_error", format!("fs read failed: {err}")))?
+                .map_err(host_fs_error_to_rpc)?;
+                return encode(resp);
+            }
+            let fs = host_fs_for_host(&host);
             let resp = fs
                 .read_text(&root, &rel_path, max_bytes.map(|v| v as usize))
                 .await
@@ -9712,7 +9820,53 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             content,
             expected_sha256,
         } => {
-            let (fs, root) = resolve_fs_target(inner, &target).await?;
+            let (host, root) = resolve_fs_host_and_root(inner, &target).await?;
+            if host == "local" && rel_path.starts_with('/') {
+                let canon = resolve_local_abs_file(&rel_path, &inner.state_dir)?;
+                let canon_root = std::fs::canonicalize(&root).ok();
+                let scratch_root = resolve_fs_scratch_root(inner, &target).await;
+                let fs = host_fs_for_host(&host);
+                let write_scope = canon_root
+                    .as_ref()
+                    .and_then(|r| {
+                        canon
+                            .strip_prefix(r)
+                            .ok()
+                            .map(rel_slash_string)
+                            .filter(|s| !s.is_empty())
+                            .map(|rel| (r.clone(), rel))
+                    })
+                    .or_else(|| {
+                        scratch_root.as_ref().and_then(|s| {
+                            canon
+                                .strip_prefix(s)
+                                .ok()
+                                .map(rel_slash_string)
+                                .filter(|rel| !rel.is_empty())
+                                .map(|rel| (s.clone(), rel))
+                        })
+                    });
+                let Some((write_root, scoped_rel)) = write_scope else {
+                    return Err(rpc_error(
+                        "path_outside_root",
+                        format!(
+                            "cannot write read-only file outside project root and session scratch: {rel_path}"
+                        ),
+                    ));
+                };
+                let mut resp = fs
+                    .write_text_cas(
+                        &write_root,
+                        &scoped_rel,
+                        &content,
+                        expected_sha256.as_deref(),
+                    )
+                    .await
+                    .map_err(host_fs_error_to_rpc)?;
+                resp.rel_path = canon.to_string_lossy().into_owned();
+                return encode(resp);
+            }
+            let fs = host_fs_for_host(&host);
             let resp = fs
                 .write_text_cas(&root, &rel_path, &content, expected_sha256.as_deref())
                 .await
@@ -9724,7 +9878,20 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             rel_path,
             max_bytes,
         } => {
-            let (fs, root) = resolve_fs_target(inner, &target).await?;
+            let (host, root) = resolve_fs_host_and_root(inner, &target).await?;
+            if host == "local" && rel_path.starts_with('/') {
+                let canon = resolve_local_abs_file(&rel_path, &inner.state_dir)?;
+                let display = canon.to_string_lossy().into_owned();
+                let max = max_bytes.map(|v| v as usize);
+                let resp = tokio::task::spawn_blocking(move || {
+                    pt_fleet::host_fs::read_local_image_canonical(&canon, display, max)
+                })
+                .await
+                .map_err(|err| rpc_error("io_error", format!("fs read image failed: {err}")))?
+                .map_err(host_fs_error_to_rpc)?;
+                return encode(resp);
+            }
+            let fs = host_fs_for_host(&host);
             let resp = fs
                 .read_image(&root, &rel_path, max_bytes.map(|v| v as usize))
                 .await
@@ -11491,15 +11658,7 @@ fn resolve_local_artifact(
     // Only the literal scratch directory of this session may bypass the
     // sessions-v1 deny rule. Never promote a symlink target to a trusted root.
     let sessions_v1 = data_dir.join("sessions-v1");
-    let scratch_root = runtime.session_dir.as_ref().and_then(|dir| {
-        let expected = sessions_v1
-            .canonicalize()
-            .ok()?
-            .join(&runtime.summary.session_id)
-            .join("scratch");
-        let actual = dir.join("scratch").canonicalize().ok()?;
-        (actual == expected && actual.is_dir()).then_some(actual)
-    });
+    let scratch_root = session_scratch_root(runtime, data_dir);
     let canonical_project_root = (!runtime.summary.project_path.trim().is_empty())
         .then(|| PathBuf::from(&runtime.summary.project_path))
         .and_then(|root| std::fs::canonicalize(root).ok());
@@ -11562,10 +11721,30 @@ fn resolve_local_artifact(
         )
         .is_err()
         {
-            return Err(artifact_error(
-                "artifact_access_denied",
-                "artifact path is outside allowed roots",
-            ));
+            if raw_path.is_absolute() && is_html_artifact_path(&canonical) {
+                let mut external_roots = main_roots.clone();
+                external_roots.push(canonical.clone());
+                if sandbox::check_allowed(
+                    &canonical,
+                    &external_roots,
+                    &deny_prefixes,
+                    scratch_root.as_deref(),
+                )
+                .is_ok()
+                {
+                    main_roots = external_roots;
+                } else {
+                    return Err(artifact_error(
+                        "artifact_access_denied",
+                        "artifact path is outside allowed roots",
+                    ));
+                }
+            } else {
+                return Err(artifact_error(
+                    "artifact_access_denied",
+                    "artifact path is outside allowed roots",
+                ));
+            }
         }
         let bytes = pt_fleet::host_fs::read_bounded(&canonical, sandbox::MAX_ARTIFACT_BYTES)
             .map_err(|error| artifact_error("artifact_read_failed", error.to_string()))?;

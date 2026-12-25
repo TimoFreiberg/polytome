@@ -387,18 +387,26 @@ fn local_stat(root: &Path, rel_path: &str) -> Result<FsEntry, HostFsError> {
     Ok(entry_from_meta(name, rel_to_slash(&clean_rel), &meta))
 }
 
+pub fn read_local_text_canonical(
+    canon_target: &Path,
+    display_path: String,
+    max_bytes: Option<usize>,
+    read_only: bool,
+) -> Result<FsReadResponse, HostFsError> {
+    let bytes = read_bounded(canon_target, max_bytes.unwrap_or(DEFAULT_MAX_TEXT_BYTES))?;
+    if bytes.contains(&0) {
+        return Err(HostFsError::BinaryFile(display_path));
+    }
+    let (sha256, size) = (sha256_hex(&bytes), bytes.len() as u64);
+    let content = String::from_utf8(bytes).map_err(|_| HostFsError::BinaryFile(display_path.clone()))?;
+    Ok(FsReadResponse { rel_path: display_path, content, sha256, size, truncated: false, read_only })
+}
+
 fn local_read_text(root: &Path, rel_path: &str, max_bytes: Option<usize>) -> Result<FsReadResponse, HostFsError> {
     let canon_root = canonicalize_root(root)?;
     let clean_rel = parse_rel_path(rel_path, false)?;
     let canon_target = resolve_existing(&canon_root, &clean_rel)?;
-    let bytes = read_bounded(&canon_target, max_bytes.unwrap_or(DEFAULT_MAX_TEXT_BYTES))?;
-    let rel_str = rel_to_slash(&clean_rel);
-    if bytes.contains(&0) {
-        return Err(HostFsError::BinaryFile(rel_str));
-    }
-    let (sha256, size) = (sha256_hex(&bytes), bytes.len() as u64);
-    let content = String::from_utf8(bytes).map_err(|_| HostFsError::BinaryFile(rel_str.clone()))?;
-    Ok(FsReadResponse { rel_path: rel_str, content, sha256, size, truncated: false })
+    read_local_text_canonical(&canon_target, rel_to_slash(&clean_rel), max_bytes, false)
 }
 
 fn check_image_dimensions(width: u32, height: u32, rel_str: &str) -> Result<(), HostFsError> {
@@ -985,11 +993,11 @@ fn validate_image_payload(mime: &str, bytes: &[u8], rel_str: &str) -> Result<(),
     }
 }
 
-fn local_read_image(root: &Path, rel_path: &str, max_bytes: Option<usize>) -> Result<FsReadImageResponse, HostFsError> {
-    let canon_root = canonicalize_root(root)?;
-    let clean_rel = parse_rel_path(rel_path, false)?;
-    let canon_target = resolve_existing(&canon_root, &clean_rel)?;
-    let rel_str = rel_to_slash(&clean_rel);
+pub fn read_local_image_canonical(
+    canon_target: &Path,
+    display_path: String,
+    max_bytes: Option<usize>,
+) -> Result<FsReadImageResponse, HostFsError> {
     let mime = match canon_target.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
@@ -998,17 +1006,24 @@ fn local_read_image(root: &Path, rel_path: &str, max_bytes: Option<usize>) -> Re
         Some("bmp") => "image/bmp",
         Some("ico") => "image/x-icon",
         Some("svg") => "image/svg+xml",
-        _ => return Err(HostFsError::UnsupportedImageFormat(rel_str)),
+        _ => return Err(HostFsError::UnsupportedImageFormat(display_path)),
     };
-    let bytes = read_bounded(&canon_target, max_bytes.unwrap_or(DEFAULT_MAX_IMAGE_BYTES))?;
-    validate_image_payload(mime, &bytes, &rel_str)?;
+    let bytes = read_bounded(canon_target, max_bytes.unwrap_or(DEFAULT_MAX_IMAGE_BYTES))?;
+    validate_image_payload(mime, &bytes, &display_path)?;
     Ok(FsReadImageResponse {
-        rel_path: rel_str,
+        rel_path: display_path,
         mime: mime.to_string(),
         data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
         sha256: sha256_hex(&bytes),
         size: bytes.len() as u64,
     })
+}
+
+fn local_read_image(root: &Path, rel_path: &str, max_bytes: Option<usize>) -> Result<FsReadImageResponse, HostFsError> {
+    let canon_root = canonicalize_root(root)?;
+    let clean_rel = parse_rel_path(rel_path, false)?;
+    let canon_target = resolve_existing(&canon_root, &clean_rel)?;
+    read_local_image_canonical(&canon_target, rel_to_slash(&clean_rel), max_bytes)
 }
 
 fn commit_exclusive_create<F>(

@@ -1269,12 +1269,20 @@ function Artifact(
     if (!ticket || ticket.is_scratch) return null;
     return ticket.project_rel_path ?? null;
   });
+  const isRemote = () =>
+    (p.client.summary(p.view.session_key)?.host_id ?? "local") !== "local";
   const sourceRelPath = createMemo(() => {
     const ticket = resolvedTicket();
-    if (!ticket || ticket.is_scratch || ticket.content_kind !== "html") {
+    if (!ticket || ticket.content_kind !== "html") {
       return null;
     }
-    return ticket.project_rel_path ?? null;
+    if (ticket.project_rel_path && !ticket.is_scratch) {
+      return ticket.project_rel_path;
+    }
+    if (!isRemote() && p.relPath?.startsWith("/")) {
+      return p.relPath;
+    }
+    return null;
   });
   const [refresh, setRefresh] = createSignal(0);
   const refetch = () => {
@@ -1875,6 +1883,7 @@ function FileViewer(
     const w = toolbarWidth();
     return w > 0 && w < 310;
   };
+  const isAbsPath = () => p.relPath.startsWith("/");
   const pathBreadcrumbs = createMemo(() => {
     const parts = p.relPath.split("/").filter(Boolean);
     if (parts.length === 0) {
@@ -1883,12 +1892,13 @@ function FileViewer(
     const file = parts[parts.length - 1];
     const dirs = parts.slice(0, -1).map((label, idx) => ({
       label,
-      path: parts.slice(0, idx + 1).join("/"),
+      path: (isAbsPath() ? "/" : "") + parts.slice(0, idx + 1).join("/"),
     }));
     return { dirs, file };
   });
 
   function openBreadcrumbDir(dirPath: string) {
+    if (isAbsPath()) return;
     revealTreeDir(p.view.session_key, dirPath);
     p.api?.().action("openFiles");
   }
@@ -2167,10 +2177,12 @@ function FileViewer(
         sha256: snap.sha256,
         size: snap.size,
         truncated: false,
+        read_only: false,
       };
     }
     return data.state === "ready" ? data() : undefined;
   };
+  const isReadOnly = () => !!loadedData()?.read_only;
   const copyableContent = () => buffer()?.content ?? loadedData()?.content;
   const displayedContent = () => copyableContent() ?? "";
   const canCopyContents = () => copyableContent() !== undefined;
@@ -2283,6 +2295,7 @@ function FileViewer(
   }
 
   function handleEditorChange(nextText: string) {
+    if (untrack(isReadOnly)) return;
     const disk = untrack(loadedData);
     if (!disk) return;
     lastEditAt = Date.now();
@@ -2369,6 +2382,7 @@ function FileViewer(
   }
 
   async function handleSave() {
+    if (untrack(isReadOnly)) return;
     if (untrack(saveConflict)) return;
     const key = untrack(bufKey);
     if (!untrack(isDirty) && !hasActiveSave(key)) return;
@@ -2648,7 +2662,7 @@ function FileViewer(
     clearDeferredSyncTimer();
     setWatchPaused(false);
     setWatchPauseReason(null);
-    if (!req) return;
+    if (!req || req.rel_path.startsWith("/")) return;
     const { rel_path, ...target } = req;
     let disposed = false, watchId: string | null = null, sub: StreamSubscription | null = null;
     const retireWatch = () => {
@@ -2964,20 +2978,35 @@ function FileViewer(
             title={p.relPath}
           >
             <Show when={!hideDirCrumbs()}>
+              <Show when={isAbsPath() && pathBreadcrumbs().dirs.length > 0}>
+                <span class="file-crumb-sep" aria-hidden="true">/</span>
+              </Show>
               <For each={pathBreadcrumbs().dirs}>
                 {(dir) => (
                   <>
-                    <button
-                      type="button"
-                      class="file-crumb-dir"
-                      data-file-crumb-dir={dir.path}
-                      data-tooltip-ignore
-                      title=""
-                      aria-label={`Reveal ${dir.path} in file tree`}
-                      onClick={() => openBreadcrumbDir(dir.path)}
+                    <Show
+                      when={!isAbsPath()}
+                      fallback={
+                        <span
+                          class="file-crumb-dir"
+                          data-file-crumb-dir={dir.path}
+                        >
+                          {dir.label}
+                        </span>
+                      }
                     >
-                      {dir.label}
-                    </button>
+                      <button
+                        type="button"
+                        class="file-crumb-dir"
+                        data-file-crumb-dir={dir.path}
+                        data-tooltip-ignore
+                        title=""
+                        aria-label={`Reveal ${dir.path} in file tree`}
+                        onClick={() => openBreadcrumbDir(dir.path)}
+                      >
+                        {dir.label}
+                      </button>
+                    </Show>
                     <span class="file-crumb-sep" aria-hidden="true">/</span>
                   </>
                 )}
@@ -3043,6 +3072,15 @@ function FileViewer(
         </div>
         <Show when={!isMissingFile()}>
           <div class="file-actions">
+            <Show when={isReadOnly()}>
+              <span
+                class="file-lang-pill mono"
+                data-file-readonly-badge
+                title="External file outside project root and session scratch is read-only"
+              >
+                Read-only
+              </span>
+            </Show>
             <span
               class="file-lang-pill mono"
               data-file-lang-pill
@@ -3367,7 +3405,7 @@ function FileViewer(
               sessionKey={p.view.session_key}
               content={displayedContent()}
               relPath={p.relPath}
-              readOnly={false}
+              readOnly={isReadOnly()}
               activeLine={activeLine()}
               reloadRevision={reloadRev()}
               wordWrap={wordWrap()}
