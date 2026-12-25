@@ -150,8 +150,11 @@ it.each([
 it.each([
   "- See [ref] for details\n- Next item \n\n[ref]: /docs",
   "- [ref] details\n- Next item \n\n[ref]: /docs",
+  "- [ref] details\n  - nested\n- Next item \n\n[ref]: /docs",
+  "- [ref] details\n  - nested\n- Next item ",
   "- arr[0] details\n- Next item ",
   "> See [foo\n> bar].\n\nNext paragraph.\n\n[foo bar]: /docs",
+  "> See [Straße\n> Berlin].\n\nNext paragraph.\n\n[Straße Berlin]: /docs",
   "Use arr[0] here.\n\nSecond paragraph...",
   "First column | Second\n--- | ---\na | b\n\n",
   "Title line\n===",
@@ -218,43 +221,75 @@ it("keeps a possible list reference off its cursor while the next row grows", ()
 it.each([
   ["- [ref] details\n- Next item ", "\n\n[ref]: /docs"],
   ["- [ref] details\n- Next item ", ""],
+  ["- [ref] details\n  - nested\n- Next item ", "\n\n[ref]: /docs"],
+  ["- [ref] details\n  - nested\n- Next item ", ""],
   ["- arr[0] details\n- Next item ", ""],
 ])(
   "previews later list rows when an earlier row has an empty safe prefix (%s + %s)",
   (first, rest) => {
     const stream = new StreamingMarkdown();
-    expect(marked.parser([stream.update(first, false).tail!])).toBe(
-      "<ul>\n<li></li>\n<li>Next item</li>\n</ul>\n",
-    );
+    const previewHtml = marked.parser([stream.update(first, false).tail!]);
+    expect(previewHtml).toBe("<ul>\n<li></li>\n<li>Next item</li>\n</ul>\n");
     const source = first + rest;
-    expect(marked.parser(stream.update(source, true).tokens)).toBe(
-      marked.parse(source),
+    const finalHtml = marked.parser(stream.update(source, true).tokens);
+    expect(finalHtml).toBe(marked.parse(source));
+
+    // Verify incremental DOM cursors fill an empty placeholder row cleanly
+    // (including nested lists and resolved references) at EOF.
+    const previewRoot = document.createElement("div");
+    previewRoot.innerHTML = previewHtml;
+    const ul = previewRoot.firstElementChild as HTMLElement;
+    const rows = Array.from(ul.children).map((li) => ({
+      target: li as HTMLElement,
+      through: li.textContent?.length ?? 0,
+    }));
+    const finalRoot = document.createElement("div");
+    finalRoot.innerHTML = finalHtml;
+    const finalItems = Array.from(finalRoot.firstElementChild!.children);
+    const queue = finalItems.flatMap((child, index) =>
+      paragraphUnits(child as HTMLElement, rows[index], false),
     );
+    publishFrame(queue, true);
+    expect(previewRoot.innerHTML).toBe(finalHtml);
   },
 );
 
 it("suppresses list preview when all rows have empty safe prefixes", () => {
   const stream = new StreamingMarkdown();
   expect(stream.update("- [ref] details", false).tail).toBeUndefined();
+  expect(stream.update("- [ref] details\n  - nested", false).tail).toBeUndefined();
   expect(stream.update("- [ref] details\n- [other] ", false).tail).toBeUndefined();
 });
 
-it("revises a published blockquote with a multi-line reference label at EOF", () => {
-  const stream = new StreamingMarkdown();
-  const first = "> See [foo\n> bar].\n\nNext paragraph.\n\n";
-  const initial = stream.update(first, false);
-  expect(initial.tokens).toHaveLength(2);
-  const blocks = [...initial.tokens];
-  const source = first + "[foo bar]: /docs";
-  const final = stream.update(source, true);
-  expect([...final.revisions.keys()]).toEqual([initial.tokens[0]]);
-  for (const [before, after] of final.revisions) {
-    blocks[blocks.indexOf(before)] = after;
-  }
-  blocks.push(...final.tokens);
-  expect(marked.parser(blocks)).toBe(marked.parse(source));
-  expect(marked.parser([blocks[0]])).toContain('<a href="/docs">foo\nbar</a>');
-});
+it.each([
+  [
+    "> See [foo\n> bar].\n\nNext paragraph.\n\n",
+    "[foo bar]: /docs",
+    '<a href="/docs">foo\nbar</a>',
+  ],
+  [
+    "> See [Straße\n> Berlin].\n\nNext paragraph.\n\n",
+    "[Straße Berlin]: /docs",
+    '<a href="/docs">Straße\nBerlin</a>',
+  ],
+])(
+  "revises a published blockquote with a multi-line reference label at EOF (%s)",
+  (first, def, expectedLink) => {
+    const stream = new StreamingMarkdown();
+    const initial = stream.update(first, false);
+    expect(initial.tokens).toHaveLength(2);
+    const blocks = [...initial.tokens];
+    const source = first + def;
+    const final = stream.update(source, true);
+    expect([...final.revisions.keys()]).toEqual([initial.tokens[0]]);
+    for (const [before, after] of final.revisions) {
+      blocks[blocks.indexOf(before)] = after;
+    }
+    blocks.push(...final.tokens);
+    expect(marked.parser(blocks)).toBe(marked.parse(source));
+    expect(marked.parser([blocks[0]])).toContain(expectedLink);
+  },
+);
 
 it("streams completed and current list items before returning to prose", () => {
   const stream = new StreamingMarkdown();

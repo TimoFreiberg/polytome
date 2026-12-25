@@ -122,14 +122,17 @@ function preview(
         items.push(item);
         continue;
       }
-      const stable = stableInline(item.text, !last || boundary);
       const body = item.tokens.at(-1);
       if (
         !body ||
         (body.type !== "text" && body.type !== "paragraph") ||
         item.tokens.length !== (item.task ? 2 : 1)
-      )
-        break;
+      ) {
+        if (last) break;
+        items.push({ ...item, text: "", tokens: [] });
+        continue;
+      }
+      const stable = stableInline(item.text, !last || boundary);
       if (!stable && last) break;
       items.push({
         ...item,
@@ -188,7 +191,12 @@ export class StreamingMarkdown {
     for (const source of sources) {
       if (!source.includes("[")) continue;
       for (const match of source.matchAll(/\[((?:\\.|[^\[\]\\])+)\]/g)) {
-        const label = match[1].trim().replace(/\s+/g, " ").toLowerCase();
+        const label = match[1]
+          .trim()
+          .replace(/[ \t\r\n]+/g, " ")
+          .toLowerCase()
+          .toUpperCase()
+          .toLowerCase();
         if (!label || links[label]) continue;
         let blocks = this.waiting.get(label);
         if (!blocks) this.waiting.set(label, (blocks = new Set()));
