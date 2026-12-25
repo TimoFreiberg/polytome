@@ -1611,12 +1611,27 @@ export function Shell(p: {
   function renderSessionStatus(x: Session, snoozed = false) {
     const hostStatus = () => sessionHostOffline(x);
     const label = () => {
-      if (x.unread) return x.unreadError ? "Unread error" : "Unread";
-      if (hostStatus().offline) return hostStatus().detail;
-      const badge = sessionStatusBadge(x);
-      if (badge) return badge.label;
-      if (snoozed) return "Snoozed";
-      return undefined;
+      const parts: string[] = [];
+      if (x.unread) parts.push(x.unreadError ? "Unread error" : "Unread");
+      const activity = hostStatus().offline
+        ? hostStatus().detail
+        : x.disconnected
+          ? "Disconnected"
+          : x.error
+            ? "Error"
+            : x.waiting
+              ? "Waiting"
+              : isSessionTurnInFlight(x)
+                ? "Working"
+                : x.hasActiveJobs
+                  ? "Background job"
+                  : snoozed
+                    ? "Snoozed"
+                    : undefined;
+      if (activity && !(x.unreadError && activity === "Error")) {
+        parts.push(activity);
+      }
+      return parts.length ? parts.join(" · ") : undefined;
     };
     return (
       <span

@@ -110,6 +110,7 @@ export interface SessionActivitySummary {
   } | null;
   read_state?: "read" | "manual" | "completion" | "error";
   read_revision?: number;
+  last_completed_turn_id?: string | null;
   unread_completion: boolean;
   unread_error?: boolean;
   discreet_error: string | null;

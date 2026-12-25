@@ -33,6 +33,7 @@ export function mergeReadState(
     ...incoming,
     read_revision: previous.read_revision,
     read_state: previous.read_state,
+    last_completed_turn_id: previous.last_completed_turn_id,
     unread_completion: previous.unread_completion,
     unread_error: previous.unread_error,
   };

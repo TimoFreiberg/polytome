@@ -132,6 +132,8 @@ fn quarantine_corrupt_file(path: &Path, label: &str) -> Result<PathBuf> {
 pub(crate) struct ReadStore {
     path: PathBuf,
     records: BTreeMap<String, SessionReadState>,
+    dirty: bool,
+    last_save_error: Option<String>,
 }
 
 impl ReadStore {
@@ -150,15 +152,45 @@ impl ReadStore {
                 BTreeMap::new()
             }
         };
-        Ok(Self { path, records })
+        Ok(Self {
+            path,
+            records,
+            dirty: false,
+            last_save_error: None,
+        })
     }
 
-    fn save(&self) -> Result<()> {
-        atomic_write_0600(
-            &self.path,
-            "session read state",
-            &serde_json::to_vec(&self.records)?,
-        )
+    fn save(&mut self) -> Result<()> {
+        let bytes = serde_json::to_vec(&self.records)?;
+        match atomic_write_0600(&self.path, "session read state", &bytes) {
+            Ok(()) => {
+                self.dirty = false;
+                self.last_save_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.dirty = true;
+                self.last_save_error = Some(format!("{err:#}"));
+                Err(err)
+            }
+        }
+    }
+
+    pub fn flush_if_dirty(&mut self) -> Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        self.save()
+    }
+
+    #[cfg(test)]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    #[cfg(test)]
+    pub fn last_save_error(&self) -> Option<&str> {
+        self.last_save_error.as_deref()
     }
 
     pub fn project(&self, key: &str, activity: &mut SessionActivitySummary) {
@@ -168,24 +200,28 @@ impl ReadStore {
             .project(activity);
     }
 
-    pub fn observe(&mut self, key: &str, activity: &mut SessionActivitySummary) {
-        if let Some(outcome) = &activity.last_outcome {
-            let record = self.records.entry(key.to_owned()).or_default();
-            if record.observe(outcome) {
-                if let Err(err) = self.save() {
-                    eprintln!("pt-core: could not persist unread activity: {err:#}");
-                }
-            }
-        }
+    pub fn observe(&mut self, key: &str, activity: &mut SessionActivitySummary) -> Result<()> {
+        let changed = activity
+            .last_outcome
+            .as_ref()
+            .is_some_and(|outcome| self.records.entry(key.to_owned()).or_default().observe(outcome));
+        let res = if changed || self.dirty {
+            self.save()
+        } else {
+            Ok(())
+        };
         self.project(key, activity);
+        res
     }
 
     pub fn set(&mut self, key: &str, unread: bool) -> Result<()> {
         let record = self.records.entry(key.to_owned()).or_default();
         let previous = record.clone();
+        let was_dirty = self.dirty;
         record.set_unread(unread);
         if let Err(err) = self.save() {
             self.records.insert(key.to_owned(), previous);
+            self.dirty = was_dirty;
             return Err(err);
         }
         Ok(())
@@ -4787,6 +4823,72 @@ mod tests {
             !skill_text.contains("{% if harness_type == \"polytome\" %}"),
             "artifact-embed skill must not reject empty/unset harness_type"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_store_retries_save_after_transient_failure_on_identical_poll() {
+        let dir = std::env::temp_dir().join(format!(
+            "polytome-read-store-retry-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp state dir");
+        let mut warnings = Vec::new();
+        let mut store = ReadStore::load(&dir, &mut warnings).expect("load empty ReadStore");
+        assert!(warnings.is_empty());
+        assert!(!store.is_dirty());
+
+        // Block atomic rename onto session-read-state.json by placing a directory at the target path.
+        let target_path = dir.join("session-read-state.json");
+        std::fs::create_dir(&target_path).expect("create blocking directory at target path");
+
+        let mut first_poll = SessionActivitySummary {
+            last_outcome: Some(("turn-1".to_string(), pt_bridge::TurnResult::Completed)),
+            ..Default::default()
+        };
+        let err = store
+            .observe("local:s1", &mut first_poll)
+            .expect_err("transient save failure must return an error");
+        assert!(
+            !err.to_string().is_empty(),
+            "returned error should describe the failure"
+        );
+        assert!(store.is_dirty(), "ReadStore must stay dirty after save failure");
+        assert!(
+            store.last_save_error().is_some(),
+            "ReadStore must record last save error"
+        );
+        assert_eq!(first_poll.read_state, pt_bridge::ReadState::Completion);
+        assert_eq!(first_poll.last_completed_turn_id.as_deref(), Some("turn-1"));
+
+        // Storage recovers: remove the blocking directory.
+        std::fs::remove_dir(&target_path).expect("remove blocking directory");
+
+        // Subsequent identical poll (same outcome, deduplicated by SessionReadState::observe)
+        // must retry persisting the dirty ReadStore to disk.
+        let mut identical_poll = SessionActivitySummary {
+            last_outcome: Some(("turn-1".to_string(), pt_bridge::TurnResult::Completed)),
+            ..Default::default()
+        };
+        store
+            .observe("local:s1", &mut identical_poll)
+            .expect("retry save after storage recovery must succeed");
+        assert!(!store.is_dirty(), "ReadStore dirty flag must clear on successful save");
+        assert!(
+            store.last_save_error().is_none(),
+            "ReadStore last save error must clear on successful save"
+        );
+
+        // Reload from disk and verify the persisted record survived restart.
+        let mut reload_warnings = Vec::new();
+        let reloaded = ReadStore::load(&dir, &mut reload_warnings).expect("reload ReadStore");
+        assert!(reload_warnings.is_empty());
+        let mut projected = SessionActivitySummary::default();
+        reloaded.project("local:s1", &mut projected);
+        assert_eq!(projected.read_state, pt_bridge::ReadState::Completion);
+        assert!(projected.unread_completion);
+        assert_eq!(projected.last_completed_turn_id.as_deref(), Some("turn-1"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

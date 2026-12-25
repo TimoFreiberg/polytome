@@ -1335,8 +1335,7 @@ export async function live(): Promise<Live> {
       inFlight: boolean;
       waitingId: string;
       error: string;
-      unread: boolean;
-      completionNotified: boolean;
+      lastCompletedTurnId: string;
       completionSeq: number;
       failureNotified: boolean;
       failureSeq: number;
@@ -1470,16 +1469,13 @@ export async function live(): Promise<Live> {
       // terminal turn error domain, not aggregate `discreet_error` (which includes non-turn
       // history/jobs/resync/systemic diagnostics).
       const turnError = s.activity?.error_domains?.turn || "";
-      const unread = !!s.activity?.unread_completion && s.activity.read_state !== "manual";
+      const completedTurnId = s.activity?.last_completed_turn_id || "";
       const prev = prevSessionActivity.get(key);
       let completionSeq = prev?.completionSeq ?? 0;
       let failureSeq = prev?.failureSeq ?? 0;
+      const prevCompletedTurnId = prev?.lastCompletedTurnId ?? "";
+      const lastCompletedTurnId = completedTurnId || prevCompletedTurnId;
 
-      let completionNotified =
-        prev?.completionNotified ?? (isInitialSeed && unread);
-      if (!unread || (!isInitialSeed && inFlight)) {
-        completionNotified = false;
-      }
       let failureNotified =
         prev?.failureNotified ?? (isInitialSeed && !inFlight && !!turnError);
       if (!turnError || inFlight) {
@@ -1537,11 +1533,9 @@ export async function live(): Promise<Live> {
           !inFlight &&
           !waitingId &&
           !turnError &&
-          unread &&
-          !completionNotified &&
-          (prev?.inFlight || !(prev?.unread ?? false))
+          completedTurnId &&
+          completedTurnId !== prevCompletedTurnId
         ) {
-          completionNotified = true;
           completionSeq += 1;
           const allowedTurn =
             turnMode === "always"
@@ -1568,8 +1562,7 @@ export async function live(): Promise<Live> {
         inFlight,
         waitingId,
         error: turnError,
-        unread,
-        completionNotified,
+        lastCompletedTurnId,
         completionSeq,
         failureNotified,
         failureSeq,
@@ -3654,11 +3647,15 @@ export async function live(): Promise<Live> {
         // A queued clear can acknowledge our preceding write, but never a
         // later completion that arrived while waiting for that write.
         const preceding = await previous?.catch(() => undefined);
+        const expectedRevision =
+          expected !== undefined && preceding !== undefined
+            ? Math.max(expected, preceding)
+            : (preceding ?? expected);
         const result = await call({
           type: "set_session_unread",
           session_key: id,
           unread,
-          expected_revision: unread ? undefined : (preceding ?? expected),
+          expected_revision: unread ? undefined : expectedRevision,
         });
         if (!result.applied) return; // A newer outcome won the race.
         const revision = result.revision;

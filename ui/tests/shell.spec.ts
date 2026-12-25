@@ -1669,6 +1669,31 @@ test("marking active and inactive sessions as unread persists across focus and s
   await expect(row1.locator(".state i")).toBeVisible();
   await expect(row2.locator(".state i")).toBeVisible();
 
+  // 2b. Unread status composes with waiting/running activity in its accessible label.
+  (sessions[1]!.activity as Record<string, unknown>).waiting_interrogative = {
+    id: "q-1",
+    kind: "ask_user_question",
+    summary: "Pick an option",
+  };
+  emitSessionsSnapshot();
+  await expect(row2.locator('.state[role="img"]')).toHaveAttribute(
+    "aria-label",
+    "Unread · Waiting",
+  );
+  (sessions[1]!.activity as Record<string, unknown>).waiting_interrogative = null;
+  (sessions[1]!.activity as Record<string, unknown>).turn_in_flight = true;
+  emitSessionsSnapshot();
+  await expect(row2.locator('.state[role="img"]')).toHaveAttribute(
+    "aria-label",
+    "Unread · Working",
+  );
+  (sessions[1]!.activity as Record<string, unknown>).turn_in_flight = false;
+  emitSessionsSnapshot();
+  await expect(row2.locator('.state[role="img"]')).toHaveAttribute(
+    "aria-label",
+    "Unread",
+  );
+
   // 3. Switching to s2 auto-reads s2 while leaving s1 unread.
   await row2.locator("button.fill").click();
   await expect(row2).toHaveClass(/chosen/);

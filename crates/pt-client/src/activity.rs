@@ -164,6 +164,11 @@ impl SessionReadState {
     pub fn project(&self, activity: &mut SessionActivitySummary) {
         activity.read_state = self.state;
         activity.read_revision = self.revision;
+        activity.last_completed_turn_id = self
+            .outcome
+            .as_ref()
+            .filter(|(_, result)| *result == TurnResult::Completed)
+            .map(|(id, _)| id.clone());
         activity.unread_completion = matches!(self.state, ReadState::Completion | ReadState::Manual);
         activity.unread_error = self.state == ReadState::Error;
     }

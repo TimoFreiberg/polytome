@@ -2704,6 +2704,7 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
         sessions: [
           makeSession({
             turn_in_flight: false,
+            last_completed_turn_id: "turn-1",
             unread_completion: true,
             unread_error: true,
             discreet_error: "jobs fetch failed: timeout",
@@ -5305,6 +5306,329 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       expect(client.olderHistoryError(s1)).toContain("backend busy");
 
       unsub();
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("R50 #1: completion notifications follow last_completed_turn_id independently of unread badge", async () => {
+    let onEvent: ((ev: Record<string, unknown>) => void) | undefined;
+    connectMock.mockImplementationOnce((events?: unknown) => {
+      onEvent = events as ((ev: Record<string, unknown>) => void) | undefined;
+      return rpcCallMock;
+    });
+
+    const makeSession = (
+      sessionKey: string,
+      activityOverrides: Record<string, unknown> = {},
+    ) => ({
+      session_key: sessionKey,
+      host_id: "local",
+      remote_host_label: null,
+      session_id: sessionKey.replace(/^local:/, ""),
+      project_path: "/work/notif",
+      project_name: "notif",
+      title: sessionKey,
+      starred: false,
+      lifecycle: "live",
+      activity: {
+        turn_in_flight: false,
+        active_job_count: 0,
+        active_service_count: 0,
+        waiting_interrogative: null,
+        read_state: "read",
+        read_revision: 0,
+        unread_completion: false,
+        unread_error: false,
+        discreet_error: null,
+        ...activityOverrides,
+      },
+      warm_cache: { state: "unknown_or_cold" },
+      archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    });
+
+    rpcCallMock.mockImplementationOnce(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 7,
+          sessions: [
+            makeSession("local:s1", {
+              read_state: "completion",
+              read_revision: 1,
+              last_completed_turn_id: "turn-0",
+              unread_completion: true,
+            }),
+            makeSession("local:s2", {
+              turn_in_flight: true,
+              read_state: "manual",
+              read_revision: 1,
+              unread_completion: true,
+            }),
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: { notifications_turn_mode: "always" },
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      return { ok: true };
+    });
+
+    const emitted: Array<{
+      sessionKey: string;
+      kind: string;
+      subtitle?: string;
+    }> = [];
+    const win = window as Window & {
+      __PT_NOTIFICATION_SINK__?: (item: {
+        sessionKey: string;
+        kind: string;
+        subtitle?: string;
+      }) => void;
+    };
+    const prevSink = win.__PT_NOTIFICATION_SINK__;
+    win.__PT_NOTIFICATION_SINK__ = (item) => {
+      emitted.push({
+        sessionKey: item.sessionKey,
+        kind: item.kind,
+        subtitle: item.subtitle,
+      });
+    };
+
+    const client = await live();
+    try {
+      expect(onEvent).toBeTypeOf("function");
+      // Initial seed must NOT fire notifications.
+      expect(emitted).toHaveLength(0);
+
+      // (a) Unread completion (turn-1) -> fires once.
+      onEvent!({
+        type: "sessions_updated",
+        sessions: [
+          makeSession("local:s1", {
+            turn_in_flight: false,
+            read_state: "completion",
+            read_revision: 2,
+            last_completed_turn_id: "turn-1",
+            unread_completion: true,
+          }),
+          makeSession("local:s2", {
+            turn_in_flight: true,
+            read_state: "manual",
+            read_revision: 1,
+            unread_completion: true,
+          }),
+        ],
+        archived_recent: [],
+      });
+      expect(emitted).toEqual([
+        { sessionKey: "local:s1", kind: "completed", subtitle: "Completed" },
+      ]);
+
+      // Start a new turn externally while turn-1 is still unread, then cancel it.
+      onEvent!({
+        type: "sessions_updated",
+        sessions: [
+          makeSession("local:s1", {
+            turn_in_flight: true,
+            read_state: "completion",
+            read_revision: 2,
+            last_completed_turn_id: "turn-1",
+            unread_completion: true,
+          }),
+          makeSession("local:s2", {
+            turn_in_flight: true,
+            read_state: "manual",
+            read_revision: 1,
+            unread_completion: true,
+          }),
+        ],
+        archived_recent: [],
+      });
+      onEvent!({
+        type: "sessions_updated",
+        sessions: [
+          makeSession("local:s1", {
+            turn_in_flight: false,
+            read_state: "completion",
+            read_revision: 2,
+            last_completed_turn_id: "turn-1",
+            unread_completion: true,
+          }),
+          makeSession("local:s2", {
+            turn_in_flight: true,
+            read_state: "manual",
+            read_revision: 1,
+            unread_completion: true,
+          }),
+        ],
+        archived_recent: [],
+      });
+      // Cancelled turn preserves old badge and last_completed_turn_id ("turn-1"), so NO new notification.
+      expect(emitted).toHaveLength(1);
+
+      // (b) Manually-marked-unread running session (s2) completes turn-2 -> DOES fire completion notification.
+      onEvent!({
+        type: "sessions_updated",
+        sessions: [
+          makeSession("local:s1", {
+            turn_in_flight: false,
+            read_state: "completion",
+            read_revision: 2,
+            last_completed_turn_id: "turn-1",
+            unread_completion: true,
+          }),
+          makeSession("local:s2", {
+            turn_in_flight: false,
+            read_state: "manual",
+            read_revision: 2,
+            last_completed_turn_id: "turn-2",
+            unread_completion: true,
+          }),
+        ],
+        archived_recent: [],
+      });
+      expect(emitted).toEqual([
+        { sessionKey: "local:s1", kind: "completed", subtitle: "Completed" },
+        { sessionKey: "local:s2", kind: "completed", subtitle: "Completed" },
+      ]);
+    } finally {
+      win.__PT_NOTIFICATION_SINK__ = prevSink;
+      client.dispose();
+    }
+  });
+
+  it("R50 #3: queued setUnread clear uses max of captured click revision and preceding write revision", async () => {
+    let onEvent: ((ev: Record<string, unknown>) => void) | undefined;
+    connectMock.mockImplementationOnce((events?: unknown) => {
+      onEvent = events as ((ev: Record<string, unknown>) => void) | undefined;
+      return rpcCallMock;
+    });
+
+    const makeSession = (activityOverrides: Record<string, unknown> = {}) => ({
+      session_key: "local:s1",
+      host_id: "local",
+      remote_host_label: null,
+      session_id: "s1",
+      project_path: "/work/unread",
+      project_name: "unread",
+      title: "Unread Session",
+      starred: false,
+      lifecycle: "live",
+      activity: {
+        turn_in_flight: false,
+        active_job_count: 0,
+        active_service_count: 0,
+        waiting_interrogative: null,
+        read_state: "read",
+        read_revision: 4,
+        unread_completion: false,
+        unread_error: false,
+        discreet_error: null,
+        ...activityOverrides,
+      },
+      warm_cache: { state: "unknown_or_cold" },
+      archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    });
+
+    const setUnreadRequests: Array<{
+      unread: boolean;
+      expected_revision?: number;
+    }> = [];
+    let resolveMarkUnread:
+      | ((val: { applied: boolean; unread: boolean; revision: number }) => void)
+      | undefined;
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [makeSession({ read_revision: 4, read_state: "read" })],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      if (req.type === "set_session_unread") {
+        setUnreadRequests.push({
+          unread: Boolean(req.unread),
+          expected_revision: req.expected_revision as number | undefined,
+        });
+        if (req.unread) {
+          return await new Promise((resolve) => {
+            resolveMarkUnread = resolve;
+          });
+        }
+        return {
+          applied: req.expected_revision === 6,
+          unread: false,
+          revision: 7,
+        };
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      // 1. Mark unread starts (commits revision 5 on Core, but RPC response hasn't returned yet).
+      const markUnreadPromise = client.setUnread!("local:s1", true);
+      await Promise.resolve();
+
+      // 2. Before Mark unread RPC returns, a completion pushes manual revision 6 to the UI.
+      onEvent!({
+        type: "sessions_updated",
+        sessions: [
+          makeSession({
+            read_state: "manual",
+            read_revision: 6,
+            last_completed_turn_id: "turn-6",
+            unread_completion: true,
+          }),
+        ],
+        archived_recent: [],
+      });
+
+      // 3. Operator clicks Mark read while UI shows revision 6.
+      const markReadPromise = client.setUnread!("local:s1", false);
+
+      // 4. Even if another snapshot at revision 7 arrives while awaiting the first write,
+      //    the queued clear must use click-time revision 6 (not sample 7 after awaiting).
+      onEvent!({
+        type: "sessions_updated",
+        sessions: [
+          makeSession({
+            read_state: "manual",
+            read_revision: 7,
+            last_completed_turn_id: "turn-7",
+            unread_completion: true,
+          }),
+        ],
+        archived_recent: [],
+      });
+
+      // 5. First RPC now resolves with revision 5.
+      resolveMarkUnread!({ applied: true, unread: true, revision: 5 });
+      await Promise.all([markUnreadPromise, markReadPromise]);
+
+      expect(setUnreadRequests).toEqual([
+        { unread: true, expected_revision: undefined },
+        { unread: false, expected_revision: 6 },
+      ]);
     } finally {
       client.dispose();
     }

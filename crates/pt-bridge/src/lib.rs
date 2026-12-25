@@ -360,6 +360,8 @@ pub struct SessionActivitySummary {
     /// Reducer input for pt-core, never a second wire source of read state.
     #[serde(skip)]
     pub last_outcome: Option<(String, TurnResult)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_completed_turn_id: Option<String>,
     pub unread_completion: bool,
     #[serde(default)]
     pub unread_error: bool,
@@ -3054,6 +3056,7 @@ mod tests {
                 read_state: ReadState::Read,
                 read_revision: 0,
                 last_outcome: None,
+                last_completed_turn_id: None,
                 unread_completion: false,
                 unread_error: false,
                 discreet_error: None,

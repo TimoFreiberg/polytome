@@ -5541,7 +5541,12 @@ async fn run_polls_and_apply(
         {
             continue;
         }
-        fleet.reads.observe(&outcome.session_key, &mut outcome.activity);
+        if let Err(err) = fleet.reads.observe(&outcome.session_key, &mut outcome.activity) {
+            eprintln!(
+                "pt-core: could not persist unread activity for {}: {err:#}",
+                outcome.session_key
+            );
+        }
         outcome.tracker.activity.sync_read_state(&outcome.activity);
         let mut updated = false;
         if let Some(rt) = fleet.sessions.get_mut(&outcome.session_key) {
@@ -5628,6 +5633,9 @@ async fn run_polls_and_apply(
                 .bg_trackers
                 .insert(outcome.session_key, outcome.tracker);
         }
+    }
+    if let Err(err) = fleet.reads.flush_if_dirty() {
+        eprintln!("pt-core: could not persist unread activity: {err:#}");
     }
     let new_sessions = fleet.sessions_vec();
     new_sessions != old_sessions
@@ -7211,7 +7219,9 @@ fn apply_runtime_summary_locked(
         .max(runtime.summary.last_user_prompt_at_ms);
     summary.last_active_at_ms =
         max_optional_u64(runtime.summary.last_active_at_ms, summary.last_active_at_ms);
-    fleet.reads.observe(session_key, &mut summary.activity);
+    if let Err(err) = fleet.reads.observe(session_key, &mut summary.activity) {
+        eprintln!("pt-core: could not persist unread activity for {session_key}: {err:#}");
+    }
     if summary.activity.turn_in_flight
         || summary.activity.discreet_error.is_none()
         || summary.activity.unread_error
@@ -8499,7 +8509,11 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 let mut seed = stop_entry_returning_seed(entry);
                 // The subscriber can finish a turn before its forwarding task runs.
                 let mut activity = seed.activity.summary(0, 0, None);
-                fleet.reads.observe(&session_key, &mut activity);
+                if let Err(err) = fleet.reads.observe(&session_key, &mut activity) {
+                    eprintln!(
+                        "pt-core: could not persist unread activity for {session_key}: {err:#}"
+                    );
+                }
                 seed.activity.sync_read_state(&activity);
                 let FleetState { reads, sessions, .. } = &mut *fleet;
                 let changed = sessions.get_mut(&session_key).is_some_and(|rt| {
@@ -12873,6 +12887,7 @@ mod tests {
                     read_state: pt_bridge::ReadState::Read,
                     read_revision: 0,
                     last_outcome: None,
+                    last_completed_turn_id: None,
                     unread_completion: unread,
                     unread_error,
                     discreet_error: unread_error.then(|| "Turn failed".to_string()),
@@ -13162,6 +13177,7 @@ mod tests {
                     read_state: pt_bridge::ReadState::Read,
                     read_revision: 0,
                     last_outcome: None,
+                    last_completed_turn_id: None,
                     unread_completion: false,
                     unread_error: false,
                     discreet_error: None,
@@ -13196,6 +13212,7 @@ mod tests {
                     read_state: pt_bridge::ReadState::Completion,
                     read_revision: 1,
                     last_outcome: None,
+                    last_completed_turn_id: None,
                     unread_completion: true,
                     unread_error: false,
                     discreet_error: None,
@@ -22868,6 +22885,7 @@ mod tests {
                 read_state: pt_bridge::ReadState::Read,
                 read_revision: 0,
                 last_outcome: None,
+                last_completed_turn_id: None,
                 unread_completion: false,
                 unread_error: false,
                 discreet_error: None,

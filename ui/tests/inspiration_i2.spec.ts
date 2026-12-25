@@ -72,6 +72,7 @@ function makeSummary(
       active_job_count: 0,
       active_service_count: 0,
       waiting_interrogative: opts.waiting ?? null,
+      last_completed_turn_id: opts.unread ? `${key}-completed` : undefined,
       unread_completion: !!opts.unread,
       discreet_error: opts.error ?? null,
     },

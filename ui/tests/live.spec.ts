@@ -4855,6 +4855,7 @@ test("REQ-010 sidebar draft badge, notifications, double-click rename, project c
   emitRemoteActivity({
     turn_in_flight: false,
     waiting_interrogative: null,
+    last_completed_turn_id: "turn-1",
     unread_completion: true,
     discreet_error: null,
   });
