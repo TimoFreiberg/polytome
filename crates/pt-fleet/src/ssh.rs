@@ -178,13 +178,31 @@ impl AsyncWrite for SystemTunnel {
     }
 }
 
-fn format_sh_stdin(command: &str) -> Vec<u8> {
+fn ssh_exec_args(alias: &str) -> [&str; 8] {
+    [
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StdinNull=no",
+        alias,
+        "/bin/sh",
+        "-s",
+    ]
+}
+
+fn format_sh_stdin(command: &str) -> Result<Vec<u8>, FleetError> {
+    if command.contains('\0') {
+        return Err(FleetError::InvalidArgument(
+            "ssh command contains NUL byte".to_string(),
+        ));
+    }
     let mut bytes = Vec::with_capacity(command.len() + 1);
     bytes.extend_from_slice(command.as_bytes());
     if !bytes.ends_with(b"\n") {
         bytes.push(b'\n');
     }
-    bytes
+    Ok(bytes)
 }
 
 async fn write_ssh_stdin(
@@ -213,9 +231,10 @@ async fn run_ssh_command(
     use tokio::io::AsyncReadExt;
 
     validate_ssh_alias(alias)?;
+    let script = format_sh_stdin(command)?;
     let mut cmd = tokio::process::Command::new(ssh_bin);
     apply_augmented_path(&mut cmd);
-    cmd.args(["-o", "BatchMode=yes", alias, "/bin/sh", "-s"])
+    cmd.args(ssh_exec_args(alias))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -237,7 +256,6 @@ async fn run_ssh_command(
         .take()
         .ok_or_else(|| FleetError::Spawn("ssh: stderr pipe unavailable".to_string()))?;
 
-    let script = format_sh_stdin(command);
     let (stdin_res, stdout_res, stderr_res) = tokio::join!(
         write_ssh_stdin(stdin_pipe, script),
         async {
@@ -267,10 +285,11 @@ async fn run_ssh_diff(
     command: &str,
 ) -> Result<SshOutput, FleetError> {
     validate_ssh_alias(alias)?;
+    let script = format_sh_stdin(command)?;
     let mut cmd = tokio::process::Command::new(ssh_bin);
     apply_augmented_path(&mut cmd);
-    cmd.args(["-o", "BatchMode=yes", alias, "/bin/sh", "-s"]);
-    let out = crate::jj::run_diff_with_stdin(&mut cmd, Some(format_sh_stdin(command))).await?;
+    cmd.args(ssh_exec_args(alias));
+    let out = crate::jj::run_diff_with_stdin(&mut cmd, Some(script)).await?;
     Ok(SshOutput {
         status: out.status.code(),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -309,9 +328,10 @@ pub(crate) async fn run_ssh_command_stream(
     use tokio::io::AsyncReadExt;
 
     validate_ssh_alias(alias)?;
+    let script = format_sh_stdin(command)?;
     let mut cmd = tokio::process::Command::new(ssh_bin);
     apply_augmented_path(&mut cmd);
-    cmd.args(["-o", "BatchMode=yes", alias, "/bin/sh", "-s"])
+    cmd.args(ssh_exec_args(alias))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -333,7 +353,6 @@ pub(crate) async fn run_ssh_command_stream(
         .take()
         .ok_or_else(|| FleetError::Spawn("ssh: stderr pipe unavailable".to_string()))?;
 
-    let script = format_sh_stdin(command);
     let stdin_task = AbortOnDrop::new(tokio::spawn(async move {
         write_ssh_stdin(stdin_pipe, script).await
     }));
@@ -1946,7 +1965,7 @@ mod tests {
             .expect("chmod fake ssh");
 
         let posix_script = r#"sessions_root='a'\''b\c'; printf 'ok:%s\n' "$sessions_root""#;
-        let expected_argv = "-o\nBatchMode=yes\nfish-host\n/bin/sh\n-s\n";
+        let expected_argv = "-T\n-o\nBatchMode=yes\n-o\nStdinNull=no\nfish-host\n/bin/sh\n-s\n";
         let expected_stdin = format!("{posix_script}\n");
 
         // 1. run_ssh_command
@@ -2054,6 +2073,65 @@ mod tests {
             diff_out.stderr.contains("Permission denied (publickey)."),
             "unexpected stderr: {}",
             diff_out.stderr
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_exec_paths_reject_interior_nul_before_spawning_ssh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pt-fleet-ssh-nul-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let spawned_marker = dir.join("spawned");
+        let fake_ssh = dir.join("ssh");
+        let fake_script = format!(
+            "#!/bin/sh\necho spawned > '{}'\nexit 0\n",
+            spawned_marker.display()
+        );
+        std::fs::write(&fake_ssh, fake_script).expect("write fake ssh");
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake ssh");
+
+        let nul_command = "printf 'before\0after'";
+
+        let cmd_err = run_ssh_command(fake_ssh.as_os_str(), "nul-host", nul_command)
+            .await
+            .expect_err("run_ssh_command must reject interior NUL");
+        assert!(
+            matches!(cmd_err, FleetError::InvalidArgument(_)),
+            "expected InvalidArgument from run_ssh_command, got: {cmd_err:?}"
+        );
+
+        let stream_err = run_ssh_command_stream(
+            fake_ssh.as_os_str(),
+            "nul-host",
+            nul_command,
+            &mut |_| Ok(()),
+        )
+        .await
+        .expect_err("run_ssh_command_stream must reject interior NUL");
+        assert!(
+            matches!(stream_err, FleetError::InvalidArgument(_)),
+            "expected InvalidArgument from run_ssh_command_stream, got: {stream_err:?}"
+        );
+
+        let diff_err = run_ssh_diff(fake_ssh.as_os_str(), "nul-host", nul_command)
+            .await
+            .expect_err("run_ssh_diff must reject interior NUL");
+        assert!(
+            matches!(diff_err, FleetError::InvalidArgument(_)),
+            "expected InvalidArgument from run_ssh_diff, got: {diff_err:?}"
+        );
+
+        assert!(
+            !spawned_marker.exists(),
+            "ssh binary must not be spawned when command contains NUL"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
