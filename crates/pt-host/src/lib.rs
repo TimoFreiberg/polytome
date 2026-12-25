@@ -30,7 +30,9 @@ pub use attachments::{
     LocalAttachmentWriter, BRIDGE_UPLOAD_CHUNK_BYTES, MAX_ATTACHMENT_UPLOAD_BYTES,
     MAX_BRIDGE_UPLOAD_CHUNK_BYTES,
 };
-pub use config_watch::{ConfigWatcherHandle, DEFAULT_CONFIG_WATCH_DEBOUNCE};
+pub use config_watch::{
+    compute_config_fingerprint, ConfigWatcherHandle, DEFAULT_CONFIG_WATCH_DEBOUNCE,
+};
 pub use file_links::ResolveTranscriptOptions;
 pub use helper_client::{
     HelperClient, HelperClientConfig, HelperClientError, HelperConnectionError, InFlightRequest,

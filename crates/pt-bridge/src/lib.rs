@@ -229,6 +229,8 @@ pub struct HostSummary {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helper_status: Option<SshHelperStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1327,6 +1329,8 @@ pub struct SshHostConfig {
     pub polytoken_bin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
 }
 
 fn default_project_roots() -> Vec<String> {

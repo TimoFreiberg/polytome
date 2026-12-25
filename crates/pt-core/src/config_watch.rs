@@ -10,9 +10,10 @@ use tokio::sync::Notify;
 pub const DEFAULT_QUEUED_RELOAD_TIMEOUT: Duration = Duration::from_secs(20);
 pub const AUTO_RELOAD_MAX_TRANSIENT_RETRIES: u32 = 3;
 
-/// Identity of an app-managed local daemon instance eligible for automatic config reload.
+/// Identity of an app-managed daemon instance (local or SSH) eligible for automatic config reload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ManagedDaemonInstance {
+    pub host_id: String,
     pub instance_token: u64,
     pub session_id: String,
     pub pid: Option<u32>,
@@ -76,28 +77,32 @@ struct ManagedDaemonEntry {
 }
 
 struct CoordinatorState {
-    latest_generation: u64,
+    host_generations: HashMap<String, u64>,
+    host_fingerprints: HashMap<String, String>,
     next_instance_token: u64,
     entries: HashMap<String, ManagedDaemonEntry>,
 }
 
-/// Thread-safe coordinator owning BOTH app-managed local daemon registrations and their
-/// automatic reload scheduling state under a single authoritative mutex.
+/// Thread-safe coordinator owning BOTH app-managed daemon registrations (local & SSH) and
+/// their per-host automatic reload scheduling state under a single authoritative mutex.
 pub(crate) struct AutoReloadCoordinator {
     state: StdMutex<CoordinatorState>,
-    watcher_status: StdMutex<ConfigWatcherStatus>,
+    watcher_statuses: StdMutex<HashMap<String, ConfigWatcherStatus>>,
     wake: Arc<Notify>,
 }
 
 impl AutoReloadCoordinator {
     pub fn new(initial_status: ConfigWatcherStatus) -> Self {
+        let mut watcher_statuses = HashMap::new();
+        watcher_statuses.insert("local".to_string(), initial_status);
         Self {
             state: StdMutex::new(CoordinatorState {
-                latest_generation: 0,
+                host_generations: HashMap::new(),
+                host_fingerprints: HashMap::new(),
                 next_instance_token: 1,
                 entries: HashMap::new(),
             }),
-            watcher_status: StdMutex::new(initial_status),
+            watcher_statuses: StdMutex::new(watcher_statuses),
             wake: Arc::new(Notify::new()),
         }
     }
@@ -111,30 +116,50 @@ impl AutoReloadCoordinator {
     }
 
     pub fn watcher_status(&self) -> ConfigWatcherStatus {
-        self.watcher_status
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.watcher_status_for_host("local")
+            .unwrap_or_else(ConfigWatcherStatus::disabled)
     }
 
     pub fn set_watcher_status(&self, status: ConfigWatcherStatus) {
-        if let Ok(mut slot) = self.watcher_status.lock() {
-            *slot = status;
+        self.set_host_watcher_status("local", status);
+    }
+
+    pub fn watcher_status_for_host(&self, host_id: &str) -> Option<ConfigWatcherStatus> {
+        self.watcher_statuses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(host_id)
+            .cloned()
+    }
+
+    pub fn set_host_watcher_status(&self, host_id: &str, status: ConfigWatcherStatus) {
+        if let Ok(mut map) = self.watcher_statuses.lock() {
+            map.insert(host_id.to_string(), status);
         }
     }
 
+    #[allow(dead_code)]
     pub fn current_generation(&self) -> u64 {
+        self.current_generation_for_host("local")
+    }
+
+    pub fn current_generation_for_host(&self, host_id: &str) -> u64 {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .latest_generation
+            .host_generations
+            .get(host_id)
+            .copied()
+            .unwrap_or(0)
     }
 
-    /// Atomically registers a newly app-managed local daemon instance under the single mutex,
+    /// Atomically registers a newly app-managed daemon instance under the single mutex,
     /// allocating a fresh monotonic `instance_token`, resetting any prior scheduling state, and
-    /// marking it dirty immediately if a config generation settled after `gen_before_launch`.
+    /// marking it dirty immediately if a config generation settled on `host_id` after `gen_before_launch`.
+    #[allow(clippy::too_many_arguments)]
     pub fn register_managed(
         &self,
+        host_id: &str,
         session_key: &str,
         session_id: String,
         pid: Option<u32>,
@@ -149,12 +174,18 @@ impl AutoReloadCoordinator {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let token = state.next_instance_token;
             state.next_instance_token = state.next_instance_token.saturating_add(1);
+            let latest_for_host = state
+                .host_generations
+                .get(host_id)
+                .copied()
+                .unwrap_or(0);
             let dirty_generation =
-                (state.latest_generation > gen_before_launch).then_some(state.latest_generation);
+                (latest_for_host > gen_before_launch).then_some(latest_for_host);
             state.entries.insert(
                 session_key.to_string(),
                 ManagedDaemonEntry {
                     instance: ManagedDaemonInstance {
+                        host_id: host_id.to_string(),
                         instance_token: token,
                         session_id,
                         pid,
@@ -180,26 +211,149 @@ impl AutoReloadCoordinator {
         token
     }
 
-    /// Advances `latest_generation` and marks ONLY currently registered managed local daemon
-    /// instances dirty. Never creates, resurrects, or replaces entries.
+    /// Advances the local host's generation and marks ONLY currently registered managed local
+    /// daemon instances dirty. Never touches SSH daemons.
     pub fn on_config_generation(&self, gen: u64) {
+        self.on_config_generation_for_host("local", gen);
+    }
+
+    /// Advances `host_id`'s generation to at least `gen` and marks ONLY currently registered
+    /// managed daemon instances belonging to `host_id` dirty. Never creates, resurrects,
+    /// replaces, or touches entries belonging to any other host.
+    pub fn on_config_generation_for_host(&self, host_id: &str, gen: u64) {
         let should_wake = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.latest_generation = state.latest_generation.max(gen);
+            let slot = state
+                .host_generations
+                .entry(host_id.to_string())
+                .or_insert(0);
+            *slot = (*slot).max(gen);
+            let effective_gen = *slot;
+            let mut marked_any = false;
             for entry in state.entries.values_mut() {
-                if entry.schedule.dirty_generation.is_none_or(|cur| gen > cur) {
-                    entry.schedule.dirty_generation = Some(gen);
+                if entry.instance.host_id != host_id {
+                    continue;
+                }
+                if entry
+                    .schedule
+                    .dirty_generation
+                    .is_none_or(|cur| effective_gen > cur)
+                {
+                    entry.schedule.dirty_generation = Some(effective_gen);
                     entry.schedule.retry_count = 0;
                     entry.schedule.next_retry_at = None;
+                    marked_any = true;
                 }
             }
-            !state.entries.is_empty()
+            marked_any
         };
         if should_wake {
             self.wake.notify_one();
+        }
+    }
+
+    /// Handles a live remote `ConfigChanged` event for `host_id`: records the latest
+    /// fingerprint (if supplied), increments `host_id`'s config generation, and marks ONLY
+    /// managed daemons on `host_id` dirty.
+    pub fn on_remote_config_changed(&self, host_id: &str, fingerprint: Option<&str>) -> u64 {
+        let (next_gen, should_wake) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(fp) = fingerprint {
+                state
+                    .host_fingerprints
+                    .insert(host_id.to_string(), fp.to_string());
+            }
+            let slot = state
+                .host_generations
+                .entry(host_id.to_string())
+                .or_insert(0);
+            *slot = slot.saturating_add(1);
+            let effective_gen = *slot;
+            let mut marked_any = false;
+            for entry in state.entries.values_mut() {
+                if entry.instance.host_id != host_id {
+                    continue;
+                }
+                entry.schedule.dirty_generation = Some(effective_gen);
+                entry.schedule.retry_count = 0;
+                entry.schedule.next_retry_at = None;
+                marked_any = true;
+            }
+            (effective_gen, marked_any)
+        };
+        if should_wake {
+            self.wake.notify_one();
+        }
+        next_gen
+    }
+
+    /// Observes a config fingerprint reported on initial connect or reconnect for `host_id`.
+    ///
+    /// - First observation establishes the baseline without triggering a reload (`false`).
+    /// - Matching fingerprint on reconnect is a no-op (`false`).
+    /// - Different fingerprint on reconnect catches offline edits: updates the stored
+    ///   fingerprint, increments `host_id`'s generation, and marks ONLY `host_id`'s managed
+    ///   daemons dirty (`true`).
+    pub fn observe_host_fingerprint(&self, host_id: &str, fingerprint: &str) -> bool {
+        let (changed, should_wake) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match state.host_fingerprints.get(host_id) {
+                None => {
+                    state
+                        .host_fingerprints
+                        .insert(host_id.to_string(), fingerprint.to_string());
+                    (false, false)
+                }
+                Some(prev) if prev == fingerprint => (false, false),
+                Some(_) => {
+                    state
+                        .host_fingerprints
+                        .insert(host_id.to_string(), fingerprint.to_string());
+                    let slot = state
+                        .host_generations
+                        .entry(host_id.to_string())
+                        .or_insert(0);
+                    *slot = slot.saturating_add(1);
+                    let effective_gen = *slot;
+                    let mut marked_any = false;
+                    for entry in state.entries.values_mut() {
+                        if entry.instance.host_id != host_id {
+                            continue;
+                        }
+                        entry.schedule.dirty_generation = Some(effective_gen);
+                        entry.schedule.retry_count = 0;
+                        entry.schedule.next_retry_at = None;
+                        marked_any = true;
+                    }
+                    (true, marked_any)
+                }
+            }
+        };
+        if should_wake {
+            self.wake.notify_one();
+        }
+        changed
+    }
+
+    /// Clears cached fingerprint and watcher status for a removed SSH host.
+    pub fn clear_host_config_state(&self, host_id: &str) {
+        if host_id == "local" {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            state.host_fingerprints.remove(host_id);
+        }
+        if let Ok(mut statuses) = self.watcher_statuses.lock() {
+            statuses.remove(host_id);
         }
     }
 
@@ -594,7 +748,15 @@ mod tests {
     #[test]
     fn coordinator_generation_confirmation_and_retry_bounds() {
         let coord = AutoReloadCoordinator::new(ConfigWatcherStatus::disabled());
-        let tok = coord.register_managed("local:s1", "s1".into(), Some(100), Some(8000), None, 0);
+        let tok = coord.register_managed(
+            "local",
+            "local:s1",
+            "s1".into(),
+            Some(100),
+            Some(8000),
+            None,
+            0,
+        );
         coord.on_config_generation(1);
         assert_eq!(coord.dirty_generation_for("local:s1", tok), Some(1));
         assert_eq!(coord.current_generation(), 1);
@@ -650,5 +812,71 @@ mod tests {
         );
         assert_eq!(coord.pending_origin("local:s1"), PendingReloadOrigin::None);
         assert!(!coord.has_any_active_dirty());
+    }
+
+    #[test]
+    fn coordinator_isolates_generations_and_fingerprints_per_host() {
+        let coord = AutoReloadCoordinator::new(ConfigWatcherStatus::disabled());
+        let tok_local = coord.register_managed(
+            "local",
+            "local:s1",
+            "s1".into(),
+            Some(100),
+            Some(8000),
+            None,
+            0,
+        );
+        let tok_a = coord.register_managed(
+            "ssh:host-a",
+            "ssh:host-a:s2",
+            "s2".into(),
+            Some(200),
+            Some(8001),
+            None,
+            0,
+        );
+        let tok_b = coord.register_managed(
+            "ssh:host-b",
+            "ssh:host-b:s3",
+            "s3".into(),
+            Some(300),
+            Some(8002),
+            None,
+            0,
+        );
+
+        // Baseline fingerprints do not trigger reloads.
+        assert!(!coord.observe_host_fingerprint("ssh:host-a", "fp-a-1"));
+        assert!(!coord.observe_host_fingerprint("ssh:host-b", "fp-b-1"));
+        assert_eq!(coord.dirty_generation_for("local:s1", tok_local), None);
+        assert_eq!(coord.dirty_generation_for("ssh:host-a:s2", tok_a), None);
+        assert_eq!(coord.dirty_generation_for("ssh:host-b:s3", tok_b), None);
+
+        // Editing Host A marks ONLY Host A dirty.
+        let gen_a = coord.on_remote_config_changed("ssh:host-a", Some("fp-a-2"));
+        assert_eq!(gen_a, 1);
+        assert_eq!(coord.current_generation_for_host("ssh:host-a"), 1);
+        assert_eq!(coord.current_generation_for_host("ssh:host-b"), 0);
+        assert_eq!(coord.current_generation_for_host("local"), 0);
+        assert_eq!(coord.dirty_generation_for("ssh:host-a:s2", tok_a), Some(1));
+        assert_eq!(coord.dirty_generation_for("ssh:host-b:s3", tok_b), None);
+        assert_eq!(coord.dirty_generation_for("local:s1", tok_local), None);
+
+        // Reconnect with same fingerprint for Host A is a no-op.
+        assert!(!coord.observe_host_fingerprint("ssh:host-a", "fp-a-2"));
+        assert_eq!(coord.current_generation_for_host("ssh:host-a"), 1);
+
+        // Offline edit on Host A caught via fingerprint mismatch on reconnect.
+        assert!(coord.observe_host_fingerprint("ssh:host-a", "fp-a-3"));
+        assert_eq!(coord.current_generation_for_host("ssh:host-a"), 2);
+        assert_eq!(coord.dirty_generation_for("ssh:host-a:s2", tok_a), Some(2));
+        assert_eq!(coord.dirty_generation_for("ssh:host-b:s3", tok_b), None);
+        assert_eq!(coord.dirty_generation_for("local:s1", tok_local), None);
+
+        // Editing local config marks ONLY local dirty.
+        coord.on_config_generation(1);
+        assert_eq!(coord.dirty_generation_for("local:s1", tok_local), Some(1));
+        assert_eq!(coord.dirty_generation_for("ssh:host-a:s2", tok_a), Some(2));
+        assert_eq!(coord.dirty_generation_for("ssh:host-b:s3", tok_b), None);
     }
 }

@@ -2168,6 +2168,7 @@ mod tests {
             alias: "devbox".to_string(),
             polytoken_bin: None,
             data_path: None,
+            config_path: None,
         };
         helpers
             .register_client("ssh:devbox", helper_client, None, Some(cfg.clone()))

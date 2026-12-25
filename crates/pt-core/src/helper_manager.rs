@@ -16,8 +16,9 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use pt_bridge::{
-    AppendPromptHistoryResponse, ArtifactEntry, FsWatchEvent, FsWatchEventKind, FsWatchResponse,
-    PromptHistoryResponse, RpcError, SshHostConfig, TerminalAttachResponse, TerminalInfo,
+    AppendPromptHistoryResponse, ArtifactEntry, ConfigWatcherStatus, FsWatchEvent,
+    FsWatchEventKind, FsWatchResponse, PromptHistoryResponse, RpcError, SshHostConfig,
+    TerminalAttachResponse, TerminalInfo,
 };
 use pt_fleet::{ExportSessionFormat, FleetError, HostFsError, SshRunner};
 use pt_host::{
@@ -101,6 +102,37 @@ pub(crate) enum RemoteExportError {
     Failed(String),
 }
 
+/// Remote config-watch and environment events surfaced by [`HelperManager`] to `pt-core`.
+#[derive(Debug, Clone)]
+pub(crate) enum RemoteConfigEvent {
+    /// Initial or reconnected config watch started on `host_id`.
+    WatchStarted {
+        host_id: String,
+        status: ConfigWatcherStatus,
+        fingerprint: Option<String>,
+    },
+    /// Live config file change event pushed by `pt-ssh-helper`.
+    ConfigChanged {
+        host_id: String,
+        #[allow(dead_code)]
+        config_path: Option<String>,
+        #[allow(dead_code)]
+        generation: u64,
+        fingerprint: Option<String>,
+    },
+    /// Remote config watcher status update (active/failed).
+    WatchStatus {
+        host_id: String,
+        status: ConfigWatcherStatus,
+    },
+    /// Helper connected and reported remote environment metadata (including `config_root`).
+    EnvInfo {
+        host_id: String,
+        env_info: RemoteHelperEnvInfo,
+    },
+}
+
+pub(crate) type RemoteConfigEventHandler = Arc<dyn Fn(RemoteConfigEvent) + Send + Sync>;
 /// Errors returned when obtaining or launching a per-host [`HelperClient`].
 #[derive(Debug, Error)]
 pub enum HelperConnectError {
@@ -704,7 +736,8 @@ struct RemoteHistoryTask {
 }
 
 /// Per-host registry managing lazy connections to `pt-ssh-helper --stdio`,
-/// event forwarding, remote watch lifecycle/re-arming across reconnects, and remote PTYs.
+/// event forwarding, remote watch lifecycle/re-arming across reconnects, remote config
+/// watching, and remote PTYs.
 pub(crate) struct HelperManager {
     ssh_runner: Arc<dyn SshRunner>,
     streams: StreamHub,
@@ -717,6 +750,11 @@ pub(crate) struct HelperManager {
     remote_watches: StdMutex<RemoteWatchRegistry>,
     remote_ptys: Arc<RemotePtyRegistry>,
     remote_history_queues: StdMutex<HashMap<(String, String), mpsc::Sender<RemoteHistoryTask>>>,
+    /// SSH `host_id`s with active remote config watching enabled, mapped to optional debounce override.
+    config_watch_hosts: StdMutex<HashMap<String, Option<u64>>>,
+    /// Last connection generation and status on which `ConfigWatchStart` was armed for `host_id`.
+    config_watch_armed_gen: StdMutex<HashMap<String, (u64, ConfigWatcherStatus)>>,
+    remote_config_handler: StdMutex<Option<RemoteConfigEventHandler>>,
     shutting_down: AtomicBool,
 }
 
@@ -743,6 +781,9 @@ impl HelperManager {
             remote_watches: StdMutex::new(RemoteWatchRegistry::default()),
             remote_ptys,
             remote_history_queues: StdMutex::new(HashMap::new()),
+            config_watch_hosts: StdMutex::new(HashMap::new()),
+            config_watch_armed_gen: StdMutex::new(HashMap::new()),
+            remote_config_handler: StdMutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -758,6 +799,23 @@ impl HelperManager {
         }
     }
 
+    pub(crate) fn set_remote_config_handler(&self, handler: RemoteConfigEventHandler) {
+        *self
+            .remote_config_handler
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handler);
+    }
+
+    fn emit_remote_config_event(&self, event: RemoteConfigEvent) {
+        let handler = self
+            .remote_config_handler
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(handler) = handler {
+            handler(event);
+        }
+    }
     fn slot_for(&self, host_id: &str) -> Arc<AsyncMutex<HostHelperSlot>> {
         let mut slots = self
             .slots
@@ -874,7 +932,7 @@ impl HelperManager {
             .request_with_timeout(
                 pt_host::ControlRequest::Hello {
                     client_protocol_version: HELPER_PROTOCOL_VERSION,
-                    config_path_override: None,
+                    config_path_override: cfg.config_path.clone(),
                 },
                 Some(self.timeouts.connect),
             )
@@ -942,7 +1000,13 @@ impl HelperManager {
             slot.last_config = Some(cfg);
         }
         slot.client = Some(client.clone());
-        slot.env_info = env_info;
+        slot.env_info = env_info.clone();
+        if let Some(info) = env_info {
+            self.emit_remote_config_event(RemoteConfigEvent::EnvInfo {
+                host_id: host_id.to_string(),
+                env_info: info,
+            });
+        }
 
         self.live_clients
             .lock()
@@ -950,7 +1014,7 @@ impl HelperManager {
             .insert(host_id.to_string(), client.clone());
 
         // Subscribe to helper events BEFORE re-arming watches or returning the client
-        // so no watch or PTY events are missed.
+        // so no watch, config-watch, or PTY events are missed.
         let events_rx = client.subscribe_events();
         let closed_rx = client.subscribe_closed();
         let weak = Arc::downgrade(self);
@@ -974,7 +1038,7 @@ impl HelperManager {
         }
 
         // Abort any stale re-arm task from a previous generation and start a fresh one
-        // if this host currently has active watches.
+        // if this host currently has active FS watches or remote config watching enabled.
         if let Some(old_rearm) = self
             .rearm_tasks
             .lock()
@@ -983,20 +1047,32 @@ impl HelperManager {
         {
             old_rearm.abort();
         }
-        if self.has_active_watches(host_id) {
+        if self.has_active_watches(host_id) || self.has_config_watch(host_id) {
             let mgr = Arc::clone(self);
             let rearm_host = host_id.to_string();
             let rearm_client = client;
+            let rearm_cfg = slot.last_config.clone();
             let rearm_handle = tokio::spawn(async move {
-                mgr.rearm_watches_for_host(&rearm_host, generation, &rearm_client)
-                    .await;
+                if mgr.has_active_watches(&rearm_host) {
+                    mgr.rearm_watches_for_host(&rearm_host, generation, &rearm_client)
+                        .await;
+                }
+                if mgr.has_config_watch(&rearm_host) {
+                    let _ = mgr
+                        .arm_config_watch_for_host(
+                            &rearm_host,
+                            &rearm_client,
+                            generation,
+                            rearm_cfg.as_ref(),
+                        )
+                        .await;
+                }
             });
             self.rearm_tasks
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(host_id.to_string(), rearm_handle);
         }
-
         generation
     }
 
@@ -1068,7 +1144,15 @@ impl HelperManager {
         {
             handle.abort();
         }
+        self.config_watch_armed_gen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(host_id);
         if drain_watches {
+            self.config_watch_hosts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(host_id);
             self.drain_watches_for_host(host_id, "host_removed");
         } else {
             self.clear_remote_watch_ids(host_id);
@@ -1156,7 +1240,7 @@ impl HelperManager {
     > {
         Box::pin(async move {
             if self.shutting_down.load(Ordering::Acquire)
-                || !self.has_active_watches(host_id)
+                || (!self.has_active_watches(host_id) && !self.has_config_watch(host_id))
                 || !self.is_host_configured(host_id, cfg)
             {
                 self.clear_reconnect_active(host_id, expected_generation)
@@ -1168,7 +1252,9 @@ impl HelperManager {
             if slot.generation != expected_generation || slot.manual_disconnect {
                 return Ok(true);
             }
-            if !self.is_host_configured(host_id, cfg) || !self.has_active_watches(host_id) {
+            if !self.is_host_configured(host_id, cfg)
+                || (!self.has_active_watches(host_id) && !self.has_config_watch(host_id))
+            {
                 slot.reconnect_active = false;
                 return Ok(false);
             }
@@ -1194,7 +1280,7 @@ impl HelperManager {
             // Reject stale activation if host was removed or shutdown started mid-connect.
             if self.shutting_down.load(Ordering::Acquire)
                 || !self.is_host_configured(host_id, cfg)
-                || !self.has_active_watches(host_id)
+                || (!self.has_active_watches(host_id) && !self.has_config_watch(host_id))
             {
                 client.close();
                 slot.reconnect_active = false;
@@ -1244,6 +1330,13 @@ impl HelperManager {
                     .values()
                     .map(|e| e.host_id.clone()),
             );
+            ids.extend(
+                self.config_watch_hosts
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .keys()
+                    .cloned(),
+            );
             ids
         };
 
@@ -1255,6 +1348,10 @@ impl HelperManager {
             let mut slot = slot_lock.lock().await;
             match matching_cfg {
                 None => {
+                    self.config_watch_hosts
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&host_id);
                     self.evict_slot_locked(&host_id, &mut slot, true, true);
                 }
                 Some(cfg) => {
@@ -1343,6 +1440,14 @@ impl HelperManager {
         }
 
         self.remote_history_queues
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.config_watch_hosts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.config_watch_armed_gen
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
@@ -2364,6 +2469,136 @@ impl HelperManager {
             .any(|e| e.host_id == host_id)
     }
 
+    // ========================================================================
+    // Remote Config Watching (H11)
+    // ========================================================================
+
+    pub(crate) fn has_config_watch(&self, host_id: &str) -> bool {
+        self.config_watch_hosts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(host_id)
+    }
+
+    /// Enable and arm remote config watching for `host_id`.
+    ///
+    /// Connects to the host's helper if needed, starts `ConfigWatchStart`, and emits
+    /// [`RemoteConfigEvent::WatchStarted`] with the initial/reconnected fingerprint.
+    /// If the host is unreachable or has no helper, returns `Err` without emitting any
+    /// config change event (unreachable = unknown, never changed).
+    pub(crate) async fn start_config_watch(
+        self: &Arc<Self>,
+        host_id: &str,
+        config: Option<&SshHostConfig>,
+        debounce_ms: Option<u64>,
+    ) -> Result<ConfigWatcherStatus, HelperConnectError> {
+        self.config_watch_hosts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(host_id.to_string(), debounce_ms);
+
+        let (client, generation) = self.get_or_connect_with_gen(host_id, config).await?;
+        match self
+            .arm_config_watch_for_host(host_id, &client, generation, config)
+            .await
+        {
+            Ok(Some(status)) => Ok(status),
+            Ok(None) => Ok(ConfigWatcherStatus::disabled()),
+            Err(err) => Err(HelperConnectError::Transport {
+                host_id: host_id.to_string(),
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    /// Stop remote config watching for `host_id` and notify the helper if connected.
+    #[allow(dead_code)]
+    pub(crate) async fn stop_config_watch(&self, host_id: &str) {
+        self.config_watch_hosts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(host_id);
+        self.config_watch_armed_gen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(host_id);
+        if let Some(client) = self.live_client(host_id) {
+            if !client.is_closed() {
+                let _ = client.request(ControlRequest::ConfigWatchStop).await;
+            }
+        }
+    }
+
+    async fn arm_config_watch_for_host(
+        &self,
+        host_id: &str,
+        client: &HelperClient,
+        generation: u64,
+        config: Option<&SshHostConfig>,
+    ) -> Result<Option<ConfigWatcherStatus>, HelperClientError> {
+        let debounce_ms = {
+            let hosts = self
+                .config_watch_hosts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match hosts.get(host_id) {
+                Some(&d) => d,
+                None => return Ok(None),
+            }
+        };
+        {
+            let armed = self
+                .config_watch_armed_gen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((armed_gen, status)) = armed.get(host_id) {
+                if *armed_gen == generation {
+                    return Ok(Some(status.clone()));
+                }
+            }
+        }
+
+        let resp = client
+            .request(ControlRequest::ConfigWatchStart {
+                config_path_override: config.and_then(|c| c.config_path.clone()),
+                debounce_ms,
+            })
+            .await?;
+
+        match resp {
+            ControlResponse::ConfigWatchStarted {
+                status,
+                fingerprint,
+            } => {
+                self.config_watch_armed_gen
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(host_id.to_string(), (generation, status.clone()));
+                self.emit_remote_config_event(RemoteConfigEvent::WatchStarted {
+                    host_id: host_id.to_string(),
+                    status: status.clone(),
+                    fingerprint,
+                });
+                Ok(Some(status))
+            }
+            ControlResponse::ConfigWatchStatus(status) => {
+                self.config_watch_armed_gen
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(host_id.to_string(), (generation, status.clone()));
+                self.emit_remote_config_event(RemoteConfigEvent::WatchStarted {
+                    host_id: host_id.to_string(),
+                    status: status.clone(),
+                    fingerprint: None,
+                });
+                Ok(Some(status))
+            }
+            _ => Err(HelperClientError::UnexpectedResponse {
+                expected: "ConfigWatchStarted",
+            }),
+        }
+    }
+
     fn clear_remote_watch_ids(&self, host_id: &str) {
         let mut reg = self
             .remote_watches
@@ -2696,16 +2931,61 @@ async fn run_host_event_pump(
                             exit_code,
                         );
                     }
-                    _ => {}
+                    HelperEvent::ConfigChanged {
+                        config_path,
+                        generation: cfg_gen,
+                        fingerprint,
+                    } => {
+                        manager.emit_remote_config_event(RemoteConfigEvent::ConfigChanged {
+                            host_id: host_id.clone(),
+                            config_path,
+                            generation: cfg_gen,
+                            fingerprint,
+                        });
+                    }
+                    HelperEvent::ConfigWatchStatus { status } => {
+                        manager.emit_remote_config_event(RemoteConfigEvent::WatchStatus {
+                            host_id: host_id.clone(),
+                            status,
+                        });
+                    }
                 }
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 // Never drop watcher events silently on broadcast lag: emit rescan for
-                // every active remote watch on this host.
+                // every active remote watch on this host and refresh config fingerprint.
                 let Some(manager) = weak.upgrade() else {
                     return;
                 };
                 manager.push_rescan_all_for_host(&host_id);
+                if manager.has_config_watch(&host_id) {
+                    if let Some(client) = manager.live_client(&host_id) {
+                        let weak_mgr = Arc::downgrade(&manager);
+                        let host_for_fp = host_id.clone();
+                        tokio::spawn(async move {
+                            if let Ok(ControlResponse::ConfigFingerprint {
+                                config_path,
+                                fingerprint,
+                            }) = client
+                                .request(ControlRequest::ConfigFingerprint {
+                                    config_path_override: None,
+                                })
+                                .await
+                            {
+                                if let Some(mgr) = weak_mgr.upgrade() {
+                                    let status = config_path
+                                        .map(ConfigWatcherStatus::active)
+                                        .unwrap_or_else(ConfigWatcherStatus::disabled);
+                                    mgr.emit_remote_config_event(RemoteConfigEvent::WatchStarted {
+                                        host_id: host_for_fp,
+                                        status,
+                                        fingerprint,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                }
             }
             Err(broadcast::error::RecvError::Closed) => break,
         }
@@ -2744,11 +3024,18 @@ async fn run_host_event_pump(
             rearm.abort();
         }
         manager.clear_remote_watch_ids(&host_id);
+        manager
+            .config_watch_armed_gen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&host_id);
         let cfg = slot
             .last_config
             .clone()
             .filter(|c| manager.is_host_configured(&host_id, c));
-        if manager.has_active_watches(&host_id) && cfg.is_some() {
+        if (manager.has_active_watches(&host_id) || manager.has_config_watch(&host_id))
+            && cfg.is_some()
+        {
             slot.reconnect_active = true;
             cfg
         } else {
@@ -2778,7 +3065,7 @@ async fn run_host_reconnect_loop(
             return;
         };
         if manager.shutting_down.load(Ordering::Acquire)
-            || !manager.has_active_watches(&host_id)
+            || (!manager.has_active_watches(&host_id) && !manager.has_config_watch(&host_id))
             || !manager.is_host_configured(&host_id, &cfg)
         {
             manager.clear_reconnect_active(&host_id, generation).await;
@@ -3092,6 +3379,7 @@ mod tests {
             alias: alias.to_string(),
             data_path: data_path.map(str::to_string),
             polytoken_bin: None,
+            config_path: None,
         }
     }
 
@@ -3416,6 +3704,7 @@ mod tests {
             alias: "devbox".to_string(),
             polytoken_bin: None,
             data_path: None,
+            config_path: None,
         };
         manager
             .register_client("ssh:devbox", client, None, Some(cfg.clone()))

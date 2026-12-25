@@ -12,18 +12,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use pt_bridge::{FsWatchEvent, RpcError, StreamFrame};
+use pt_bridge::{ConfigWatcherStatus, FsWatchEvent, RpcError, StreamFrame};
 use pt_fleet::{
     expand_tilde_local, home_dir, resolve_polytoken_config_root, HostFs, LocalHostFs,
-    REMOTE_PATH_EXPORT_PREFIX,
+    ResolvedPolytokenConfig, REMOTE_PATH_EXPORT_PREFIX,
 };
 use pt_host::prompt_history::PROMPT_HISTORY_DIR_NAME;
 use pt_host::{
-    read_frame, resolve_artifact_policy, resolve_subasset, write_ready_marker, ArtifactPolicyError,
-    ArtifactResolutionRequest, ControlRequest, ControlResponse, Frame, FrameKind, FrameWriter,
-    FsWatcherManager, HelperEvent, HelperWireError, LocalAttachmentWriter, OutboundStreamSender,
-    PromptHistoryStore, ProtocolError, PtyManager, ResolveTranscriptOptions, StreamHub,
-    StreamSubscription, SubassetError, WriteQueueError, BULK_CHUNK_BYTES,
+    compute_config_fingerprint, read_frame, resolve_artifact_policy, resolve_subasset,
+    write_ready_marker, ArtifactPolicyError, ArtifactResolutionRequest, ConfigWatcherHandle,
+    ControlRequest, ControlResponse, Frame, FrameKind, FrameWriter, FsWatcherManager, HelperEvent,
+    HelperWireError, LocalAttachmentWriter, OutboundStreamSender, PromptHistoryStore,
+    ProtocolError, PtyManager, ResolveTranscriptOptions, StreamHub, StreamSubscription,
+    SubassetError, WriteQueueError, BULK_CHUNK_BYTES, DEFAULT_CONFIG_WATCH_DEBOUNCE,
     DEFAULT_STREAM_WINDOW_BYTES, HELPER_PROTOCOL_VERSION, MAX_ARTIFACT_BYTES, MAX_FRAME_BYTES,
     MAX_IN_FLIGHT_REQUESTS, STREAM_WINDOW_LOW_WATER,
 };
@@ -144,12 +145,30 @@ struct PendingWatchForwarder {
     sub: StreamSubscription,
 }
 
+struct PendingConfigWatcher {
+    handle: ConfigWatcherHandle,
+    events_rx: mpsc::UnboundedReceiver<HelperEvent>,
+}
+
+struct ActiveConfigWatcher {
+    handle: ConfigWatcherHandle,
+    forwarder: JoinHandle<()>,
+}
+
+impl ActiveConfigWatcher {
+    fn stop(self) {
+        self.forwarder.abort();
+        drop(self.handle);
+    }
+}
+
 struct RequestOutcome {
     response: ControlResponse,
     pty_cleanup: Option<PtyCleanupGuard>,
     watch_cleanup: Option<WatchCleanupGuard>,
     watch_forwarder: Option<PendingWatchForwarder>,
     pty_stream: Option<(String, StreamSubscription)>,
+    config_watcher: Option<PendingConfigWatcher>,
 }
 
 impl RequestOutcome {
@@ -160,6 +179,7 @@ impl RequestOutcome {
             watch_cleanup: None,
             watch_forwarder: None,
             pty_stream: None,
+            config_watcher: None,
         }
     }
 
@@ -186,6 +206,7 @@ struct ServerState {
     pty_manager: Arc<PtyManager>,
     fs_watchers: Arc<FsWatcherManager>,
     watch_forwarders: Mutex<HashMap<String, JoinHandle<()>>>,
+    config_watcher: Mutex<Option<ActiveConfigWatcher>>,
     default_config_path_override: Mutex<Option<PathBuf>>,
 }
 
@@ -219,6 +240,7 @@ impl ServerState {
             pty_manager,
             fs_watchers,
             watch_forwarders: Mutex::new(HashMap::new()),
+            config_watcher: Mutex::new(None),
             default_config_path_override: Mutex::new(None),
         }
     }
@@ -278,7 +300,10 @@ impl ServerState {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
     }
 
-    fn prompt_history_store(&self, config_path_override: Option<&str>) -> PromptHistoryStore {
+    fn resolve_config_root(
+        &self,
+        config_path_override: Option<&str>,
+    ) -> Option<ResolvedPolytokenConfig> {
         let effective_override = config_path_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -289,9 +314,50 @@ impl ServerState {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone()
             });
-        let base_dir = resolve_polytoken_config_root(effective_override.as_deref(), None)
+        resolve_polytoken_config_root(effective_override.as_deref(), None)
+    }
+
+    fn prompt_history_store(&self, config_path_override: Option<&str>) -> PromptHistoryStore {
+        let base_dir = self
+            .resolve_config_root(config_path_override)
             .map(|cfg| cfg.config_dir.join(PROMPT_HISTORY_DIR_NAME));
         PromptHistoryStore::new(base_dir)
+    }
+
+    fn install_config_watcher(&self, pending: PendingConfigWatcher) {
+        let writer = self.writer.clone();
+        let mut events_rx = pending.events_rx;
+        let forwarder = tokio::spawn(async move {
+            while let Some(event) = events_rx.recv().await {
+                if let Ok(wire_frame) = Frame::json(FrameKind::Event, 0, &event) {
+                    if writer.send_high(wire_frame).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let prev = self
+            .config_watcher
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .replace(ActiveConfigWatcher {
+                handle: pending.handle,
+                forwarder,
+            });
+        if let Some(prev) = prev {
+            tokio::task::spawn_blocking(move || prev.stop());
+        }
+    }
+
+    fn stop_config_watcher_async(&self) {
+        let prev = self
+            .config_watcher
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(prev) = prev {
+            tokio::task::spawn_blocking(move || prev.stop());
+        }
     }
     fn register_inbound_stream(&self, stream_id: u64) -> mpsc::Receiver<InboundStreamEvent> {
         let (tx, rx) = mpsc::channel(INBOUND_UPLOAD_QUEUE_CAPACITY);
@@ -391,6 +457,14 @@ impl ServerState {
         }
         // Drop all active OS watches and join their debounce threads before exiting.
         let _ = self.fs_watchers.stop_all();
+        if let Some(cfg_watcher) = self
+            .config_watcher
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            cfg_watcher.stop();
+        }
         let pty_forwarders = {
             let mut guard = self
                 .pty_forwarders
@@ -624,13 +698,17 @@ async fn handle_inbound_frame(state: &Arc<ServerState>, frame: Frame) {
                     match result {
                         Ok(mut outcome) => {
                             let watch_forwarder = outcome.watch_forwarder.take();
+                            let config_watcher = outcome.config_watcher.take();
                             send_control_response(&state_clone.writer, req_id, &outcome.response)
                                 .await;
-                            // Spawn watch and PTY event forwarding strictly after the control
-                            // response is queued on the FIFO high-priority writer so events
-                            // always follow the start/spawn reply.
+                            // Spawn watch, config-watch, and PTY event forwarding strictly after
+                            // the control response is queued on the FIFO high-priority writer so
+                            // events always follow the start/spawn reply.
                             if let Some(pending) = watch_forwarder {
                                 state_clone.spawn_watch_forwarder(pending);
+                            }
+                            if let Some(pending_cfg) = config_watcher {
+                                state_clone.install_config_watcher(pending_cfg);
                             }
                             if let Some((terminal_id, sub)) = outcome.pty_stream {
                                 state_clone.spawn_pty_forwarder(terminal_id, sub);
@@ -1045,6 +1123,7 @@ async fn dispatch_request(
                 watch_cleanup: Some(watch_cleanup),
                 watch_forwarder: Some(PendingWatchForwarder { watch_id, sub }),
                 pty_stream: None,
+                config_watcher: None,
             })
         }
         ControlRequest::FsWatchUpdate { watch_id, paths } => {
@@ -1114,6 +1193,7 @@ async fn dispatch_request(
                 watch_cleanup: None,
                 watch_forwarder: None,
                 pty_stream: Some((terminal_id, sub)),
+                config_watcher: None,
             })
         }
         ControlRequest::PtyAttach { terminal_id } => {
@@ -1733,9 +1813,111 @@ async fn dispatch_request(
                 }
             }
         }
-        other => Err(HelperWireError::Unsupported {
-            message: format!("helper operation not implemented in this slice: {other:?}"),
-        }),
+        ControlRequest::ConfigWatchStart {
+            config_path_override,
+            debounce_ms,
+        } => {
+            let resolved = state.resolve_config_root(config_path_override.as_deref());
+            let Some(resolved) = resolved else {
+                state.stop_config_watcher_async();
+                return Ok(RequestOutcome::ok(ControlResponse::ConfigWatchStarted {
+                    status: ConfigWatcherStatus::disabled(),
+                    fingerprint: None,
+                }));
+            };
+            let debounce = debounce_ms
+                .map(|ms| Duration::from_millis(ms.max(10)))
+                .unwrap_or(DEFAULT_CONFIG_WATCH_DEBOUNCE);
+            let config_path_str = resolved.config_file.to_string_lossy().into_owned();
+            let (events_tx, events_rx) = mpsc::unbounded_channel::<HelperEvent>();
+            let gen_tx = events_tx.clone();
+            let gen_path = config_path_str.clone();
+            let status_tx = events_tx;
+
+            let started = tokio::task::spawn_blocking(move || {
+                if cancel_flag.load(Ordering::Acquire) {
+                    return Err(HelperWireError::Cancelled {
+                        message: "ConfigWatchStart cancelled before creation".to_string(),
+                    });
+                }
+                let initial_fingerprint = compute_config_fingerprint(&resolved.config_file);
+                let watcher_res = ConfigWatcherHandle::start_with_fingerprint(
+                    resolved.config_dir,
+                    resolved.config_file,
+                    debounce,
+                    move |generation, fingerprint| {
+                        let _ = gen_tx.send(HelperEvent::ConfigChanged {
+                            config_path: Some(gen_path.clone()),
+                            generation,
+                            fingerprint: Some(fingerprint),
+                        });
+                    },
+                    move |status| {
+                        let _ = status_tx.send(HelperEvent::ConfigWatchStatus { status });
+                    },
+                );
+                if cancel_flag.load(Ordering::Acquire) {
+                    drop(watcher_res);
+                    return Err(HelperWireError::Cancelled {
+                        message: "ConfigWatchStart cancelled during creation".to_string(),
+                    });
+                }
+                Ok::<_, HelperWireError>((initial_fingerprint, watcher_res))
+            })
+            .await
+            .map_err(|err| HelperWireError::Internal {
+                message: err.to_string(),
+            })??;
+
+            let (initial_fingerprint, watcher_res) = started;
+            match watcher_res {
+                Ok(handle) => Ok(RequestOutcome {
+                    response: ControlResponse::ConfigWatchStarted {
+                        status: ConfigWatcherStatus::active(config_path_str),
+                        fingerprint: Some(initial_fingerprint),
+                    },
+                    pty_cleanup: None,
+                    watch_cleanup: None,
+                    watch_forwarder: None,
+                    pty_stream: None,
+                    config_watcher: Some(PendingConfigWatcher { handle, events_rx }),
+                }),
+                Err(err_msg) => {
+                    state.stop_config_watcher_async();
+                    Ok(RequestOutcome::ok(ControlResponse::ConfigWatchStarted {
+                        status: ConfigWatcherStatus::failed(Some(config_path_str), err_msg),
+                        fingerprint: Some(initial_fingerprint),
+                    }))
+                }
+            }
+        }
+        ControlRequest::ConfigWatchStop => {
+            state.stop_config_watcher_async();
+            Ok(RequestOutcome::ok(ControlResponse::Ok))
+        }
+        ControlRequest::ConfigFingerprint {
+            config_path_override,
+        } => {
+            let resolved = state.resolve_config_root(config_path_override.as_deref());
+            let Some(resolved) = resolved else {
+                return Ok(RequestOutcome::ok(ControlResponse::ConfigFingerprint {
+                    config_path: None,
+                    fingerprint: None,
+                }));
+            };
+            let config_path_str = resolved.config_file.to_string_lossy().into_owned();
+            let fingerprint = tokio::task::spawn_blocking(move || {
+                compute_config_fingerprint(&resolved.config_file)
+            })
+            .await
+            .map_err(|err| HelperWireError::Internal {
+                message: err.to_string(),
+            })?;
+            Ok(RequestOutcome::ok(ControlResponse::ConfigFingerprint {
+                config_path: Some(config_path_str),
+                fingerprint: Some(fingerprint),
+            }))
+        }
     }
 }
 

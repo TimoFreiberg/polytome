@@ -1779,6 +1779,7 @@ mod tests {
             alias: "devbox".to_string(),
             data_path: None,
             polytoken_bin: None,
+            config_path: None,
         };
         let provider = SshHostProvider::new(config, runner);
         let err = provider
@@ -1907,6 +1908,7 @@ mod tests {
                 alias: "tilde-box".to_string(),
                 data_path: None,
                 polytoken_bin: None,
+                config_path: None,
             },
             runner,
         );
@@ -2188,6 +2190,7 @@ mod tests {
                 alias: "tunnel-host".to_string(),
                 data_path: None,
                 polytoken_bin: None,
+                config_path: None,
             },
             runner,
         );

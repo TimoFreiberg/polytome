@@ -768,6 +768,8 @@ pub enum ControlRequest {
     ConfigWatchStart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         config_path_override: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        debounce_ms: Option<u64>,
     },
     ConfigWatchStop,
     ConfigFingerprint {
@@ -935,6 +937,11 @@ pub enum ControlResponse {
     PromptHistoryAppend(AppendPromptHistoryResponse),
 
     // --- Config Watching ---
+    ConfigWatchStarted {
+        status: ConfigWatcherStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
+    },
     ConfigWatchStatus(ConfigWatcherStatus),
     ConfigFingerprint {
         #[serde(default, skip_serializing_if = "Option::is_none")]

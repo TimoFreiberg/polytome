@@ -6,6 +6,7 @@
 //! monotonically increasing config generation.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use pt_bridge::ConfigWatcherStatus;
+use sha2::{Digest, Sha256};
 
 pub const DEFAULT_CONFIG_WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
 
@@ -72,6 +74,64 @@ impl ConfigSnapshot {
             content,
         }
     }
+
+    fn fingerprint(&self, config_file: &Path) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"polytome-config-fingerprint-v1\0");
+
+        let name = config_file
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        hasher.update((name.len() as u64).to_be_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update([u8::from(self.exists)]);
+
+        match &self.symlink_target {
+            Some(target) => {
+                let s = target.to_string_lossy();
+                hasher.update([1u8]);
+                hasher.update((s.len() as u64).to_be_bytes());
+                hasher.update(s.as_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+
+        match &self.canonical_target {
+            Some(target) => {
+                let s = target.to_string_lossy();
+                hasher.update([1u8]);
+                hasher.update((s.len() as u64).to_be_bytes());
+                hasher.update(s.as_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+
+        match &self.content {
+            Some(bytes) => {
+                hasher.update([1u8]);
+                hasher.update((bytes.len() as u64).to_be_bytes());
+                hasher.update(bytes);
+            }
+            None => hasher.update([0u8]),
+        }
+
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for b in digest {
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    }
+}
+
+/// Compute a deterministic SHA-256 fingerprint for a Polytoken `config.yaml` file.
+///
+/// Captures file existence, symlink target, canonical target, and raw bytes so
+/// edits, creations, deletions, and symlink retargets made while disconnected are
+/// reliably detected across helper restarts.
+pub fn compute_config_fingerprint(config_file: &Path) -> String {
+    ConfigSnapshot::capture(config_file).fingerprint(config_file)
 }
 
 #[derive(Debug, Clone)]
@@ -348,6 +408,28 @@ impl ConfigWatcherHandle {
         G: Fn(u64) + Send + 'static,
         S: Fn(ConfigWatcherStatus) + Send + 'static,
     {
+        Self::start_with_fingerprint(
+            config_dir,
+            config_file,
+            debounce,
+            move |gen, _fingerprint| on_generation(gen),
+            on_status,
+        )
+    }
+
+    /// Start watching `config_dir` / `config_file` with `debounce`.
+    /// Calls `on_change(gen, fingerprint)` for each settled change and `on_status(status)` on status changes.
+    pub fn start_with_fingerprint<G, S>(
+        config_dir: PathBuf,
+        config_file: PathBuf,
+        debounce: Duration,
+        on_change: G,
+        on_status: S,
+    ) -> Result<Self, String>
+    where
+        G: Fn(u64, String) + Send + 'static,
+        S: Fn(ConfigWatcherStatus) + Send + 'static,
+    {
         let config_path_str = config_file.to_string_lossy().into_owned();
         let initial_plan = compute_watch_plan(&config_dir, &config_file);
         if initial_plan.os_dirs.is_empty() {
@@ -383,7 +465,7 @@ impl ConfigWatcherHandle {
                     initial_plan,
                     active_dirs,
                     debounce,
-                    on_generation,
+                    on_change,
                     on_status,
                 );
             })
@@ -449,10 +531,10 @@ fn run_config_watch_loop<G, S>(
     mut plan: WatchPlan,
     mut active_dirs: HashMap<PathBuf, Option<DirIdentity>>,
     debounce: Duration,
-    on_generation: G,
+    on_change: G,
     on_status: S,
 ) where
-    G: Fn(u64) + Send + 'static,
+    G: Fn(u64, String) + Send + 'static,
     S: Fn(ConfigWatcherStatus) + Send + 'static,
 {
     let mut last_settled = ConfigSnapshot::capture(&config_file);
@@ -537,8 +619,9 @@ fn run_config_watch_loop<G, S>(
                     &on_status,
                 );
                 last_settled = ConfigSnapshot::capture(&config_file);
+                let fingerprint = last_settled.fingerprint(&config_file);
                 generation = generation.saturating_add(1);
-                on_generation(generation);
+                on_change(generation, fingerprint);
             }
         }
     }
@@ -747,5 +830,39 @@ mod tests {
             g3 > g2,
             "editing newly rearmed symlink target should advance generation"
         );
+    }
+
+    #[test]
+    fn config_fingerprint_is_deterministic_and_tracks_existence_content_and_symlink() {
+        let root = TempDir::new("fingerprint");
+        let cfg_dir = root.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_file = cfg_dir.join("config.yaml");
+
+        // Missing file has a deterministic fingerprint.
+        let fp_missing_1 = compute_config_fingerprint(&cfg_file);
+        let fp_missing_2 = compute_config_fingerprint(&cfg_file);
+        assert_eq!(fp_missing_1, fp_missing_2);
+        assert_eq!(fp_missing_1.len(), 64);
+
+        // Creating an empty file differs from missing.
+        std::fs::write(&cfg_file, "").unwrap();
+        let fp_empty = compute_config_fingerprint(&cfg_file);
+        assert_ne!(fp_empty, fp_missing_1);
+
+        // Editing content changes the fingerprint, and repeating returns the same value.
+        std::fs::write(&cfg_file, "provider: A\n").unwrap();
+        let fp_a1 = compute_config_fingerprint(&cfg_file);
+        let fp_a2 = compute_config_fingerprint(&cfg_file);
+        assert_eq!(fp_a1, fp_a2);
+        assert_ne!(fp_a1, fp_empty);
+
+        std::fs::write(&cfg_file, "provider: B\n").unwrap();
+        let fp_b = compute_config_fingerprint(&cfg_file);
+        assert_ne!(fp_b, fp_a1);
+
+        // Deleting returns to the missing fingerprint.
+        std::fs::remove_file(&cfg_file).unwrap();
+        assert_eq!(compute_config_fingerprint(&cfg_file), fp_missing_1);
     }
 }

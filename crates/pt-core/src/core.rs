@@ -84,7 +84,7 @@ use crate::config_watch::{
 use crate::evidence::merge_reopened_evidence;
 use crate::helper_manager::{
     HelperConnectError, HelperManager, RemoteArtifactError, RemoteArtifactReadRequest,
-    RemoteExportError,
+    RemoteConfigEvent, RemoteExportError,
 };
 use crate::sandbox::{
     self, FilePayload, RemoteArtifactPayload, SandboxState, TicketState, TicketTarget,
@@ -547,7 +547,7 @@ impl Core {
             app_mode: options.app_mode,
             state_dir,
             polytoken_data_dir: data_dir,
-            polytoken_config_dir: config_dir,
+            polytoken_config_dir: config_dir.clone(),
             polytoken_bin,
             helper_dir: options.helper_dir,
             helper_install_timeouts: options
@@ -586,9 +586,10 @@ impl Core {
                 archived_runtimes: HashMap::new(),
                 ssh_hosts,
                 applied_ssh_prefs_gen: 0,
-                hosts: vec![local_host_summary()],
+                hosts: vec![local_host_summary_for(config_dir.as_deref())],
                 ssh_helper_status: HashMap::new(),
                 ssh_helper_probing: HashSet::new(),
+                ssh_config_roots: HashMap::new(),
             }),
             subscriptions: StdMutex::new(SubscriptionTable::default()),
             evidence_sync_errors: StdMutex::new(HashMap::new()),
@@ -622,6 +623,7 @@ impl Core {
             reload_states: StdMutex::new(HashMap::new()),
             reload_locks: StdMutex::new(HashMap::new()),
             auto_reload: AutoReloadCoordinator::new(initial_watcher_status),
+            config_watch_debounce,
             queued_reload_timeout,
             idle_daemon_auto_reap_enabled: options.idle_daemon_auto_reap_enabled,
             idle_daemon_reap_threshold: options
@@ -663,6 +665,61 @@ impl Core {
             sleep_inhibitor: StdMutex::new(SleepInhibitor::new()),
             external_launcher: StdMutex::new(None),
         });
+        {
+            let weak_remote_cfg = Arc::downgrade(&inner);
+            inner
+                .helpers
+                .set_remote_config_handler(Arc::new(move |event| {
+                    let Some(inner) = weak_remote_cfg.upgrade() else {
+                        return;
+                    };
+                    match event {
+                        RemoteConfigEvent::WatchStarted {
+                            host_id,
+                            status,
+                            fingerprint,
+                        } => {
+                            inner.auto_reload.set_host_watcher_status(&host_id, status);
+                            if let Some(fp) = fingerprint.as_deref() {
+                                inner.auto_reload.observe_host_fingerprint(&host_id, fp);
+                            }
+                        }
+                        RemoteConfigEvent::ConfigChanged {
+                            host_id,
+                            fingerprint,
+                            ..
+                        } => {
+                            inner
+                                .auto_reload
+                                .on_remote_config_changed(&host_id, fingerprint.as_deref());
+                        }
+                        RemoteConfigEvent::WatchStatus { host_id, status } => {
+                            inner.auto_reload.set_host_watcher_status(&host_id, status);
+                        }
+                        RemoteConfigEvent::EnvInfo { host_id, env_info } => {
+                            if let Some(alias) = host_id.strip_prefix("ssh:").map(str::to_string) {
+                                if let Some(config_root) = env_info.config_root {
+                                    let weak_inner = Arc::downgrade(&inner);
+                                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                                        handle.spawn(async move {
+                                            let Some(inner) = weak_inner.upgrade() else {
+                                                return;
+                                            };
+                                            let changed = {
+                                                let mut fleet = inner.fleet.lock().await;
+                                                fleet.set_ssh_config_root(&alias, Some(config_root))
+                                            };
+                                            if changed {
+                                                inner.emit_hosts_updated().await;
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }));
+        }
         let config_watcher = if let Some(resolved) = resolved_watch_config {
             let weak_gen = Arc::downgrade(&inner);
             let weak_status = Arc::downgrade(&inner);
@@ -1347,6 +1404,7 @@ pub(crate) struct Inner {
     reload_states: StdMutex<HashMap<String, SessionReloadStatus>>,
     reload_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     auto_reload: AutoReloadCoordinator,
+    config_watch_debounce: Duration,
     queued_reload_timeout: Duration,
     idle_daemon_auto_reap_enabled: bool,
     idle_daemon_reap_threshold: Duration,
@@ -1683,6 +1741,7 @@ impl Inner {
         }
         let session_key = discovered.session_key();
         self.auto_reload.register_managed(
+            "local",
             session_key,
             discovered.session_id().to_string(),
             discovered.pid(),
@@ -1692,6 +1751,29 @@ impl Inner {
         );
         self.ensure_live_reap_tracking(session_key, true);
         self.clear_reap_diagnostic(session_key);
+    }
+
+    fn register_managed_ssh_daemon(
+        &self,
+        runtime: &SessionRuntime,
+        gen_before_launch: u64,
+        initial_epoch: Option<String>,
+    ) {
+        if !runtime.summary.host_id.starts_with("ssh:")
+            || runtime.summary.lifecycle != SessionLifecycleState::Live
+            || runtime.summary.activity.discreet_error.is_some()
+        {
+            return;
+        }
+        self.auto_reload.register_managed(
+            &runtime.summary.host_id,
+            &runtime.summary.session_key,
+            runtime.summary.session_id.clone(),
+            runtime.record.as_ref().and_then(|r| r.pid),
+            runtime.record.as_ref().and_then(|r| r.port),
+            initial_epoch,
+            gen_before_launch,
+        );
     }
 
     fn clear_pending_reload_status_on_retire(&self, session_key: &str) {
@@ -1725,16 +1807,53 @@ impl Inner {
         self.auto_reload.get_instance(session_key)
     }
 
-    fn reconcile_managed_local_daemons(&self, fleet: &FleetState) {
-        let retired = self.auto_reload.reconcile_with(|key, inst| {
-            fleet.sessions.get(key).is_some_and(|rt| {
-                rt.ssh_alias.is_none()
-                    && rt.summary.lifecycle == SessionLifecycleState::Live
-                    && rt.summary.session_id == inst.session_id
-                    && rt.record.as_ref().and_then(|r| r.pid) == inst.pid
-                    && rt.record.as_ref().and_then(|r| r.port) == inst.port
-            })
-        });
+    fn reconcile_managed_daemons_for_scope(&self, fleet: &FleetState, scope: &DiscoveryScope) {
+        let retired = match scope {
+            DiscoveryScope::Local { complete: true, .. } => {
+                self.auto_reload.reconcile_with(|key, inst| {
+                    if inst.host_id != "local" {
+                        return true;
+                    }
+                    fleet.sessions.get(key).is_some_and(|rt| {
+                        rt.ssh_alias.is_none()
+                            && rt.summary.host_id == "local"
+                            && rt.summary.lifecycle == SessionLifecycleState::Live
+                            && rt.summary.session_id == inst.session_id
+                            && rt.record.as_ref().and_then(|r| r.pid) == inst.pid
+                            && rt.record.as_ref().and_then(|r| r.port) == inst.port
+                    })
+                })
+            }
+            DiscoveryScope::Ssh {
+                configured_aliases,
+                successful_aliases,
+                ..
+            } => {
+                let successful_set: HashSet<&str> =
+                    successful_aliases.iter().map(String::as_str).collect();
+                self.auto_reload.reconcile_with(|key, inst| {
+                    let Some(alias) = inst.host_id.strip_prefix("ssh:") else {
+                        return true;
+                    };
+                    if !configured_aliases.contains(alias) {
+                        return false;
+                    }
+                    // Unreachable host = unknown: never retire managed SSH daemons during
+                    // a failed or partial SSH discovery pass.
+                    if !successful_set.contains(alias) {
+                        return true;
+                    }
+                    fleet.sessions.get(key).is_some_and(|rt| {
+                        rt.summary.host_id == inst.host_id
+                            && rt.summary.lifecycle == SessionLifecycleState::Live
+                            && rt.summary.session_id == inst.session_id
+                            && rt.record.as_ref().and_then(|r| r.pid) == inst.pid
+                            && rt.record.as_ref().and_then(|r| r.port) == inst.port
+                    })
+                })
+            }
+            DiscoveryScope::Local { complete: false, .. } => Vec::new(),
+        };
         for key in retired {
             self.clear_pending_reload_status_on_retire(&key);
         }
@@ -2094,6 +2213,7 @@ struct FleetState {
     hosts: Vec<HostSummary>,
     ssh_helper_status: HashMap<String, SshHelperStatus>,
     ssh_helper_probing: HashSet<String>,
+    ssh_config_roots: HashMap<String, String>,
 }
 
 impl FleetState {
@@ -2106,6 +2226,28 @@ impl FleetState {
         for host in &mut self.hosts {
             if host.host_id == host_id && host.helper_status.as_ref() != Some(&status) {
                 host.helper_status = Some(status.clone());
+                changed_hosts = true;
+            }
+        }
+        changed_map || changed_hosts
+    }
+
+    fn set_ssh_config_root(&mut self, alias: &str, config_root: Option<String>) -> bool {
+        let changed_map = self.ssh_config_roots.get(alias).cloned() != config_root;
+        match &config_root {
+            Some(root) => {
+                self.ssh_config_roots
+                    .insert(alias.to_string(), root.clone());
+            }
+            None => {
+                self.ssh_config_roots.remove(alias);
+            }
+        }
+        let host_id = format!("ssh:{alias}");
+        let mut changed_hosts = false;
+        for host in &mut self.hosts {
+            if host.host_id == host_id && host.config_root != config_root {
+                host.config_root = config_root.clone();
                 changed_hosts = true;
             }
         }
@@ -3327,7 +3469,7 @@ fn empty_risk() -> ArchiveRiskSummary {
     }
 }
 
-fn local_host_summary() -> HostSummary {
+fn local_host_summary_for(config_dir: Option<&Path>) -> HostSummary {
     HostSummary {
         host_id: "local".to_string(),
         label: "Local".to_string(),
@@ -3336,6 +3478,7 @@ fn local_host_summary() -> HostSummary {
         connection_state: HostConnectionState::Connected,
         last_error: None,
         helper_status: None,
+        config_root: config_dir.map(|p| p.to_string_lossy().into_owned()),
     }
 }
 
@@ -3348,6 +3491,7 @@ fn host_summary_for(alias: &str, state: HostConnectionState, error: Option<Strin
         connection_state: state,
         last_error: error,
         helper_status: None,
+        config_root: None,
     }
 }
 
@@ -5583,17 +5727,20 @@ async fn commit_scope_and_collect_polls(
     fleet.order.retain(|key| existing_keys.contains(key));
     if let Some(mut ssh_hosts) = ssh_host_summaries {
         for host in &mut ssh_hosts {
-            if host.helper_status.is_none() {
-                if let Some(alias) = host.host_id.strip_prefix("ssh:") {
+            if let Some(alias) = host.host_id.strip_prefix("ssh:") {
+                if host.helper_status.is_none() {
                     host.helper_status = fleet.ssh_helper_status.get(alias).cloned();
+                }
+                if host.config_root.is_none() {
+                    host.config_root = fleet.ssh_config_roots.get(alias).cloned();
                 }
             }
         }
-        let mut combined = vec![local_host_summary()];
+        let mut combined = vec![local_host_summary_for(inner.polytoken_config_dir.as_deref())];
         combined.append(&mut ssh_hosts);
         fleet.hosts = combined;
     } else if matches!(scope, DiscoveryScope::Local { .. }) && fleet.ssh_hosts.is_empty() {
-        fleet.hosts = vec![local_host_summary()];
+        fleet.hosts = vec![local_host_summary_for(inner.polytoken_config_dir.as_deref())];
     }
 
     // Commit membership updates WHILE holding `fleet` lock, BEFORE awaiting any background polls,
@@ -5621,9 +5768,7 @@ async fn commit_scope_and_collect_polls(
         .map(|subs| subs.subscribed_or_starting_keys())
         .unwrap_or_default();
 
-    if matches!(scope, DiscoveryScope::Local { complete: true, .. }) {
-        inner.reconcile_managed_local_daemons(&fleet);
-    }
+    inner.reconcile_managed_daemons_for_scope(&fleet, &scope);
     let is_local_scope = matches!(scope, DiscoveryScope::Local { .. });
     if is_local_scope {
         for key in &removed_keys {
@@ -6130,6 +6275,7 @@ fn spawn_ssh_helper_probe(inner: &Arc<Inner>, alias: String) {
             return;
         };
         let next_status = ssh_helper_status_from_probe_result(&alias, probe_timeout, probe_res);
+        let is_ready = matches!(next_status, SshHelperStatus::Ready { .. });
         let should_emit = {
             let mut fleet = inner.fleet.lock().await;
             fleet.ssh_helper_probing.remove(&alias);
@@ -6147,6 +6293,31 @@ fn spawn_ssh_helper_probe(inner: &Arc<Inner>, alias: String) {
         if should_emit {
             inner.emit_hosts_updated().await;
         }
+        if is_ready {
+            spawn_remote_config_watch(&inner, alias);
+        }
+    });
+}
+
+fn spawn_remote_config_watch(inner: &Arc<Inner>, alias: String) {
+    let weak = Arc::downgrade(inner);
+    let debounce_ms = Some(
+        u64::try_from(inner.config_watch_debounce.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(10),
+    );
+    tokio::spawn(async move {
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        let Some(cfg) = ssh_config_opt(&inner, &alias).await else {
+            return;
+        };
+        let host_id = format!("ssh:{alias}");
+        let _ = inner
+            .helpers
+            .start_config_watch(&host_id, Some(&cfg), debounce_ms)
+            .await;
     });
 }
 
@@ -6953,7 +7124,7 @@ async fn reload_session_daemon(
 }
 
 enum AutoReloadProbe {
-    Admitted(Arc<DaemonClient>),
+    Admitted(SessionConnection),
     Retired,
     Busy { reasons: Vec<String> },
     PendingReload,
@@ -6981,7 +7152,7 @@ async fn probe_auto_reload_admission(
     let Some(runtime) = runtime else {
         return AutoReloadProbe::Retired;
     };
-    if runtime.ssh_alias.is_some()
+    if runtime.summary.host_id != expected.host_id
         || runtime.summary.lifecycle != SessionLifecycleState::Live
         || runtime.summary.session_id != expected.session_id
         || runtime.record.as_ref().and_then(|r| r.pid) != expected.pid
@@ -7021,10 +7192,18 @@ async fn probe_auto_reload_admission(
     let Ok(connection) = connect_runtime(inner, &runtime).await else {
         return AutoReloadProbe::Unreachable;
     };
-    let client = connection.client;
 
-    let fetched = tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::join!(client.get_sync(), client.get_state(), client.get_jobs())
+    let probe_timeout = if runtime.ssh_alias.is_some() {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs(2)
+    };
+    let fetched = tokio::time::timeout(probe_timeout, async {
+        tokio::join!(
+            connection.client.get_sync(),
+            connection.client.get_state(),
+            connection.client.get_jobs()
+        )
     })
     .await;
     let Ok((Ok(sync), Ok(state), Ok(jobs))) = fetched else {
@@ -7106,7 +7285,7 @@ async fn probe_auto_reload_admission(
         return AutoReloadProbe::Busy { reasons };
     }
 
-    AutoReloadProbe::Admitted(client)
+    AutoReloadProbe::Admitted(connection)
 }
 
 fn preserves_existing_needs_attention(inner: &Inner, session_key: &str) -> bool {
@@ -7190,8 +7369,9 @@ async fn attempt_auto_reload_for_session(
     };
 
     // Perform full read-only admission probe inside the lock, then apply state transitions under the lock.
-    let client = match probe_auto_reload_admission(inner, session_key, expected_token).await {
-        AutoReloadProbe::Admitted(client) => client,
+    // Keep the entire `SessionConnection` alive so any SSH tunnel stays open for `reload_daemon()`.
+    let connection = match probe_auto_reload_admission(inner, session_key, expected_token).await {
+        AutoReloadProbe::Admitted(connection) => connection,
         AutoReloadProbe::Retired => {
             inner.retire_managed_local_daemon_if_token(session_key, expected_token);
             return;
@@ -7256,7 +7436,7 @@ async fn attempt_auto_reload_for_session(
     }
     inner.update_session_reload_status(session_key, Some(reload_status_reloading()));
 
-    let reload_result = client.reload_daemon().await;
+    let reload_result = connection.client.reload_daemon().await;
 
     // Validate instance_token before publishing HTTP results or updating coordinator state.
     if !inner.auto_reload.is_current_token(session_key, expected_token) {
@@ -8456,22 +8636,36 @@ async fn run_ssh_prefs_worker(
             + 1;
         let result = match inner.store.save_preferences(req.preferences).await {
             Ok(()) => {
-                let current_hosts = {
+                let (current_hosts, removed_aliases) = {
                     let mut fleet = inner.fleet.lock().await;
+                    let mut removed = Vec::new();
                     if generation > fleet.applied_ssh_prefs_gen {
                         fleet.applied_ssh_prefs_gen = generation;
                         let valid_aliases: HashSet<&str> =
                             req.ssh_hosts.iter().map(|h| h.alias.as_str()).collect();
+                        for prev in &fleet.ssh_hosts {
+                            if !valid_aliases.contains(prev.alias.as_str()) {
+                                removed.push(prev.alias.clone());
+                            }
+                        }
                         fleet
                             .ssh_helper_status
                             .retain(|alias, _| valid_aliases.contains(alias.as_str()));
                         fleet
                             .ssh_helper_probing
                             .retain(|alias| valid_aliases.contains(alias.as_str()));
+                        fleet
+                            .ssh_config_roots
+                            .retain(|alias, _| valid_aliases.contains(alias.as_str()));
                         fleet.ssh_hosts = req.ssh_hosts;
                     }
-                    fleet.ssh_hosts.clone()
+                    (fleet.ssh_hosts.clone(), removed)
                 };
+                for alias in removed_aliases {
+                    inner
+                        .auto_reload
+                        .clear_host_config_state(&format!("ssh:{alias}"));
+                }
                 inner.helpers.sync_configured_hosts(&current_hosts).await;
                 let _ = refresh_fleet(&inner, true).await;
                 if req.sync_desktop {
@@ -8634,6 +8828,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     }
                     guard.disarm();
                     inner.emit_hosts_updated().await;
+                    spawn_remote_config_watch(inner, alias);
                     encode(InstallSshHelperResponse {
                         host_id,
                         helper_status: status,
@@ -8707,6 +8902,9 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 }
             };
             inner.emit_hosts_updated().await;
+            if matches!(final_status, SshHelperStatus::Ready { .. }) {
+                spawn_remote_config_watch(inner, alias);
+            }
             encode(RecheckSshHelperResponse {
                 host_id,
                 helper_status: final_status,
@@ -8741,8 +8939,9 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 }
                 _ => (model.map(str::to_owned), effort),
             };
-            let gen_before_launch = inner.auto_reload.current_generation();
+            let gen_before_launch = inner.auto_reload.current_generation_for_host(&host_id);
             let mut local_managed_discovered: Option<DiscoveredSession> = None;
+            let mut ssh_managed_alias: Option<String> = None;
             let mut runtime = if host_id == "local" {
                 let expanded = expand_tilde_local(trimmed_path);
                 if !expanded.is_dir() {
@@ -8808,6 +9007,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                         prompt.to_owned(),
                     );
                 }
+                ssh_managed_alias = Some(alias.to_string());
                 runtime_from_ssh(discovered)
             } else {
                 return Err(rpc_error(
@@ -8820,9 +9020,20 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let mut config_errors: Vec<String> = Vec::new();
+            let mut ssh_initial_epoch: Option<String> = None;
             if runtime.summary.lifecycle == SessionLifecycleState::Live {
                 match connect_runtime(inner, &runtime).await {
                     Ok(connection) => {
+                        if ssh_managed_alias.is_some() {
+                            ssh_initial_epoch = tokio::time::timeout(
+                                Duration::from_millis(500),
+                                connection.client.get_sync_summary(),
+                            )
+                            .await
+                            .ok()
+                            .and_then(|res| res.ok())
+                            .map(|f| f.value.daemon_epoch);
+                        }
                         if let Some(ctx) = report_client_context(&connection.client).await {
                             let trimmed = ctx.harness_type.trim();
                             if !trimmed.is_empty() {
@@ -8875,6 +9086,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             } else {
                 Some(config_errors.join("; "))
             };
+            let ssh_managed_runtime = ssh_managed_alias.as_ref().map(|_| runtime.clone());
             let session = register_session(inner, runtime).await?;
             if let Some(discovered) = local_managed_discovered {
                 let initial_epoch = match discovered.daemon_client() {
@@ -8889,6 +9101,9 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     Err(_) => None,
                 };
                 inner.register_managed_local_daemon(&discovered, gen_before_launch, initial_epoch);
+            } else if let (Some(alias), Some(ssh_rt)) = (ssh_managed_alias, ssh_managed_runtime) {
+                inner.register_managed_ssh_daemon(&ssh_rt, gen_before_launch, ssh_initial_epoch);
+                spawn_remote_config_watch(inner, alias);
             }
             if !is_scratch_project(&session.project_path, &session.project_name) {
                 let _ = inner
@@ -8910,8 +9125,9 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             host_id,
             session_id,
         } => {
-            let gen_before_launch = inner.auto_reload.current_generation();
+            let gen_before_launch = inner.auto_reload.current_generation_for_host(&host_id);
             let mut local_managed_discovered: Option<DiscoveredSession> = None;
+            let mut ssh_managed_alias: Option<String> = None;
             let _reap_block = if host_id == "local" {
                 let local_key = format!("local:{session_id}");
                 let guard = acquire_reap_block(inner, &local_key).await;
@@ -8945,12 +9161,23 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 }
                 runtime_from_local(discovered)
             } else if let Some(alias) = host_id.strip_prefix("ssh:") {
+                let ssh_key = format!("{host_id}:{session_id}");
+                let was_already_live = {
+                    let fleet = inner.fleet.lock().await;
+                    fleet
+                        .sessions
+                        .get(&ssh_key)
+                        .is_some_and(|rt| rt.summary.lifecycle == SessionLifecycleState::Live)
+                };
                 let config = ssh_config(inner, alias).await?;
                 let provider = SshHostProvider::new(config, inner.ssh_runner.clone());
                 let discovered = provider
                     .resume_session(&session_id)
                     .await
                     .map_err(fleet_error_to_rpc)?;
+                if !was_already_live {
+                    ssh_managed_alias = Some(alias.to_string());
+                }
                 runtime_from_ssh(discovered)
             } else {
                 return Err(rpc_error(
@@ -8958,11 +9185,23 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     format!("unknown host_id: {host_id}"),
                 ));
             };
+            let mut ssh_initial_epoch: Option<String> = None;
             if runtime.summary.lifecycle == SessionLifecycleState::Live {
                 if let Ok(connection) = connect_runtime(inner, &runtime).await {
+                    if ssh_managed_alias.is_some() {
+                        ssh_initial_epoch = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            connection.client.get_sync_summary(),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|res| res.ok())
+                        .map(|f| f.value.daemon_epoch);
+                    }
                     report_client_context(&connection.client).await;
                 }
             }
+            let ssh_managed_runtime = ssh_managed_alias.as_ref().map(|_| runtime.clone());
             let session = register_session(inner, runtime).await?;
             if let Some(discovered) = local_managed_discovered {
                 let initial_epoch = match discovered.daemon_client() {
@@ -8977,6 +9216,9 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     Err(_) => None,
                 };
                 inner.register_managed_local_daemon(&discovered, gen_before_launch, initial_epoch);
+            } else if let (Some(alias), Some(ssh_rt)) = (ssh_managed_alias, ssh_managed_runtime) {
+                inner.register_managed_ssh_daemon(&ssh_rt, gen_before_launch, ssh_initial_epoch);
+                spawn_remote_config_watch(inner, alias);
             }
             encode(CreateOrResumeSessionResponse {
                 session,
@@ -11528,6 +11770,7 @@ fn validate_ssh_hosts(hosts: Vec<SshHostConfig>) -> Result<Vec<SshHostConfig>, R
             alias,
             polytoken_bin: host.polytoken_bin,
             data_path: host.data_path,
+            config_path: host.config_path,
         });
     }
     Ok(validated)
@@ -27702,6 +27945,7 @@ mod tests {
                 alias: "devbox".to_string(),
                 data_path: None,
                 polytoken_bin: None,
+                config_path: None,
             });
         }
 
@@ -28441,6 +28685,7 @@ mod tests {
                 alias: "devbox".to_string(),
                 data_path: None,
                 polytoken_bin: None,
+                config_path: None,
             });
             for sid in ["s1", "s2"] {
                 let key = format!("ssh:devbox:{sid}");
@@ -29358,11 +29603,13 @@ mod tests {
                 alias: "devbox".to_string(),
                 data_path: None,
                 polytoken_bin: None,
+                config_path: None,
             });
             fleet.ssh_hosts.push(SshHostConfig {
                 alias: "nohelper".to_string(),
                 data_path: None,
                 polytoken_bin: None,
+                config_path: None,
             });
 
             let mut local_rt = runtime_from_archived(&ArchivedSessionEntry {
@@ -29566,6 +29813,550 @@ mod tests {
         assert_eq!(missing["error"]["code"], json!("unsupported_remote"));
 
         drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn ssh_config_autoreload_isolates_per_host_catches_offline_edits_and_ignores_unreachable() {
+        use pt_fleet::{BoxFuture, SshExecStream, SshOutput, TunnelStream};
+        use pt_host::{
+            compute_config_fingerprint, format_ready_marker, read_frame, write_frame,
+            ConfigWatcherHandle, ControlRequest, ControlResponse, Frame, FrameKind, HelperEvent,
+            HelperWireError, HELPER_PROTOCOL_VERSION, MAX_FRAME_BYTES,
+        };
+        use tokio::io::AsyncWriteExt;
+
+        #[derive(Clone)]
+        enum MockHostMode {
+            Helper {
+                config_dir: PathBuf,
+                kill_tx: Arc<StdMutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+            },
+            MissingHelper,
+            Unreachable,
+        }
+
+        struct MultiHostConfigSshRunner {
+            mock: pt_fleet::MockSshRunner,
+            modes: HashMap<String, MockHostMode>,
+        }
+
+        impl SshRunner for MultiHostConfigSshRunner {
+            fn run_command<'a>(
+                &'a self,
+                alias: &'a str,
+                script: &'a str,
+            ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+                let mode = self.modes.get(alias).cloned();
+                match mode {
+                    Some(MockHostMode::Unreachable) | None => {
+                        Box::pin(async { Err(FleetError::Ssh("ssh: host unreachable".into())) })
+                    }
+                    _ => self.mock.run_command(alias, script),
+                }
+            }
+
+            fn open_tunnel<'a>(
+                &'a self,
+                alias: &'a str,
+                remote_port: u16,
+            ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+                self.mock.open_tunnel(alias, remote_port)
+            }
+
+            fn spawn_exec_stream<'a>(
+                &'a self,
+                alias: &'a str,
+                _script: &'a str,
+            ) -> BoxFuture<'a, Result<SshExecStream, FleetError>> {
+                let mode = self.modes.get(alias).cloned();
+                let alias_str = alias.to_string();
+                Box::pin(async move {
+                    match mode {
+                        Some(MockHostMode::Unreachable) | None => {
+                            Err(FleetError::Ssh(format!("host {alias_str} unreachable")))
+                        }
+                        Some(MockHostMode::MissingHelper) => {
+                            let (client_read, server_write) = tokio::io::duplex(4096);
+                            let (_server_read, client_write) = tokio::io::duplex(4096);
+                            drop(server_write);
+                            Ok(SshExecStream::from_parts(
+                                Box::new(client_read),
+                                Box::new(client_write),
+                            ))
+                        }
+                        Some(MockHostMode::Helper {
+                            config_dir,
+                            kill_tx,
+                        }) => {
+                            let (client_read, mut server_write) = tokio::io::duplex(64 * 1024);
+                            let (mut server_read, client_write) = tokio::io::duplex(64 * 1024);
+                            let (tx_kill, mut rx_kill) = tokio::sync::oneshot::channel::<()>();
+                            *kill_tx.lock().unwrap() = Some(tx_kill);
+
+                            tokio::spawn(async move {
+                                let marker = format_ready_marker(HELPER_PROTOCOL_VERSION);
+                                if server_write.write_all(marker.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                let _ = server_write.flush().await;
+
+                                let (ev_tx, mut ev_rx) =
+                                    tokio::sync::mpsc::unbounded_channel::<HelperEvent>();
+                                let mut active_watcher: Option<ConfigWatcherHandle> = None;
+
+                                loop {
+                                    tokio::select! {
+                                        _ = &mut rx_kill => {
+                                            break;
+                                        }
+                                        Some(ev) = ev_rx.recv() => {
+                                            if let Ok(frame) = Frame::json(FrameKind::Event, 0, &ev) {
+                                                if write_frame(&mut server_write, &frame, MAX_FRAME_BYTES).await.is_err() {
+                                                    break;
+                                                }
+                                                let _ = server_write.flush().await;
+                                            }
+                                        }
+                                        frame_res = read_frame(&mut server_read, MAX_FRAME_BYTES) => {
+                                            let Ok(Some(frame)) = frame_res else {
+                                                break;
+                                            };
+                                            if frame.kind != FrameKind::ControlRequest {
+                                                continue;
+                                            }
+                                            let Ok(req) = serde_json::from_slice::<ControlRequest>(&frame.payload) else {
+                                                break;
+                                            };
+                                            let resp: Result<ControlResponse, HelperWireError> = match req {
+                                                ControlRequest::Hello { .. } => Ok(ControlResponse::Hello {
+                                                    protocol_version: HELPER_PROTOCOL_VERSION,
+                                                    pid: 4242,
+                                                    os: "linux".to_string(),
+                                                    arch: "x86_64".to_string(),
+                                                    home_dir: Some(config_dir.parent().unwrap().to_string_lossy().into_owned()),
+                                                    config_root: Some(config_dir.to_string_lossy().into_owned()),
+                                                }),
+                                                ControlRequest::ConfigWatchStart { debounce_ms, .. } => {
+                                                    drop(active_watcher.take());
+                                                    let cfg_file = config_dir.join("config.yaml");
+                                                    let cfg_path_str = cfg_file.to_string_lossy().into_owned();
+                                                    let fp = compute_config_fingerprint(&cfg_file);
+                                                    let tx_gen = ev_tx.clone();
+                                                    let path_gen = cfg_path_str.clone();
+                                                    let debounce = Duration::from_millis(debounce_ms.unwrap_or(30));
+                                                    match ConfigWatcherHandle::start_with_fingerprint(
+                                                        config_dir.clone(),
+                                                        cfg_file,
+                                                        debounce,
+                                                        move |generation, fingerprint| {
+                                                            let _ = tx_gen.send(HelperEvent::ConfigChanged {
+                                                                config_path: Some(path_gen.clone()),
+                                                                generation,
+                                                                fingerprint: Some(fingerprint),
+                                                            });
+                                                        },
+                                                        |_| {},
+                                                    ) {
+                                                        Ok(handle) => {
+                                                            active_watcher = Some(handle);
+                                                            Ok(ControlResponse::ConfigWatchStarted {
+                                                                status: ConfigWatcherStatus::active(cfg_path_str),
+                                                                fingerprint: Some(fp),
+                                                            })
+                                                        }
+                                                        Err(err) => Ok(ControlResponse::ConfigWatchStarted {
+                                                            status: ConfigWatcherStatus::failed(Some(cfg_path_str), err),
+                                                            fingerprint: Some(fp),
+                                                        }),
+                                                    }
+                                                }
+                                                ControlRequest::ConfigWatchStop => {
+                                                    drop(active_watcher.take());
+                                                    Ok(ControlResponse::Ok)
+                                                }
+                                                ControlRequest::ConfigFingerprint { .. } => {
+                                                    let cfg_file = config_dir.join("config.yaml");
+                                                    Ok(ControlResponse::ConfigFingerprint {
+                                                        config_path: Some(cfg_file.to_string_lossy().into_owned()),
+                                                        fingerprint: Some(compute_config_fingerprint(&cfg_file)),
+                                                    })
+                                                }
+                                                _ => Err(HelperWireError::Unsupported {
+                                                    message: "unsupported in test helper".into(),
+                                                }),
+                                            };
+                                            let reply = match resp {
+                                                Ok(r) => Frame::json(FrameKind::ControlResponse, frame.id, &r).unwrap(),
+                                                Err(e) => Frame::json(FrameKind::ControlError, frame.id, &e).unwrap(),
+                                            };
+                                            if write_frame(&mut server_write, &reply, MAX_FRAME_BYTES).await.is_err() {
+                                                break;
+                                            }
+                                            let _ = server_write.flush().await;
+                                        }
+                                    }
+                                }
+                                drop(active_watcher);
+                            });
+
+                            Ok(SshExecStream::from_parts(
+                                Box::new(client_read),
+                                Box::new(client_write),
+                            ))
+                        }
+                    }
+                })
+            }
+        }
+
+        async fn wait_for_reloads(
+            ctrl: &pt_sim::SimController,
+            expected: usize,
+            timeout: Duration,
+        ) -> usize {
+            let deadline = tokio::time::Instant::now() + timeout;
+            while tokio::time::Instant::now() < deadline {
+                let count = ctrl.reload_count();
+                if count >= expected {
+                    return count;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            ctrl.reload_count()
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-h11-autoreload-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data_dir = tmp.join("data");
+        let state_dir = tmp.join("state");
+        let local_cfg = tmp.join("local-cfg");
+        let host_a_cfg = tmp.join("host-a-cfg");
+        let host_b_cfg = tmp.join("host-b-cfg");
+        for dir in [&data_dir, &state_dir, &local_cfg, &host_a_cfg, &host_b_cfg] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(local_cfg.join("config.yaml"), "provider: local-v1\n").unwrap();
+        std::fs::write(host_a_cfg.join("config.yaml"), "provider: host-a-v1\n").unwrap();
+        std::fs::write(host_b_cfg.join("config.yaml"), "provider: host-b-v1\n").unwrap();
+
+        // Spawn 3 idle simulated daemons: local, Host A, Host B.
+        let local_sim = pt_sim::SimDaemon::start(pt_sim::SimConfig {
+            session_id: Some("0h11local01".to_string()),
+            project_path: Some(tmp.join("proj-local").to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("spawn local sim");
+        let host_a_sim = pt_sim::SimDaemon::start(pt_sim::SimConfig {
+            session_id: Some("0h11hosta01".to_string()),
+            project_path: Some("/srv/host-a/proj".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("spawn host-a sim");
+        let host_b_sim = pt_sim::SimDaemon::start(pt_sim::SimConfig {
+            session_id: Some("0h11hostb01".to_string()),
+            project_path: Some("/srv/host-b/proj".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("spawn host-b sim");
+
+        // Write local daemon record so local discovery sees it as Live.
+        let sessions_v1 = data_dir.join("sessions-v1");
+        std::fs::create_dir_all(&sessions_v1).unwrap();
+        local_sim
+            .write_session_files(&sessions_v1)
+            .expect("write local session files");
+
+        let kill_a = Arc::new(StdMutex::new(None));
+        let kill_b = Arc::new(StdMutex::new(None));
+        let mut modes = HashMap::new();
+        modes.insert(
+            "host-a".to_string(),
+            MockHostMode::Helper {
+                config_dir: host_a_cfg.clone(),
+                kill_tx: Arc::clone(&kill_a),
+            },
+        );
+        modes.insert(
+            "host-b".to_string(),
+            MockHostMode::Helper {
+                config_dir: host_b_cfg.clone(),
+                kill_tx: Arc::clone(&kill_b),
+            },
+        );
+        modes.insert("no-helper".to_string(), MockHostMode::MissingHelper);
+        modes.insert("offline".to_string(), MockHostMode::Unreachable);
+
+        let mock = pt_fleet::MockSshRunner::new();
+        mock.add_session(
+            "host-a",
+            pt_fleet::MockRemoteSession::new(
+                "0h11hosta01",
+                "/srv/host-a/proj",
+                4101,
+                host_a_sim.token().to_string(),
+            ),
+        );
+        mock.set_tunnel_port("host-a", 4101, host_a_sim.addr().port());
+        mock.add_session(
+            "host-b",
+            pt_fleet::MockRemoteSession::new(
+                "0h11hostb01",
+                "/srv/host-b/proj",
+                4102,
+                host_b_sim.token().to_string(),
+            ),
+        );
+        mock.set_tunnel_port("host-b", 4102, host_b_sim.addr().port());
+
+        let runner = Arc::new(MultiHostConfigSshRunner { mock, modes });
+        let core = Core::with_ssh_runner(
+            CoreOptions {
+                polytoken_data_dir_override: Some(data_dir.clone()),
+                polytoken_config_dir_override: Some(local_cfg.clone()),
+                state_dir_override: Some(state_dir.clone()),
+                config_watch_debounce_override: Some(Duration::from_millis(30)),
+                idle_daemon_auto_reap_enabled: false,
+                ..CoreOptions::default()
+            },
+            runner,
+        )
+        .await
+        .expect("core");
+
+        // Configure SSH hosts and register local + Host A + Host B managed daemons.
+        let cfg_a = SshHostConfig {
+            alias: "host-a".to_string(),
+            data_path: None,
+            polytoken_bin: None,
+            config_path: Some(host_a_cfg.to_string_lossy().into_owned()),
+        };
+        let cfg_b = SshHostConfig {
+            alias: "host-b".to_string(),
+            data_path: None,
+            polytoken_bin: None,
+            config_path: Some(host_b_cfg.to_string_lossy().into_owned()),
+        };
+        let cfg_no_helper = SshHostConfig {
+            alias: "no-helper".to_string(),
+            data_path: None,
+            polytoken_bin: None,
+            config_path: None,
+        };
+        let cfg_offline = SshHostConfig {
+            alias: "offline".to_string(),
+            data_path: None,
+            polytoken_bin: None,
+            config_path: None,
+        };
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            fleet.ssh_hosts = vec![
+                cfg_a.clone(),
+                cfg_b.clone(),
+                cfg_no_helper.clone(),
+                cfg_offline.clone(),
+            ];
+            fleet.hosts.push(host_summary_for(
+                "host-a",
+                HostConnectionState::Connected,
+                None,
+            ));
+            fleet.hosts.push(host_summary_for(
+                "host-b",
+                HostConnectionState::Connected,
+                None,
+            ));
+        }
+
+        // Register local managed daemon.
+        let local_discovered = core
+            .inner
+            .local
+            .discover_session_by_id("0h11local01")
+            .await
+            .expect("discover local")
+            .expect("local session present");
+        core.inner
+            .register_managed_local_daemon(&local_discovered, 0, None);
+
+        // Discover Host A and Host B sessions via real SSH refresh and register them as managed.
+        let _ = refresh_ssh_fleet(&core.inner, false).await;
+        let (rt_a, rt_b) = {
+            let fleet = core.inner.fleet.lock().await;
+            (
+                fleet
+                    .sessions
+                    .get("ssh:host-a:0h11hosta01")
+                    .cloned()
+                    .expect("host-a session discovered"),
+                fleet
+                    .sessions
+                    .get("ssh:host-b:0h11hostb01")
+                    .cloned()
+                    .expect("host-b session discovered"),
+            )
+        };
+        core.inner.register_managed_ssh_daemon(&rt_a, 0, None);
+        core.inner.register_managed_ssh_daemon(&rt_b, 0, None);
+
+        // Start config watching on Host A & Host B (installed helpers).
+        let st_a = core
+            .inner
+            .helpers
+            .start_config_watch("ssh:host-a", Some(&cfg_a), Some(30))
+            .await
+            .expect("start config watch on host-a");
+        assert!(st_a.active);
+        let st_b = core
+            .inner
+            .helpers
+            .start_config_watch("ssh:host-b", Some(&cfg_b), Some(30))
+            .await
+            .expect("start config watch on host-b");
+        assert!(st_b.active);
+
+        // Starting config watch on missing-helper and unreachable hosts returns Err
+        // and MUST NOT increment any config counter or trigger any reload.
+        assert!(core
+            .inner
+            .helpers
+            .start_config_watch("ssh:no-helper", Some(&cfg_no_helper), Some(30))
+            .await
+            .is_err());
+        assert!(core
+            .inner
+            .helpers
+            .start_config_watch("ssh:offline", Some(&cfg_offline), Some(30))
+            .await
+            .is_err());
+        assert_eq!(
+            core.inner
+                .auto_reload
+                .current_generation_for_host("ssh:no-helper"),
+            0
+        );
+        assert_eq!(
+            core.inner
+                .auto_reload
+                .current_generation_for_host("ssh:offline"),
+            0
+        );
+
+        // Verify remote host config_root is exposed on HostSummary.
+        let mut saw_config_root = false;
+        for _ in 0..40 {
+            let fleet = core.inner.fleet.lock().await;
+            if let Some(h) = fleet.hosts.iter().find(|h| h.host_id == "ssh:host-a") {
+                if h.config_root.as_deref() == host_a_cfg.to_str() {
+                    saw_config_root = true;
+                    break;
+                }
+            }
+            drop(fleet);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            saw_config_root,
+            "HostSummary for ssh:host-a must expose resolved remote config_root"
+        );
+
+        // 1. Edit Host A config -> reloads ONLY Host A (never Host B or local).
+        std::fs::write(host_a_cfg.join("config.yaml"), "provider: host-a-v2\n").unwrap();
+        let got_a_reloads = wait_for_reloads(&host_a_sim.controller(), 1, Duration::from_secs(4)).await;
+        assert_eq!(
+            got_a_reloads,
+            1,
+            "Host A idle daemon must reload on Host A config edit (gen={}, managed={:?}, status={:?})",
+            core.inner.auto_reload.current_generation_for_host("ssh:host-a"),
+            core.inner.managed_local_instance("ssh:host-a:0h11hosta01"),
+            core.inner.get_reload_status("ssh:host-a:0h11hosta01"),
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            host_b_sim.controller().reload_count(),
+            0,
+            "Host A config edit must NEVER reload Host B"
+        );
+        assert_eq!(
+            local_sim.controller().reload_count(),
+            0,
+            "Host A config edit must NEVER reload local"
+        );
+        assert_eq!(
+            core.inner
+                .auto_reload
+                .current_generation_for_host("ssh:host-a"),
+            1
+        );
+        assert_eq!(
+            core.inner
+                .auto_reload
+                .current_generation_for_host("ssh:host-b"),
+            0
+        );
+        assert_eq!(core.inner.auto_reload.current_generation_for_host("local"), 0);
+
+        // 2. Disconnect Host A's helper, edit Host A's config while offline ->
+        //    HelperManager reconnects, compares fingerprint, catches offline edit,
+        //    and reloads ONLY Host A!
+        if let Some(tx) = kill_a.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        std::fs::write(
+            host_a_cfg.join("config.yaml"),
+            "provider: host-a-offline-v3\n",
+        )
+        .unwrap();
+        assert_eq!(
+            wait_for_reloads(&host_a_sim.controller(), 2, Duration::from_secs(5)).await,
+            2,
+            "offline edit on Host A must be caught on reconnect via fingerprint comparison"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(host_b_sim.controller().reload_count(), 0);
+        assert_eq!(local_sim.controller().reload_count(), 0);
+
+        // 3. Disconnect Host A again with NO offline edit -> reconnect MUST NOT spuriously reload.
+        if let Some(tx) = kill_a.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            host_a_sim.controller().reload_count(),
+            2,
+            "reconnecting without offline edit must not trigger a spurious reload"
+        );
+
+        // 4. Edit local config -> reloads ONLY local (never Host A or Host B).
+        std::fs::write(local_cfg.join("config.yaml"), "provider: local-v2\n").unwrap();
+        assert_eq!(
+            wait_for_reloads(&local_sim.controller(), 1, Duration::from_secs(4)).await,
+            1,
+            "local config edit must reload local idle daemon"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            host_a_sim.controller().reload_count(),
+            2,
+            "local config edit must NEVER reload Host A"
+        );
+        assert_eq!(
+            host_b_sim.controller().reload_count(),
+            0,
+            "local config edit must NEVER reload Host B"
+        );
+
+        drop(core);
+        local_sim.shutdown().await;
+        host_a_sim.shutdown().await;
+        host_b_sim.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

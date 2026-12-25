@@ -81,6 +81,7 @@ export interface HostSummary {
   connection_state: "connected" | "connecting" | "reconnecting" | "error";
   last_error?: string | null;
   helper_status?: SshHelperStatus | null;
+  config_root?: string | null;
 }
 
 export type InterrogativeKindTag =

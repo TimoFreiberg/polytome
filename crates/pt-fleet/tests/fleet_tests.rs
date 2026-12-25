@@ -327,6 +327,7 @@ async fn mock_ssh_discovery_keeps_tokens_in_memory_and_forwards_tunnels() {
         alias: "testhost".to_string(),
         polytoken_bin: Some("/remote/bin/polytoken".to_string()),
         data_path: Some("/remote/data".to_string()),
+        config_path: None,
     };
     let provider = SshHostProvider::new(config, mock.clone());
     let sessions = provider.discover_sessions().await.expect("discover");
@@ -451,6 +452,7 @@ async fn ssh_alias_validation_rejects_flag_like_alias() {
             alias: "-oProxyCommand=bad".to_string(),
             polytoken_bin: None,
             data_path: None,
+            config_path: None,
         },
         mock,
     );
@@ -2602,7 +2604,7 @@ impl pt_fleet::SshRunner for Loopback {
 }
 
 fn loopback_provider()->SshHostProvider {
-    SshHostProvider::new(SshHostConfig{alias:"fixture".into(),polytoken_bin:None,data_path:None},Arc::new(Loopback))
+    SshHostProvider::new(SshHostConfig{alias:"fixture".into(),polytoken_bin:None,data_path:None,config_path:None},Arc::new(Loopback))
 }
 
 #[tokio::test]
