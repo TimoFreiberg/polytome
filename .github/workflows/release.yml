@@ -125,7 +125,7 @@ jobs:
           POLYTOME_MLDSA65_PUBKEY: ${{ secrets.POLYTOME_MLDSA65_PUBKEY }}
         run: |
           python3 - <<'PY'
-          import base64, json, os, sys
+          import base64, json, os, re, sys
 
           override = os.environ.get("TAURI_UPDATER_PUBKEY", "").strip()
           if override:
@@ -182,6 +182,31 @@ jobs:
           if len(mldsa_raw) != 1952 or all(b == 0 for b in mldsa_raw):
               sys.exit(f"ML-DSA-65 public key ({mldsa_source}) must be a non-zero 1952-byte FIPS 204 verifying key.")
 
+          with open("scripts/install-macos.sh", "r", encoding="utf-8") as f:
+              installer_script = f.read()
+
+          def _extract_pinned_key(var_name):
+              m = re.search(rf'^{re.escape(var_name)}="([^"]+)"$', installer_script, re.MULTILINE)
+              if not m:
+                  sys.exit(f"Could not parse {var_name} from scripts/install-macos.sh.")
+              return m.group(1).strip()
+
+          pinned_updater_pub = _extract_pinned_key("PINNED_UPDATER_PUBKEY")
+          pinned_mldsa_pub = _extract_pinned_key("PINNED_MLDSA65_PUBKEY")
+
+          mismatches = []
+          if pinned_updater_pub != pubkey_b64:
+              mismatches.append(f"PINNED_UPDATER_PUBKEY (effective source: {source})")
+          if pinned_mldsa_pub != mldsa_pub_b64:
+              mismatches.append(f"PINNED_MLDSA65_PUBKEY (effective source: {mldsa_source})")
+          if mismatches:
+              sys.exit(
+                  "Installer pinned public key mismatch for "
+                  + ", ".join(mismatches)
+                  + ". Update PINNED_UPDATER_PUBKEY / PINNED_MLDSA65_PUBKEY in "
+                  "scripts/install-macos.sh before publishing with rotated keys."
+              )
+
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
               env_file.write(f"EFFECTIVE_UPDATER_PUBKEY={pubkey_b64}\n")
               env_file.write(f"EFFECTIVE_MLDSA65_PUBKEY={mldsa_pub_b64}\n")
@@ -193,6 +218,7 @@ jobs:
 
           print(f"Validated minisign updater public key from {source} (key id: {raw[2:10].hex()}).")
           print(f"Validated ML-DSA-65 updater public key from {mldsa_source} ({len(mldsa_raw)} bytes).")
+          print("Verified scripts/install-macos.sh pinned public keys match effective release keys.")
           PY
 
       - name: Verify ML-DSA-65 signing seed matches public key

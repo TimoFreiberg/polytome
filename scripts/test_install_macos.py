@@ -4,13 +4,19 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import errno
+import fcntl
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -25,6 +31,24 @@ def _extract_shell_var(script_text: str, name: str) -> str:
     if not m:
         raise AssertionError(f"Could not find {name} in {INSTALL_SCRIPT}")
     return m.group(1)
+
+
+def _extract_install_python_block() -> str:
+    script_text = INSTALL_SCRIPT.read_text(encoding="utf-8")
+    m = re.search(
+        r'python3 - "\$ARCHIVE_PATH" "\$INSTALL_DIR" <<\'PY\'\n(.*?)\nPY\n',
+        script_text,
+        re.DOTALL,
+    )
+    if not m:
+        raise AssertionError(f"Could not extract install Python block from {INSTALL_SCRIPT}")
+    return m.group(1)
+
+
+def _load_install_module() -> dict:
+    ns: dict = {"__name__": "install_macos_phase"}
+    exec(_extract_install_python_block(), ns)
+    return ns
 
 
 def _find_or_build_mldsa_signer() -> Path:
@@ -375,6 +399,155 @@ class TestInstallMacos(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("app_version:0.2.0", res.stderr)
             self.assertFalse((Path(f["install_dir"]) / "Polytome.app").exists())
+
+    def test_rollback_uses_rename_excl_when_target_disappears(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            install_dir = tmp / "Applications"
+            existing = install_dir / "Polytome.app" / "Contents"
+            existing.mkdir(parents=True)
+            (existing / "Info.plist").write_text("previous-v0.1.0\n", encoding="utf-8")
+
+            archive_path = tmp / "Polytome.app.tar.gz"
+            _make_app_tarball(archive_path, "new-v0.2.0")
+
+            mod = _load_install_module()
+            real_rename = mod["_renameatx_np"]
+            calls: list[tuple[str, str, int]] = []
+
+            def hooked_rename(libc, src, dst, flags):
+                calls.append((src, dst, flags))
+                real_rename(libc, src, dst, flags)
+                if len(calls) == 1:
+                    # Simulate another process removing target_app before sanity check.
+                    shutil.rmtree(dst)
+
+            mod["_renameatx_np"] = hooked_rename
+            orig_argv = sys.argv
+            try:
+                sys.argv = ["install", str(archive_path), str(install_dir)]
+                with self.assertRaises(RuntimeError) as ctx:
+                    mod["main"]()
+            finally:
+                sys.argv = orig_argv
+
+            self.assertIn("post-install sanity check", str(ctx.exception))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][2], mod["RENAME_SWAP"])
+            self.assertEqual(calls[1][2], mod["RENAME_EXCL"])
+            self.assertEqual(
+                (install_dir / "Polytome.app" / "Contents" / "Info.plist").read_text(encoding="utf-8"),
+                "previous-v0.1.0\n",
+            )
+            self.assertEqual(list(install_dir.glob(".polytome-stage.*")), [])
+
+    def test_failed_rollback_retains_stage_dir_and_reports_recovery_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            install_dir = tmp / "Applications"
+            existing = install_dir / "Polytome.app" / "Contents"
+            existing.mkdir(parents=True)
+            (existing / "Info.plist").write_text("previous-v0.1.0\n", encoding="utf-8")
+
+            archive_path = tmp / "Polytome.app.tar.gz"
+            _make_app_tarball(archive_path, "new-v0.2.0")
+
+            mod = _load_install_module()
+            real_rename = mod["_renameatx_np"]
+            call_count = 0
+
+            def hooked_rename(libc, src, dst, flags):
+                nonlocal call_count
+                call_count += 1
+                if call_count == 1:
+                    real_rename(libc, src, dst, flags)
+                    # Trigger post-install sanity check failure.
+                    shutil.rmtree(dst)
+                    return
+                raise OSError(errno.EACCES, "Permission denied", src, None, dst)
+
+            mod["_renameatx_np"] = hooked_rename
+            stderr_buf = io.StringIO()
+            orig_argv = sys.argv
+            try:
+                sys.argv = ["install", str(archive_path), str(install_dir)]
+                with contextlib.redirect_stderr(stderr_buf):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        mod["main"]()
+            finally:
+                sys.argv = orig_argv
+
+            self.assertIn("post-install sanity check", str(ctx.exception))
+            stage_dirs = list(install_dir.glob(".polytome-stage.*"))
+            self.assertEqual(len(stage_dirs), 1)
+            preserved_app = stage_dirs[0] / "Polytome.app"
+            self.assertTrue(preserved_app.is_dir())
+            self.assertEqual(
+                (preserved_app / "Contents" / "Info.plist").read_text(encoding="utf-8"),
+                "previous-v0.1.0\n",
+            )
+            stderr_text = stderr_buf.getvalue()
+            self.assertIn("Permission denied", stderr_text)
+            self.assertIn(str(preserved_app), stderr_text)
+
+    def test_directory_locking_serializes_installs_without_lock_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            f = self._prepare_fixture(tmp / "case", version="0.2.0", version_marker="v0.2.0")
+            install_dir = Path(f["install_dir"])
+            install_dir.mkdir(parents=True, exist_ok=True)
+
+            # A stale unreadable .polytome-install.lock must not block installation.
+            stale_lock = install_dir / ".polytome-install.lock"
+            stale_lock.write_text("stale\n", encoding="utf-8")
+            stale_lock.chmod(0o000)
+
+            try:
+                res = self._run_installer(f, {"POLYTOME_VERSION": "v0.2.0"})
+                self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+                self.assertIn(
+                    "v0.2.0",
+                    (install_dir / "Polytome.app" / "Contents" / "Info.plist").read_text(encoding="utf-8"),
+                )
+            finally:
+                stale_lock.chmod(0o600)
+                stale_lock.unlink()
+
+            # Verify no .polytome-install.lock is created and directory flock serializes installs.
+            archive_v2 = tmp / "Polytome-v2.app.tar.gz"
+            _make_app_tarball(archive_v2, "v0.2.1")
+            install_code = _extract_install_python_block()
+
+            dir_fd = os.open(install_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_EX)
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", install_code, str(archive_v2), str(install_dir)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                time.sleep(0.4)
+                self.assertIsNone(proc.poll(), "installer should block while install_dir is locked")
+                self.assertIn(
+                    "v0.2.0",
+                    (install_dir / "Polytome.app" / "Contents" / "Info.plist").read_text(encoding="utf-8"),
+                )
+                self.assertEqual(list(install_dir.glob(".polytome-stage.*")), [])
+                self.assertFalse((install_dir / ".polytome-install.lock").exists())
+
+                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+                stdout, stderr = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 0, msg=stderr + stdout)
+            finally:
+                os.close(dir_fd)
+
+            self.assertIn(
+                "v0.2.1",
+                (install_dir / "Polytome.app" / "Contents" / "Info.plist").read_text(encoding="utf-8"),
+            )
+            self.assertFalse((install_dir / ".polytome-install.lock").exists())
+            self.assertEqual(list(install_dir.glob(".polytome-stage.*")), [])
 
 
 if __name__ == "__main__":

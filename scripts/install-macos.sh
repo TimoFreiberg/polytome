@@ -660,6 +660,23 @@ def _renameatx_np(libc, src, dst, flags):
         raise OSError(err, os.strerror(err), src, None, dst)
 
 
+def _restore_previous_app(libc, staged_app, target_app):
+    if not os.path.lexists(target_app):
+        try:
+            _renameatx_np(libc, staged_app, target_app, RENAME_EXCL)
+            return
+        except OSError as exc:
+            if exc.errno != errno.EEXIST:
+                raise
+    try:
+        _renameatx_np(libc, staged_app, target_app, RENAME_SWAP)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            _renameatx_np(libc, staged_app, target_app, RENAME_EXCL)
+        else:
+            raise
+
+
 def main():
     archive_path, install_dir = sys.argv[1:3]
     install_dir = os.path.realpath(install_dir)
@@ -675,11 +692,11 @@ def main():
     ]
     libc.renameatx_np.restype = ctypes.c_int
 
-    lock_path = os.path.join(install_dir, ".polytome-install.lock")
-    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    dir_fd = os.open(install_dir, os.O_RDONLY | os.O_DIRECTORY)
     stage_dir = None
+    keep_stage = False
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        fcntl.flock(dir_fd, fcntl.LOCK_EX)
 
         stage_dir = tempfile.mkdtemp(prefix=".polytome-stage.", dir=install_dir)
         os.chmod(stage_dir, 0o700)
@@ -705,6 +722,7 @@ def main():
         if os.path.lexists(target_app):
             _renameatx_np(libc, staged_app, target_app, RENAME_SWAP)
             swapped = True
+            keep_stage = True
         else:
             try:
                 _renameatx_np(libc, staged_app, target_app, RENAME_EXCL)
@@ -712,6 +730,7 @@ def main():
                 if exc.errno == errno.EEXIST:
                     _renameatx_np(libc, staged_app, target_app, RENAME_SWAP)
                     swapped = True
+                    keep_stage = True
                 else:
                     raise
 
@@ -720,17 +739,24 @@ def main():
         ):
             if swapped and os.path.lexists(staged_app):
                 try:
-                    _renameatx_np(libc, staged_app, target_app, RENAME_SWAP)
-                except OSError:
-                    pass
+                    _restore_previous_app(libc, staged_app, target_app)
+                    keep_stage = False
+                except OSError as restore_exc:
+                    keep_stage = True
+                    print(
+                        f"Error: Rollback failed ({restore_exc}); previous Polytome.app preserved at {staged_app}",
+                        file=sys.stderr,
+                    )
             raise RuntimeError("Installed Polytome.app failed post-install sanity check")
+
+        keep_stage = False
     finally:
-        if stage_dir and os.path.exists(stage_dir):
+        if stage_dir and not keep_stage and os.path.exists(stage_dir):
             shutil.rmtree(stage_dir, ignore_errors=True)
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            fcntl.flock(dir_fd, fcntl.LOCK_UN)
         finally:
-            os.close(lock_fd)
+            os.close(dir_fd)
 
 
 if __name__ == "__main__":
