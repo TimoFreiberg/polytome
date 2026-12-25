@@ -35,6 +35,9 @@ use uuid::Uuid;
 const HELPER_MISSING_MARKER: &str = "PT-SSH-HELPER-MISSING";
 const RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(5);
+const REARM_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+const REARM_MAX_BACKOFF: Duration = Duration::from_secs(2);
+const REARM_MAX_RETRIES: usize = 5;
 const REMOTE_PTY_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PENDING_REMOTE_PROMPTS_PER_PROJECT: usize = 256;
 
@@ -646,6 +649,11 @@ impl ArchivedRemotePtys {
 pub(crate) struct HelperManagerTimeouts {
     pub(crate) connect: Duration,
     pub(crate) rpc: Duration,
+    pub(crate) reconnect_initial_backoff: Duration,
+    pub(crate) reconnect_max_backoff: Duration,
+    pub(crate) rearm_initial_backoff: Duration,
+    pub(crate) rearm_max_backoff: Duration,
+    pub(crate) rearm_max_retries: usize,
 }
 
 impl Default for HelperManagerTimeouts {
@@ -653,6 +661,11 @@ impl Default for HelperManagerTimeouts {
         Self {
             connect: DEFAULT_HELPER_CONNECT_TIMEOUT,
             rpc: DEFAULT_HELPER_RPC_TIMEOUT,
+            reconnect_initial_backoff: RECONNECT_INITIAL_BACKOFF,
+            reconnect_max_backoff: RECONNECT_MAX_BACKOFF,
+            rearm_initial_backoff: REARM_INITIAL_BACKOFF,
+            rearm_max_backoff: REARM_MAX_BACKOFF,
+            rearm_max_retries: REARM_MAX_RETRIES,
         }
     }
 }
@@ -664,6 +677,7 @@ struct HostHelperSlot {
     last_config: Option<SshHostConfig>,
     generation: u64,
     manual_disconnect: bool,
+    reconnect_active: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -673,6 +687,8 @@ struct RemoteWatchEntry {
     paths: Vec<String>,
     stream_name: String,
     remote_watch_id: Option<String>,
+    remote_gen: Option<u64>,
+    op_lock: Arc<AsyncMutex<()>>,
 }
 
 #[derive(Default)]
@@ -693,9 +709,11 @@ pub(crate) struct HelperManager {
     ssh_runner: Arc<dyn SshRunner>,
     streams: StreamHub,
     timeouts: HelperManagerTimeouts,
+    configured_hosts: StdMutex<Option<HashMap<String, SshHostConfig>>>,
     slots: StdMutex<HashMap<String, Arc<AsyncMutex<HostHelperSlot>>>>,
     live_clients: StdMutex<HashMap<String, HelperClient>>,
     event_tasks: StdMutex<HashMap<String, JoinHandle<()>>>,
+    rearm_tasks: StdMutex<HashMap<String, JoinHandle<()>>>,
     remote_watches: StdMutex<RemoteWatchRegistry>,
     remote_ptys: Arc<RemotePtyRegistry>,
     remote_history_queues: StdMutex<HashMap<(String, String), mpsc::Sender<RemoteHistoryTask>>>,
@@ -717,13 +735,26 @@ impl HelperManager {
             ssh_runner,
             streams,
             timeouts,
+            configured_hosts: StdMutex::new(None),
             slots: StdMutex::new(HashMap::new()),
             live_clients: StdMutex::new(HashMap::new()),
             event_tasks: StdMutex::new(HashMap::new()),
+            rearm_tasks: StdMutex::new(HashMap::new()),
             remote_watches: StdMutex::new(RemoteWatchRegistry::default()),
             remote_ptys,
             remote_history_queues: StdMutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
+        }
+    }
+
+    fn is_host_configured(&self, host_id: &str, cfg: &SshHostConfig) -> bool {
+        let guard = self
+            .configured_hosts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_ref() {
+            Some(map) => map.get(host_id) == Some(cfg),
+            None => true,
         }
     }
 
@@ -884,9 +915,9 @@ impl HelperManager {
     }
 
     /// Install a newly connected client into `slot`, mark any prior remote PTYs for
-    /// `host_id` as ended, start its event pump before re-arming watches, and re-arm
-    /// any active remote watches for `host_id` (emitting rescan for each).
-    async fn activate_client(
+    /// `host_id` as ended, start its event pump before re-arming watches, and spawn a
+    /// background re-arm task for any active remote watches on `host_id`.
+    fn activate_client_locked(
         self: &Arc<Self>,
         host_id: &str,
         slot: &mut HostHelperSlot,
@@ -902,6 +933,7 @@ impl HelperManager {
         slot.generation = slot.generation.wrapping_add(1);
         let generation = slot.generation;
         slot.manual_disconnect = false;
+        slot.reconnect_active = false;
         if let Some(cfg) = config {
             slot.last_config = Some(cfg);
         }
@@ -937,17 +969,75 @@ impl HelperManager {
             }
         }
 
-        self.rearm_watches_for_host(host_id, &client).await;
+        // Abort any stale re-arm task from a previous generation and start a fresh one
+        // if this host currently has active watches.
+        if let Some(old_rearm) = self
+            .rearm_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(host_id)
+        {
+            old_rearm.abort();
+        }
+        if self.has_active_watches(host_id) {
+            let mgr = Arc::clone(self);
+            let rearm_host = host_id.to_string();
+            let rearm_client = client;
+            let rearm_handle = tokio::spawn(async move {
+                mgr.rearm_watches_for_host(&rearm_host, generation, &rearm_client)
+                    .await;
+            });
+            self.rearm_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(host_id.to_string(), rearm_handle);
+        }
+
         generation
     }
 
-    /// Tear down any cached helper in `slot` (closing the client, aborting its event pump,
-    /// clearing remote watch IDs, and marking remote PTYs disconnected).
-    fn evict_slot_locked(&self, host_id: &str, slot: &mut HostHelperSlot, manual: bool) {
+    fn spawn_reconnect_loop(
+        self: &Arc<Self>,
+        host_id: &str,
+        generation: u64,
+        cfg: SshHostConfig,
+    ) {
+        let weak = Arc::downgrade(self);
+        let task_host_id = host_id.to_string();
+        let handle = tokio::spawn(run_host_reconnect_loop(weak, task_host_id, generation, cfg));
+        if let Some(old) = self
+            .event_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(host_id.to_string(), handle)
+        {
+            old.abort();
+        }
+    }
+
+    async fn clear_reconnect_active(&self, host_id: &str, expected_gen: u64) {
+        let slot_lock = self.slot_for(host_id);
+        let mut slot = slot_lock.lock().await;
+        if slot.generation == expected_gen {
+            slot.reconnect_active = false;
+        }
+    }
+
+    /// Tear down any cached helper in `slot` (closing the client, aborting its event pump
+    /// and re-arm tasks, clearing or draining remote watches, and marking remote PTYs
+    /// disconnected).
+    fn evict_slot_locked(
+        &self,
+        host_id: &str,
+        slot: &mut HostHelperSlot,
+        manual: bool,
+        drain_watches: bool,
+    ) {
         let prev_gen = slot.generation;
         if manual {
             slot.manual_disconnect = true;
         }
+        slot.reconnect_active = false;
         slot.generation = slot.generation.wrapping_add(1);
         if let Some(client) = slot.client.take() {
             client.close();
@@ -966,7 +1056,19 @@ impl HelperManager {
         {
             handle.abort();
         }
-        self.clear_remote_watch_ids(host_id);
+        if let Some(handle) = self
+            .rearm_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(host_id)
+        {
+            handle.abort();
+        }
+        if drain_watches {
+            self.drain_watches_for_host(host_id, "host_removed");
+        } else {
+            self.clear_remote_watch_ids(host_id);
+        }
         if prev_gen > 0 {
             self.remote_ptys.mark_host_disconnected(host_id, prev_gen);
         }
@@ -985,9 +1087,13 @@ impl HelperManager {
         let slot_lock = self.slot_for(host_id);
         let mut slot = slot_lock.lock().await;
 
-        let Some(cfg) = config else {
-            if slot.client.is_some() || slot.last_config.is_some() {
-                self.evict_slot_locked(host_id, &mut slot, true);
+        let Some(cfg) = config.filter(|c| self.is_host_configured(host_id, c)) else {
+            if slot.client.is_some()
+                || slot.last_config.is_some()
+                || slot.reconnect_active
+                || self.has_active_watches(host_id)
+            {
+                self.evict_slot_locked(host_id, &mut slot, true, true);
             }
             return Err(HelperConnectError::UnconfiguredHost(host_id.to_string()));
         };
@@ -996,20 +1102,27 @@ impl HelperManager {
             if !existing.is_closed() && slot.last_config.as_ref() == Some(cfg) {
                 return Ok((existing.clone(), slot.generation));
             }
-            self.evict_slot_locked(host_id, &mut slot, false);
+            self.evict_slot_locked(host_id, &mut slot, false, false);
         }
 
         let (client, env_info) = self.connect_fresh(host_id, cfg).await?;
-        let generation = self
-            .activate_client(
-                host_id,
-                &mut slot,
-                client.clone(),
-                Some(env_info),
-                Some(cfg.clone()),
-                true,
-            )
-            .await;
+
+        // Re-check after the async handshake in case the host was removed or modified
+        // while `connect_fresh` was in flight.
+        if self.shutting_down.load(Ordering::Acquire) || !self.is_host_configured(host_id, cfg) {
+            client.close();
+            self.evict_slot_locked(host_id, &mut slot, true, true);
+            return Err(HelperConnectError::UnconfiguredHost(host_id.to_string()));
+        }
+
+        let generation = self.activate_client_locked(
+            host_id,
+            &mut slot,
+            client.clone(),
+            Some(env_info),
+            Some(cfg.clone()),
+            true,
+        );
         Ok((client, generation))
     }
 
@@ -1027,7 +1140,8 @@ impl HelperManager {
 
     /// Attempt to reconnect a stale slot from the background reconnect loop.
     /// Returns `Ok(true)` if reconnected or superseded by a newer generation/manual disconnect,
-    /// `Ok(false)` if no longer needed (e.g. no active watches), or `Err(err)` on connect failure.
+    /// `Ok(false)` if no longer needed (e.g. no active watches or host removed), or `Err(err)`
+    /// on connect failure.
     fn reconnect_if_stale<'a>(
         self: &'a Arc<Self>,
         host_id: &'a str,
@@ -1037,7 +1151,12 @@ impl HelperManager {
         Box<dyn std::future::Future<Output = Result<bool, HelperConnectError>> + Send + 'a>,
     > {
         Box::pin(async move {
-            if self.shutting_down.load(Ordering::Acquire) || !self.has_active_watches(host_id) {
+            if self.shutting_down.load(Ordering::Acquire)
+                || !self.has_active_watches(host_id)
+                || !self.is_host_configured(host_id, cfg)
+            {
+                self.clear_reconnect_active(host_id, expected_generation)
+                    .await;
                 return Ok(false);
             }
             let slot_lock = self.slot_for(host_id);
@@ -1045,8 +1164,13 @@ impl HelperManager {
             if slot.generation != expected_generation || slot.manual_disconnect {
                 return Ok(true);
             }
+            if !self.is_host_configured(host_id, cfg) || !self.has_active_watches(host_id) {
+                slot.reconnect_active = false;
+                return Ok(false);
+            }
             if let Some(existing) = slot.client.as_ref() {
                 if !existing.is_closed() {
+                    slot.reconnect_active = false;
                     return Ok(true);
                 }
                 if slot.generation > 0 {
@@ -1062,44 +1186,82 @@ impl HelperManager {
             }
 
             let (client, env_info) = self.connect_fresh(host_id, cfg).await?;
-            self.activate_client(
+
+            // Reject stale activation if host was removed or shutdown started mid-connect.
+            if self.shutting_down.load(Ordering::Acquire)
+                || !self.is_host_configured(host_id, cfg)
+                || !self.has_active_watches(host_id)
+            {
+                client.close();
+                slot.reconnect_active = false;
+                return Ok(false);
+            }
+
+            self.activate_client_locked(
                 host_id,
                 &mut slot,
                 client,
                 Some(env_info),
                 Some(cfg.clone()),
                 false,
-            )
-            .await;
+            );
             Ok(true)
         })
     }
 
     /// Proactively disconnect and evict any cached helper whose host alias was removed or
-    /// whose [`SshHostConfig`] changed.
+    /// whose [`SshHostConfig`] changed. For removed hosts, also drains and closes all
+    /// active remote watches so no automatic reconnect attempts can occur.
     pub(crate) async fn sync_configured_hosts(&self, configured: &[SshHostConfig]) {
-        let snapshot: Vec<(String, Arc<AsyncMutex<HostHelperSlot>>)> = {
-            let slots = self
+        {
+            let mut map = HashMap::with_capacity(configured.len());
+            for cfg in configured {
+                map.insert(format!("ssh:{}", cfg.alias), cfg.clone());
+            }
+            *self
+                .configured_hosts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(map);
+        }
+
+        let host_ids: HashSet<String> = {
+            let mut ids: HashSet<String> = self
                 .slots
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            slots
-                .iter()
-                .map(|(host_id, lock)| (host_id.clone(), Arc::clone(lock)))
-                .collect()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .keys()
+                .cloned()
+                .collect();
+            ids.extend(
+                self.remote_watches
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .by_local_id
+                    .values()
+                    .map(|e| e.host_id.clone()),
+            );
+            ids
         };
 
-        for (host_id, slot_lock) in snapshot {
+        for host_id in host_ids {
             let matching_cfg = host_id
                 .strip_prefix("ssh:")
                 .and_then(|alias| configured.iter().find(|h| h.alias == alias));
+            let slot_lock = self.slot_for(&host_id);
             let mut slot = slot_lock.lock().await;
-            let should_evict = match matching_cfg {
-                None => slot.client.is_some() || slot.last_config.is_some(),
-                Some(cfg) => slot.last_config.as_ref() != Some(cfg),
-            };
-            if should_evict {
-                self.evict_slot_locked(&host_id, &mut slot, true);
+            match matching_cfg {
+                None => {
+                    self.evict_slot_locked(&host_id, &mut slot, true, true);
+                }
+                Some(cfg) => {
+                    if slot.last_config.as_ref() != Some(cfg)
+                        && (slot.client.is_some()
+                            || slot.last_config.is_some()
+                            || slot.reconnect_active)
+                    {
+                        self.evict_slot_locked(&host_id, &mut slot, true, false);
+                    }
+                }
             }
         }
     }
@@ -1132,8 +1294,7 @@ impl HelperManager {
         if let Some(prev) = slot.client.take() {
             prev.close();
         }
-        self.activate_client(host_id, &mut slot, client, env_info, config, true)
-            .await;
+        self.activate_client_locked(host_id, &mut slot, client, env_info, config, true);
     }
 
     /// Close and clear any cached helper connection for `host_id`, marking all prior
@@ -1142,11 +1303,11 @@ impl HelperManager {
     pub(crate) async fn disconnect(&self, host_id: &str) {
         let slot_lock = self.slot_for(host_id);
         let mut slot = slot_lock.lock().await;
-        self.evict_slot_locked(host_id, &mut slot, true);
+        self.evict_slot_locked(host_id, &mut slot, true, false);
     }
 
-    /// Synchronously tear down all helper connections, background event tasks, remote
-    /// watch streams, and remote PTY streams (called from `Core::drop`).
+    /// Synchronously tear down all helper connections, background event tasks, re-arm tasks,
+    /// remote watch streams, and remote PTY streams (called from `Core::drop`).
     pub(crate) fn shutdown_all(&self) {
         self.shutting_down.store(true, Ordering::Release);
         let _ = self.remote_ptys.close_all_local_streams();
@@ -1182,6 +1343,16 @@ impl HelperManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
 
+        let rearm_tasks: Vec<JoinHandle<()>> = {
+            let mut guard = self
+                .rearm_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.drain().map(|(_, h)| h).collect()
+        };
+        for handle in rearm_tasks {
+            handle.abort();
+        }
         let clients: Vec<HelperClient> = {
             let mut guard = self
                 .live_clients
@@ -1587,6 +1758,10 @@ impl HelperManager {
 
     /// Start a remote filesystem watch on `host_id` through its SSH helper,
     /// returning a stable local `watch_id` and `stream_name` backed by `StreamHub`.
+    ///
+    /// Serializes watch publication with slot teardown/generation changes so a helper
+    /// that disconnects right as `FsWatchStart` returns never strands a dead watch,
+    /// and a host removed while `FsWatchStart` is in flight is rejected cleanly.
     pub(crate) async fn watch_start(
         self: &Arc<Self>,
         host_id: &str,
@@ -1594,54 +1769,150 @@ impl HelperManager {
         root: &str,
         paths: &[String],
     ) -> Result<FsWatchResponse, WatcherError> {
-        let client = self
-            .get_or_connect(host_id, config)
-            .await
-            .map_err(|err| err.into_watcher_error())?;
-
-        let remote_resp = match client
-            .request(ControlRequest::FsWatchStart {
-                root: root.to_string(),
-                paths: paths.to_vec(),
-            })
-            .await
-            .map_err(helper_client_err_to_watcher_err)?
-        {
-            ControlResponse::FsWatch(resp) => resp,
-            _ => {
-                return Err(WatcherError::Notify(
-                    "unexpected response to FsWatchStart".to_string(),
-                ));
+        let Some(cfg) = config.filter(|c| self.is_host_configured(host_id, c)) else {
+            let slot_lock = self.slot_for(host_id);
+            let mut slot = slot_lock.lock().await;
+            if slot.client.is_some()
+                || slot.last_config.is_some()
+                || slot.reconnect_active
+                || self.has_active_watches(host_id)
+            {
+                self.evict_slot_locked(host_id, &mut slot, true, true);
             }
+            return Err(
+                HelperConnectError::UnconfiguredHost(host_id.to_string()).into_watcher_error(),
+            );
         };
 
-        let watch_id = format!("watch-{}", Uuid::new_v4().simple());
-        let stream_name = format!("fs_watch:{watch_id}");
-        {
-            let mut reg = self
-                .remote_watches
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            reg.by_remote_id.insert(
-                (host_id.to_string(), remote_resp.watch_id.clone()),
-                watch_id.clone(),
-            );
-            reg.by_local_id.insert(
-                watch_id.clone(),
-                RemoteWatchEntry {
-                    host_id: host_id.to_string(),
+        for attempt in 0..2 {
+            let (client, conn_gen) = self
+                .get_or_connect_with_gen(host_id, Some(cfg))
+                .await
+                .map_err(|err| err.into_watcher_error())?;
+
+            let remote_resp = match client
+                .request(ControlRequest::FsWatchStart {
                     root: root.to_string(),
                     paths: paths.to_vec(),
-                    stream_name: stream_name.clone(),
-                    remote_watch_id: Some(remote_resp.watch_id),
-                },
-            );
+                })
+                .await
+                .map_err(helper_client_err_to_watcher_err)?
+            {
+                ControlResponse::FsWatch(resp) => resp,
+                _ => {
+                    return Err(WatcherError::Notify(
+                        "unexpected response to FsWatchStart".to_string(),
+                    ));
+                }
+            };
+
+            let slot_lock = self.slot_for(host_id);
+            let mut slot = slot_lock.lock().await;
+
+            // Reject if host was removed or its config changed while FsWatchStart was in flight.
+            if self.shutting_down.load(Ordering::Acquire)
+                || !self.is_host_configured(host_id, cfg)
+                || slot.last_config.as_ref() != Some(cfg)
+            {
+                drop(slot);
+                if !client.is_closed() {
+                    let _ = client
+                        .request(ControlRequest::FsWatchStop {
+                            watch_id: remote_resp.watch_id,
+                        })
+                        .await;
+                }
+                return Err(
+                    HelperConnectError::UnconfiguredHost(host_id.to_string()).into_watcher_error(),
+                );
+            }
+
+            if slot.manual_disconnect {
+                drop(slot);
+                if !client.is_closed() {
+                    let _ = client
+                        .request(ControlRequest::FsWatchStop {
+                            watch_id: remote_resp.watch_id,
+                        })
+                        .await;
+                }
+                return Err(WatcherError::Io(std::io::Error::other(
+                    "SSH helper disconnected while starting watch",
+                )));
+            }
+
+            // If another caller replaced the slot with a newer generation while
+            // FsWatchStart was in flight, clean up the stale watch and retry once.
+            if slot.generation != conn_gen {
+                drop(slot);
+                if !client.is_closed() {
+                    let _ = client
+                        .request(ControlRequest::FsWatchStop {
+                            watch_id: remote_resp.watch_id,
+                        })
+                        .await;
+                }
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(WatcherError::Io(std::io::Error::other(
+                    "SSH helper connection replaced while starting watch",
+                )));
+            }
+
+            let watch_id = format!("watch-{}", Uuid::new_v4().simple());
+            let stream_name = format!("fs_watch:{watch_id}");
+            let client_still_live =
+                slot.client.as_ref().is_some_and(|c| !c.is_closed()) && !client.is_closed();
+
+            {
+                let mut reg = self
+                    .remote_watches
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (remote_watch_id, remote_gen) = if client_still_live {
+                    reg.by_remote_id.insert(
+                        (host_id.to_string(), remote_resp.watch_id.clone()),
+                        watch_id.clone(),
+                    );
+                    (Some(remote_resp.watch_id), Some(conn_gen))
+                } else {
+                    (None, None)
+                };
+                reg.by_local_id.insert(
+                    watch_id.clone(),
+                    RemoteWatchEntry {
+                        host_id: host_id.to_string(),
+                        root: root.to_string(),
+                        paths: paths.to_vec(),
+                        stream_name: stream_name.clone(),
+                        remote_watch_id,
+                        remote_gen,
+                        op_lock: Arc::new(AsyncMutex::new(())),
+                    },
+                );
+            }
+
+            // If the event pump already processed closure (cleared `slot.client`) and
+            // exited before we registered this watch, start the reconnect loop now
+            // while holding `slot_lock` so the watch is never stranded dead.
+            if slot.client.is_none()
+                && !slot.reconnect_active
+                && !self.shutting_down.load(Ordering::Acquire)
+            {
+                slot.reconnect_active = true;
+                self.spawn_reconnect_loop(host_id, conn_gen, cfg.clone());
+            }
+
+            return Ok(FsWatchResponse {
+                watch_id,
+                stream_name,
+            });
         }
 
-        Ok(FsWatchResponse {
-            watch_id,
-            stream_name,
-        })
+        Err(WatcherError::Io(std::io::Error::other(
+            "SSH helper connection replaced while starting watch",
+        )))
     }
 
     /// Return the remote `host_id` owning `watch_id`, if it is a tracked remote watch.
@@ -1655,21 +1926,37 @@ impl HelperManager {
     }
 
     /// Update the watched path scope for an active remote watch.
+    ///
+    /// Serialized per local watch via `op_lock` so concurrent recovery updates cannot
+    /// race and leak remote watchers, and `entry.paths` is only committed after helper
+    /// acknowledgment so rejected updates never poison subsequent reconnects.
     pub(crate) async fn watch_update(
         self: &Arc<Self>,
         watch_id: &str,
         config: Option<&SshHostConfig>,
         paths: &[String],
     ) -> Result<(), WatcherError> {
-        let (host_id, root, stream_name) = {
-            let mut reg = self
+        let op_lock = {
+            let reg = self
                 .remote_watches
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(entry) = reg.by_local_id.get_mut(watch_id) else {
+            let Some(entry) = reg.by_local_id.get(watch_id) else {
                 return Err(WatcherError::WatchNotFound(watch_id.to_string()));
             };
-            entry.paths = paths.to_vec();
+            Arc::clone(&entry.op_lock)
+        };
+
+        let _op_guard = op_lock.lock().await;
+
+        let (host_id, root, stream_name) = {
+            let reg = self
+                .remote_watches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = reg.by_local_id.get(watch_id) else {
+                return Err(WatcherError::WatchNotFound(watch_id.to_string()));
+            };
             (
                 entry.host_id.clone(),
                 entry.root.clone(),
@@ -1677,8 +1964,8 @@ impl HelperManager {
             )
         };
 
-        let client = self
-            .get_or_connect(&host_id, config)
+        let (client, conn_gen) = self
+            .get_or_connect_with_gen(&host_id, config)
             .await
             .map_err(|err| err.into_watcher_error())?;
 
@@ -1688,7 +1975,10 @@ impl HelperManager {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match reg.by_local_id.get(watch_id) {
-                Some(entry) => entry.remote_watch_id.clone(),
+                Some(entry) if entry.remote_gen == Some(conn_gen) => {
+                    entry.remote_watch_id.clone()
+                }
+                Some(_) => None,
                 None => return Err(WatcherError::WatchNotFound(watch_id.to_string())),
             }
         };
@@ -1696,19 +1986,41 @@ impl HelperManager {
         if let Some(rid) = current_remote_id {
             match client
                 .request(ControlRequest::FsWatchUpdate {
-                    watch_id: rid,
+                    watch_id: rid.clone(),
                     paths: paths.to_vec(),
                 })
                 .await
             {
-                Ok(ControlResponse::Ok) => return Ok(()),
+                Ok(ControlResponse::Ok) => {
+                    let mut reg = self
+                        .remote_watches
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(entry) = reg.by_local_id.get_mut(watch_id) {
+                        entry.paths = paths.to_vec();
+                        return Ok(());
+                    }
+                    return Err(WatcherError::WatchNotFound(watch_id.to_string()));
+                }
                 Ok(_) => {
                     return Err(WatcherError::Notify(
                         "unexpected response to FsWatchUpdate".to_string(),
                     ));
                 }
                 Err(HelperClientError::Remote(HelperWireError::WatchNotFound { .. })) => {
-                    // Fall through and re-start the watch on the helper.
+                    // Clear stale remote ID and fall through to re-start the watch on the helper.
+                    let mut reg_guard = self
+                        .remote_watches
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let reg = &mut *reg_guard;
+                    if let Some(entry) = reg.by_local_id.get_mut(watch_id) {
+                        if entry.remote_watch_id.as_deref() == Some(rid.as_str()) {
+                            entry.remote_watch_id = None;
+                            entry.remote_gen = None;
+                        }
+                    }
+                    reg.by_remote_id.remove(&(host_id.clone(), rid));
                 }
                 Err(err) => return Err(helper_client_err_to_watcher_err(err)),
             }
@@ -1730,33 +2042,78 @@ impl HelperManager {
             }
         };
 
-        let still_present = {
+        let slot_lock = self.slot_for(&host_id);
+        let mut slot = slot_lock.lock().await;
+        let same_live_gen = slot.generation == conn_gen
+            && !slot.manual_disconnect
+            && slot.client.as_ref().is_some_and(|c| !c.is_closed())
+            && !client.is_closed();
+
+        let (still_present, stop_orphan) = {
             let mut reg_guard = self
                 .remote_watches
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let reg = &mut *reg_guard;
             if let Some(entry) = reg.by_local_id.get_mut(watch_id) {
-                if let Some(old_rid) = entry.remote_watch_id.replace(remote_resp.watch_id.clone()) {
-                    reg.by_remote_id.remove(&(host_id.clone(), old_rid));
+                entry.paths = paths.to_vec();
+                if same_live_gen {
+                    if let Some(old_rid) =
+                        entry.remote_watch_id.replace(remote_resp.watch_id.clone())
+                    {
+                        reg.by_remote_id.remove(&(host_id.clone(), old_rid));
+                    }
+                    entry.remote_gen = Some(conn_gen);
+                    reg.by_remote_id.insert(
+                        (host_id.clone(), remote_resp.watch_id.clone()),
+                        watch_id.to_string(),
+                    );
+                    (true, false)
+                } else {
+                    if let Some(old_rid) = entry.remote_watch_id.take() {
+                        reg.by_remote_id.remove(&(host_id.clone(), old_rid));
+                    }
+                    entry.remote_gen = None;
+                    (true, !client.is_closed())
                 }
-                reg.by_remote_id
-                    .insert((host_id, remote_resp.watch_id.clone()), watch_id.to_string());
-                true
             } else {
-                false
+                (false, !client.is_closed())
             }
         };
 
-        if still_present {
-            self.push_rescan(&stream_name);
-            Ok(())
-        } else {
+        if still_present
+            && !same_live_gen
+            && slot.generation == conn_gen
+            && slot.client.is_none()
+            && !slot.manual_disconnect
+            && !slot.reconnect_active
+            && !self.shutting_down.load(Ordering::Acquire)
+        {
+            if let Some(cfg) = slot
+                .last_config
+                .clone()
+                .filter(|c| self.is_host_configured(&host_id, c))
+            {
+                slot.reconnect_active = true;
+                self.spawn_reconnect_loop(&host_id, conn_gen, cfg);
+            }
+        }
+        drop(slot);
+
+        if stop_orphan {
             let _ = client
                 .request(ControlRequest::FsWatchStop {
                     watch_id: remote_resp.watch_id,
                 })
                 .await;
+        }
+
+        if still_present {
+            if same_live_gen {
+                self.push_rescan(&stream_name);
+            }
+            Ok(())
+        } else {
             Err(WatcherError::WatchNotFound(watch_id.to_string()))
         }
     }
@@ -2012,7 +2369,50 @@ impl HelperManager {
         for entry in reg.by_local_id.values_mut() {
             if entry.host_id == host_id {
                 entry.remote_watch_id = None;
+                entry.remote_gen = None;
             }
+        }
+    }
+
+    fn drain_watches_for_host(&self, host_id: &str, reason: &str) {
+        let streams_to_close: Vec<String> = {
+            let mut reg = self
+                .remote_watches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            reg.by_remote_id.retain(|(h, _), _| h != host_id);
+            let mut closed = Vec::new();
+            reg.by_local_id.retain(|_, entry| {
+                if entry.host_id == host_id {
+                    closed.push(entry.stream_name.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            closed
+        };
+        for stream_name in streams_to_close {
+            self.streams.close(&stream_name, Some(reason.to_string()));
+        }
+    }
+
+    fn remove_watch_with_error(&self, local_id: &str, reason: String) {
+        let removed = {
+            let mut reg = self
+                .remote_watches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = reg.by_local_id.remove(local_id);
+            if let Some(ref e) = entry {
+                if let Some(ref rid) = e.remote_watch_id {
+                    reg.by_remote_id.remove(&(e.host_id.clone(), rid.clone()));
+                }
+            }
+            entry
+        };
+        if let Some(entry) = removed {
+            self.streams.close(&entry.stream_name, Some(reason));
         }
     }
 
@@ -2060,8 +2460,14 @@ impl HelperManager {
         }
     }
 
-    async fn rearm_watches_for_host(&self, host_id: &str, client: &HelperClient) {
-        let entries: Vec<(String, String, Vec<String>, String)> = {
+    /// Re-arm all active remote watches for `host_id` on `client` (`generation`).
+    ///
+    /// Serializes each watch with its `op_lock` so concurrent `watch_update` calls
+    /// never race or leak remote watchers, retries transient `FsWatchStart` failures
+    /// with bounded exponential backoff, and closes/removes watches that fail permanently
+    /// or exhaust retries with an inspectable error reason on the stream.
+    async fn rearm_watches_for_host(&self, host_id: &str, generation: u64, client: &HelperClient) {
+        let mut pending: Vec<String> = {
             let mut reg = self
                 .remote_watches
                 .lock()
@@ -2069,86 +2475,159 @@ impl HelperManager {
             reg.by_remote_id.retain(|(h, _), _| h != host_id);
             reg.by_local_id
                 .iter_mut()
-                .filter(|(_, e)| e.host_id == host_id)
+                .filter(|(_, e)| e.host_id == host_id && e.remote_gen != Some(generation))
                 .map(|(local_id, e)| {
                     e.remote_watch_id = None;
-                    (
-                        local_id.clone(),
-                        e.root.clone(),
-                        e.paths.clone(),
-                        e.stream_name.clone(),
-                    )
+                    e.remote_gen = None;
+                    local_id.clone()
                 })
                 .collect()
         };
 
-        for (local_id, root, paths, stream_name) in entries {
-            if client.is_closed() || self.shutting_down.load(Ordering::Acquire) {
-                break;
-            }
-            let resp = match client
-                .request(ControlRequest::FsWatchStart {
-                    root,
-                    paths: paths.clone(),
-                })
-                .await
+        let mut backoff = self.timeouts.rearm_initial_backoff;
+        let max_retries = self.timeouts.rearm_max_retries;
+
+        for attempt in 0..=max_retries {
+            if pending.is_empty()
+                || client.is_closed()
+                || self.shutting_down.load(Ordering::Acquire)
             {
-                Ok(ControlResponse::FsWatch(resp)) => resp,
-                _ => continue,
-            };
-
-            enum PostRearm {
-                Done,
-                StopOrphan,
-                SyncPaths(Vec<String>),
+                return;
+            }
+            if attempt > 0 {
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(self.timeouts.rearm_max_backoff);
+                if client.is_closed() || self.shutting_down.load(Ordering::Acquire) {
+                    return;
+                }
             }
 
-            let action = {
-                let mut reg_guard = self
-                    .remote_watches
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let reg = &mut *reg_guard;
-                if let Some(entry) = reg.by_local_id.get_mut(&local_id) {
-                    if let Some(prev_rid) = entry.remote_watch_id.replace(resp.watch_id.clone()) {
-                        reg.by_remote_id.remove(&(host_id.to_string(), prev_rid));
-                    }
-                    reg.by_remote_id.insert(
-                        (host_id.to_string(), resp.watch_id.clone()),
-                        local_id.clone(),
-                    );
-                    if entry.paths != paths {
-                        PostRearm::SyncPaths(entry.paths.clone())
-                    } else {
-                        PostRearm::Done
-                    }
-                } else {
-                    PostRearm::StopOrphan
+            let mut next_pending = Vec::new();
+            for local_id in pending {
+                if client.is_closed() || self.shutting_down.load(Ordering::Acquire) {
+                    return;
                 }
-            };
+                if self.active_client_for_gen(host_id, generation).await.is_none() {
+                    return;
+                }
 
-            match action {
-                PostRearm::StopOrphan => {
-                    let _ = client
-                        .request(ControlRequest::FsWatchStop {
-                            watch_id: resp.watch_id,
-                        })
-                        .await;
-                }
-                PostRearm::SyncPaths(updated_paths) => {
-                    let _ = client
-                        .request(ControlRequest::FsWatchUpdate {
-                            watch_id: resp.watch_id,
-                            paths: updated_paths,
-                        })
-                        .await;
-                    self.push_rescan(&stream_name);
-                }
-                PostRearm::Done => {
-                    self.push_rescan(&stream_name);
+                let op_lock = {
+                    let reg = self
+                        .remote_watches
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match reg.by_local_id.get(&local_id) {
+                        Some(entry) if entry.host_id == host_id => Arc::clone(&entry.op_lock),
+                        _ => continue,
+                    }
+                };
+
+                let _op_guard = op_lock.lock().await;
+
+                let (root, paths, stream_name) = {
+                    let reg = self
+                        .remote_watches
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let Some(entry) = reg.by_local_id.get(&local_id) else {
+                        continue;
+                    };
+                    if entry.host_id != host_id {
+                        continue;
+                    }
+                    if entry.remote_gen == Some(generation) && entry.remote_watch_id.is_some() {
+                        // Already recovered on this generation (e.g. via `watch_update`).
+                        continue;
+                    }
+                    (
+                        entry.root.clone(),
+                        entry.paths.clone(),
+                        entry.stream_name.clone(),
+                    )
+                };
+
+                match client
+                    .request(ControlRequest::FsWatchStart {
+                        root,
+                        paths: paths.clone(),
+                    })
+                    .await
+                {
+                    Ok(ControlResponse::FsWatch(resp)) => {
+                        let installed = {
+                            let mut reg_guard = self
+                                .remote_watches
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let reg = &mut *reg_guard;
+                            if let Some(entry) = reg.by_local_id.get_mut(&local_id) {
+                                if let Some(prev_rid) =
+                                    entry.remote_watch_id.replace(resp.watch_id.clone())
+                                {
+                                    reg.by_remote_id.remove(&(host_id.to_string(), prev_rid));
+                                }
+                                entry.remote_gen = Some(generation);
+                                reg.by_remote_id.insert(
+                                    (host_id.to_string(), resp.watch_id.clone()),
+                                    local_id.clone(),
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if installed {
+                            self.push_rescan(&stream_name);
+                        } else if !client.is_closed() {
+                            let _ = client
+                                .request(ControlRequest::FsWatchStop {
+                                    watch_id: resp.watch_id,
+                                })
+                                .await;
+                        }
+                    }
+                    Ok(_) => {
+                        self.remove_watch_with_error(
+                            &local_id,
+                            "rearm_failed: unexpected response to FsWatchStart".to_string(),
+                        );
+                    }
+                    Err(HelperClientError::Disconnected) => {
+                        // Transport lost; stop re-arming this generation and let the
+                        // event pump's reconnect loop establish the next generation.
+                        return;
+                    }
+                    Err(err) => {
+                        if is_permanent_rearm_error(&err) || attempt >= max_retries {
+                            self.remove_watch_with_error(
+                                &local_id,
+                                format!("rearm_failed: {err}"),
+                            );
+                        } else {
+                            next_pending.push(local_id);
+                        }
+                    }
                 }
             }
+            pending = next_pending;
         }
+    }
+}
+
+fn is_permanent_rearm_error(err: &HelperClientError) -> bool {
+    match err {
+        HelperClientError::ProtocolMismatch { .. } | HelperClientError::Protocol(_) => true,
+        HelperClientError::Remote(wire) => matches!(
+            wire,
+            HelperWireError::PathOutsideRoot { .. }
+                | HelperWireError::InvalidPath { .. }
+                | HelperWireError::InvalidArgument { .. }
+                | HelperWireError::NotADirectory { .. }
+                | HelperWireError::PermissionDenied { .. }
+                | HelperWireError::Unsupported { .. }
+                | HelperWireError::ProtocolError { .. }
+        ),
+        _ => false,
     }
 }
 
@@ -2229,8 +2708,8 @@ async fn run_host_event_pump(
     }
 
     // Helper client disconnected: mark prior remote PTYs ended, clear remote watch IDs,
-    // and reconnect with backoff if this host still has active watches and was not manually
-    // disconnected.
+    // and reconnect with backoff if this host is still configured, has active watches,
+    // and was not manually disconnected.
     let Some(manager) = weak.upgrade() else {
         return;
     };
@@ -2239,7 +2718,7 @@ async fn run_host_event_pump(
         return;
     }
 
-    let (should_reconnect, config) = {
+    let reconnect_cfg = {
         let slot_lock = manager.slot_for(&host_id);
         let mut slot = slot_lock.lock().await;
         if slot.generation != generation || slot.manual_disconnect {
@@ -2252,31 +2731,63 @@ async fn run_host_event_pump(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&host_id);
+        if let Some(rearm) = manager
+            .rearm_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&host_id)
+        {
+            rearm.abort();
+        }
         manager.clear_remote_watch_ids(&host_id);
-        (manager.has_active_watches(&host_id), slot.last_config.clone())
+        let cfg = slot
+            .last_config
+            .clone()
+            .filter(|c| manager.is_host_configured(&host_id, c));
+        if manager.has_active_watches(&host_id) && cfg.is_some() {
+            slot.reconnect_active = true;
+            cfg
+        } else {
+            slot.reconnect_active = false;
+            None
+        }
     };
 
-    if !should_reconnect {
-        return;
+    if let Some(cfg) = reconnect_cfg {
+        run_host_reconnect_loop(weak, host_id, generation, cfg).await;
     }
-    let Some(cfg) = config else {
-        return;
-    };
+}
 
-    let mut backoff = RECONNECT_INITIAL_BACKOFF;
+async fn run_host_reconnect_loop(
+    weak: Weak<HelperManager>,
+    host_id: String,
+    generation: u64,
+    cfg: SshHostConfig,
+) {
+    let mut backoff = match weak.upgrade() {
+        Some(m) => m.timeouts.reconnect_initial_backoff,
+        None => return,
+    };
     loop {
         tokio::time::sleep(backoff).await;
         let Some(manager) = weak.upgrade() else {
             return;
         };
-        if manager.shutting_down.load(Ordering::Acquire) || !manager.has_active_watches(&host_id) {
+        if manager.shutting_down.load(Ordering::Acquire)
+            || !manager.has_active_watches(&host_id)
+            || !manager.is_host_configured(&host_id, &cfg)
+        {
+            manager.clear_reconnect_active(&host_id, generation).await;
             return;
         }
         match manager.reconnect_if_stale(&host_id, generation, &cfg).await {
             Ok(_) => return,
-            Err(err) if err.is_permanent() => return,
+            Err(err) if err.is_permanent() => {
+                manager.clear_reconnect_active(&host_id, generation).await;
+                return;
+            }
             Err(_) => {
-                backoff = (backoff * 2).min(RECONNECT_MAX_BACKOFF);
+                backoff = (backoff * 2).min(manager.timeouts.reconnect_max_backoff);
             }
         }
     }
@@ -2593,6 +3104,7 @@ mod tests {
             HelperManagerTimeouts {
                 connect: Duration::from_millis(80),
                 rpc: Duration::from_millis(120),
+                ..HelperManagerTimeouts::default()
             },
         ));
         let cfg = host_cfg("devbox", None);
@@ -2647,6 +3159,7 @@ mod tests {
             HelperManagerTimeouts {
                 connect: Duration::from_millis(200),
                 rpc: Duration::from_millis(80),
+                ..HelperManagerTimeouts::default()
             },
         ));
         let cfg = host_cfg("devbox", None);
@@ -2704,6 +3217,7 @@ mod tests {
             HelperManagerTimeouts {
                 connect: Duration::from_millis(200),
                 rpc: Duration::from_millis(80),
+                ..HelperManagerTimeouts::default()
             },
         ));
         let cfg = host_cfg("devbox", None);
@@ -2750,6 +3264,7 @@ mod tests {
             HelperManagerTimeouts {
                 connect: Duration::from_millis(200),
                 rpc: Duration::from_millis(200),
+                ..HelperManagerTimeouts::default()
             },
         ));
         let cfg_v1 = host_cfg("devbox", Some("/data/v1"));
@@ -2939,5 +3454,633 @@ mod tests {
         manager.shutdown_all();
         server_task.abort();
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    // ========================================================================
+    // R60 Watch Hardening Regression Tests
+    // ========================================================================
+
+    type WatchStartHandler = Arc<
+        dyn Fn(
+                usize,
+                &str,
+                &[String],
+            ) -> Result<(String, bool, Option<Duration>), HelperWireError>
+            + Send
+            + Sync,
+    >;
+    type WatchUpdateHandler =
+        Arc<dyn Fn(usize, &str, &[String]) -> Result<(), HelperWireError> + Send + Sync>;
+
+    struct WatchMockRunner {
+        spawn_count: Arc<AtomicUsize>,
+        spawn_gate: Arc<StdMutex<Option<Arc<tokio::sync::Notify>>>>,
+        disconnect_txs: Arc<StdMutex<Vec<tokio::sync::oneshot::Sender<()>>>>,
+        active_watchers: Arc<StdMutex<HashSet<String>>>,
+        started_scopes: Arc<StdMutex<Vec<(usize, String, Vec<String>)>>>,
+        on_start: WatchStartHandler,
+        on_update: WatchUpdateHandler,
+    }
+
+    impl WatchMockRunner {
+        fn new(on_start: WatchStartHandler, on_update: WatchUpdateHandler) -> Arc<Self> {
+            Arc::new(Self {
+                spawn_count: Arc::new(AtomicUsize::new(0)),
+                spawn_gate: Arc::new(StdMutex::new(None)),
+                disconnect_txs: Arc::new(StdMutex::new(Vec::new())),
+                active_watchers: Arc::new(StdMutex::new(HashSet::new())),
+                started_scopes: Arc::new(StdMutex::new(Vec::new())),
+                on_start,
+                on_update,
+            })
+        }
+
+        fn force_disconnect_latest(&self) {
+            if let Some(tx) = self.disconnect_txs.lock().unwrap().pop() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    impl SshRunner for WatchMockRunner {
+        fn run_command<'a>(
+            &'a self,
+            _alias: &'a str,
+            _script: &'a str,
+        ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+            Box::pin(async {
+                Ok(SshOutput {
+                    status: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            })
+        }
+
+        fn open_tunnel<'a>(
+            &'a self,
+            alias: &'a str,
+            _remote_port: u16,
+        ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+            let alias = alias.to_string();
+            Box::pin(async move { Err(FleetError::Ssh(format!("no tunnel ({alias})"))) })
+        }
+
+        fn spawn_exec_stream<'a>(
+            &'a self,
+            _alias: &'a str,
+            _script: &'a str,
+        ) -> BoxFuture<'a, Result<SshExecStream, FleetError>> {
+            let idx = self.spawn_count.fetch_add(1, Ordering::SeqCst);
+            let gate = self.spawn_gate.lock().unwrap().clone();
+            let disconnect_txs = Arc::clone(&self.disconnect_txs);
+            let active_watchers = Arc::clone(&self.active_watchers);
+            let started_scopes = Arc::clone(&self.started_scopes);
+            let on_start = Arc::clone(&self.on_start);
+            let on_update = Arc::clone(&self.on_update);
+
+            Box::pin(async move {
+                if let Some(notify) = gate {
+                    notify.notified().await;
+                }
+                let (client_read, mut server_write) = tokio::io::duplex(64 * 1024);
+                let (mut server_read, client_write) = tokio::io::duplex(64 * 1024);
+                let (disc_tx, mut disc_rx) = tokio::sync::oneshot::channel::<()>();
+                disconnect_txs.lock().unwrap().push(disc_tx);
+
+                tokio::spawn(async move {
+                    let marker = format_ready_marker(HELPER_PROTOCOL_VERSION);
+                    if server_write.write_all(marker.as_bytes()).await.is_err()
+                        || server_write.flush().await.is_err()
+                    {
+                        return;
+                    }
+
+                    loop {
+                        let frame = tokio::select! {
+                            _ = &mut disc_rx => break,
+                            res = read_frame(&mut server_read, MAX_FRAME_BYTES) => {
+                                match res {
+                                    Ok(Some(f)) => f,
+                                    _ => break,
+                                }
+                            }
+                        };
+                        if frame.kind != FrameKind::ControlRequest {
+                            continue;
+                        }
+                        let req: ControlRequest = match serde_json::from_slice(&frame.payload) {
+                            Ok(r) => r,
+                            Err(_) => break,
+                        };
+                        let mut disconnect_after_reply = false;
+                        let res: Result<ControlResponse, HelperWireError> = match req {
+                            ControlRequest::Hello { .. } => Ok(ControlResponse::Hello {
+                                protocol_version: HELPER_PROTOCOL_VERSION,
+                                pid: 2000 + idx as u32,
+                                os: "linux".to_string(),
+                                arch: "x86_64".to_string(),
+                                home_dir: Some("/remote/home".to_string()),
+                                config_root: None,
+                            }),
+                            ControlRequest::FsWatchStart { root, paths } => {
+                                started_scopes.lock().unwrap().push((
+                                    idx,
+                                    root.clone(),
+                                    paths.clone(),
+                                ));
+                                match (on_start)(idx, &root, &paths) {
+                                    Ok((wid, disc_now, delay)) => {
+                                        if let Some(d) = delay {
+                                            tokio::time::sleep(d).await;
+                                        }
+                                        active_watchers.lock().unwrap().insert(wid.clone());
+                                        disconnect_after_reply = disc_now;
+                                        Ok(ControlResponse::FsWatch(FsWatchResponse {
+                                            stream_name: format!("fs_watch:{wid}"),
+                                            watch_id: wid,
+                                        }))
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            }
+                            ControlRequest::FsWatchUpdate { watch_id, paths } => {
+                                (on_update)(idx, &watch_id, &paths).map(|()| ControlResponse::Ok)
+                            }
+                            ControlRequest::FsWatchStop { watch_id } => {
+                                active_watchers.lock().unwrap().remove(&watch_id);
+                                Ok(ControlResponse::Ok)
+                            }
+                            _ => Err(HelperWireError::Unsupported {
+                                message: "unsupported in watch mock".to_string(),
+                            }),
+                        };
+                        let reply = match res {
+                            Ok(resp) => {
+                                Frame::json(FrameKind::ControlResponse, frame.id, &resp).unwrap()
+                            }
+                            Err(err) => {
+                                Frame::json(FrameKind::ControlError, frame.id, &err).unwrap()
+                            }
+                        };
+                        if write_frame(&mut server_write, &reply, MAX_FRAME_BYTES)
+                            .await
+                            .is_err()
+                            || server_write.flush().await.is_err()
+                        {
+                            break;
+                        }
+                        if disconnect_after_reply {
+                            break;
+                        }
+                    }
+                });
+
+                Ok(SshExecStream::from_parts(
+                    Box::new(client_read),
+                    Box::new(client_write),
+                ))
+            })
+        }
+    }
+
+    fn fast_watch_timeouts() -> HelperManagerTimeouts {
+        HelperManagerTimeouts {
+            connect: Duration::from_millis(500),
+            rpc: Duration::from_millis(500),
+            reconnect_initial_backoff: Duration::from_millis(15),
+            reconnect_max_backoff: Duration::from_millis(40),
+            rearm_initial_backoff: Duration::from_millis(15),
+            rearm_max_backoff: Duration::from_millis(40),
+            rearm_max_retries: 2,
+        }
+    }
+
+    #[tokio::test]
+    async fn removed_host_drains_watches_blocks_reconnect_and_rejects_inflight_activation() {
+        let next_wid = Arc::new(AtomicUsize::new(1));
+        let next_wid_start = Arc::clone(&next_wid);
+        let runner = WatchMockRunner::new(
+            Arc::new(move |_idx, _root, _paths| {
+                let id = next_wid_start.fetch_add(1, Ordering::SeqCst);
+                Ok((format!("rwatch-{id}"), false, None))
+            }),
+            Arc::new(|_, _, _| Ok(())),
+        );
+        let streams = StreamHub::new();
+        let mgr = Arc::new(HelperManager::with_timeouts(
+            runner.clone(),
+            streams.clone(),
+            fast_watch_timeouts(),
+        ));
+        let cfg = host_cfg("devbox", None);
+        mgr.sync_configured_hosts(&[cfg.clone()]).await;
+
+        let watch = mgr
+            .watch_start("ssh:devbox", Some(&cfg), "/proj", &["src".into()])
+            .await
+            .expect("watch_start");
+        let mut sub = streams.subscribe(&watch.stream_name);
+        assert_eq!(runner.spawn_count.load(Ordering::SeqCst), 1);
+
+        // Removing the host must close the helper, drain/close watches, and prevent any reconnect.
+        mgr.sync_configured_hosts(&[]).await;
+        assert_eq!(mgr.remote_watch_host(&watch.watch_id), None);
+        match tokio::time::timeout(Duration::from_millis(300), sub.recv())
+            .await
+            .expect("stream close timeout")
+        {
+            Some(pt_bridge::StreamFrame::Closed { reason, .. }) => {
+                assert_eq!(reason.as_deref(), Some("host_removed"));
+            }
+            other => panic!("expected Closed(host_removed), got {other:?}"),
+        }
+
+        // Wait well past reconnect backoff and verify zero post-removal SSH spawns occur.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            runner.spawn_count.load(Ordering::SeqCst),
+            1,
+            "removed host must never receive automatic reconnect SSH attempts"
+        );
+
+        // Stale caller passing old config must be rejected without spawning SSH.
+        let stale = mgr
+            .watch_start("ssh:devbox", Some(&cfg), "/proj", &["src".into()])
+            .await;
+        assert!(matches!(stale, Err(WatcherError::UnsupportedRemote(_))));
+        assert_eq!(runner.spawn_count.load(Ordering::SeqCst), 1);
+
+        // Also verify in-flight connect_fresh is rejected if host is removed mid-connect.
+        let cfg2 = host_cfg("devbox2", None);
+        mgr.sync_configured_hosts(&[cfg2.clone()]).await;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *runner.spawn_gate.lock().unwrap() = Some(Arc::clone(&gate));
+
+        let mgr_inflight = Arc::clone(&mgr);
+        let cfg2_inflight = cfg2.clone();
+        let inflight_task = tokio::spawn(async move {
+            mgr_inflight
+                .watch_start("ssh:devbox2", Some(&cfg2_inflight), "/proj", &[])
+                .await
+        });
+
+        // Wait until spawn_exec_stream has started, then remove devbox2 before releasing gate.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while runner.spawn_count.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("inflight spawn started");
+
+        *runner.spawn_gate.lock().unwrap() = None;
+        let sync_task = {
+            let mgr_sync = Arc::clone(&mgr);
+            tokio::spawn(async move {
+                mgr_sync.sync_configured_hosts(&[]).await;
+            })
+        };
+        // Give sync_configured_hosts a tick to update configured_hosts before unblocking connect.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        gate.notify_waiters();
+
+        let inflight_res = inflight_task.await.unwrap();
+        sync_task.await.unwrap();
+        assert!(
+            matches!(inflight_res, Err(WatcherError::UnsupportedRemote(_))),
+            "in-flight watch_start for removed host must be rejected, got {inflight_res:?}"
+        );
+        assert!(!mgr.has_active_watches("ssh:devbox2"));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(runner.spawn_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn watch_start_immediate_disconnect_never_strands_dead_watch() {
+        let next_wid = Arc::new(AtomicUsize::new(1));
+        let next_wid_start = Arc::clone(&next_wid);
+        let runner = WatchMockRunner::new(
+            Arc::new(move |idx, _root, _paths| {
+                let id = next_wid_start.fetch_add(1, Ordering::SeqCst);
+                // Helper #0 replies to FsWatchStart and disconnects immediately!
+                let disconnect_immediately = idx == 0;
+                Ok((format!("rwatch-{id}"), disconnect_immediately, None))
+            }),
+            Arc::new(|_, _, _| Ok(())),
+        );
+        let streams = StreamHub::new();
+        let mgr = Arc::new(HelperManager::with_timeouts(
+            runner.clone(),
+            streams.clone(),
+            fast_watch_timeouts(),
+        ));
+        let cfg = host_cfg("devbox", None);
+
+        let watch = mgr
+            .watch_start("ssh:devbox", Some(&cfg), "/proj", &["src".into()])
+            .await
+            .expect("watch_start should succeed even on immediate post-reply disconnect");
+        let mut sub = streams.subscribe(&watch.stream_name);
+
+        // Even though helper #0 disconnected immediately after replying, the watch MUST
+        // trigger reconnect to helper #1, re-arm, and emit Rescan.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(frame) = sub.recv().await {
+                if let pt_bridge::StreamFrame::Json { data, .. } = frame {
+                    if let Ok(ev) = serde_json::from_value::<FsWatchEvent>(data) {
+                        if ev.kind == FsWatchEventKind::Rescan {
+                            return;
+                        }
+                    }
+                }
+            }
+            panic!("watch stream closed unexpectedly instead of reconnecting");
+        })
+        .await
+        .expect("watch_start must never strand a dead watch without reconnect");
+        assert!(runner.spawn_count.load(Ordering::SeqCst) >= 2);
+        assert!(
+            runner
+                .started_scopes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(idx, root, _)| *idx >= 1 && root == "/proj"),
+            "expected watch to re-arm on helper #1"
+        );
+
+        // Stopping the watch must clean up the re-armed watcher on helper #1.
+        mgr.watch_stop(&watch.watch_id).await.expect("watch_stop");
+        assert_eq!(mgr.remote_watch_host(&watch.watch_id), None);
+        assert!(
+            !runner.active_watchers.lock().unwrap().contains("rwatch-2"),
+            "watch_stop must stop the re-armed remote watcher on helper #1"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_watch_update_does_not_poison_reconnect_scope() {
+        let next_wid = Arc::new(AtomicUsize::new(1));
+        let next_wid_start = Arc::clone(&next_wid);
+        let runner = WatchMockRunner::new(
+            Arc::new(move |_idx, _root, _paths| {
+                let id = next_wid_start.fetch_add(1, Ordering::SeqCst);
+                Ok((format!("rwatch-{id}"), false, None))
+            }),
+            Arc::new(|_idx, _wid, paths| {
+                if paths.iter().any(|p| p.contains("..")) {
+                    Err(HelperWireError::PathOutsideRoot {
+                        message: "path escapes root".to_string(),
+                    })
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+        let streams = StreamHub::new();
+        let mgr = Arc::new(HelperManager::with_timeouts(
+            runner.clone(),
+            streams.clone(),
+            fast_watch_timeouts(),
+        ));
+        let cfg = host_cfg("devbox", None);
+
+        let watch = mgr
+            .watch_start("ssh:devbox", Some(&cfg), "/proj", &["src".into()])
+            .await
+            .expect("watch_start");
+        let mut sub = streams.subscribe(&watch.stream_name);
+
+        // Accepted update commits ["lib"].
+        mgr.watch_update(&watch.watch_id, Some(&cfg), &["lib".into()])
+            .await
+            .expect("valid watch_update");
+
+        // Rejected update must fail and MUST NOT overwrite the committed ["lib"] scope.
+        let err = mgr
+            .watch_update(&watch.watch_id, Some(&cfg), &["../outside".into()])
+            .await
+            .expect_err("out-of-root update must be rejected");
+        assert!(matches!(err, WatcherError::PathOutsideRoot(_)));
+
+        // Force disconnect and wait for reconnect + Rescan.
+        runner.force_disconnect_latest();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(frame) = sub.recv().await {
+                if let pt_bridge::StreamFrame::Json { data, .. } = frame {
+                    if let Ok(ev) = serde_json::from_value::<FsWatchEvent>(data) {
+                        if ev.kind == FsWatchEventKind::Rescan {
+                            return;
+                        }
+                    }
+                }
+            }
+            panic!("stream closed unexpectedly");
+        })
+        .await
+        .expect("rescan after reconnect");
+
+        // Reconnect must re-arm with ["lib"], NOT ["../outside"].
+        let scopes = runner.started_scopes.lock().unwrap().clone();
+        let rearmed = scopes
+            .iter()
+            .find(|(idx, _, _)| *idx == 1)
+            .expect("expected re-arm on helper #1");
+        assert_eq!(rearmed.2, vec!["lib".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn rearm_retries_transient_failure_then_rescans_and_cleans_up_permanent_failure() {
+        let transient_failures = Arc::new(AtomicUsize::new(0));
+        let gone_attempts = Arc::new(AtomicUsize::new(0));
+        let next_wid = Arc::new(AtomicUsize::new(1));
+
+        let tf = Arc::clone(&transient_failures);
+        let ga = Arc::clone(&gone_attempts);
+        let nw = Arc::clone(&next_wid);
+
+        let runner = WatchMockRunner::new(
+            Arc::new(move |idx, root, _paths| {
+                if idx >= 1 {
+                    if root == "/proj/transient" {
+                        let prev = tf.fetch_add(1, Ordering::SeqCst);
+                        if prev < 2 {
+                            return Err(HelperWireError::NotFound {
+                                message: "mount temporarily unavailable".to_string(),
+                            });
+                        }
+                    } else if root == "/proj/permanent" {
+                        return Err(HelperWireError::NotADirectory {
+                            message: "root replaced by file".to_string(),
+                        });
+                    } else if root == "/proj/exhausted" {
+                        ga.fetch_add(1, Ordering::SeqCst);
+                        return Err(HelperWireError::NotFound {
+                            message: "permanently deleted".to_string(),
+                        });
+                    }
+                }
+                let id = nw.fetch_add(1, Ordering::SeqCst);
+                Ok((format!("rwatch-{id}"), false, None))
+            }),
+            Arc::new(|_, _, _| Ok(())),
+        );
+        let streams = StreamHub::new();
+        let mgr = Arc::new(HelperManager::with_timeouts(
+            runner.clone(),
+            streams.clone(),
+            fast_watch_timeouts(),
+        ));
+        let cfg = host_cfg("devbox", None);
+
+        let w_transient = mgr
+            .watch_start("ssh:devbox", Some(&cfg), "/proj/transient", &[])
+            .await
+            .expect("start transient");
+        let w_permanent = mgr
+            .watch_start("ssh:devbox", Some(&cfg), "/proj/permanent", &[])
+            .await
+            .expect("start permanent");
+        let w_exhausted = mgr
+            .watch_start("ssh:devbox", Some(&cfg), "/proj/exhausted", &[])
+            .await
+            .expect("start exhausted");
+
+        let mut sub_transient = streams.subscribe(&w_transient.stream_name);
+        let mut sub_permanent = streams.subscribe(&w_permanent.stream_name);
+        let mut sub_exhausted = streams.subscribe(&w_exhausted.stream_name);
+
+        // Force helper disconnect so all three watches go through re-arm on helper #1.
+        runner.force_disconnect_latest();
+
+        // 1. Transient failure must recover on retry and emit Rescan.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(frame) = sub_transient.recv().await {
+                if let pt_bridge::StreamFrame::Json { data, .. } = frame {
+                    if let Ok(ev) = serde_json::from_value::<FsWatchEvent>(data) {
+                        if ev.kind == FsWatchEventKind::Rescan {
+                            return;
+                        }
+                    }
+                }
+            }
+            panic!("transient watch stream closed instead of recovering");
+        })
+        .await
+        .expect("transient watch should recover and emit Rescan");
+        assert_eq!(transient_failures.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            mgr.remote_watch_host(&w_transient.watch_id).as_deref(),
+            Some("ssh:devbox")
+        );
+
+        // 2. Permanent failure must immediately remove watch and close stream with error.
+        match tokio::time::timeout(Duration::from_secs(2), sub_permanent.recv())
+            .await
+            .expect("permanent watch close timeout")
+        {
+            Some(pt_bridge::StreamFrame::Closed {
+                reason: Some(reason),
+                ..
+            }) => {
+                assert!(
+                    reason.contains("rearm_failed") && reason.contains("root replaced by file"),
+                    "expected inspectable rearm_failed error, got {reason:?}"
+                );
+            }
+            other => panic!("expected Closed(rearm_failed), got {other:?}"),
+        }
+        assert_eq!(mgr.remote_watch_host(&w_permanent.watch_id), None);
+
+        // 3. Exhausted transient retries must remove watch and close stream with error.
+        match tokio::time::timeout(Duration::from_secs(2), sub_exhausted.recv())
+            .await
+            .expect("exhausted watch close timeout")
+        {
+            Some(pt_bridge::StreamFrame::Closed {
+                reason: Some(reason),
+                ..
+            }) => {
+                assert!(
+                    reason.contains("rearm_failed") && reason.contains("permanently deleted"),
+                    "expected inspectable rearm_failed error, got {reason:?}"
+                );
+            }
+            other => panic!("expected Closed(rearm_failed), got {other:?}"),
+        }
+        assert_eq!(gone_attempts.load(Ordering::SeqCst), 3); // initial + 2 retries
+        assert_eq!(mgr.remote_watch_host(&w_exhausted.watch_id), None);
+    }
+
+    #[tokio::test]
+    async fn concurrent_recovery_watch_updates_never_leak_remote_watchers() {
+        let next_wid = Arc::new(AtomicUsize::new(1));
+        let start_calls = Arc::new(AtomicUsize::new(0));
+        let nw = Arc::clone(&next_wid);
+        let sc = Arc::clone(&start_calls);
+
+        let runner = WatchMockRunner::new(
+            Arc::new(move |_idx, _root, _paths| {
+                let n = sc.fetch_add(1, Ordering::SeqCst);
+                let id = nw.fetch_add(1, Ordering::SeqCst);
+                // Add a small delay during recovery starts so unserialized concurrent
+                // watch_update calls would overlap and both issue FsWatchStart.
+                let delay = if n >= 1 {
+                    Some(Duration::from_millis(30))
+                } else {
+                    None
+                };
+                Ok((format!("rwatch-{id}"), false, delay))
+            }),
+            Arc::new(|_, _, _| Ok(())),
+        );
+        let streams = StreamHub::new();
+        let mgr = Arc::new(HelperManager::with_timeouts(
+            runner.clone(),
+            streams.clone(),
+            fast_watch_timeouts(),
+        ));
+        let cfg = host_cfg("devbox", None);
+
+        let watch = mgr
+            .watch_start("ssh:devbox", Some(&cfg), "/proj", &["a".into()])
+            .await
+            .expect("watch_start");
+        assert_eq!(start_calls.load(Ordering::SeqCst), 1);
+
+        // Simulate missing remote watch ID (e.g. after a failed re-arm) while helper is live.
+        runner.active_watchers.lock().unwrap().clear();
+        mgr.clear_remote_watch_ids("ssh:devbox");
+
+        // Race two concurrent recovery updates on the same local watch.
+        let paths_b = vec!["b".to_string()];
+        let paths_c = vec!["c".to_string()];
+        let (r1, r2) = tokio::join!(
+            mgr.watch_update(&watch.watch_id, Some(&cfg), &paths_b),
+            mgr.watch_update(&watch.watch_id, Some(&cfg), &paths_c),
+        );
+        r1.expect("first concurrent update");
+        r2.expect("second concurrent update");
+
+        // Serialization guarantees only ONE recovery FsWatchStart (total starts == 2:
+        // 1 initial + 1 recovery; the second update used FsWatchUpdate).
+        assert_eq!(
+            start_calls.load(Ordering::SeqCst),
+            2,
+            "concurrent recovery updates must issue only one FsWatchStart"
+        );
+        assert_eq!(
+            runner.active_watchers.lock().unwrap().len(),
+            1,
+            "exactly one remote watcher must remain active"
+        );
+
+        // Stopping the watch must clean up all remote watchers with zero leaks.
+        mgr.watch_stop(&watch.watch_id).await.expect("watch_stop");
+        assert!(
+            runner.active_watchers.lock().unwrap().is_empty(),
+            "watch_stop must leave zero leaked remote watchers"
+        );
     }
 }
