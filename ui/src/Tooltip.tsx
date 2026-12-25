@@ -78,9 +78,9 @@ export function parseTooltipContent(
 
 function findTooltipTarget(node: EventTarget | null): HTMLElement | null {
   if (!(node instanceof Element)) return null;
+  if (node.closest(EXCLUDED_ANCESTOR_SELECTOR)) return null;
   const target = node.closest<HTMLElement>(TOOLTIP_TARGET_SELECTOR);
   if (!target) return null;
-  if (target.closest(EXCLUDED_ANCESTOR_SELECTOR)) return null;
   if (
     target.closest(".session") &&
     !target.matches(".session-pin, .session-unsnooze, .archive")
