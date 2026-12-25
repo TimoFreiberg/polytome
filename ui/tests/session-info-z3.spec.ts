@@ -552,17 +552,120 @@ test.describe("Slim Composer Footer + Session Info Tab (Z3)", () => {
     await expect(toolsDiag).not.toContainText("mcp__github__list_issues");
 
     // Changing facet resets the generated payload back to Generate JSON without auto-refetching.
+    const summary = infoPane.locator('[data-si-section="summary"]');
     switchFacet("plan");
+    await expect(summary).toContainText("plan · Standard");
     await expect(toolsDiag.locator("[data-si-generate-tools]")).toBeVisible();
     await expect(copyBtn).toHaveCount(0);
     expect(rpcCalls.filter((c) => c.type === "get_effective_tools")).toHaveLength(1);
 
     // Switching back to the original facet must NOT resurrect the discarded payload or auto-fetch.
     switchFacet("execute");
+    await expect(summary).toContainText("execute · Standard");
     await expect(toolsDiag.locator("[data-si-generate-tools]")).toBeVisible();
     await expect(toolsDiag.locator("[data-si-generate-tools]")).toHaveText("Generate JSON");
     await expect(copyBtn).toHaveCount(0);
     expect(rpcCalls.filter((c) => c.type === "get_effective_tools")).toHaveLength(1);
+  });
+
+  test("delayed effective tools clipboard copy does not mark a newly generated payload as copied", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      const pending: Array<{ text: string; resolve: () => void }> = [];
+      (
+        window as unknown as {
+          __pendingClipboardWrites?: Array<{ text: string; resolve: () => void }>;
+        }
+      ).__pendingClipboardWrites = pending;
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: (text: string) =>
+            new Promise<void>((resolve) => {
+              pending.push({ text, resolve });
+            }),
+        },
+      });
+    });
+
+    const { rpcCalls, switchFacet, updateEffectiveTools } =
+      await setupSessionInfoMock(page, {
+        effectiveTools: ["read_file", "edit_file", "run_shell"],
+      });
+
+    await page.locator("[data-session-title-actions]").click();
+    await page.locator("[data-ctx-session-info]").click();
+    const infoPane = page.locator("[data-session-info-pane]");
+    const summary = infoPane.locator('[data-si-section="summary"]');
+    const advanced = infoPane.locator("[data-session-advanced]");
+    await advanced.locator("> summary").click();
+    const toolsDiag = advanced.locator("[data-si-effective-tools]");
+
+    // Generate and start copying facet A ("execute") payload; clipboard write stays pending.
+    await toolsDiag.locator("[data-si-generate-tools]").click();
+    const copyBtn = toolsDiag.locator("[data-si-copy-tools]");
+    await expect(copyBtn).toHaveText(/^Copy JSON \(\d+(\.\d+)? KB\)$/);
+    await copyBtn.click();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () =>
+            (
+              window as unknown as {
+                __pendingClipboardWrites?: unknown[];
+              }
+            ).__pendingClipboardWrites?.length ?? 0,
+        ),
+      )
+      .toBe(1);
+
+    // Switch to facet B ("plan") and generate a new payload before A's copy resolves.
+    updateEffectiveTools(["read_file"]);
+    switchFacet("plan");
+    await expect(summary).toContainText("plan · Standard");
+    await expect(toolsDiag.locator("[data-si-generate-tools]")).toBeVisible();
+    await toolsDiag.locator("[data-si-generate-tools]").click();
+    await expect
+      .poll(() => rpcCalls.filter((c) => c.type === "get_effective_tools").length)
+      .toBe(2);
+    await expect(copyBtn).toHaveText(/^Copy JSON \(\d+(\.\d+)? KB\)$/);
+
+    // Resolving facet A's delayed clipboard write must NOT mark facet B's button as Copied.
+    await page.evaluate(async () => {
+      const pending = (
+        window as unknown as {
+          __pendingClipboardWrites?: Array<{ resolve: () => void }>;
+        }
+      ).__pendingClipboardWrites;
+      pending?.[0]?.resolve();
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    await expect(copyBtn).toHaveText(/^Copy JSON \(\d+(\.\d+)? KB\)$/);
+
+    // Copying facet B's own payload still marks it as Copied when resolved.
+    await copyBtn.click();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () =>
+            (
+              window as unknown as {
+                __pendingClipboardWrites?: unknown[];
+              }
+            ).__pendingClipboardWrites?.length ?? 0,
+        ),
+      )
+      .toBe(2);
+    await page.evaluate(() => {
+      const pending = (
+        window as unknown as {
+          __pendingClipboardWrites?: Array<{ resolve: () => void }>;
+        }
+      ).__pendingClipboardWrites;
+      pending?.[1]?.resolve();
+    });
+    await expect(copyBtn).toHaveText("Copied");
   });
 
   test("summary copy buttons copy directory and session key without hiding values from assistive tech", async ({

@@ -199,6 +199,7 @@ export function SessionInfo(p: {
 
   let lspFetchSeq = 0;
   let toolsFetchSeq = 0;
+  let toolsCopySeq = 0;
   let copyTimer: number | undefined;
   let toolsCopyTimer: number | undefined;
   let disposed = false;
@@ -206,6 +207,7 @@ export function SessionInfo(p: {
     disposed = true;
     lspFetchSeq += 1;
     toolsFetchSeq += 1;
+    toolsCopySeq += 1;
     if (copyTimer !== undefined) window.clearTimeout(copyTimer);
     if (toolsCopyTimer !== undefined) window.clearTimeout(toolsCopyTimer);
   });
@@ -283,6 +285,7 @@ export function SessionInfo(p: {
   async function generateEffectiveTools() {
     if (isDraft() || toolsLoading()) return;
     const seq = ++toolsFetchSeq;
+    toolsCopySeq += 1;
     const snapshot = snapshotKey();
     const sessionKey = key();
     setToolsLoading(true);
@@ -310,20 +313,26 @@ export function SessionInfo(p: {
   async function copyEffectiveTools() {
     const payload = toolsPayload();
     if (!payload) return;
+    const seq = ++toolsCopySeq;
     const ok = await copyTextWithNotice(
       payload.json,
       "Could not copy effective tools JSON.",
     );
-    if (!ok || disposed) return;
+    if (!ok || disposed || seq !== toolsCopySeq || toolsPayload() !== payload) {
+      return;
+    }
     setToolsCopied(true);
     if (toolsCopyTimer !== undefined) window.clearTimeout(toolsCopyTimer);
     toolsCopyTimer = window.setTimeout(() => {
-      if (!disposed) setToolsCopied(false);
+      if (!disposed && seq === toolsCopySeq && toolsPayload() === payload) {
+        setToolsCopied(false);
+      }
     }, 1500);
   }
 
   function clearEffectiveTools() {
     toolsFetchSeq += 1;
+    toolsCopySeq += 1;
     if (toolsCopyTimer !== undefined) {
       window.clearTimeout(toolsCopyTimer);
       toolsCopyTimer = undefined;
