@@ -187,6 +187,10 @@ impl SessionSubscriber {
         self.lock_reducer().set_unread(unread);
     }
 
+    pub fn clear_unread_completion(&self) {
+        self.lock_reducer().clear_unread_completion();
+    }
+
     pub fn clear_notifications(&self) {
         self.lock_reducer().clear_notifications();
     }

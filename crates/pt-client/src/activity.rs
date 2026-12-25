@@ -120,6 +120,8 @@ pub enum ActivityTransition {
     },
     /// Explicit operator action to mark/unmark unread state (`set_session_unread`).
     SetUnread { unread: bool },
+    /// Clear only `unread_completion` without clearing `unread_error` or acknowledging errors.
+    ClearUnreadCompletion,
     /// Explicit operator action to clear notifications / acknowledge current error
     /// (`clear_session_notifications`).
     ClearNotifications,
@@ -183,6 +185,10 @@ impl SessionActivityMachine {
 
     pub fn is_turn_finalized(&self, turn_id: &str) -> bool {
         self.finalized_turns.contains(turn_id)
+    }
+
+    pub fn finalized_turns(&self) -> &HashSet<String> {
+        &self.finalized_turns
     }
 
     /// Shared predicate for whether `turn_id` is already finalized in a baseline: either confirmed
@@ -673,6 +679,10 @@ pub fn apply_activity_transition(
                 machine.unread_error = false;
                 machine.acknowledged_error = machine.errors.primary_error();
             }
+        }
+
+        ActivityTransition::ClearUnreadCompletion => {
+            machine.unread_completion = false;
         }
 
         ActivityTransition::ClearNotifications => {

@@ -2569,6 +2569,11 @@ impl SessionReducer {
             .apply(ActivityTransition::SetUnread { unread });
     }
 
+    pub fn clear_unread_completion(&mut self) {
+        self.activity_machine
+            .apply(ActivityTransition::ClearUnreadCompletion);
+    }
+
     pub fn clear_notifications(&mut self) {
         self.activity_machine
             .apply(ActivityTransition::ClearNotifications);
