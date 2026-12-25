@@ -170,6 +170,7 @@ else
   for target in "${MACOS_HELPER_TARGETS[@]}"; do
     codesign --verify --strict "$HELPER_STAGE_DIR/$target/pt-ssh-helper"
   done
+  "$ROOT/scripts/build-ssh-helpers.sh" --verify-manifest --out "$HELPER_STAGE_DIR"
 fi
 
 echo "==> Built macOS app bundle: $BUNDLE_DIR (v${APP_VERSION}, sha ${GIT_SHA:-none})"

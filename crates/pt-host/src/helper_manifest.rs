@@ -49,6 +49,7 @@ pub struct ResolvedHelperBinary {
     pub protocol_version: u32,
     pub entry: HelperBinaryEntry,
     pub binary_path: PathBuf,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Debug, Error)]
@@ -265,6 +266,7 @@ impl HelperManifest {
             protocol_version: self.protocol_version,
             entry: entry.clone(),
             binary_path,
+            bytes,
         })
     }
 
@@ -355,9 +357,18 @@ mod tests {
             verified.binary_path,
             tmp.path().join("x86_64-unknown-linux-musl/pt-ssh-helper")
         );
+        assert_eq!(verified.bytes, b"elf-x64");
+
+        // Mutating or deleting the on-disk file after verification does not affect the
+        // returned verified bytes (no TOCTOU reopen).
+        std::fs::remove_file(&verified.binary_path).unwrap();
+        assert_eq!(verified.bytes, b"elf-x64");
+        std::fs::write(&verified.binary_path, b"elf-x64").unwrap();
 
         let all = loaded.verify_all(tmp.path()).unwrap();
         assert_eq!(all.len(), 2);
+        assert_eq!(all[0].bytes, b"elf-x64");
+        assert_eq!(all[1].bytes, b"macho-arm64");
     }
 
     #[test]

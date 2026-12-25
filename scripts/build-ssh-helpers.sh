@@ -11,14 +11,17 @@ ALL_TARGETS=(
   "x86_64-apple-darwin"
 )
 
+OWNER_MARKER=".polytome-ssh-helper-dir"
+
 OUT_DIR=""
 FAST=0
 TARGETS_CSV=""
 REFRESH_MANIFEST=0
+VERIFY_MANIFEST=0
 
 usage() {
   cat >&2 <<EOF
-Usage: $0 [--out <dir>] [--fast | --targets <comma-separated-targets> | --refresh-manifest]
+Usage: $0 [--out <dir>] [--fast | --targets <comma-separated-targets> | --refresh-manifest | --verify-manifest]
 
 Builds pt-ssh-helper binaries into <out>/<target>/pt-ssh-helper and writes
 <out>/manifest.json with protocol_version, target, path, size, and sha256.
@@ -27,7 +30,8 @@ Options:
   --out <dir>         Output directory (default: \$CARGO_TARGET_DIR/ssh-helper)
   --fast              Build only the current host target with the fast-app profile
   --targets <list>    Build a comma-separated subset of supported targets
-  --refresh-manifest  Recompute <out>/manifest.json hashes/sizes in-place (e.g. after codesign)
+  --refresh-manifest  Recompute <out>/manifest.json hashes/sizes in-place for existing targets
+  --verify-manifest   Verify <out>/manifest.json contains all 4 targets with matching sizes/hashes
 EOF
 }
 
@@ -51,6 +55,10 @@ while [[ $# -gt 0 ]]; do
       REFRESH_MANIFEST=1
       shift
       ;;
+    --verify-manifest)
+      VERIFY_MANIFEST=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -63,13 +71,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "$FAST" -eq 1 && -n "$TARGETS_CSV" ]]; then
-  echo "Error: --fast and --targets are mutually exclusive" >&2
-  exit 1
-fi
-
-if [[ "$REFRESH_MANIFEST" -eq 1 && ( "$FAST" -eq 1 || -n "$TARGETS_CSV" ) ]]; then
-  echo "Error: --refresh-manifest cannot be combined with --fast or --targets" >&2
+MODE_COUNT=$((FAST + REFRESH_MANIFEST + VERIFY_MANIFEST + ( ${#TARGETS_CSV} > 0 ? 1 : 0 )))
+if [[ "$MODE_COUNT" -gt 1 ]]; then
+  echo "Error: --fast, --targets, --refresh-manifest, and --verify-manifest are mutually exclusive" >&2
   exit 1
 fi
 
@@ -149,17 +153,195 @@ if [[ "$REFRESH_MANIFEST" -eq 1 ]]; then
     echo "Error: helper directory does not exist: $OUT_DIR" >&2
     exit 1
   fi
-  PRESENT_TARGETS=()
-  for t in "${ALL_TARGETS[@]}"; do
-    if [[ -f "$OUT_DIR/$t/pt-ssh-helper" ]]; then
-      PRESENT_TARGETS+=("$t")
-    fi
-  done
-  if [[ ${#PRESENT_TARGETS[@]} -eq 0 ]]; then
-    echo "Error: no pt-ssh-helper binaries found under $OUT_DIR" >&2
+  MANIFEST_PATH="$OUT_DIR/manifest.json"
+  if [[ ! -f "$MANIFEST_PATH" ]]; then
+    echo "Error: existing manifest.json is required for --refresh-manifest: $MANIFEST_PATH" >&2
     exit 1
   fi
-  write_manifest "$OUT_DIR" "$SOURCE_PROTOCOL_VERSION" "${PRESENT_TARGETS[@]}"
+  python3 - "$OUT_DIR" "$SOURCE_PROTOCOL_VERSION" <<'PY'
+import hashlib, json, os, sys
+
+out_dir = sys.argv[1]
+expected_protocol_version = int(sys.argv[2])
+manifest_path = os.path.join(out_dir, "manifest.json")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        manifest = json.load(f)
+except Exception as exc:
+    sys.exit(f"Error: failed to read {manifest_path}: {exc}")
+
+if not isinstance(manifest, dict):
+    sys.exit(f"Error: invalid manifest format in {manifest_path}: expected JSON object")
+
+protocol_version = manifest.get("protocol_version")
+if isinstance(protocol_version, bool) or not isinstance(protocol_version, int):
+    sys.exit(f"Error: invalid protocol_version in {manifest_path}: {protocol_version!r}")
+
+if protocol_version != expected_protocol_version:
+    sys.exit(
+        f"Error: manifest protocol_version ({protocol_version}) does not match current source "
+        f"HELPER_PROTOCOL_VERSION ({expected_protocol_version}); rebuild helpers instead of refreshing"
+    )
+
+helpers = manifest.get("helpers")
+if not isinstance(helpers, list) or len(helpers) == 0:
+    sys.exit(f"Error: manifest {manifest_path} contains no helper entries")
+
+seen_targets = set()
+for entry in helpers:
+    if not isinstance(entry, dict):
+        sys.exit(f"Error: invalid helper entry in {manifest_path}: {entry!r}")
+    target = entry.get("target")
+    rel_path = entry.get("path")
+    if not isinstance(target, str) or not target:
+        sys.exit(f"Error: invalid target in {manifest_path}: {target!r}")
+    if target in seen_targets:
+        sys.exit(f"Error: duplicate target in {manifest_path}: {target}")
+    seen_targets.add(target)
+
+    if (
+        not isinstance(rel_path, str)
+        or not rel_path
+        or os.path.isabs(rel_path)
+        or "\\" in rel_path
+        or "\x00" in rel_path
+        or ".." in rel_path.split("/")
+    ):
+        sys.exit(f"Error: invalid relative path for target {target} in {manifest_path}: {rel_path!r}")
+
+    full_path = os.path.join(out_dir, rel_path)
+    if not os.path.isfile(full_path):
+        sys.exit(f"Error: helper binary listed in {manifest_path} is missing for target {target}: {full_path}")
+
+    h = hashlib.sha256()
+    size = 0
+    with open(full_path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+            size += len(chunk)
+
+    entry["size"] = size
+    entry["sha256"] = h.hexdigest()
+
+tmp_path = os.path.join(out_dir, f".manifest.json.tmp.{os.getpid()}")
+with open(tmp_path, "w", encoding="utf-8") as f:
+    json.dump(manifest, f, indent=2)
+    f.write("\n")
+os.replace(tmp_path, manifest_path)
+
+print(f"==> Refreshed {manifest_path} (protocol_version={protocol_version}, {len(helpers)} target(s)):")
+for entry in helpers:
+    print(f"    - {entry['target']}: {entry['size']} bytes (sha256: {entry['sha256'][:12]}...)")
+PY
+  exit 0
+fi
+
+if [[ "$VERIFY_MANIFEST" -eq 1 ]]; then
+  if [[ ! -d "$OUT_DIR" ]]; then
+    echo "Error: helper directory does not exist: $OUT_DIR" >&2
+    exit 1
+  fi
+  python3 - "$OUT_DIR" "$SOURCE_PROTOCOL_VERSION" "${ALL_TARGETS[@]}" <<'PY'
+import hashlib, json, os, sys
+
+out_dir = sys.argv[1]
+expected_protocol_version = int(sys.argv[2])
+expected_targets = sys.argv[3:]
+manifest_path = os.path.join(out_dir, "manifest.json")
+
+if not os.path.isfile(manifest_path):
+    sys.exit(f"Error: helper manifest missing: {manifest_path}")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        manifest = json.load(f)
+except Exception as exc:
+    sys.exit(f"Error: failed to parse {manifest_path}: {exc}")
+
+if not isinstance(manifest, dict):
+    sys.exit(f"Error: invalid manifest format in {manifest_path}: expected JSON object")
+
+protocol_version = manifest.get("protocol_version")
+if isinstance(protocol_version, bool) or not isinstance(protocol_version, int):
+    sys.exit(f"Error: invalid protocol_version in {manifest_path}: {protocol_version!r}")
+if protocol_version != expected_protocol_version:
+    sys.exit(
+        f"Error: manifest protocol_version ({protocol_version}) does not match expected "
+        f"HELPER_PROTOCOL_VERSION ({expected_protocol_version})"
+    )
+
+helpers = manifest.get("helpers")
+if not isinstance(helpers, list):
+    sys.exit(f"Error: invalid helpers list in {manifest_path}")
+
+seen_targets = []
+for entry in helpers:
+    if not isinstance(entry, dict):
+        sys.exit(f"Error: invalid helper entry in {manifest_path}: {entry!r}")
+    target = entry.get("target")
+    rel_path = entry.get("path")
+    expected_size = entry.get("size")
+    expected_sha = entry.get("sha256")
+    if not isinstance(target, str) or not target:
+        sys.exit(f"Error: invalid target in {manifest_path}: {target!r}")
+    if target in seen_targets:
+        sys.exit(f"Error: duplicate target in {manifest_path}: {target}")
+    seen_targets.append(target)
+
+    if (
+        not isinstance(rel_path, str)
+        or not rel_path
+        or os.path.isabs(rel_path)
+        or "\\" in rel_path
+        or "\x00" in rel_path
+        or ".." in rel_path.split("/")
+    ):
+        sys.exit(f"Error: invalid relative path for target {target}: {rel_path!r}")
+    if isinstance(expected_size, bool) or not isinstance(expected_size, int) or expected_size < 0:
+        sys.exit(f"Error: invalid size for target {target}: {expected_size!r}")
+    if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+        sys.exit(f"Error: invalid sha256 for target {target}: {expected_sha!r}")
+
+    full_path = os.path.join(out_dir, rel_path)
+    if not os.path.isfile(full_path):
+        sys.exit(f"Error: missing helper binary for target {target}: {full_path}")
+
+    h = hashlib.sha256()
+    actual_size = 0
+    with open(full_path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+            actual_size += len(chunk)
+
+    actual_sha = h.hexdigest()
+    if actual_size != expected_size:
+        sys.exit(
+            f"Error: size mismatch for target {target}: manifest={expected_size}, disk={actual_size}"
+        )
+    if actual_sha != expected_sha:
+        sys.exit(
+            f"Error: sha256 mismatch for target {target}: manifest={expected_sha}, disk={actual_sha}"
+        )
+
+missing = [t for t in expected_targets if t not in seen_targets]
+unexpected = [t for t in seen_targets if t not in expected_targets]
+if missing or unexpected:
+    sys.exit(
+        f"Error: release manifest targets mismatch (missing={missing}, unexpected={unexpected})"
+    )
+
+print(
+    f"==> Verified {manifest_path} (protocol_version={protocol_version}, "
+    f"all {len(expected_targets)} targets present with matching size and sha256)"
+)
+PY
   exit 0
 fi
 
@@ -208,6 +390,23 @@ else
   SELECTED_TARGETS=("${ALL_TARGETS[@]}")
 fi
 
+# Guard --out against destroying an unrelated nonempty directory.
+if [[ -e "$OUT_DIR" || -L "$OUT_DIR" ]]; then
+  if [[ ! -d "$OUT_DIR" ]]; then
+    echo "Error: output path exists and is not a directory: $OUT_DIR" >&2
+    exit 1
+  fi
+  RESOLVED_OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
+  if [[ "$RESOLVED_OUT_DIR" == "/" ]]; then
+    echo "Error: refusing to write to /" >&2
+    exit 1
+  fi
+  if [[ -n "$(find "$OUT_DIR" -mindepth 1 -maxdepth 1 -print -quit)" && ! -f "$OUT_DIR/$OWNER_MARKER" ]]; then
+    echo "Error: refusing to write into nonempty directory without ownership marker ($OWNER_MARKER): $OUT_DIR" >&2
+    exit 1
+  fi
+fi
+
 # Verify all required rustup targets are installed up front (release mode requires all 4).
 INSTALLED_TARGETS="$(rustup target list --installed)"
 MISSING_TARGETS=()
@@ -231,8 +430,15 @@ else
   MUSL_LINKER="rust-lld"
 fi
 
-rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR"
+# Build and stage all outputs in a temporary directory first so a failed build never
+# mutates --out and unrelated files in --out are never touched.
+STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pt-ssh-helpers.XXXXXX")"
+cleanup_staging() {
+  if [[ -n "${STAGING_DIR:-}" && -d "$STAGING_DIR" ]]; then
+    rm -rf "$STAGING_DIR"
+  fi
+}
+trap cleanup_staging EXIT
 
 HOST_BUILT_BIN=""
 
@@ -263,12 +469,12 @@ for target in "${SELECTED_TARGETS[@]}"; do
     exit 1
   fi
 
-  mkdir -p "$OUT_DIR/$target"
-  cp "$BUILT_BIN" "$OUT_DIR/$target/pt-ssh-helper"
-  chmod 0755 "$OUT_DIR/$target/pt-ssh-helper"
+  mkdir -p "$STAGING_DIR/$target"
+  cp "$BUILT_BIN" "$STAGING_DIR/$target/pt-ssh-helper"
+  chmod 0755 "$STAGING_DIR/$target/pt-ssh-helper"
 
   if [[ "$target" == "$HOST_TRIPLE" ]]; then
-    HOST_BUILT_BIN="$OUT_DIR/$target/pt-ssh-helper"
+    HOST_BUILT_BIN="$STAGING_DIR/$target/pt-ssh-helper"
   fi
 done
 
@@ -286,11 +492,29 @@ fi
 # In default/release mode, assert all 4 target binaries exist before writing manifest.json.
 if [[ "$FAST" -eq 0 && -z "$TARGETS_CSV" ]]; then
   for t in "${ALL_TARGETS[@]}"; do
-    if [[ ! -f "$OUT_DIR/$t/pt-ssh-helper" ]]; then
+    if [[ ! -f "$STAGING_DIR/$t/pt-ssh-helper" ]]; then
       echo "Error: release ssh-helper bundle is missing target $t" >&2
       exit 1
     fi
   done
 fi
 
-write_manifest "$OUT_DIR" "$PROTOCOL_VERSION" "${SELECTED_TARGETS[@]}"
+write_manifest "$STAGING_DIR" "$PROTOCOL_VERSION" "${SELECTED_TARGETS[@]}"
+printf '%s\n' "# Managed by scripts/build-ssh-helpers.sh" > "$STAGING_DIR/$OWNER_MARKER"
+
+# All builds and manifest generation succeeded; replace only script-owned outputs in --out.
+mkdir -p "$OUT_DIR"
+for t in "${ALL_TARGETS[@]}"; do
+  rm -f "$OUT_DIR/$t/pt-ssh-helper"
+  rmdir "$OUT_DIR/$t" 2>/dev/null || true
+done
+rm -f "$OUT_DIR/manifest.json"
+
+cp "$STAGING_DIR/$OWNER_MARKER" "$OUT_DIR/$OWNER_MARKER"
+for target in "${SELECTED_TARGETS[@]}"; do
+  mkdir -p "$OUT_DIR/$target"
+  cp "$STAGING_DIR/$target/pt-ssh-helper" "$OUT_DIR/$target/pt-ssh-helper"
+  chmod 0755 "$OUT_DIR/$target/pt-ssh-helper"
+done
+cp "$STAGING_DIR/manifest.json" "$OUT_DIR/manifest.json"
+echo "==> Installed staged ssh-helper bundle into $OUT_DIR"

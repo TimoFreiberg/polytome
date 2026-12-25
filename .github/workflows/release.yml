@@ -245,7 +245,7 @@ jobs:
           codesign --verify --deep --strict target/release/bundle/macos/Polytome.app
           codesign --verify --strict target/release/bundle/macos/Polytome.app/Contents/Resources/ssh-helper/aarch64-apple-darwin/pt-ssh-helper
           codesign --verify --strict target/release/bundle/macos/Polytome.app/Contents/Resources/ssh-helper/x86_64-apple-darwin/pt-ssh-helper
-          test -f target/release/bundle/macos/Polytome.app/Contents/Resources/ssh-helper/manifest.json
+          ./scripts/build-ssh-helpers.sh --verify-manifest --out target/release/bundle/macos/Polytome.app/Contents/Resources/ssh-helper
           if ! grep -Fq "$EFFECTIVE_UPDATER_PUBKEY" target/release/bundle/macos/Polytome.app/Contents/MacOS/pt-tauri; then
             echo "ERROR: Built Polytome.app binary does not contain the expected minisign updater public key." >&2
             exit 1
