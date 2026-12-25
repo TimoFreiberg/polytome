@@ -123,7 +123,6 @@ jobs:
         env:
           TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
           POLYTOME_MLDSA65_PUBKEY: ${{ secrets.POLYTOME_MLDSA65_PUBKEY }}
-          POLYTOME_MLDSA65_SEED_BASE64: ${{ secrets.POLYTOME_MLDSA65_SEED_BASE64 }}
         run: |
           python3 - <<'PY'
           import base64, json, os, sys
@@ -196,9 +195,13 @@ jobs:
           print(f"Validated ML-DSA-65 updater public key from {mldsa_source} ({len(mldsa_raw)} bytes).")
           PY
 
+      - name: Verify ML-DSA-65 signing seed matches public key
+        env:
+          POLYTOME_MLDSA65_SEED_BASE64: ${{ secrets.POLYTOME_MLDSA65_SEED_BASE64 }}
+        run: |
           cargo build --release -p pt-tauri --bin pt-mldsa-signer
           DERIVED_MLDSA_PUB="$(target/release/pt-mldsa-signer pubkey-from-seed)"
-          if [[ "$DERIVED_MLDSA_PUB" != "$EFFECTIVE_MLDSA65_PUBKEY" ]]; then
+          if [[ -z "${DERIVED_MLDSA_PUB:-}" || "$DERIVED_MLDSA_PUB" != "${EFFECTIVE_MLDSA65_PUBKEY:-}" ]]; then
             echo "ERROR: POLYTOME_MLDSA65_SEED_BASE64 does not match the effective ML-DSA-65 public key." >&2
             exit 1
           fi

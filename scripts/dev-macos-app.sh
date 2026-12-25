@@ -55,4 +55,4 @@ echo "==> Launching Tauri app in dev HMR mode..."
 cd "$ROOT"
 TAURI_CONFIG="$(cat "$ROOT/crates/pt-tauri/tauri.dev.json")" \
   CARGO_TARGET_DIR="$TARGET_DIR" \
-  cargo run --manifest-path "$ROOT/Cargo.toml" -p pt-tauri --no-default-features
+  cargo run --manifest-path "$ROOT/Cargo.toml" -p pt-tauri --bin pt-tauri --no-default-features
