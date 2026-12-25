@@ -140,6 +140,8 @@ pub struct SessionActivityMachine {
     latest_turn_seq: Option<u64>,
     finalized_turns: HashSet<String>,
     inferred_finalized_turns: HashMap<String, TurnOutcomeClass>,
+    non_success_turn_outcomes: HashMap<String, TurnOutcomeClass>,
+    outcome_revision: u64,
     unread_completion: bool,
     unread_error: bool,
     acknowledged_error: Option<String>,
@@ -192,6 +194,44 @@ impl SessionActivityMachine {
         &self.finalized_turns
     }
 
+    pub fn outcome_revision(&self) -> u64 {
+        self.outcome_revision
+    }
+
+    pub fn non_success_turn_outcome(&self, turn_id: &str) -> Option<&TurnOutcomeClass> {
+        self.non_success_turn_outcomes.get(turn_id)
+    }
+
+    pub fn record_non_success_outcome(&mut self, turn_id: &str, outcome: TurnOutcomeClass) {
+        if turn_id.is_empty() {
+            return;
+        }
+        match outcome {
+            TurnOutcomeClass::Completed => {
+                self.non_success_turn_outcomes.remove(turn_id);
+            }
+            TurnOutcomeClass::Cancelled | TurnOutcomeClass::Failed { .. } => {
+                self.non_success_turn_outcomes
+                    .insert(turn_id.to_string(), outcome);
+            }
+        }
+    }
+
+    pub fn clear_non_success_outcome(&mut self, turn_id: &str) {
+        self.non_success_turn_outcomes.remove(turn_id);
+    }
+
+    pub fn clear_non_success_outcomes(&mut self) {
+        self.non_success_turn_outcomes.clear();
+    }
+
+    pub fn retain_non_success_outcomes<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.non_success_turn_outcomes.retain(|id, _| f(id));
+    }
+
     /// Shared predicate for whether `turn_id` is already finalized in a baseline: either confirmed
     /// by a `TurnOutcomeV1` in the fetched history or previously finalized in this machine.
     pub fn is_turn_finalized_in_baseline(
@@ -224,7 +264,8 @@ impl SessionActivityMachine {
         };
         if let Some(id) = self.active_turn_id.take().or(self.pending_outcome_turn_id.take()) {
             self.finalized_turns.insert(id.clone());
-            self.inferred_finalized_turns.insert(id, outcome.clone());
+            self.inferred_finalized_turns.insert(id.clone(), outcome.clone());
+            self.record_non_success_outcome(&id, outcome.clone());
         }
         self.anonymous_turn_in_flight = false;
         self.pending_outcome_anonymous = false;
@@ -233,6 +274,7 @@ impl SessionActivityMachine {
     }
 
     fn finish_turn(&mut self, outcome: TurnOutcomeClass) {
+        self.outcome_revision = self.outcome_revision.saturating_add(1);
         self.cancel_requested = false;
         match outcome {
             TurnOutcomeClass::Completed => {
@@ -367,6 +409,7 @@ pub fn apply_activity_transition(
             machine.pending_outcome_anonymous = false;
             machine.cancel_requested = false;
             machine.inferred_finalized_turns.clear();
+            machine.non_success_turn_outcomes.clear();
             machine.errors.turn = None;
             machine.errors.history = None;
             machine.errors.jobs = None;
@@ -602,6 +645,7 @@ pub fn apply_activity_transition(
                 if machine.is_strictly_older_turn(&turn_id) || machine.turn_in_flight() {
                     return false;
                 }
+                machine.record_non_success_outcome(&turn_id, outcome.clone());
                 if inferred_outcome != outcome {
                     machine.finish_turn(outcome);
                     return true;
@@ -610,6 +654,9 @@ pub fn apply_activity_transition(
             }
             // Ignore duplicate outcomes for already-finalized turns.
             if machine.finalized_turns.contains(&turn_id) {
+                if matches!(outcome, TurnOutcomeClass::Completed) {
+                    machine.non_success_turn_outcomes.remove(&turn_id);
+                }
                 return false;
             }
             // Ignore outcomes for strictly older turns.
@@ -643,6 +690,7 @@ pub fn apply_activity_transition(
             machine.anonymous_turn_in_flight = false;
             machine.pending_outcome_anonymous = false;
 
+            machine.record_non_success_outcome(&turn_id, outcome.clone());
             machine.finish_turn(outcome);
         }
 
@@ -1297,5 +1345,67 @@ mod tests {
                 assert!(m.error_domains().turn.is_none());
             }
         }
+    }
+
+    #[test]
+    fn outcome_revision_tracks_new_outcomes_and_inferred_corrections() {
+        let mut m = SessionActivityMachine::new();
+        assert_eq!(m.outcome_revision(), 0);
+
+        // Inferred failure bumps outcome_revision and records non-success outcome.
+        m.apply(ActivityTransition::TurnStarted { turn_id: "t1".into() });
+        m.apply(ActivityTransition::TurnError {
+            turn_id: Some("t1".into()),
+            message: "transient error".into(),
+        });
+        assert_eq!(
+            m.finalize_idle_turn(),
+            Some(TurnOutcomeClass::Failed {
+                message: "transient error".into(),
+            })
+        );
+        assert_eq!(m.outcome_revision(), 1);
+        assert_eq!(
+            m.non_success_turn_outcome("t1"),
+            Some(&TurnOutcomeClass::Failed {
+                message: "transient error".into(),
+            })
+        );
+
+        // Authoritative correction to Completed bumps outcome_revision and clears non-success outcome.
+        assert!(m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t1".into(),
+            outcome: TurnOutcomeClass::Completed,
+        }));
+        assert_eq!(m.outcome_revision(), 2);
+        assert!(m.unread_completion());
+        assert!(!m.unread_error());
+        assert_eq!(m.non_success_turn_outcome("t1"), None);
+
+        // Duplicate outcome does NOT bump outcome_revision.
+        assert!(!m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t1".into(),
+            outcome: TurnOutcomeClass::Completed,
+        }));
+        assert_eq!(m.outcome_revision(), 2);
+
+        // Matching authoritative confirmation for inferred cancellation does NOT bump outcome_revision.
+        m.apply(ActivityTransition::TurnStarted { turn_id: "t2".into() });
+        m.record_cancellation(Some("t2"));
+        assert_eq!(m.finalize_idle_turn(), Some(TurnOutcomeClass::Cancelled));
+        assert_eq!(m.outcome_revision(), 3);
+        assert_eq!(
+            m.non_success_turn_outcome("t2"),
+            Some(&TurnOutcomeClass::Cancelled)
+        );
+        assert!(!m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t2".into(),
+            outcome: TurnOutcomeClass::Cancelled,
+        }));
+        assert_eq!(m.outcome_revision(), 3);
+        assert_eq!(
+            m.non_success_turn_outcome("t2"),
+            Some(&TurnOutcomeClass::Cancelled)
+        );
     }
 }

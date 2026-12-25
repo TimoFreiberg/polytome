@@ -1927,6 +1927,7 @@ struct ExplicitUnreadMutation {
     unread: bool,
     acknowledged_error: Option<String>,
     seen_finalized_turns: Option<HashSet<String>>,
+    seen_outcome_revision: Option<u64>,
     seen_turn_in_flight: bool,
 }
 
@@ -2056,6 +2057,7 @@ impl FleetState {
         unread: bool,
         acknowledged_error: Option<String>,
         seen_finalized_turns: Option<HashSet<String>>,
+        seen_outcome_revision: Option<u64>,
         seen_turn_in_flight: bool,
     ) -> u64 {
         self.next_explicit_unread_seq = self.next_explicit_unread_seq.wrapping_add(1).max(1);
@@ -2067,6 +2069,7 @@ impl FleetState {
                 unread,
                 acknowledged_error,
                 seen_finalized_turns,
+                seen_outcome_revision,
                 seen_turn_in_flight,
             },
         );
@@ -7332,6 +7335,9 @@ async fn start_live_subscription_claimed(
     let initial_finalized_turns = initial_activity
         .as_ref()
         .map(|activity| activity.finalized_turns().clone());
+    let initial_outcome_revision = initial_activity
+        .as_ref()
+        .map(|activity| activity.outcome_revision());
     let initial_evidence = inner.store.session_evidence(session_key);
     let config = SessionSubscriberConfig {
         initial_evidence,
@@ -7687,6 +7693,10 @@ async fn start_live_subscription_claimed(
                             .as_ref()
                             .and_then(|mutation| mutation.seen_finalized_turns.as_ref())
                             .or(initial_finalized_turns.as_ref());
+                        let seen_outcome_revision = explicit_mutation
+                            .as_ref()
+                            .and_then(|mutation| mutation.seen_outcome_revision)
+                            .or(initial_outcome_revision);
                         let baseline_discovered_new_finalized_turn =
                             seen_finalized_turns.is_some_and(|seen| {
                                 baseline_machine
@@ -7694,12 +7704,18 @@ async fn start_live_subscription_claimed(
                                     .iter()
                                     .any(|id| !seen.contains(id))
                             });
+                        let baseline_discovered_outcome_revision_change =
+                            seen_outcome_revision.is_some_and(|seen| {
+                                baseline_machine.outcome_revision() != seen
+                            });
                         let turn_finished_during_baseline =
                             explicit_mutation.as_ref().is_some_and(|mutation| {
                                 mutation.seen_turn_in_flight && !baseline.activity.turn_in_flight
                             });
                         let baseline_discovered_new_outcome =
-                            baseline_discovered_new_finalized_turn || turn_finished_during_baseline;
+                            baseline_discovered_new_finalized_turn
+                                || baseline_discovered_outcome_revision_change
+                                || turn_finished_during_baseline;
 
                         if let Some(mutation) = explicit_mutation.as_ref() {
                             if mutation.unread {
@@ -8551,11 +8567,17 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     };
                     (is_live, changed, acknowledged_error, seen_turn_in_flight)
                 };
-                let seen_finalized_turns = fleet
+                let (seen_finalized_turns, seen_outcome_revision) = fleet
                     .bg_trackers
                     .get(&session_key)
                     .filter(|tracker| tracker.initialized)
-                    .map(|tracker| tracker.activity.finalized_turns().clone());
+                    .map(|tracker| {
+                        (
+                            Some(tracker.activity.finalized_turns().clone()),
+                            Some(tracker.activity.outcome_revision()),
+                        )
+                    })
+                    .unwrap_or((None, None));
                 if is_live {
                     fleet
                         .bg_trackers
@@ -8580,6 +8602,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     unread,
                     acknowledged_error,
                     seen_finalized_turns,
+                    seen_outcome_revision,
                     seen_turn_in_flight,
                 );
                 if let Ok(subscriptions) = inner.subscriptions.lock() {
@@ -26025,5 +26048,196 @@ mod tests {
         drop(core);
         handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn set_session_unread_false_during_subscribe_startup_preserves_corrected_completion() {
+        for (case_id, inferred_failure) in [("0unread07", true), ("0unread08", false)] {
+            let (tmp, core, handle, session_key) = setup_reap_test_core_with_opts(
+                case_id,
+                Duration::from_secs(600),
+                Duration::from_secs(600),
+                false,
+                false,
+            )
+            .await;
+            let core = Arc::new(core);
+
+            let prompt_id = format!("t-corrected-{case_id}");
+            // Daemon history has authoritative completed outcome for `prompt_id`.
+            handle.controller().run_scripted_turn(
+                pt_sim::ScriptedTurn::new()
+                    .with_prompt_id(&prompt_id)
+                    .with_outcome("completed"),
+            );
+
+            // Seed bg_tracker as if a prior idle check had already finalized `prompt_id`
+            // with an inferred failure or inferred cancellation (plus an older manual unread
+            // flag in the cancellation case).
+            {
+                let mut fleet = core.inner.fleet.lock().await;
+                let mut activity = SessionActivityMachine::new();
+                activity.apply(ActivityTransition::TurnStarted {
+                    turn_id: prompt_id.clone(),
+                });
+                if inferred_failure {
+                    activity.apply(ActivityTransition::TurnError {
+                        turn_id: Some(prompt_id.clone()),
+                        message: "transient inferred failure".to_string(),
+                    });
+                } else {
+                    activity.record_cancellation(Some(&prompt_id));
+                }
+                let inferred = activity.finalize_idle_turn();
+                if inferred_failure {
+                    assert!(matches!(
+                        inferred,
+                        Some(pt_client::TurnOutcomeClass::Failed { .. })
+                    ));
+                    assert!(activity.unread_error());
+                    assert!(!activity.unread_completion());
+                } else {
+                    assert_eq!(inferred, Some(pt_client::TurnOutcomeClass::Cancelled));
+                    activity.apply(ActivityTransition::SetUnread { unread: true });
+                    assert!(activity.unread_completion());
+                }
+                assert!(!activity.turn_in_flight());
+                assert!(activity.is_turn_finalized(&prompt_id));
+
+                let seeded_summary = activity.summary(0, 0, None);
+                let mut tracker = BackgroundTracker::default();
+                tracker.initialized = true;
+                tracker.activity = activity;
+                fleet.bg_trackers.insert(session_key.clone(), tracker);
+                if let Some(rt) = fleet.sessions.get_mut(&session_key) {
+                    rt.summary.activity = seeded_summary;
+                }
+            }
+
+            // Pause subscription startup right after the baseline is built.
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<u64>();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+            let release_rx = Arc::new(AsyncMutex::new(Some(release_rx)));
+
+            *core
+                .inner
+                .test_subscribe_after_baseline
+                .lock()
+                .expect("hook lock") = Some(Arc::new(move |_key: &str, gen: u64| {
+                let entered_tx = Arc::clone(&entered_tx);
+                let release_rx = Arc::clone(&release_rx);
+                Box::pin(async move {
+                    if let Some(tx) = entered_tx.lock().expect("entered lock").take() {
+                        let _ = tx.send(gen);
+                    }
+                    if let Some(rx) = release_rx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                })
+            }));
+
+            let core_for_sub = Arc::clone(&core);
+            let session_key_for_sub = session_key.clone();
+            let sub_task = tokio::spawn(async move {
+                core_for_sub
+                    .rpc(json!({
+                        "type": "subscribe_session",
+                        "session_key": session_key_for_sub,
+                        "client_epoch": 1,
+                        "generation": 1,
+                    }))
+                    .await
+            });
+
+            let started_gen = tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .expect("timed out waiting for subscribe startup hook")
+                .expect("hook sender dropped");
+            assert!(started_gen >= 1);
+
+            // Operator marks the inferred error / older manual unread flag read while subscribing.
+            let mark_read = core
+                .rpc(json!({
+                    "type": "set_session_unread",
+                    "session_key": session_key,
+                    "unread": false,
+                }))
+                .await;
+            assert_eq!(
+                mark_read["ok"],
+                json!(true),
+                "set_session_unread(false) failed: {mark_read}"
+            );
+
+            // Resume startup: baseline corrected the inferred outcome to authoritative completed,
+            // so unread_completion must survive the stale mark-read.
+            let _ = release_tx.send(());
+            let sub_res = tokio::time::timeout(Duration::from_secs(5), sub_task)
+                .await
+                .expect("timed out waiting for subscribe task")
+                .expect("subscribe task join");
+            assert_eq!(sub_res["ok"], json!(true), "subscribe failed: {sub_res}");
+
+            let boot_after = core.rpc(json!({ "type": "get_bootstrap" })).await;
+            assert_eq!(boot_after["ok"], json!(true));
+            let session_after = boot_after["data"]["sessions"]
+                .as_array()
+                .expect("sessions array")
+                .iter()
+                .find(|s| s["session_key"] == json!(session_key))
+                .expect("session present");
+            assert_eq!(
+                session_after["activity"]["unread_completion"],
+                json!(true),
+                "case {case_id}: authoritative completion correcting inferred outcome must survive startup mark-read"
+            );
+            assert_eq!(
+                session_after["activity"]["unread_error"],
+                json!(false),
+                "case {case_id}: corrected completion must clear unread_error"
+            );
+            assert_eq!(
+                session_after["activity"]["discreet_error"],
+                json!(null),
+                "case {case_id}: corrected completion must clear discreet_error"
+            );
+
+            {
+                let subs = core.inner.subscriptions.lock().expect("subscriptions lock");
+                let sub = subs
+                    .active_subscriber(&session_key)
+                    .expect("active subscriber");
+                assert!(
+                    sub.summary().activity.unread_completion,
+                    "case {case_id}: active subscriber must keep unread_completion"
+                );
+            }
+
+            let unsub = core
+                .rpc(json!({
+                    "type": "unsubscribe_session",
+                    "session_key": session_key,
+                    "client_epoch": 1,
+                    "generation": 1,
+                }))
+                .await;
+            assert_eq!(unsub["ok"], json!(true), "unsubscribe failed: {unsub}");
+            {
+                let fleet = core.inner.fleet.lock().await;
+                let tracker = fleet
+                    .bg_trackers
+                    .get(&session_key)
+                    .expect("handoff bg_tracker");
+                assert!(
+                    tracker.activity.unread_completion(),
+                    "case {case_id}: handoff bg_tracker must keep unread_completion after unsubscribe"
+                );
+            }
+
+            drop(core);
+            handle.shutdown().await;
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 }

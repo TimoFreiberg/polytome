@@ -3828,6 +3828,8 @@ impl SessionReducer {
         if reason == SnapshotReplaceReason::Rewind || history_truncation.is_none() {
             self.preserved_non_success_outcomes
                 .retain(|id, _| self.turns.contains_key(id));
+            self.activity_machine
+                .retain_non_success_outcomes(|id| self.turns.contains_key(id));
         }
 
         if let Some(trunc) = &history_truncation {
@@ -3958,6 +3960,7 @@ impl SessionReducer {
                         TurnOutcomeClass::Completed => {
                             turn.finalize_inferred_completed();
                             self.preserved_non_success_outcomes.remove(&turn_id);
+                            self.activity_machine.clear_non_success_outcome(&turn_id);
                         }
                     }
                 }
@@ -4094,6 +4097,30 @@ impl SessionReducer {
                     self.preserved_non_success_outcomes.get(turn_id).cloned()
                 {
                     turn.finalize_inferred_with(preserved)
+                } else if let Some(outcome) =
+                    self.activity_machine.non_success_turn_outcome(turn_id).cloned()
+                {
+                    let elapsed_end = turn
+                        .ended_at_ms
+                        .or(turn.last_assistant_emitted_ms)
+                        .or(turn.last_activity_ms);
+                    let duration_ms = turn.duration_ms(elapsed_end);
+                    match outcome {
+                        TurnOutcomeClass::Cancelled => {
+                            turn.finalize_inferred_with(TurnCompletionState::Cancelled {
+                                duration_ms,
+                                reason: None,
+                            })
+                        }
+                        TurnOutcomeClass::Failed { message } => {
+                            turn.finalize_inferred_with(TurnCompletionState::Failed {
+                                duration_ms,
+                                error_message: message,
+                                raw: None,
+                            })
+                        }
+                        TurnOutcomeClass::Completed => turn.finalize_inferred_completed(),
+                    }
                 } else {
                     turn.finalize_inferred_completed()
                 };
@@ -4111,12 +4138,25 @@ impl SessionReducer {
         completion: &TurnCompletionState,
     ) {
         match completion {
-            TurnCompletionState::Cancelled { .. } | TurnCompletionState::Failed { .. } => {
+            TurnCompletionState::Cancelled { .. } => {
                 self.preserved_non_success_outcomes
                     .insert(turn_id.to_string(), completion.clone());
+                self.activity_machine
+                    .record_non_success_outcome(turn_id, TurnOutcomeClass::Cancelled);
+            }
+            TurnCompletionState::Failed { error_message, .. } => {
+                self.preserved_non_success_outcomes
+                    .insert(turn_id.to_string(), completion.clone());
+                self.activity_machine.record_non_success_outcome(
+                    turn_id,
+                    TurnOutcomeClass::Failed {
+                        message: error_message.clone(),
+                    },
+                );
             }
             TurnCompletionState::CompletedCollapsed { .. } => {
                 self.preserved_non_success_outcomes.remove(turn_id);
+                self.activity_machine.clear_non_success_outcome(turn_id);
             }
             TurnCompletionState::InProgress { .. } => {}
         }
@@ -4561,6 +4601,7 @@ impl SessionReducer {
                 turn.inferred_outcome = false;
                 turn.has_outcome = true;
                 self.preserved_non_success_outcomes.remove(&turn_id);
+                self.activity_machine.clear_non_success_outcome(&turn_id);
                 if mark_warm_on_complete && completed {
                     self.mark_warm(None, None, ended_ms.unwrap_or_else(now_ms));
                 }
@@ -4986,6 +5027,8 @@ impl SessionReducer {
                 }
                 if completed_now {
                     self.preserved_non_success_outcomes.remove(&body.prompt_id);
+                    self.activity_machine
+                        .clear_non_success_outcome(&body.prompt_id);
                     self.mark_warm(None, None, emitted_ms);
                 }
                 self.activity_machine.apply(ActivityTransition::TurnOutcome {
@@ -5994,21 +6037,24 @@ impl SessionReducer {
             self.evidence.clear();
             self.subagent_parent_turns.clear();
             self.preserved_non_success_outcomes.clear();
+            self.activity_machine.clear_non_success_outcomes();
         } else if let Some(target_turn) = rewound_to_prompt_id.and_then(|pid| self.turn_index_for(pid)) {
             self.evidence.retain(|entry| entry.turn_index < target_turn);
             self.subagent_parent_turns
                 .retain(|_, (turn_idx, _)| *turn_idx < target_turn);
             let turns = &self.turns;
-            self.preserved_non_success_outcomes.retain(|id, _| {
+            let keep = |id: &str| {
                 turns
                     .get(id)
                     .or_else(|| {
                         turns
                             .values()
-                            .find(|turn| turn.prompt_id.as_deref() == Some(id.as_str()))
+                            .find(|turn| turn.prompt_id.as_deref() == Some(id))
                     })
                     .is_none_or(|turn| turn.turn_index < target_turn)
-            });
+            };
+            self.preserved_non_success_outcomes.retain(|id, _| keep(id));
+            self.activity_machine.retain_non_success_outcomes(keep);
         }
         if self.evidence.len() != before {
             self.evidence_revision = self.evidence_revision.wrapping_add(1);
@@ -9452,6 +9498,138 @@ mod tests {
             TurnCompletionState::Cancelled { .. }
         ));
         assert!(!r2.preserved_non_success_outcomes.contains_key("t2"));
+    }
+
+    #[test]
+    fn private_outcome_survives_unsubscribe_and_fresh_reducer_handoff() {
+        // Case A: Private cancellation inferred by idle baseline survives unsubscribe -> fresh reducer.
+        let mut r1 = test_reducer();
+        r1.replace_baseline(
+            make_idle_baseline(0, serde_json::Value::Null),
+            SnapshotReplaceReason::Initial,
+        );
+        send_sync_turn_started(&mut r1, "2", 1, "t1");
+        send_sync_json(
+            &mut r1,
+            "3",
+            serde_json::json!({
+                "type": "turn_cancel_requested",
+                "generation": 1,
+                "prompt_id": "t1"
+            }),
+        );
+        let mut cancel_baseline = make_idle_baseline(0, serde_json::Value::Null);
+        cancel_baseline.sync.value.history.total_items = 1;
+        cancel_baseline
+            .history_items
+            .push(make_user_history_item(0, "t1", "cancel me", vec![]));
+        r1.replace_baseline(cancel_baseline.clone(), SnapshotReplaceReason::Resync);
+        assert!(matches!(
+            get_turn(&r1, "t1").completion,
+            TurnCompletionState::Cancelled { .. }
+        ));
+
+        // Simulate unsubscribe -> bg_tracker handoff -> fresh subscriber/reducer on resubscribe.
+        let handoff_cancel = r1.activity_machine().clone();
+        let mut r1_reopened = test_reducer();
+        r1_reopened.seed_activity_machine(handoff_cancel);
+        r1_reopened.replace_baseline(cancel_baseline.clone(), SnapshotReplaceReason::Initial);
+        assert!(
+            matches!(
+                get_turn(&r1_reopened, "t1").completion,
+                TurnCompletionState::Cancelled { .. }
+            ),
+            "rebuilt turn after unsubscribe/resubscribe must stay Cancelled, got {:?}",
+            get_turn(&r1_reopened, "t1").completion
+        );
+        assert!(!r1_reopened.activity().unread_completion);
+
+        // Case B: Private daemon failure (no public TurnOutcomeV1) survives unsubscribe -> fresh reducer.
+        let mut r2 = test_reducer();
+        r2.replace_baseline(
+            make_idle_baseline(0, serde_json::Value::Null),
+            SnapshotReplaceReason::Initial,
+        );
+        send_sync_turn_started(&mut r2, "2", 1, "t2");
+        send_daemon(
+            &mut r2,
+            DaemonEvent::HarnessError(pt_wire::HarnessErrorDaemonEvent {
+                prompt_id: "t2".into(),
+                reason: "daemon private crash".into(),
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        assert!(matches!(
+            get_turn(&r2, "t2").completion,
+            TurnCompletionState::Failed { ref error_message, .. } if error_message == "daemon private crash"
+        ));
+
+        let mut fail_baseline = make_idle_baseline(0, serde_json::Value::Null);
+        fail_baseline.sync.value.history.total_items = 1;
+        fail_baseline
+            .history_items
+            .push(make_user_history_item(0, "t2", "fail me", vec![]));
+        let handoff_fail = r2.activity_machine().clone();
+        let mut r2_reopened = test_reducer();
+        r2_reopened.seed_activity_machine(handoff_fail);
+        r2_reopened.replace_baseline(fail_baseline.clone(), SnapshotReplaceReason::Initial);
+        assert!(
+            matches!(
+                get_turn(&r2_reopened, "t2").completion,
+                TurnCompletionState::Failed { ref error_message, .. } if error_message == "daemon private crash"
+            ),
+            "rebuilt turn after unsubscribe/resubscribe must stay Failed, got {:?}",
+            get_turn(&r2_reopened, "t2").completion
+        );
+        assert!(r2_reopened.activity().unread_error);
+        assert!(!r2_reopened.activity().unread_completion);
+
+        // Authoritative public TurnOutcomeV1 replaces the preserved failure and clears it on the machine.
+        let mut public_completed = fail_baseline;
+        public_completed.sync.value.history.total_items = 2;
+        public_completed
+            .history_items
+            .push(PublicHistoryItemV1 {
+                raw_index: 1,
+                lineage: "main".into(),
+                attribution: pt_wire::PublicAttributionV1 {
+                    facet: None,
+                    model: None,
+                    provenance: "assistant".into(),
+                    secret_coverage: "none".into(),
+                    unknown_fields: BTreeMap::new(),
+                },
+                prompt_id: Some("t2".into()),
+                emitted_at: Some("2026-12-20T12:00:05Z".into()),
+                body: PublicHistoryBodyV1::TurnOutcomeV1(pt_wire::PublicTurnOutcomeBodyV1 {
+                    prompt_id: "t2".into(),
+                    outcome: "completed".into(),
+                    ended_at: "2026-12-20T12:00:05Z".into(),
+                    superseded_by: None,
+                    unknown_fields: BTreeMap::new(),
+                }),
+                unknown_fields: BTreeMap::new(),
+            });
+        r2_reopened.replace_baseline(public_completed, SnapshotReplaceReason::Resync);
+        assert!(matches!(
+            get_turn(&r2_reopened, "t2").completion,
+            TurnCompletionState::CompletedCollapsed { .. }
+        ));
+        assert_eq!(
+            r2_reopened.activity_machine().non_success_turn_outcome("t2"),
+            None
+        );
+
+        // Rewind drops rewound non-success outcomes from activity_machine too so a subsequent
+        // handoff does not resurrect them.
+        let mut r3 = test_reducer();
+        r3.seed_activity_machine(r1_reopened.activity_machine().clone());
+        r3.replace_baseline(
+            make_idle_baseline(0, serde_json::Value::Null),
+            SnapshotReplaceReason::Rewind,
+        );
+        assert_eq!(r3.activity_machine().non_success_turn_outcome("t1"), None);
     }
 
     #[test]
