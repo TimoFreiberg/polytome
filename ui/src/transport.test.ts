@@ -469,6 +469,41 @@ describe("remote WebSocket resume", () => {
     expect(connectionState().status).toBe("connected");
   });
 
+  it("drops and reschedules a stalled CONNECTING socket automatically when the connect deadline expires without another resume event", async () => {
+    const ready = start();
+    sockets[0].open();
+    await ready;
+
+    // Disconnect and start reconnect via online event (page is now visible and online).
+    sockets[0].onclose?.();
+    window.dispatchEvent(new Event("online"));
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1].readyState).toBe(Socket.CONNECTING);
+
+    // Just before the connect deadline, the socket is still in-flight.
+    vi.advanceTimersByTime(9999);
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1].close).not.toHaveBeenCalled();
+
+    // Once the connect deadline elapses with no further resume events, the stalled
+    // socket is dropped and a reconnect is scheduled automatically.
+    vi.advanceTimersByTime(1);
+    expect(sockets[1].close).toHaveBeenCalledOnce();
+    expect(connectionState().status).toBe("reconnecting");
+    expect(sockets).toHaveLength(2);
+
+    // Backoff timer fires and opens a fresh socket without any resume event.
+    vi.advanceTimersByTime(600);
+    expect(sockets).toHaveLength(3);
+    expect(sockets[2].readyState).toBe(Socket.CONNECTING);
+
+    // Opening the replacement clears its connect-deadline timer so it stays open.
+    sockets[2].open();
+    expect(connectionState().status).toBe("connected");
+    vi.advanceTimersByTime(15_000);
+    expect(sockets[2].close).not.toHaveBeenCalled();
+  });
+
   it("validates standalone numeric pong frames and routes malformed or mixed pong frames to failure", async () => {
     const failure = vi.fn();
     const ready = start("https://phone.example.ts.net:8443/mobile", failure);
@@ -488,9 +523,18 @@ describe("remote WebSocket resume", () => {
     expect(failure).toHaveBeenCalledTimes(1);
     expect(failure).toHaveBeenLastCalledWith("Unknown bridge message");
 
+    // Negative and fractional numeric pongs are rejected as malformed rather than ignored as stale.
+    socket.receive({ pong: -1 });
+    expect(failure).toHaveBeenCalledTimes(2);
+    expect(failure).toHaveBeenLastCalledWith("Unknown bridge message");
+
+    socket.receive({ pong: 1.5 });
+    expect(failure).toHaveBeenCalledTimes(3);
+    expect(failure).toHaveBeenLastCalledWith("Unknown bridge message");
+
     // Mixed-field pong with matching id also reports an error and does not acknowledge the probe.
     socket.receive({ pong: ping, extra: true });
-    expect(failure).toHaveBeenCalledTimes(2);
+    expect(failure).toHaveBeenCalledTimes(4);
     expect(failure).toHaveBeenLastCalledWith("Unknown bridge message");
 
     // Because none of the above acknowledged the probe, the probe timeout still fires.
@@ -504,6 +548,6 @@ describe("remote WebSocket resume", () => {
     sockets[1].receive({ pong: secondPing });
     vi.advanceTimersByTime(3000);
     expect(sockets[1].close).not.toHaveBeenCalled();
-    expect(failure).toHaveBeenCalledTimes(2);
+    expect(failure).toHaveBeenCalledTimes(4);
   });
 });

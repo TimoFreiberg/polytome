@@ -178,7 +178,7 @@ function isStandalonePongFrame(frame: unknown): frame is { pong: number } {
     return false;
   }
   const pong = (frame as Record<string, unknown>).pong;
-  return typeof pong === "number" && Number.isFinite(pong);
+  return typeof pong === "number" && Number.isSafeInteger(pong) && pong >= 0;
 }
 
 function makeTransportDisconnectError(message: string): Error {
@@ -379,6 +379,7 @@ export async function connect(
   }
   let ws: WebSocket | null = null;
   let connectDeadlineAt: number | null = null;
+  let connectDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
   let rejectInitialConnect: ((err: Error) => void) | null = null;
   let next = 1;
@@ -419,6 +420,13 @@ export async function connect(
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
+    }
+  }
+
+  function clearConnectDeadlineTimer() {
+    if (connectDeadlineTimer !== null) {
+      clearTimeout(connectDeadlineTimer);
+      connectDeadlineTimer = null;
     }
   }
 
@@ -489,6 +497,28 @@ export async function connect(
       const sock = new WebSocket(endpoint);
       ws = sock;
       connectDeadlineAt = Date.now() + CONNECT_DEADLINE_MS;
+      clearConnectDeadlineTimer();
+      const timer = setTimeout(() => {
+        if (connectDeadlineTimer === timer) {
+          connectDeadlineTimer = null;
+        }
+        if (
+          disposed ||
+          ws !== sock ||
+          sock.readyState !== WebSocket.CONNECTING
+        ) {
+          return;
+        }
+        dropSocket();
+        if (!hasOpenedOnce) {
+          setState("disconnected");
+          settleReject(Error("Could not connect to bridge"));
+          return;
+        }
+        scheduleReconnect();
+        settleResolve();
+      }, CONNECT_DEADLINE_MS);
+      connectDeadlineTimer = timer;
 
       sock.onmessage = (e) => {
         if (disposed || sock !== ws) return;
@@ -532,6 +562,7 @@ export async function connect(
 
       sock.onopen = () => {
         if (disposed || sock !== ws) return;
+        clearConnectDeadlineTimer();
         connectDeadlineAt = null;
         const wasReconnect = hasOpenedOnce;
         hasOpenedOnce = true;
@@ -639,6 +670,7 @@ export async function connect(
 
   function dropSocket() {
     clearProbe();
+    clearConnectDeadlineTimer();
     connectDeadlineAt = null;
     const stale = ws;
     // Safari can keep a half-open socket in CLOSING indefinitely. Detach
@@ -694,6 +726,7 @@ export async function connect(
     if (disposed) return;
     disposed = true;
     clearReconnectTimer();
+    clearConnectDeadlineTimer();
     clearProbe();
     if (activeRetry === forceReconnect) activeRetry = null;
     if (typeof window !== "undefined") {
