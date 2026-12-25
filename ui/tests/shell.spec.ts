@@ -1516,7 +1516,7 @@ test("marking active and inactive sessions as unread persists across focus and s
       title: "Alpha session",
       project_name: "polytome",
       project_path: "/tmp/polytome",
-      activity: { unread_completion: false, unread_error: false },
+      activity: { read_revision: 0, read_state: "read", unread_completion: false, unread_error: false },
       archive_risk: { requires_double_confirm: false, at_risk_items: [] },
       warm_cache: { state: "unknown_or_cold" },
       lifecycle: "live",
@@ -1528,7 +1528,7 @@ test("marking active and inactive sessions as unread persists across focus and s
       title: "Beta session",
       project_name: "polytome",
       project_path: "/tmp/polytome",
-      activity: { unread_completion: false, unread_error: false },
+      activity: { read_revision: 0, read_state: "read", unread_completion: false, unread_error: false },
       archive_risk: { requires_double_confirm: false, at_risk_items: [] },
       warm_cache: { state: "unknown_or_cold" },
       lifecycle: "live",
@@ -1611,11 +1611,13 @@ test("marking active and inactive sessions as unread persists across focus and s
         const target = sessions.find((s) => s.session_key === req.session_key);
         if (target) {
           target.activity.unread_completion = Boolean(req.unread);
+          target.activity.read_state = req.unread ? "manual" : "read";
+          target.activity.read_revision++;
         }
         ws.send(
           JSON.stringify({
             id,
-            res: { ok: true, data: { applied: true, unread: Boolean(req.unread) } },
+            res: { ok: true, data: { applied: true, unread: Boolean(req.unread), revision: target?.activity.read_revision } },
           }),
         );
         emitSessionsSnapshot();
@@ -1637,6 +1639,7 @@ test("marking active and inactive sessions as unread persists across focus and s
   await expect(row1).toHaveClass(/chosen/);
   await expect(row2).toBeVisible();
 
+  const stale = structuredClone(sessions);
   // 1. Mark the currently active session as unread via context menu.
   await row1.click({ button: "right" });
   const ctxToggle = p.locator("[data-ctx-toggle-unread]");
@@ -1650,7 +1653,9 @@ test("marking active and inactive sessions as unread persists across focus and s
     window.dispatchEvent(new Event("blur"));
     window.dispatchEvent(new Event("focus"));
   });
-  emitSessionsSnapshot();
+  emitEvent({ type: "sessions_updated", sessions: stale, archived_recent: [] });
+  emitEvent({ type: "session_snapshot_replaced", session_key: "local:s1", snapshot: snapshotFor("local:s1", "Alpha session") });
+  await expect(row1.locator("[data-unread-badge]")).toBeVisible();
   emitSessionsSnapshot();
   await expect(row1.locator(".state i")).toBeVisible();
   expect(setUnreadCalls).toEqual([{ session_key: "local:s1", unread: true }]);
@@ -1670,7 +1675,7 @@ test("marking active and inactive sessions as unread persists across focus and s
   await expect(row2.locator(".state i")).toHaveCount(0);
   await expect(row1.locator(".state i")).toBeVisible();
 
-  // 4. Switching back to s1 now auto-reads s1 (manualUnreadIds cleared when switching away).
+  // 4. Switching back to s1 now auto-reads s1.
   await row1.locator("button.fill").click();
   await expect(row1).toHaveClass(/chosen/);
   await expect(row1.locator(".state i")).toHaveCount(0);

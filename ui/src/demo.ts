@@ -150,7 +150,7 @@ export function demo(): Client {
       set(rows().map((x) => (x.id === id ? { ...x, title } : x)));
     },
     setUnread: async (id, unread) => {
-      set(rows().map((x) => (x.id === id ? { ...x, unread } : x)));
+      set(rows().map((x) => (x.id === id ? { ...x, unread, manualUnread: unread } : x)));
     },
     archive: async (id) => {
       set(

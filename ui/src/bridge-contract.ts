@@ -108,6 +108,8 @@ export interface SessionActivitySummary {
     kind: InterrogativeKindTag;
     summary?: string;
   } | null;
+  read_state?: "read" | "manual" | "completion" | "error";
+  read_revision?: number;
   unread_completion: boolean;
   unread_error?: boolean;
   discreet_error: string | null;
@@ -941,7 +943,7 @@ export type BridgeRequest =
   | { type: "set_permission_monitor"; session_key: SessionKey; mode: string }
   | { type: "set_title"; session_key: SessionKey; title: string | null }
   | { type: "toggle_star"; session_key: SessionKey }
-  | { type: "set_session_unread"; session_key: SessionKey; unread: boolean }
+  | { type: "set_session_unread"; session_key: SessionKey; unread: boolean; expected_revision?: number }
   | { type: "clear_context"; session_key: SessionKey }
   | {
       type: "compact_context";

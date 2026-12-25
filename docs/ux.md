@@ -40,6 +40,8 @@ Within a project, keep starred conversations first. New stars go to the top. Dra
 
 Support temporary activity filters (`Waiting`, `Running`, `Unread`, `Failed`). Keep rows stable as activity changes. Indicate waiting, running, unread completion, failure, and disconnection without relying on color alone.
 
+A successful or failed turn leaves an unread badge until the operator views that session in a focused window. Restoring the previous selection at startup leaves badges intact. **Mark as unread** sets a reminder that survives focus changes and further activity until the operator opens the session again. **Mark as read**, **Mark all as read**, and sending a prompt also clear the corresponding badges. Cancelling a turn or dismissing a desktop notification leaves earlier badges intact.
+
 Archive stops the daemon (and terminates any session-owned local terminals) and removes the session from the working set. Retain history and drafts. No hide-and-keep-running action. Bind a shortcut to the active session and provide a sidebar row action on hover or keyboard focus. Keep Archive separate from session navigation.
 - For an idle session with no jobs or services, stop immediately. For an active turn, interview, job, or service, show a brief inline warning naming the work at risk. Repeat the same shortcut or click the confirmation before it expires. Enforce a short minimum interval before accepting a second click or shortcut press. Require a separate press, ignore autorepeat, and disarm on Escape, session change, or loss of focus.
 - In production, verify shutdown and job/service cleanup. Keep failures and uncertain stop states visible. Never report success based solely on a disconnected stream.

@@ -1,3 +1,4 @@
+import { trackViewedSession } from "../unread";
 import {
   For,
   Match,
@@ -227,6 +228,17 @@ export function MobileApp(p: { client: Live }) {
     });
   });
 
+  const openedSession = trackViewedSession(
+    { setUnread: client.setUnread },
+    () => {
+      const screen = stack().at(-1);
+      return screen?.kind === "thread"
+        ? client.sessions().find((s) => s.id === screen.id)
+        : undefined;
+    },
+    () => toast("Could not mark session as read."),
+  );
+
   const ctx: MobileCtx = {
     client,
     now,
@@ -248,6 +260,7 @@ export function MobileApp(p: { client: Live }) {
       setSheet(null);
       setJustResolved(null);
       setStack(openThread(id));
+      openedSession(id);
     },
     sheet,
     openSheet: (s) => {

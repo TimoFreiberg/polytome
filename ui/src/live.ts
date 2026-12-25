@@ -1,3 +1,4 @@
+import { mergeReadState, readFields } from "./unread";
 import { batch, createMemo, createRoot, createSignal } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import type {
@@ -316,8 +317,8 @@ function row(x: SessionSummary, v?: SessionViewSnapshot): Session {
     busy: turnInFlight || hasActiveJobs,
     turnInFlight,
     hasActiveJobs,
-    unread: !!x.activity?.unread_completion,
-    unreadError: !!x.activity?.unread_error,
+    ...readFields(x.activity),
+    readPending: false,
     error:
       x.activity?.discreet_error ||
       (x.lifecycle === "error" ? "Session error" : undefined),
@@ -1024,11 +1025,14 @@ export async function live(): Promise<Live> {
     rawArchive: ArchivedSessionEntry[],
   ) => {
     const archive = rawArchive ?? [];
-    const previousPrompts = new Map(
-      rows.sessions.map((s) => [s.session_key, s.last_user_prompt_at_ms]),
+    const previousRows = new Map(
+      rows.sessions.map((s) => [s.session_key, s]),
     );
     const incomingSessions = (rawSessions ?? []).map((s) => {
-      const previous = previousPrompts.get(s.session_key);
+      const prior = previousRows.get(s.session_key);
+      const activity = mergeReadState(s.activity, prior?.activity);
+      if (activity !== s.activity) s = { ...s, activity };
+      const previous = prior?.last_user_prompt_at_ms;
       return previous != null && previous > (s.last_user_prompt_at_ms ?? -1)
         ? { ...s, last_user_prompt_at_ms: previous }
         : s;
@@ -1331,7 +1335,7 @@ export async function live(): Promise<Live> {
       // terminal turn error domain, not aggregate `discreet_error` (which includes non-turn
       // history/jobs/resync/systemic diagnostics).
       const turnError = s.activity?.error_domains?.turn || "";
-      const unread = !!s.activity?.unread_completion;
+      const unread = !!s.activity?.unread_completion && s.activity.read_state !== "manual";
       const prev = prevSessionActivity.get(key);
       let completionSeq = prev?.completionSeq ?? 0;
       let failureSeq = prev?.failureSeq ?? 0;
@@ -2737,6 +2741,9 @@ export async function live(): Promise<Live> {
       ],
     };
   }
+  // Optimism is a temporary view, never written over a confirmed fleet row.
+  const [pendingReads, setPendingRead] = createStore<Record<string, boolean | undefined>>({});
+  const readWrites = new Map<string, Promise<number | undefined>>();
   const stable = new Map<string, Session>();
   function session(x: SessionSummary) {
     if (!stable.has(x.session_key)) {
@@ -2747,6 +2754,11 @@ export async function live(): Promise<Live> {
       for (const key of Object.keys(record) as (keyof Session)[])
         Object.defineProperty(record, key, {
           get: () => {
+            if (key === "readPending") return pendingReads[id] !== undefined;
+            if (key === "unread" || key === "manualUnread" || key === "unreadError") {
+              const pending = pendingReads[id];
+              if (pending !== undefined) return key === "unreadError" ? false : pending;
+            }
             if (key === "lastUserPromptAtMs") {
               const pending = pendingPrompts[id];
               const confirmed = current().last_user_prompt_at_ms;
@@ -3499,57 +3511,45 @@ export async function live(): Promise<Live> {
     },
     setUnread: async (id, unread) => {
       if (id.startsWith("new:")) return;
-      const existing = rows.sessions.find((s) => s.session_key === id);
-      const prevUnread = !!existing?.activity?.unread_completion;
-      const prev = prevSessionActivity.get(id);
-      const prevTrackedUnread = prev?.unread;
-      const prevTrackedNotified = prev?.completionNotified;
-      if (prev) {
-        prev.unread = unread;
-        prev.completionNotified = unread;
-      }
-      update(
-        "sessions",
-        (s) => s.session_key === id,
-        "activity",
-        "unread_completion",
-        unread,
-      );
-      if (!unread) {
-        update(
-          "sessions",
-          (s) => s.session_key === id,
-          "activity",
-          "unread_error",
-          false,
-        );
-      }
+      const current = () => rows.sessions.find((s) => s.session_key === id)?.activity;
+      const previous = readWrites.get(id);
+      const expected = current()?.read_revision;
+      const write = async () => {
+        // A queued clear can acknowledge our preceding write, but never a
+        // later completion that arrived while waiting for that write.
+        const preceding = await previous?.catch(() => undefined);
+        const result = await call({
+          type: "set_session_unread",
+          session_key: id,
+          unread,
+          expected_revision: unread ? undefined : (preceding ?? expected),
+        });
+        if (!result.applied) return; // A newer outcome won the race.
+        const revision = result.revision;
+        if (revision !== undefined && (current()?.read_revision ?? 0) >= revision)
+          return revision;
+        update("sessions", (s) => s.session_key === id, "activity", {
+          read_revision: revision,
+          read_state: unread ? "manual" : "read",
+          unread_completion: unread,
+          unread_error: false,
+        });
+        return revision;
+      };
+      const task = write();
+      readWrites.set(id, task);
+      setPendingRead(id, unread);
       try {
-        await call({ type: "set_session_unread", session_key: id, unread });
-      } catch (err) {
-        if (prev) {
-          prev.unread = prevTrackedUnread ?? prevUnread;
-          prev.completionNotified = prevTrackedNotified ?? prevUnread;
+        await task;
+      } finally {
+        if (readWrites.get(id) === task) {
+          readWrites.delete(id);
+          setPendingRead(id, undefined);
         }
-        update(
-          "sessions",
-          (s) => s.session_key === id,
-          "activity",
-          "unread_completion",
-          prevUnread,
-        );
-        throw err;
       }
     },
     clearSessionNotifications: async (id) => {
       if (id.startsWith("new:")) return;
-      update(
-        "sessions",
-        (s) => s.session_key === id,
-        "activity",
-        "unread_error",
-        false,
-      );
       await call({ type: "clear_session_notifications", session_key: id });
     },
     previewNotificationSound: async (sound) => {
@@ -4059,7 +4059,7 @@ export async function live(): Promise<Live> {
         if (idx === -1) {
           update("sessions", (xs) => [...xs, summary]);
         } else {
-          update("sessions", idx, summary);
+          update("sessions", idx, { ...summary, activity: mergeReadState(summary.activity, rows.sessions[idx].activity) });
         }
         if (currentSub?.id === summary.session_key) {
           invalidateReadiness();

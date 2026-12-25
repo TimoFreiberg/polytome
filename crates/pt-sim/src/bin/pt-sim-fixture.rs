@@ -332,6 +332,10 @@ fn handle_admin(controller: &SimController, project_dir: &Path, line: &str) {
         }
     };
     match value.get("cmd").and_then(Value::as_str) {
+        Some("run_turn") => {
+            let outcome = value.get("outcome").and_then(Value::as_str).unwrap_or("completed");
+            controller.run_scripted_turn(ScriptedTurn::new().with_outcome(outcome));
+        }
         Some("register_interview") => {
             controller.register_interrogative(interview_request());
         }
@@ -440,6 +444,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "admin_info": {
             "stdin": "json-lines",
             "commands": [
+                "run_turn",
                 "register_interview",
                 "register_plan_handoff",
                 "enqueue_file_tools_turn",

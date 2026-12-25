@@ -71,6 +71,9 @@ export type Session = {
   risk?: string[];
   unread?: boolean;
   unreadError?: boolean;
+  manualUnread?: boolean;
+  readRevision?: number;
+  readPending?: boolean;
   error?: string;
   warmUntil?: number;
   lastUserPromptAtMs?: number;

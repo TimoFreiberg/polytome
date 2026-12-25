@@ -9,8 +9,9 @@ use anyhow::{Context, Result};
 use base64::Engine as _;
 use pt_bridge::{
     ClientPreferences, ClientStoreNamespace, ClientStoreSnapshot, EvidenceEntry,
-    PartialClientPreferences, RecentProjectEntry, SshHostConfig, StoreRecoveryWarning,
+    PartialClientPreferences, RecentProjectEntry, SessionActivitySummary, SshHostConfig, StoreRecoveryWarning,
 };
+use pt_client::activity::SessionReadState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -123,6 +124,72 @@ fn quarantine_corrupt_file(path: &Path, label: &str) -> Result<PathBuf> {
     })?;
 
     Ok(quarantine_path)
+}
+
+/// Operator attention is keyed by session, independent of the current
+/// daemon, subscription and history cursor. Mutations serialize under the
+/// fleet lock so a stale writer cannot replace a newer acknowledgement.
+pub(crate) struct ReadStore {
+    path: PathBuf,
+    records: BTreeMap<String, SessionReadState>,
+}
+
+impl ReadStore {
+    pub fn load(dir: &Path, warnings: &mut Vec<StoreRecoveryWarning>) -> Result<Self> {
+        let path = dir.join("session-read-state.json");
+        let records = match read_json_partition(&path, "session read state", false)? {
+            PartitionReadOutcome::Loaded(records) => records,
+            PartitionReadOutcome::Missing => BTreeMap::new(),
+            PartitionReadOutcome::Malformed => {
+                let quarantined = quarantine_corrupt_file(&path, "session read state")?;
+                warnings.push(StoreRecoveryWarning {
+                    affected_data: "session_read_state".into(),
+                    message: "Session read state was corrupted. Unread badges have been reset.".into(),
+                    quarantine_path: quarantined.to_string_lossy().into_owned(),
+                });
+                BTreeMap::new()
+            }
+        };
+        Ok(Self { path, records })
+    }
+
+    fn save(&self) -> Result<()> {
+        atomic_write_0600(
+            &self.path,
+            "session read state",
+            &serde_json::to_vec(&self.records)?,
+        )
+    }
+
+    pub fn project(&self, key: &str, activity: &mut SessionActivitySummary) {
+        self.records
+            .get(key)
+            .unwrap_or(&SessionReadState::default())
+            .project(activity);
+    }
+
+    pub fn observe(&mut self, key: &str, activity: &mut SessionActivitySummary) {
+        if let Some(outcome) = &activity.last_outcome {
+            let record = self.records.entry(key.to_owned()).or_default();
+            if record.observe(outcome) {
+                if let Err(err) = self.save() {
+                    eprintln!("pt-core: could not persist unread activity: {err:#}");
+                }
+            }
+        }
+        self.project(key, activity);
+    }
+
+    pub fn set(&mut self, key: &str, unread: bool) -> Result<()> {
+        let record = self.records.entry(key.to_owned()).or_default();
+        let previous = record.clone();
+        record.set_unread(unread);
+        if let Err(err) = self.save() {
+            self.records.insert(key.to_owned(), previous);
+            return Err(err);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn materialize_bundled_skills(state_dir: &Path) -> Result<PathBuf> {

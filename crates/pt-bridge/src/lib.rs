@@ -329,12 +329,37 @@ impl SessionErrorDomains {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadState {
+    #[default]
+    Read,
+    Manual,
+    Completion,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TurnResult {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionActivitySummary {
     pub turn_in_flight: bool,
     pub active_job_count: u32,
     pub active_service_count: u32,
     pub waiting_interrogative: Option<WaitingInterrogativeSummary>,
+    /// Only pt-core assigns a durable revision. The flags below are projections.
+    #[serde(default)]
+    pub read_state: ReadState,
+    #[serde(default)]
+    pub read_revision: u64,
+    /// Reducer input for pt-core, never a second wire source of read state.
+    #[serde(skip)]
+    pub last_outcome: Option<(String, TurnResult)>,
     pub unread_completion: bool,
     #[serde(default)]
     pub unread_error: bool,
@@ -1773,6 +1798,9 @@ pub enum BridgeRequest {
     SetSessionUnread {
         session_key: SessionKey,
         unread: bool,
+        /// A delayed acknowledgement only applies to the decision the caller saw.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
     },
     ClearContext {
         session_key: SessionKey,
@@ -2990,6 +3018,9 @@ mod tests {
                     kind: InterrogativeKindTag::Confirmation,
                     summary: Some("Confirm destructive rewind".to_string()),
                 }),
+                read_state: ReadState::Read,
+                read_revision: 0,
+                last_outcome: None,
                 unread_completion: false,
                 unread_error: false,
                 discreet_error: None,
@@ -3068,6 +3099,12 @@ mod tests {
     fn bridge_requests_roundtrip_all_tagged_variants_including_addenda() {
         let cases = vec![
             json!({ "type": "get_bootstrap" }),
+            json!({
+                "type": "set_session_unread",
+                "session_key": "local:badge",
+                "unread": false,
+                "expected_revision": 5
+            }),
             json!({
                 "type": "create_session",
                 "host_id": "ssh:mac-mini",

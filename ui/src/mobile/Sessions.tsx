@@ -289,7 +289,7 @@ function SessionRow(p: {
         ref={el}
         type="button"
         class="sess-row"
-        classList={{ unread: p.row.state === "unread", dragging: drag() !== null }}
+        classList={{ unread: !!s().unread, dragging: drag() !== null }}
         style={{ transform: transform() }}
         data-open-session={s().id}
         onClick={p.onTap}
@@ -302,6 +302,9 @@ function SessionRow(p: {
           <div class="sess-time">{time()}</div>
         </div>
         <div class="sess-sub">
+          <Show when={s().unread && p.row.state !== "unread"}>
+            <span class="state-pill unread">● Unread</span>
+          </Show>
           <StatePill state={p.row.state} />
           <Show when={p.row.detail}>
             <span class="dot-sep">·</span>
@@ -324,7 +327,7 @@ export function StatePill(p: { state: RowInfo["state"] }) {
           <Spinner /> Running
         </>
       )}
-      {p.state === "unread" && "● Done"}
+      {p.state === "unread" && "● Unread"}
       {p.state === "failed" && "✕ Failed"}
       {p.state === "draft" && "✎ Draft"}
       {p.state === "idle" && "Idle"}

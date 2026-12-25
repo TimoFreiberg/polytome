@@ -1,3 +1,4 @@
+import { trackViewedSession } from "./unread";
 import {
   mergeVisiblePinOrder,
   movePinStep,
@@ -326,7 +327,7 @@ function matchesActivityFilter(x: Session, filter: ActivityFilter): boolean {
   if (filter === "waiting") return !!x.waiting;
   if (filter === "running") return isSessionWorking(x);
   if (filter === "unread") return !!x.unread;
-  return !!x.error;
+  return !!x.error || !!x.unreadError;
 }
 function matchesActivityView(x: Session): boolean {
   return (
@@ -1609,6 +1610,7 @@ export function Shell(p: {
   function renderSessionStatus(x: Session, snoozed = false) {
     const hostStatus = () => sessionHostOffline(x);
     const label = () => {
+      if (x.unread) return x.unreadError ? "Unread error" : "Unread";
       if (hostStatus().offline) return hostStatus().detail;
       const badge = sessionStatusBadge(x);
       if (badge) return badge.label;
@@ -1622,9 +1624,12 @@ export function Shell(p: {
         aria-label={label()}
         aria-hidden={label() ? undefined : "true"}
       >
+        <Show when={x.unread}>
+          <i data-unread-badge={x.unreadError ? "error" : "unread"} />
+        </Show>
         {hostStatus().offline || x.disconnected ? (
           <WifiOff />
-        ) : x.error ? (
+        ) : x.error || x.unreadError ? (
           <CircleAlert class="error" />
         ) : x.waiting ? (
           <CircleHelp class="gold" />
@@ -1640,8 +1645,6 @@ export function Shell(p: {
             <span />
             <span />
           </span>
-        ) : x.unread ? (
-          <i />
         ) : snoozed ? (
           <Clock />
         ) : null}
@@ -2402,6 +2405,7 @@ export function Shell(p: {
     }
     pushHistory(next, current()?.id);
     choose(next);
+    openedSession(next);
     persist("last", next);
     dialog("", false);
   }
@@ -2422,6 +2426,7 @@ export function Shell(p: {
     setAutoResumeIntent(null);
     setNavIndex(k);
     choose(target);
+    openedSession(target);
     persist("last", target);
     dialog("", false);
   }
@@ -3274,76 +3279,24 @@ export function Shell(p: {
       }
     }
   }
-  const isWindowActive = () =>
-    typeof document === "undefined"
-      ? true
-      : document.visibilityState === "visible" && document.hasFocus();
-  const [windowActive, setWindowActive] = createSignal(isWindowActive());
-  const [focusRetrySeq, setFocusRetrySeq] = createSignal(0);
-  const manualUnreadIds = new Set<string>();
-  const autoReadFailedKeys = new Set<string>();
-  const autoReadInFlight = new Set<string>();
-  let prevActiveSessionId = "";
-  let prevFocusRetrySeq = 0;
-  let autoReadAttemptGen = 0;
-
-  const syncWindowActive = () => setWindowActive(isWindowActive());
-  const onWindowFocusOrVisible = () => {
-    const active = isWindowActive();
-    if (active && autoReadFailedKeys.size > 0) {
-      autoReadFailedKeys.clear();
-      if (windowActive()) {
-        setFocusRetrySeq((n) => n + 1);
-      }
-    }
-    setWindowActive(active);
-  };
+  const openedSession = trackViewedSession(c, current, (err) =>
+    note("Could not clear unread state. " + formatError(err)),
+  );
 
   async function setSessionUnreadState(id: string, unread: boolean) {
     if (!c.setUnread || id.startsWith("new:")) return;
-    const hadManual = manualUnreadIds.has(id);
-    if (unread && current()?.id === id) {
-      manualUnreadIds.add(id);
-      autoReadFailedKeys.delete(id);
-    } else if (!unread) {
-      manualUnreadIds.delete(id);
-    }
-    if (!unread) autoReadInFlight.add(id);
     try {
       await c.setUnread(id, unread);
-      autoReadFailedKeys.delete(id);
     } catch (err) {
-      if (hadManual) manualUnreadIds.add(id);
-      else manualUnreadIds.delete(id);
-      if (!unread && !hadManual && current()?.id === id) {
-        autoReadFailedKeys.add(id);
-      }
       note("Could not update unread state. " + formatError(err));
-    } finally {
-      if (!unread) autoReadInFlight.delete(id);
     }
   }
 
   async function clearAllUnreads() {
     if (!c.setUnread) return;
     const unreadSessions = c.sessions().filter((s) => s.unread && !s.isDraft);
-    if (unreadSessions.length === 0) return;
     const results = await Promise.allSettled(
-      unreadSessions.map(async (s) => {
-        autoReadInFlight.add(s.id);
-        try {
-          await c.setUnread!(s.id, false);
-          manualUnreadIds.delete(s.id);
-          autoReadFailedKeys.delete(s.id);
-        } catch (err) {
-          if (s.id === current()?.id) {
-            autoReadFailedKeys.add(s.id);
-          }
-          throw err;
-        } finally {
-          autoReadInFlight.delete(s.id);
-        }
-      }),
+      unreadSessions.map((s) => c.setUnread!(s.id, false)),
     );
     const failedCount = results.filter((r) => r.status === "rejected").length;
     if (failedCount > 0) {
@@ -3354,67 +3307,6 @@ export function Shell(p: {
       );
     }
   }
-
-  let lastClearedFocusKey = "";
-  createEffect(() => {
-    const retrySeq = focusRetrySeq();
-    const cur = current();
-    const curId = cur?.id ?? "";
-    const activeWindow = windowActive();
-    if (prevActiveSessionId !== curId || prevFocusRetrySeq !== retrySeq) {
-      autoReadAttemptGen += 1;
-      prevFocusRetrySeq = retrySeq;
-    }
-    if (prevActiveSessionId && prevActiveSessionId !== curId) {
-      manualUnreadIds.delete(prevActiveSessionId);
-      autoReadFailedKeys.delete(prevActiveSessionId);
-    }
-    prevActiveSessionId = curId;
-    if (!curId || !activeWindow) {
-      lastClearedFocusKey = "";
-      return;
-    }
-    if (cur?.isDraft) return;
-    if (
-      cur?.unread &&
-      !manualUnreadIds.has(curId) &&
-      !autoReadFailedKeys.has(curId) &&
-      !autoReadInFlight.has(curId) &&
-      c.setUnread
-    ) {
-      lastClearedFocusKey = curId;
-      const attemptGen = autoReadAttemptGen;
-      autoReadInFlight.add(curId);
-      void c
-        .setUnread(curId, false)
-        .then(() => {
-          autoReadFailedKeys.delete(curId);
-        })
-        .catch((err) => {
-          if (attemptGen !== autoReadAttemptGen || current()?.id !== curId) {
-            return;
-          }
-          autoReadFailedKeys.add(curId);
-          note("Could not clear unread state. " + formatError(err));
-        })
-        .finally(() => {
-          autoReadInFlight.delete(curId);
-          if (
-            attemptGen !== autoReadAttemptGen &&
-            current()?.id === curId &&
-            !autoReadFailedKeys.has(curId)
-          ) {
-            setFocusRetrySeq((n) => n + 1);
-          }
-        });
-    } else if (
-      c.clearSessionNotifications &&
-      (cur?.unreadError || lastClearedFocusKey !== curId)
-    ) {
-      lastClearedFocusKey = curId;
-      void c.clearSessionNotifications(curId).catch(() => {});
-    }
-  });
 
   function rawSessionIdOf(x?: Session): string {
     if (!x || x.isDraft) return "";
@@ -3711,7 +3603,6 @@ export function Shell(p: {
     });
   }
   const blur = () => {
-    syncWindowActive();
     if (confirm() || confirmBatch()) clear();
     closeCtxMenu();
     setProjMenu(null);
@@ -4492,8 +4383,6 @@ export function Shell(p: {
     window.addEventListener("paste", onStrayPaste);
     window.addEventListener("blur", blur);
     window.addEventListener("resize", onWindowResize);
-    window.addEventListener("focus", onWindowFocusOrVisible);
-    document.addEventListener("visibilitychange", onWindowFocusOrVisible);
     installPaneFindBridge();
     window.addEventListener("pointerdown", closeMenu);
     window.addEventListener("beforeunload", onBeforeUnload);
@@ -4515,8 +4404,6 @@ export function Shell(p: {
         window.removeEventListener(evName, onConfirmingQuitBlockEvent, true);
       }
       window.removeEventListener("resize", onWindowResize);
-      window.removeEventListener("focus", onWindowFocusOrVisible);
-      document.removeEventListener("visibilitychange", onWindowFocusOrVisible);
       window.removeEventListener("beforeunload", onBeforeUnload);
       window.removeEventListener("contextmenu", onGlobalContextMenu);
       window.removeEventListener("mousedown", onMouseNavDown);
@@ -5061,6 +4948,9 @@ export function Shell(p: {
                       >
                         {closed() ? <Folder /> : <FolderOpen />}
                         <span class="fill truncate">{projName()}</span>
+                        <Show when={groupSessions().filter((s) => s.unread).length}>
+                          {(count) => <span class="project-unread" aria-label={count() + " unread"}>{count()}</span>}
+                        </Show>
                         <Show when={pinned()}>
                           <Pin
                             class="project-pin-badge"

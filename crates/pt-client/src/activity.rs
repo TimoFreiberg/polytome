@@ -6,8 +6,10 @@
 use std::collections::{HashMap, HashSet};
 
 use pt_bridge::{
-    SessionActivitySummary, SessionErrorDomain, SessionErrorDomains, WaitingInterrogativeSummary,
+    ReadState, SessionActivitySummary, SessionErrorDomain, SessionErrorDomains, TurnResult,
+    WaitingInterrogativeSummary,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Normalized terminal outcome class for a turn.
@@ -91,7 +93,7 @@ pub enum ActivityTransition {
         systemic_error: Option<String>,
     },
     /// A new turn started with the given `turn_id` / `prompt_id`.
-    /// Retires previous turn's error and unread state; sets active in-flight turn.
+    /// Retires previous turn's error; sets active in-flight turn.
     TurnStarted { turn_id: String },
     /// An in-flight turn was observed without an identifiable `turn_id` / `prompt_id`.
     AnonymousTurnStarted,
@@ -120,11 +122,51 @@ pub enum ActivityTransition {
     },
     /// Explicit operator action to mark/unmark unread state (`set_session_unread`).
     SetUnread { unread: bool },
-    /// Clear only `unread_completion` without clearing `unread_error` or acknowledging errors.
-    ClearUnreadCompletion,
-    /// Explicit operator action to clear notifications / acknowledge current error
-    /// (`clear_session_notifications`).
-    ClearNotifications,
+}
+
+/// The core owns the durable record. Pollers and subscribers use this same
+/// reducer locally, forwarding only terminal outcomes to that record.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionReadState {
+    revision: u64,
+    state: ReadState,
+    outcome: Option<(String, TurnResult)>,
+}
+
+impl SessionReadState {
+    pub fn set_unread(&mut self, unread: bool) {
+        self.state = if unread { ReadState::Manual } else { ReadState::Read };
+        self.revision += 1;
+    }
+
+    pub fn observe(&mut self, outcome: &(String, TurnResult)) -> bool {
+        if self.outcome.as_ref() == Some(outcome) {
+            return false;
+        }
+        let correction = self.outcome.as_ref().is_some_and(|(id, _)| id == &outcome.0);
+        // An unrelated cancellation must not mask a completion in the same poll.
+        if outcome.1 == TurnResult::Cancelled && !correction {
+            return false;
+        }
+        self.outcome = Some(outcome.clone());
+        // A reminder survives even a completion in the focused session.
+        if self.state != ReadState::Manual {
+            self.state = match outcome.1 {
+                TurnResult::Completed => ReadState::Completion,
+                TurnResult::Failed => ReadState::Error,
+                TurnResult::Cancelled => ReadState::Read,
+            };
+        }
+        self.revision += 1;
+        true
+    }
+
+    pub fn project(&self, activity: &mut SessionActivitySummary) {
+        activity.read_state = self.state;
+        activity.read_revision = self.revision;
+        activity.unread_completion = matches!(self.state, ReadState::Completion | ReadState::Manual);
+        activity.unread_error = self.state == ReadState::Error;
+    }
 }
 
 /// Unified session activity state machine keyed by turn identity.
@@ -142,8 +184,7 @@ pub struct SessionActivityMachine {
     inferred_finalized_turns: HashMap<String, TurnOutcomeClass>,
     non_success_turn_outcomes: HashMap<String, TurnOutcomeClass>,
     outcome_revision: u64,
-    unread_completion: bool,
-    unread_error: bool,
+    read: SessionReadState,
     acknowledged_error: Option<String>,
     errors: SessionErrorDomains,
 }
@@ -262,35 +303,34 @@ impl SessionActivityMachine {
         } else {
             TurnOutcomeClass::Completed
         };
-        if let Some(id) = self.active_turn_id.take().or(self.pending_outcome_turn_id.take()) {
+        let turn_id = self.active_turn_id.take().or(self.pending_outcome_turn_id.take());
+        if let Some(id) = turn_id.clone() {
             self.finalized_turns.insert(id.clone());
             self.inferred_finalized_turns.insert(id.clone(), outcome.clone());
             self.record_non_success_outcome(&id, outcome.clone());
         }
         self.anonymous_turn_in_flight = false;
         self.pending_outcome_anonymous = false;
-        self.finish_turn(outcome.clone());
+        self.finish_turn(
+            turn_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            outcome.clone(),
+        );
         Some(outcome)
     }
 
-    fn finish_turn(&mut self, outcome: TurnOutcomeClass) {
+    fn finish_turn(&mut self, turn_id: String, outcome: TurnOutcomeClass) {
+        let result = match outcome {
+            TurnOutcomeClass::Completed => TurnResult::Completed,
+            TurnOutcomeClass::Failed { .. } => TurnResult::Failed,
+            TurnOutcomeClass::Cancelled => TurnResult::Cancelled,
+        };
+        self.read.observe(&(turn_id, result));
         self.outcome_revision = self.outcome_revision.saturating_add(1);
         self.cancel_requested = false;
         match outcome {
-            TurnOutcomeClass::Completed => {
+            TurnOutcomeClass::Completed | TurnOutcomeClass::Cancelled => {
                 self.errors.clear(SessionErrorDomain::Turn);
-                self.unread_completion = true;
                 if self.errors.primary_error().is_none() {
-                    self.unread_error = false;
-                    self.acknowledged_error = None;
-                }
-            }
-            TurnOutcomeClass::Cancelled => {
-                // Cancellation clears turn error without signalling completion.
-                self.errors.clear(SessionErrorDomain::Turn);
-                self.unread_completion = false;
-                if self.errors.primary_error().is_none() {
-                    self.unread_error = false;
                     self.acknowledged_error = None;
                 }
             }
@@ -301,19 +341,32 @@ impl SessionActivityMachine {
                     message
                 };
                 self.errors.set(SessionErrorDomain::Turn, Some(msg));
-                self.unread_completion = false;
-                self.unread_error = true;
                 self.acknowledged_error = None;
             }
         }
     }
 
+    /// Reconcile the local projection only if no turn finished between taking
+    /// the summary and committing it in the fleet.
+    pub fn sync_read_state(&mut self, activity: &SessionActivitySummary) {
+        if self.read.outcome != activity.last_outcome {
+            return;
+        }
+        self.read.state = activity.read_state;
+        self.read.revision = activity.read_revision;
+        self.acknowledged_error = if self.read.state == ReadState::Read {
+            self.errors.primary_error()
+        } else {
+            None
+        };
+    }
+
     pub fn unread_completion(&self) -> bool {
-        !self.turn_in_flight() && self.unread_completion
+        matches!(self.read.state, ReadState::Completion | ReadState::Manual)
     }
 
     pub fn unread_error(&self) -> bool {
-        !self.turn_in_flight() && self.unread_error && self.errors.primary_error().is_some()
+        self.read.state == ReadState::Error
     }
 
     pub fn discreet_error(&self) -> Option<String> {
@@ -337,16 +390,18 @@ impl SessionActivityMachine {
     ) -> SessionActivitySummary {
         let turn_in_flight = self.turn_in_flight();
         let discreet_error = self.errors.primary_error();
-        SessionActivitySummary {
+        let mut summary = SessionActivitySummary {
             turn_in_flight,
             active_job_count,
             active_service_count,
             waiting_interrogative,
-            unread_completion: !turn_in_flight && self.unread_completion,
-            unread_error: !turn_in_flight && self.unread_error && discreet_error.is_some(),
+            last_outcome: self.read.outcome.clone(),
             discreet_error,
             error_domains: self.errors.clone(),
-        }
+            ..Default::default()
+        };
+        self.read.project(&mut summary);
+        summary
     }
 
     fn register_turn(&mut self, turn_id: &str) -> u64 {
@@ -368,22 +423,9 @@ impl SessionActivityMachine {
         }
     }
 
-    fn reconcile_unread_error_after_domain_change(&mut self, prev_primary: Option<&str>) {
-        let next_primary = self.errors.primary_error();
-        let Some(next) = next_primary else {
-            self.unread_error = false;
+    fn reconcile_acknowledgement(&mut self) {
+        if self.acknowledged_error != self.errors.primary_error() {
             self.acknowledged_error = None;
-            return;
-        };
-        if self.turn_in_flight() {
-            return;
-        }
-        if self.acknowledged_error.as_deref() == Some(next.as_str()) {
-            self.unread_error = false;
-            return;
-        }
-        if prev_primary != Some(next.as_str()) {
-            self.unread_error = true;
         }
     }
 }
@@ -427,21 +469,16 @@ pub fn apply_activity_transition(
                 machine.register_turn(&turn_id);
                 machine.finalized_turns.remove(&turn_id);
                 machine.active_turn_id = Some(turn_id);
-                machine.unread_completion = false;
-                machine.unread_error = false;
                 machine.acknowledged_error = None;
             } else if anonymous_turn_in_flight {
                 machine.anonymous_turn_in_flight = true;
-                machine.unread_completion = false;
-                machine.unread_error = false;
                 machine.acknowledged_error = None;
             }
 
-            let prev_primary = before.errors.primary_error();
             machine
                 .errors
                 .set(SessionErrorDomain::Systemic, systemic_error);
-            machine.reconcile_unread_error_after_domain_change(prev_primary.as_deref());
+            machine.reconcile_acknowledgement();
         }
 
         ActivityTransition::ReconcileBaseline {
@@ -451,7 +488,6 @@ pub fn apply_activity_transition(
             anonymous_turn_in_flight,
             systemic_error,
         } => {
-            let prev_primary = machine.errors.primary_error();
             let active_turn_id = active_turn_id.filter(|id| !id.is_empty());
             let confirmed_outcome_ids: HashSet<&str> = confirmed_outcomes
                 .iter()
@@ -521,8 +557,6 @@ pub fn apply_activity_transition(
                     machine.cancel_requested = false;
                     machine.inferred_finalized_turns.clear();
                     machine.errors.clear(SessionErrorDomain::Turn);
-                    machine.unread_completion = false;
-                    machine.unread_error = false;
                     machine.acknowledged_error = None;
                 }
             } else if effective_anonymous_in_flight {
@@ -535,8 +569,6 @@ pub fn apply_activity_transition(
                     machine.cancel_requested = false;
                     machine.inferred_finalized_turns.clear();
                     machine.errors.clear(SessionErrorDomain::Turn);
-                    machine.unread_completion = false;
-                    machine.unread_error = false;
                     machine.acknowledged_error = None;
                 } else {
                     machine.active_turn_id = None;
@@ -579,7 +611,7 @@ pub fn apply_activity_transition(
             machine
                 .errors
                 .set(SessionErrorDomain::Systemic, systemic_error);
-            machine.reconcile_unread_error_after_domain_change(prev_primary.as_deref());
+            machine.reconcile_acknowledgement();
         }
 
         ActivityTransition::TurnStarted { turn_id } => {
@@ -611,11 +643,9 @@ pub fn apply_activity_transition(
             }
             machine.cancel_requested = false;
             machine.inferred_finalized_turns.clear();
-            // New turn retires ONLY the previous turn's error and unread state;
+            // New turn retires ONLY the previous turn's error;
             // non-turn error domains (history, jobs, resync, systemic) are preserved.
             machine.errors.clear(SessionErrorDomain::Turn);
-            machine.unread_completion = false;
-            machine.unread_error = false;
             machine.acknowledged_error = None;
         }
 
@@ -630,8 +660,6 @@ pub fn apply_activity_transition(
             machine.pending_outcome_turn_id = None;
             machine.pending_outcome_anonymous = false;
             machine.errors.clear(SessionErrorDomain::Turn);
-            machine.unread_completion = false;
-            machine.unread_error = false;
             machine.acknowledged_error = None;
         }
 
@@ -647,7 +675,7 @@ pub fn apply_activity_transition(
                 }
                 machine.record_non_success_outcome(&turn_id, outcome.clone());
                 if inferred_outcome != outcome {
-                    machine.finish_turn(outcome);
+                    machine.finish_turn(turn_id, outcome);
                     return true;
                 }
                 return false;
@@ -688,7 +716,7 @@ pub fn apply_activity_transition(
             machine.pending_outcome_anonymous = false;
 
             machine.record_non_success_outcome(&turn_id, outcome.clone());
-            machine.finish_turn(outcome);
+            machine.finish_turn(turn_id, outcome);
         }
 
         ActivityTransition::TurnError { turn_id, message } => {
@@ -716,9 +744,8 @@ pub fn apply_activity_transition(
                     }
                 }
             }
-            let prev_primary = machine.errors.primary_error();
             machine.errors.set(SessionErrorDomain::Turn, Some(message));
-            machine.reconcile_unread_error_after_domain_change(prev_primary.as_deref());
+            machine.reconcile_acknowledgement();
         }
 
         ActivityTransition::TurnDisappearedWithoutOutcome => {
@@ -732,26 +759,15 @@ pub fn apply_activity_transition(
         }
 
         ActivityTransition::SetDomainError { domain, message } => {
-            let prev_primary = machine.errors.primary_error();
             machine.errors.set(domain, message);
-            machine.reconcile_unread_error_after_domain_change(prev_primary.as_deref());
+            machine.reconcile_acknowledgement();
         }
 
         ActivityTransition::SetUnread { unread } => {
-            machine.unread_completion = unread;
+            machine.read.set_unread(unread);
             if !unread {
-                machine.unread_error = false;
                 machine.acknowledged_error = machine.errors.primary_error();
             }
-        }
-
-        ActivityTransition::ClearUnreadCompletion => {
-            machine.unread_completion = false;
-        }
-
-        ActivityTransition::ClearNotifications => {
-            machine.unread_error = false;
-            machine.acknowledged_error = machine.errors.primary_error();
         }
     }
 
@@ -761,6 +777,23 @@ pub fn apply_activity_transition(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_reminder_survives_activity_and_duplicate_outcomes() {
+        let mut machine = SessionActivityMachine::new();
+        machine.apply(ActivityTransition::SetUnread { unread: true });
+        machine.apply(ActivityTransition::TurnStarted { turn_id: "one".into() });
+        assert!(machine.summary(1, 0, None).unread_completion);
+        let finish = || ActivityTransition::TurnOutcome {
+            turn_id: "one".into(), outcome: TurnOutcomeClass::Completed,
+        };
+        machine.apply(finish());
+        assert_eq!(machine.summary(0, 0, None).read_state, pt_bridge::ReadState::Manual);
+        machine.apply(ActivityTransition::SetUnread { unread: false });
+        machine.apply(finish());
+        assert_eq!(machine.outcome_revision(), 1);
+        assert_eq!(machine.summary(0, 0, None).read_state, pt_bridge::ReadState::Read);
+    }
 
     #[test]
     fn anonymous_private_outcome_is_finalized_once() {
@@ -777,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn new_turn_retires_previous_turn_error_and_unread_without_clobbering_other_domains() {
+    fn new_turn_retires_turn_error_but_preserves_unread_and_other_domains() {
         let mut m = SessionActivityMachine::new();
         m.apply(ActivityTransition::TurnStarted {
             turn_id: "t1".into(),
@@ -799,14 +832,14 @@ mod tests {
             Some("jobs refresh failed: timeout")
         );
 
-        // Starting a new turn retires turn error + unread state, keeps jobs error and working status.
+        // Starting a new turn retires turn error, keeps unread, jobs error and working status.
         m.apply(ActivityTransition::TurnStarted {
             turn_id: "t2".into(),
         });
         let s = m.summary(0, 0, None);
         assert!(s.turn_in_flight);
         assert!(!s.unread_completion);
-        assert!(!s.unread_error);
+        assert!(s.unread_error);
         assert_eq!(s.error_domains.turn, None);
         assert_eq!(
             s.error_domains.jobs.as_deref(),

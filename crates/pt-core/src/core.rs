@@ -68,7 +68,7 @@ use crate::prompt_history::{ensure_local_host, PromptHistoryStore};
 use crate::pty::{PtyError, PtyManager};
 use crate::sandbox::{self, FilePayload, LocalFilePolicy, SandboxState, TicketState, TicketTarget};
 use crate::search::ConversationSearchIndex;
-use crate::store::{materialize_bundled_skills, AsyncClientStore, SidebarMembershipStore};
+use crate::store::{materialize_bundled_skills, AsyncClientStore, ReadStore, SidebarMembershipStore};
 use crate::stream_hub::StreamHub;
 use crate::themes;
 use crate::watcher::{FsWatcherManager, WatcherError};
@@ -477,6 +477,7 @@ impl Core {
         let membership = SidebarMembershipStore::load(&state_dir)?;
         let mut store_recovery_warnings = store.recovery_warnings().to_vec();
         store_recovery_warnings.extend(membership.recovery_warnings().iter().cloned());
+        let reads = ReadStore::load(&state_dir, &mut store_recovery_warnings)?;
         let initial_order = membership.snapshot().working_order.clone();
         let ssh_hosts = store.ssh_hosts();
         let port = options.sandbox_host.as_ref().map_or(0, |host| host.port);
@@ -536,8 +537,7 @@ impl Core {
                 committed_ssh_scan_gen: 0,
                 next_poll_gen: 0,
                 applied_poll_gens: HashMap::new(),
-                next_explicit_unread_seq: 0,
-                explicit_unread_mutations: HashMap::new(),
+                reads,
                 bg_trackers: HashMap::new(),
                 stopping_sessions: HashMap::new(),
                 reaping_sessions: HashMap::new(),
@@ -1926,16 +1926,6 @@ struct SessionIdentity {
     daemon_sig: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-struct ExplicitUnreadMutation {
-    seq: u64,
-    unread: bool,
-    acknowledged_error: Option<String>,
-    seen_finalized_turns: Option<HashSet<String>>,
-    seen_outcome_revision: Option<u64>,
-    seen_turn_in_flight: bool,
-}
-
 struct FleetState {
     order: Vec<String>,
     sessions: HashMap<String, SessionRuntime>,
@@ -1947,8 +1937,7 @@ struct FleetState {
     committed_ssh_scan_gen: u64,
     next_poll_gen: u64,
     applied_poll_gens: HashMap<String, u64>,
-    next_explicit_unread_seq: u64,
-    explicit_unread_mutations: HashMap<String, ExplicitUnreadMutation>,
+    reads: ReadStore,
     bg_trackers: HashMap<String, BackgroundTracker>,
     /// Sessions whose archive was accepted optimistically and whose daemon shutdown is
     /// still being verified in the background, mapped to the archive operation that owns
@@ -1978,7 +1967,8 @@ impl FleetState {
             .collect()
     }
 
-    fn insert_session(&mut self, key: String, runtime: SessionRuntime) {
+    fn insert_session(&mut self, key: String, mut runtime: SessionRuntime) {
+        self.reads.project(&key, &mut runtime.summary.activity);
         self.next_runtime_gen = self.next_runtime_gen.wrapping_add(1).max(1);
         let gen = self.next_runtime_gen;
         if !self.order.contains(&key) {
@@ -2003,6 +1993,7 @@ impl FleetState {
         mut runtime: SessionRuntime,
         merge_existing: bool,
     ) -> Option<(String, SessionIdentity)> {
+        self.reads.project(&key, &mut runtime.summary.activity);
         let previous = self.sessions.get(&key);
         let old_sig = previous.and_then(daemon_signature);
         if let Some(old) = previous {
@@ -2019,6 +2010,7 @@ impl FleetState {
         if merge_existing && had_existing {
             if let Some(existing) = self.sessions.get_mut(&key) {
                 merge_runtime(existing, runtime);
+                self.reads.project(&key, &mut existing.summary.activity);
             }
             if identity_changed {
                 self.bg_trackers.remove(&key);
@@ -2056,33 +2048,31 @@ impl FleetState {
         self.next_poll_gen
     }
 
-    fn record_explicit_unread(
-        &mut self,
-        key: &str,
-        unread: bool,
-        acknowledged_error: Option<String>,
-        seen_finalized_turns: Option<HashSet<String>>,
-        seen_outcome_revision: Option<u64>,
-        seen_turn_in_flight: bool,
-    ) -> u64 {
-        self.next_explicit_unread_seq = self.next_explicit_unread_seq.wrapping_add(1).max(1);
-        let seq = self.next_explicit_unread_seq;
-        self.explicit_unread_mutations.insert(
-            key.to_string(),
-            ExplicitUnreadMutation {
-                seq,
-                unread,
-                acknowledged_error,
-                seen_finalized_turns,
-                seen_outcome_revision,
-                seen_turn_in_flight,
-            },
-        );
-        seq
-    }
-
-    fn explicit_unread_mutation(&self, key: &str) -> Option<&ExplicitUnreadMutation> {
-        self.explicit_unread_mutations.get(key)
+    fn set_read_state(&mut self, inner: &Inner, key: &str, unread: bool) -> Result<(), RpcError> {
+        let rt = self.sessions.get_mut(key).ok_or_else(|| {
+            rpc_error("unknown_session", format!("unknown session: {key}"))
+        })?;
+        self.reads
+            .set(key, unread)
+            .map_err(|e| rpc_error("io_error", e.to_string()))?;
+        if !unread {
+            rt.acknowledged_error = underlying_activity_error(inner, key, rt);
+        }
+        self.reads.project(key, &mut rt.summary.activity);
+        if let Ok(subscriptions) = inner.subscriptions.lock() {
+            if let Some(sub) = subscriptions.active_subscriber(key) {
+                sub.sync_read_state(&rt.summary.activity);
+            }
+        }
+        if rt.summary.lifecycle == SessionLifecycleState::Live {
+            self.bg_trackers.entry(key.to_owned()).or_default();
+        }
+        if let Some(tracker) = self.bg_trackers.get_mut(key) {
+            tracker.activity.apply(ActivityTransition::SetUnread { unread });
+        }
+        let gen = self.next_poll_gen();
+        self.applied_poll_gens.insert(key.to_owned(), gen);
+        Ok(())
     }
 
     fn session_identity(&self, key: &str) -> Option<SessionIdentity> {
@@ -2121,7 +2111,6 @@ impl FleetState {
         self.sessions.remove(key);
         self.runtime_generations.remove(key);
         self.applied_poll_gens.remove(key);
-        self.explicit_unread_mutations.remove(key);
         self.bg_trackers.remove(key);
         self.order.retain(|existing| existing != key);
     }
@@ -2165,7 +2154,6 @@ impl FleetState {
         let removed = self.sessions.remove(session_key);
         self.runtime_generations.remove(session_key);
         self.applied_poll_gens.remove(session_key);
-        self.explicit_unread_mutations.remove(session_key);
         self.bg_trackers.remove(session_key);
         self.order.retain(|key| key != session_key);
         if stopping {
@@ -3117,29 +3105,6 @@ fn max_optional_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
-fn reconcile_unread_error(
-    turn_in_flight: bool,
-    prev_error: Option<&str>,
-    prev_unread_error: bool,
-    acknowledged_error: &mut Option<String>,
-    next_error: Option<&str>,
-) -> bool {
-    if turn_in_flight {
-        return false;
-    }
-    let Some(err) = next_error else {
-        *acknowledged_error = None;
-        return false;
-    };
-    if acknowledged_error.as_deref() == Some(err) {
-        return false;
-    }
-    if prev_error != Some(err) {
-        return true;
-    }
-    prev_unread_error
-}
-
 fn empty_risk() -> ArchiveRiskSummary {
     ArchiveRiskSummary {
         requires_double_confirm: false,
@@ -3272,15 +3237,7 @@ fn merge_runtime(existing: &mut SessionRuntime, discovered: SessionRuntime) {
             }
             if discovered.summary.activity.discreet_error.is_some() {
                 let next_err = discovered.summary.activity.discreet_error.clone();
-                let next_unread_error = reconcile_unread_error(
-                    existing.summary.activity.turn_in_flight,
-                    existing.summary.activity.discreet_error.as_deref(),
-                    existing.summary.activity.unread_error,
-                    &mut existing.acknowledged_error,
-                    next_err.as_deref(),
-                );
                 existing.summary.activity.discreet_error = next_err;
-                existing.summary.activity.unread_error = next_unread_error;
                 existing.summary.archive_risk = discovered.summary.archive_risk;
             }
             if let WarmCacheStatus::Warm { expires_at_ms, .. } = &existing.summary.warm_cache {
@@ -3309,9 +3266,7 @@ fn merge_runtime(existing: &mut SessionRuntime, discovered: SessionRuntime) {
             existing.summary.latest_fyi = existing.summary.latest_fyi.clone().or(latest_fyi);
         }
         (false, false) => {
-            let unread_completion = existing.summary.activity.unread_completion;
             *existing = discovered;
-            existing.summary.activity.unread_completion = unread_completion;
         }
         (true, false) => {
             let title = existing.summary.title.clone();
@@ -3319,7 +3274,6 @@ fn merge_runtime(existing: &mut SessionRuntime, discovered: SessionRuntime) {
             let started_at = existing.summary.started_at.clone();
             let last_active_at_ms = existing.summary.last_active_at_ms;
             let latest_fyi = existing.summary.latest_fyi.clone();
-            let unread_completion = existing.summary.activity.unread_completion;
             *existing = discovered;
             if !title.is_empty() {
                 existing.summary.title = title;
@@ -3329,7 +3283,6 @@ fn merge_runtime(existing: &mut SessionRuntime, discovered: SessionRuntime) {
             existing.summary.last_active_at_ms =
                 max_optional_u64(existing.summary.last_active_at_ms, last_active_at_ms);
             existing.summary.latest_fyi = existing.summary.latest_fyi.clone().or(latest_fyi);
-            existing.summary.activity.unread_completion = unread_completion;
         }
         (false, true) => {
             *existing = discovered;
@@ -5574,7 +5527,7 @@ async fn run_polls_and_apply(
         .map(|subs| subs.subscribed_or_starting_keys())
         .unwrap_or_default();
 
-    for outcome in poll_outcomes {
+    for mut outcome in poll_outcomes {
         if subscribed_now.contains(&outcome.session_key) {
             continue;
         }
@@ -5588,6 +5541,8 @@ async fn run_polls_and_apply(
         {
             continue;
         }
+        fleet.reads.observe(&outcome.session_key, &mut outcome.activity);
+        outcome.tracker.activity.sync_read_state(&outcome.activity);
         let mut updated = false;
         if let Some(rt) = fleet.sessions.get_mut(&outcome.session_key) {
             updated = true;
@@ -7256,8 +7211,7 @@ fn apply_runtime_summary_locked(
         .max(runtime.summary.last_user_prompt_at_ms);
     summary.last_active_at_ms =
         max_optional_u64(runtime.summary.last_active_at_ms, summary.last_active_at_ms);
-    // Trust the authoritative `SessionActivityMachine` projection in `summary.activity`
-    // (no ORing stale completion flags or recalculating unread errors independently).
+    fleet.reads.observe(session_key, &mut summary.activity);
     if summary.activity.turn_in_flight
         || summary.activity.discreet_error.is_none()
         || summary.activity.unread_error
@@ -7403,28 +7357,9 @@ async fn start_live_subscription_claimed(
     };
     let client = connection.client.clone();
     let tunnel = connection.tunnel;
-    let (initial_activity, explicit_unread_seq_before_baseline) = {
-        let fleet = inner.fleet.lock().await;
-        let activity = fleet
-            .bg_trackers
-            .get(session_key)
-            .filter(|tracker| tracker.initialized)
-            .map(|tracker| tracker.activity.clone());
-        let seq = fleet
-            .explicit_unread_mutation(session_key)
-            .map(|mutation| mutation.seq)
-            .unwrap_or(0);
-        (activity, seq)
-    };
-    let initial_was_unread = initial_activity
-        .as_ref()
-        .is_some_and(|activity| activity.unread_completion());
-    let initial_finalized_turns = initial_activity
-        .as_ref()
-        .map(|activity| activity.finalized_turns().clone());
-    let initial_outcome_revision = initial_activity
-        .as_ref()
-        .map(|activity| activity.outcome_revision());
+    let initial_activity = inner.fleet.lock().await.bg_trackers.get(session_key)
+        .filter(|tracker| tracker.initialized)
+        .map(|tracker| tracker.activity.clone());
     let initial_evidence = inner.store.session_evidence(session_key);
     let local_log_path = if runtime.summary.host_id == "local" {
         runtime
@@ -7782,89 +7717,22 @@ async fn start_live_subscription_claimed(
         }
     }
 
-    // Reconcile concurrent explicit unread/notification mutations, install the baseline
+    // Reconcile concurrent read decisions, install the baseline
     // summary, and publish baseline events + `mark_ready` atomically under
     // `fleet -> subscriptions` BEFORE releasing `ready_tx` to the live forwarding task.
-    // Holding `fleet` across `mark_ready` eliminates any window where `SetSessionUnread` or
-    // `ClearSessionNotifications` could miss `active_subscriber` after reconciliation.
+    // Holding `fleet` across `mark_ready` keeps SetSessionUnread atomic with startup.
     let (changed, baseline_published) = {
         let mut fleet = inner.fleet.lock().await;
         match inner.subscriptions.lock() {
             Ok(mut subs) => {
                 if let Some(sub) = subs.active_subscriber_for_gen(session_key, gen) {
-                    if let Some(rt) = fleet.sessions.get(session_key) {
-                        let baseline = sub.summary();
-                        let baseline_machine = sub.activity_machine();
-                        let explicit_mutation = fleet
-                            .explicit_unread_mutation(session_key)
-                            .filter(|mutation| mutation.seq > explicit_unread_seq_before_baseline)
-                            .cloned();
-                        let seen_finalized_turns = explicit_mutation
-                            .as_ref()
-                            .and_then(|mutation| mutation.seen_finalized_turns.as_ref())
-                            .or(initial_finalized_turns.as_ref());
-                        let seen_outcome_revision = explicit_mutation
-                            .as_ref()
-                            .and_then(|mutation| mutation.seen_outcome_revision)
-                            .or(initial_outcome_revision);
-                        let baseline_discovered_new_finalized_turn =
-                            seen_finalized_turns.is_some_and(|seen| {
-                                baseline_machine
-                                    .finalized_turns()
-                                    .iter()
-                                    .any(|id| !seen.contains(id))
-                            });
-                        let baseline_discovered_outcome_revision_change =
-                            seen_outcome_revision.is_some_and(|seen| {
-                                baseline_machine.outcome_revision() != seen
-                            });
-                        let turn_finished_during_baseline =
-                            explicit_mutation.as_ref().is_some_and(|mutation| {
-                                mutation.seen_turn_in_flight && !baseline.activity.turn_in_flight
-                            });
-                        let baseline_discovered_new_outcome =
-                            baseline_discovered_new_finalized_turn
-                                || baseline_discovered_outcome_revision_change
-                                || turn_finished_during_baseline;
-
-                        if let Some(mutation) = explicit_mutation.as_ref() {
-                            if mutation.unread {
-                                sub.set_unread(true);
-                            } else if !baseline_discovered_new_outcome {
-                                // Only clear unread_completion when the baseline did not discover
-                                // a newer turn outcome after the operator's mark-read.
-                                sub.clear_unread_completion();
-                                // Only acknowledge an unread error when it matches the exact error
-                                // the operator actually saw when marking read.
-                                if !baseline.activity.turn_in_flight
-                                    && baseline.activity.unread_error
-                                    && baseline.activity.discreet_error.is_some()
-                                    && mutation.acknowledged_error
-                                        == baseline.activity.discreet_error
-                                {
-                                    sub.clear_notifications();
-                                }
-                            }
-                        } else if !baseline.activity.turn_in_flight
-                            && !initial_was_unread
-                            && rt.summary.activity.unread_completion
-                            && !baseline.activity.unread_completion
-                        {
-                            sub.set_unread(true);
-                        }
-                        let updated = sub.summary();
-                        if !baseline_discovered_new_outcome
-                            && !updated.activity.turn_in_flight
-                            && updated.activity.unread_error
-                            && updated.activity.discreet_error.is_some()
-                            && rt.acknowledged_error == updated.activity.discreet_error
-                        {
-                            sub.clear_notifications();
-                        }
-                    }
-                    let summary = sub.summary();
+                    // Consume any genuinely new terminal event before mirroring the
+                    // durable decision into the subscriber for subsequent handoff.
                     let changed =
-                        apply_runtime_summary_locked(inner, &mut fleet, session_key, summary);
+                        apply_runtime_summary_locked(inner, &mut fleet, session_key, sub.summary());
+                    if let Some(rt) = fleet.sessions.get(session_key) {
+                        sub.sync_read_state(&rt.summary.activity);
+                    }
                     for event in baseline_events {
                         inner.emit_event(event);
                     }
@@ -8621,6 +8489,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             generation,
         } => {
             let owner = ClientSubscriptionOwner::from_optional(client_epoch, generation);
+            let mut fleet = inner.fleet.lock().await;
             let release = match inner.subscriptions.lock() {
                 Ok(mut subscriptions) => subscriptions.release_for_owner(&session_key, owner),
                 Err(_) => ReleaseOutcome::Stale,
@@ -8628,110 +8497,50 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             if let ReleaseOutcome::Released(Some(entry)) = release {
                 inner.record_session_viewed(&session_key);
                 let mut seed = stop_entry_returning_seed(entry);
-                let mut fleet = inner.fleet.lock().await;
-                if let Some(rt) = fleet.sessions.get(&session_key) {
-                    if rt.summary.activity.unread_completion && !seed.activity.unread_completion() {
-                        seed.activity
-                            .apply(ActivityTransition::SetUnread { unread: true });
-                    }
-                    if !rt.summary.activity.unread_error && seed.activity.unread_error() {
-                        seed.activity.apply(ActivityTransition::ClearNotifications);
-                    }
-                }
+                // The subscriber can finish a turn before its forwarding task runs.
+                let mut activity = seed.activity.summary(0, 0, None);
+                fleet.reads.observe(&session_key, &mut activity);
+                seed.activity.sync_read_state(&activity);
+                let FleetState { reads, sessions, .. } = &mut *fleet;
+                let changed = sessions.get_mut(&session_key).is_some_and(|rt| {
+                    let before = rt.summary.activity.read_revision;
+                    reads.project(&session_key, &mut rt.summary.activity);
+                    before != rt.summary.activity.read_revision
+                });
                 fleet.bg_trackers.insert(session_key.clone(), seed);
                 let gen = fleet.next_poll_gen();
                 fleet.applied_poll_gens.insert(session_key.clone(), gen);
+                drop(fleet);
+                if changed {
+                    inner.emit_sessions_updated().await;
+                }
             }
             encode(UnsubscribeSessionResponse { unsubscribed: true })
         }
         BridgeRequest::SetSessionUnread {
             session_key,
             unread,
+            expected_revision,
         } => {
-            let changed = {
+            let revision = {
                 let mut fleet = inner.fleet.lock().await;
-                let (is_live, changed, acknowledged_error, seen_turn_in_flight) = {
-                    let Some(rt) = fleet.sessions.get_mut(&session_key) else {
-                        return Err(rpc_error(
-                            "unknown_session",
-                            format!("unknown session: {session_key}"),
-                        ));
-                    };
-                    let is_live = rt.summary.lifecycle == SessionLifecycleState::Live;
-                    let seen_turn_in_flight = rt.summary.activity.turn_in_flight;
-                    let mut changed = false;
-                    if rt.summary.activity.unread_completion != unread {
-                        rt.summary.activity.unread_completion = unread;
-                        changed = true;
-                    }
-                    let acknowledged_error = if !unread {
-                        if rt.summary.activity.unread_error {
-                            rt.summary.activity.unread_error = false;
-                            changed = true;
-                        }
-                        let ack = underlying_activity_error(&inner, &session_key, rt);
-                        rt.acknowledged_error = ack.clone();
-                        ack
-                    } else {
-                        None
-                    };
-                    (is_live, changed, acknowledged_error, seen_turn_in_flight)
-                };
-                let (seen_finalized_turns, seen_outcome_revision) = fleet
-                    .bg_trackers
-                    .get(&session_key)
-                    .filter(|tracker| tracker.initialized)
-                    .map(|tracker| {
-                        (
-                            Some(tracker.activity.finalized_turns().clone()),
-                            Some(tracker.activity.outcome_revision()),
-                        )
-                    })
-                    .unwrap_or((None, None));
-                if is_live {
-                    fleet
-                        .bg_trackers
-                        .entry(session_key.clone())
-                        .or_default()
-                        .activity
-                        .apply(ActivityTransition::SetUnread { unread });
-                } else if let Some(tracker) = fleet.bg_trackers.get_mut(&session_key) {
-                    tracker
-                        .activity
-                        .apply(ActivityTransition::SetUnread { unread });
-                }
-                // Advance applied_poll_gens so any in-flight background poll that cloned a
-                // pre-mutation tracker cannot overwrite this explicit unread change, and record
-                // the explicit mutation with what the operator actually saw/acknowledged so an
-                // in-flight subscription startup replays it without clearing newer unseen turns
-                // or failures discovered by the baseline.
-                let gen = fleet.next_poll_gen();
-                fleet.applied_poll_gens.insert(session_key.clone(), gen);
-                fleet.record_explicit_unread(
-                    &session_key,
-                    unread,
-                    acknowledged_error,
-                    seen_finalized_turns,
-                    seen_outcome_revision,
-                    seen_turn_in_flight,
-                );
-                if let Ok(subscriptions) = inner.subscriptions.lock() {
-                    if let Some(sub) = subscriptions.active_subscriber(&session_key) {
-                        sub.set_unread(unread);
+                if let Some(rt) = fleet.sessions.get(&session_key) {
+                    let current = rt.summary.activity.read_revision;
+                    if expected_revision.is_some_and(|rev| rev != current) {
+                        return encode(json!({ "applied": false, "revision": current }));
                     }
                 }
-                changed
+                fleet.set_read_state(inner, &session_key, unread)?;
+                fleet.sessions[&session_key].summary.activity.read_revision
             };
-            if changed {
-                inner.emit_sessions_updated().await;
-            }
+            inner.emit_sessions_updated().await;
             if !unread {
                 if let Some(handler) = inner.on_clear_session_notifications.clone() {
                     let key = session_key.clone();
                     let _ = tokio::task::spawn_blocking(move || handler(key)).await;
                 }
             }
-            encode(json!({ "applied": true, "unread": unread }))
+            encode(json!({ "applied": true, "unread": unread, "revision": revision }))
         }
         BridgeRequest::LoadOlderHistory {
             session_key,
@@ -8764,6 +8573,8 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             text,
             images,
         } => {
+            let sent_revision = inner.fleet.lock().await.sessions.get(&session_key)
+                .map(|rt| rt.summary.activity.read_revision);
             let connection = connect_session(inner, &session_key).await?;
             let image_parts = images
                 .unwrap_or_default()
@@ -8779,9 +8590,19 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .prompt(text.clone(), image_parts)
                 .await
                 .map_err(client_error_to_rpc)?;
-            if let Some(rt) = inner.fleet.lock().await.sessions.get_mut(&session_key) {
-                rt.summary.last_user_prompt_at_ms =
-                    rt.summary.last_user_prompt_at_ms.max(submitted_at);
+            {
+                let mut fleet = inner.fleet.lock().await;
+                if let Some(rt) = fleet.sessions.get_mut(&session_key) {
+                    rt.summary.last_user_prompt_at_ms = rt.summary.last_user_prompt_at_ms.max(submitted_at);
+                    if Some(rt.summary.activity.read_revision) == sent_revision
+                        && rt.summary.activity.read_state != pt_bridge::ReadState::Read
+                    {
+                        // Do not fail an already accepted prompt or erase a faster completion.
+                        if let Err(err) = fleet.set_read_state(inner, &session_key, false) {
+                            eprintln!("pt-core: could not acknowledge sent prompt: {}", err.message);
+                        }
+                    }
+                }
             }
             inner.emit_sessions_updated().await;
             if !text.trim().is_empty() {
@@ -10199,40 +10020,6 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             encode(ShowDesktopNotificationResponse { delivered_native })
         }
         BridgeRequest::ClearSessionNotifications { session_key } => {
-            let changed = {
-                let mut fleet = inner.fleet.lock().await;
-                let mut changed = false;
-                let has_session = if let Some(rt) = fleet.sessions.get_mut(&session_key) {
-                    if rt.summary.activity.unread_error {
-                        rt.summary.activity.unread_error = false;
-                        changed = true;
-                    }
-                    rt.acknowledged_error = underlying_activity_error(&inner, &session_key, rt);
-                    true
-                } else {
-                    false
-                };
-                if has_session {
-                    if let Some(tracker) = fleet.bg_trackers.get_mut(&session_key) {
-                        tracker
-                            .activity
-                            .apply(ActivityTransition::ClearNotifications);
-                    }
-                    // Advance applied_poll_gens so an in-flight background poll with a stale
-                    // unacknowledged error cannot resurrect unread_error.
-                    let gen = fleet.next_poll_gen();
-                    fleet.applied_poll_gens.insert(session_key.clone(), gen);
-                }
-                if let Ok(subscriptions) = inner.subscriptions.lock() {
-                    if let Some(sub) = subscriptions.active_subscriber(&session_key) {
-                        sub.clear_notifications();
-                    }
-                }
-                changed
-            };
-            if changed {
-                inner.emit_sessions_updated().await;
-            }
             if let Some(handler) = inner.on_clear_session_notifications.clone() {
                 let key = session_key.clone();
                 let _ = tokio::task::spawn_blocking(move || handler(key)).await;
@@ -11334,9 +11121,9 @@ async fn undo_archive_session(
                     runtime.summary.warm_cache =
                         WarmCacheStatus::UnknownOrCold { pause_reason: None };
                     runtime.summary.archive_risk = empty_risk();
-                    let restored = runtime.summary.clone();
-                    let key = restored.session_key.clone();
+                    let key = runtime.summary.session_key.clone();
                     fleet.insert_session(key.clone(), runtime);
+                    let restored = fleet.sessions[&key].summary.clone();
                     // Atomically reconcile/invalidate any prior subscription under `fleet ->
                     // subscriptions` while holding the fleet lock for our own restoration.
                     let actions = fleet
@@ -13083,6 +12870,9 @@ mod tests {
                         kind: InterrogativeKindTag::Permission,
                         summary: None,
                     }),
+                    read_state: pt_bridge::ReadState::Read,
+                    read_revision: 0,
+                    last_outcome: None,
                     unread_completion: unread,
                     unread_error,
                     discreet_error: unread_error.then(|| "Turn failed".to_string()),
@@ -13112,7 +12902,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear_session_notifications_clears_unviewed_error_and_updates_badge() {
+    async fn mark_read_clears_unviewed_error_and_updates_badge() {
         let tmp = std::env::temp_dir().join(format!(
             "pt-core-clear-err-badge-{}",
             uuid::Uuid::new_v4()
@@ -13190,15 +12980,15 @@ mod tests {
             assert_eq!(rt.summary.last_active_at_ms, Some(1_797_760_900_000));
         }
 
-        // Focusing/clearing notifications clears unread_error and drops badge to 0.
+        // Explicit acknowledgement clears unread_error and drops badge to 0.
         let resp = core
             .rpc(json!({
-                "type": "clear_session_notifications",
+                "type": "set_session_unread", "unread": false,
                 "session_key": "local:err-1"
             }))
             .await;
         assert_eq!(resp["ok"], json!(true));
-        machine.apply(ActivityTransition::ClearNotifications);
+        machine.apply(ActivityTransition::SetUnread { unread: false });
         assert_eq!(core.current_attention_badge_count(), 0);
         assert_eq!(
             *cleared_keys.lock().expect("lock"),
@@ -13239,8 +13029,7 @@ mod tests {
             assert_eq!(rt.acknowledged_error, None);
         }
 
-        // A completed turn followed by a cancellation must NOT keep a stale unread_completion
-        // badge (no ORing previous unread_completion into the authoritative machine summary).
+        // Cancelling a different turn cannot acknowledge the previous completion.
         machine.apply(ActivityTransition::TurnStarted {
             turn_id: "t3".into(),
         });
@@ -13265,11 +13054,11 @@ mod tests {
         });
         let mut cancelled = second_failure.clone();
         cancelled.activity = machine.summary(0, 0, None);
-        assert!(update_runtime_summary(&core.inner, "local:err-1", cancelled).await);
+        assert!(!update_runtime_summary(&core.inner, "local:err-1", cancelled).await);
         {
             let fleet = core.inner.fleet.lock().await;
             let rt = fleet.sessions.get("local:err-1").expect("runtime");
-            assert!(!rt.summary.activity.unread_completion);
+            assert!(rt.summary.activity.unread_completion);
             assert!(!rt.summary.activity.unread_error);
         }
 
@@ -13287,7 +13076,7 @@ mod tests {
         });
         tracker
             .activity
-            .apply(ActivityTransition::ClearNotifications);
+            .apply(ActivityTransition::SetUnread { unread: false });
         assert!(!tracker.activity.unread_error());
         tracker.activity.apply(ActivityTransition::TurnStarted {
             turn_id: "t2".into(),
@@ -13370,6 +13159,9 @@ mod tests {
                         kind: InterrogativeKindTag::Permission,
                         summary: None,
                     }),
+                    read_state: pt_bridge::ReadState::Read,
+                    read_revision: 0,
+                    last_outcome: None,
                     unread_completion: false,
                     unread_error: false,
                     discreet_error: None,
@@ -13401,6 +13193,9 @@ mod tests {
                     active_job_count: 0,
                     active_service_count: 0,
                     waiting_interrogative: None,
+                    read_state: pt_bridge::ReadState::Completion,
+                    read_revision: 1,
+                    last_outcome: None,
                     unread_completion: true,
                     unread_error: false,
                     discreet_error: None,
@@ -18804,7 +18599,7 @@ mod tests {
     }
 
     #[test]
-    fn polled_activity_new_turn_retires_error_and_unread() {
+    fn polled_turn_start_retires_error_but_preserves_unread() {
         let mut tracker = BackgroundTracker::default();
         let mut last_active = None;
         let init_tail = make_history_tail(vec![], 0);
@@ -18836,7 +18631,7 @@ mod tests {
         assert!(s.unread_error);
         assert_eq!(s.error_domains.turn.as_deref(), Some("Turn failed"));
 
-        // Turn 2 starts -> retires turn 1's error and unread state.
+        // Turn 2 starts without acknowledging turn 1.
         let start_tail = make_history_tail(vec![user_history_item(2, "t2")], 3);
         poll_step(
             &mut tracker,
@@ -18847,7 +18642,7 @@ mod tests {
         );
         let s = tracker.activity.summary(0, 0, None);
         assert!(s.turn_in_flight);
-        assert!(!s.unread_error);
+        assert!(s.unread_error);
         assert!(!s.unread_completion);
         assert_eq!(s.error_domains.turn, None);
         assert_eq!(s.discreet_error, None);
@@ -18935,7 +18730,7 @@ mod tests {
         let s = tracker.activity.summary(0, 0, None);
         assert!(!s.turn_in_flight);
         assert!(!s.unread_completion);
-        assert!(!s.unread_error);
+        assert!(s.unread_error);
         assert_eq!(s.error_domains.turn, None);
         assert_eq!(s.discreet_error, None);
     }
@@ -22181,7 +21976,7 @@ mod tests {
         // fingerprints are recorded.
         single_page_tracker
             .activity
-            .apply(ActivityTransition::ClearNotifications);
+            .apply(ActivityTransition::SetUnread { unread: false });
         apply_polled_activity_snapshot(
             &mut single_page_tracker,
             &make_sync("c3", 100),
@@ -23070,6 +22865,9 @@ mod tests {
                 active_job_count: 1,
                 active_service_count: 0,
                 waiting_interrogative: None,
+                read_state: pt_bridge::ReadState::Read,
+                read_revision: 0,
+                last_outcome: None,
                 unread_completion: false,
                 unread_error: false,
                 discreet_error: None,
@@ -25400,7 +25198,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_reap_clear_notifications_during_subscribe_startup_keeps_error_read() {
+    async fn auto_reap_mark_read_during_subscribe_startup_keeps_error_read() {
         let (tmp, core, handle, session_key) = setup_reap_test_core(
             "0reapack01",
             Duration::from_millis(40),
@@ -25490,10 +25288,13 @@ mod tests {
             .expect("hook sender dropped");
         assert!(started_gen >= 1);
 
-        // Clear notifications while startup is paused after baseline.
+        // Dismissing OS notifications alone must not acknowledge the failure.
+        core.rpc(json!({"type": "clear_session_notifications", "session_key": session_key})).await;
+        assert!(core.inner.fleet.lock().await.sessions[&session_key].summary.activity.unread_error);
+        // Explicitly acknowledge while startup is paused after baseline.
         let clear_res = core
             .rpc(json!({
-                "type": "clear_session_notifications",
+                "type": "set_session_unread", "unread": false,
                 "session_key": session_key,
             }))
             .await;
@@ -25568,6 +25369,62 @@ mod tests {
         drop(core);
         handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn unread_survives_restart_and_rejects_stale_acknowledgements() {
+        let (tmp, mut core, handle, key) = setup_reap_test_core_with_opts(
+            "0readrestart", Duration::from_secs(600), Duration::from_secs(600), false, false,
+        ).await;
+        let boot = || Core::with_options(CoreOptions {
+            state_dir_override: Some(tmp.join("state")),
+            polytoken_data_dir_override: Some(tmp.join("data")),
+            idle_daemon_auto_reap_enabled: false,
+            ..CoreOptions::default()
+        });
+        let mut previous = 0;
+        for (outcome, state) in [("completed", "completion"), ("failed", "error")] {
+            handle.controller().run_scripted_turn(pt_sim::ScriptedTurn::new().with_outcome(outcome));
+            refresh_local_fleet(&core.inner, false).await.unwrap();
+            drop(core);
+            core = boot().await.unwrap();
+            let res = core.rpc(json!({"type": "get_bootstrap"})).await;
+            let activity = &res["data"]["sessions"][0]["activity"];
+            assert_eq!(activity["read_state"], state);
+            let stale = core.rpc(json!({"type": "set_session_unread", "session_key": key,
+                "unread": false, "expected_revision": previous})).await;
+            assert_eq!(stale["data"]["applied"], false);
+            previous = activity["read_revision"].as_u64().unwrap();
+        }
+        let mark = core.rpc(json!({"type": "set_session_unread", "session_key": key, "unread": true})).await;
+        assert_eq!(mark["ok"], true);
+        drop(core);
+        core = boot().await.unwrap();
+        handle.controller().run_scripted_turn(pt_sim::ScriptedTurn::new().with_outcome("completed"));
+        refresh_local_fleet(&core.inner, false).await.unwrap();
+        let activity = core.inner.fleet.lock().await.sessions[&key].summary.activity.clone();
+        assert_eq!(activity.read_state, pt_bridge::ReadState::Manual);
+        let clear = core.rpc(json!({"type": "set_session_unread", "session_key": key,
+            "unread": false, "expected_revision": activity.read_revision})).await;
+        assert_eq!(clear["data"]["applied"], true);
+        drop(core);
+        core = boot().await.unwrap();
+        assert_eq!(core.inner.fleet.lock().await.sessions[&key].summary.activity.read_state,
+            pt_bridge::ReadState::Read);
+        let mark = core.rpc(json!({
+            "type": "set_session_unread", "session_key": key, "unread": true
+        })).await;
+        assert_eq!(mark["ok"], true);
+        let sent = core.rpc(json!({
+            "type": "send_prompt", "session_key": key,
+            "client_draft_id": "read-test", "text": "Next question"
+        })).await;
+        assert_eq!(sent["ok"], true, "{sent}");
+        assert_eq!(core.inner.fleet.lock().await.sessions[&key].summary.activity.read_state,
+            pt_bridge::ReadState::Read);
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -25806,6 +25663,20 @@ mod tests {
                 "discovery refresh on stopped session must preserve unread_completion"
             );
         }
+
+        let archived = core.rpc(json!({
+            "type": "archive_session", "session_key": session_key,
+            "confirmed_active_work": true
+        })).await;
+        assert_eq!(archived["ok"], true, "{archived}");
+        let restored = core.rpc(json!({
+            "type": "undo_archive_session",
+            "undo_token": archived["data"]["archived"]["undo_token"]
+        })).await;
+        assert_eq!(restored["ok"], true, "{restored}");
+        let activity = &restored["data"]["restored_session"]["activity"];
+        assert_eq!(activity["read_state"], "manual");
+        assert_eq!(activity, &restored["data"]["sessions"][0]["activity"]);
 
         drop(core);
         let _ = std::fs::remove_dir_all(&tmp);

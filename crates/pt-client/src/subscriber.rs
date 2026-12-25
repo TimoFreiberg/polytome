@@ -192,16 +192,8 @@ impl SessionSubscriber {
         self.lock_reducer().activity_machine().is_outcome_pending()
     }
 
-    pub fn set_unread(&self, unread: bool) {
-        self.lock_reducer().set_unread(unread);
-    }
-
-    pub fn clear_unread_completion(&self) {
-        self.lock_reducer().clear_unread_completion();
-    }
-
-    pub fn clear_notifications(&self) {
-        self.lock_reducer().clear_notifications();
+    pub fn sync_read_state(&self, activity: &pt_bridge::SessionActivitySummary) {
+        self.lock_reducer().sync_read_state(activity);
     }
 
     pub fn cursor(&self) -> String {

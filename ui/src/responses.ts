@@ -388,7 +388,7 @@ export interface BridgeResponseMap {
   set_permission_monitor: AckResponse;
   set_title: AckResponse;
   toggle_star: { starred: boolean };
-  set_session_unread: { applied: true; unread: boolean };
+  set_session_unread: { applied: boolean; unread?: boolean; revision?: number };
   clear_context: AckResponse;
   compact_context: {
     compaction_id?: string | null;

@@ -761,11 +761,30 @@ small svg.lucide {
   flex: none;
   justify-content: center;
 }
-.state i {
+.state:has([data-unread-badge]) {
+  width: auto;
+  min-width: 14px;
+  gap: 4px;
+}
+[data-unread-badge] {
+  display: block;
+  flex: none;
   background: var(--info);
-  width: 6px;
-  height: 6px;
+  width: 10px;
+  height: 10px;
   border-radius: 50%;
+}
+[data-unread-badge="error"] {
+  background: var(--error);
+}
+.session:has([data-unread-badge]) .session-title {
+  font-weight: 650;
+}
+.project-unread {
+  color: var(--info);
+  font-size: 12px;
+  font-weight: 700;
+  padding-inline: 3px;
 }
 .state-jobs-dots {
   display: inline-flex;

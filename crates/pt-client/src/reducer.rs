@@ -2753,19 +2753,8 @@ impl SessionReducer {
         self.activity_machine.apply(transition)
     }
 
-    pub fn set_unread(&mut self, unread: bool) {
-        self.activity_machine
-            .apply(ActivityTransition::SetUnread { unread });
-    }
-
-    pub fn clear_unread_completion(&mut self) {
-        self.activity_machine
-            .apply(ActivityTransition::ClearUnreadCompletion);
-    }
-
-    pub fn clear_notifications(&mut self) {
-        self.activity_machine
-            .apply(ActivityTransition::ClearNotifications);
+    pub fn sync_read_state(&mut self, activity: &pt_bridge::SessionActivitySummary) {
+        self.activity_machine.sync_read_state(activity);
     }
 
     pub fn last_history_delta_error(&self) -> Option<&str> {
@@ -9033,7 +9022,7 @@ mod tests {
     }
 
     #[test]
-    fn subscribed_activity_new_turn_retires_error_and_unread() {
+    fn subscribed_turn_start_preserves_unread() {
         let mut r = test_reducer();
         let _ = r.replace_baseline(
             make_idle_baseline(0, serde_json::Value::Null),
@@ -9049,21 +9038,21 @@ mod tests {
         assert_eq!(act.discreet_error.as_deref(), Some("boom"));
         assert_eq!(act.error_domains.turn.as_deref(), Some("boom"));
 
-        // Starting turn 2 retires turn 1's error and unread state.
+        // An observed start is not an operator acknowledgement.
         send_sync_turn_started(&mut r, "4", 2, "t2");
         let act = r.activity();
         assert!(act.turn_in_flight);
-        assert!(!act.unread_error);
+        assert!(act.unread_error);
         assert!(!act.unread_completion);
         assert_eq!(act.discreet_error, None);
         assert_eq!(act.error_domains.turn, None);
 
-        // Completing turn 2 marks unread_completion; starting turn 3 retires unread_completion.
+        // Completing turn 2 marks unread_completion; starting turn 3 preserves it.
         send_turn_completed(&mut r, "5", 2, "t2");
         assert!(r.activity().unread_completion);
         send_sync_turn_started(&mut r, "6", 3, "t3");
         assert!(r.activity().turn_in_flight);
-        assert!(!r.activity().unread_completion);
+        assert!(r.activity().unread_completion);
     }
 
     #[test]
@@ -9086,7 +9075,7 @@ mod tests {
         assert!(r.activity().unread_completion);
 
         // Clearing unread and replaying the same turn outcome via daemon event must NOT re-mark unread.
-        r.set_unread(false);
+        r.apply_activity_transition(ActivityTransition::SetUnread { unread: false });
         assert!(!r.activity().unread_completion);
         send_daemon(
             &mut r,

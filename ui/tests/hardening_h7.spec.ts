@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, readFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -276,8 +276,8 @@ test("H7: Mark as unread, Clear all unreads, and focus-aware read clearing", asy
       return child;
     };
 
-    await spawnSim("0h7alpha", "Alpha unread");
-    await spawnSim("0h7beta", "Beta unread");
+    const alpha = await spawnSim("0h7alpha", "Alpha unread");
+    const beta = await spawnSim("0h7beta", "Beta unread");
 
     const started = await startHost(stateDir, dataDir);
     children.push(started.child);
@@ -329,16 +329,54 @@ test("H7: Mark as unread, Clear all unreads, and focus-aware read clearing", asy
     await rowA.locator("button.fill").click();
     await expect(rowA).toHaveClass(/chosen/);
 
+    // A real polled turn must be visible even when another status icon is present.
+    for (const [outcome, variant] of [["completed", "dark"], ["failed", "light"]]) {
+      await page.locator(".shell").first().evaluate((el, theme) => el.setAttribute("data-variant", theme), variant);
+      beta.stdin!.write(JSON.stringify({ cmd: "run_turn", outcome }) + "\n");
+      const badge = rowB.locator("[data-unread-badge]");
+      await expect(badge).toBeVisible({ timeout: 15000 });
+      await expect(badge).toHaveAttribute("data-unread-badge", outcome === "failed" ? "error" : "unread");
+      await expect(badge).toHaveCSS("opacity", "1");
+      await expect(badge).toHaveCSS("visibility", "visible");
+      const box = await badge.boundingBox();
+      expect(box?.width).toBeGreaterThanOrEqual(10);
+      expect(box?.height).toBeGreaterThanOrEqual(10);
+      expect(await badge.evaluate((el) => getComputedStyle(el).backgroundColor)).not.toBe("rgba(0, 0, 0, 0)");
+      await expect(page.locator(".project-unread")).toHaveText("1");
+      await page.locator("[data-sidebar-filter-trigger]").click();
+      await expect(page.locator('[data-filter-count="unread"]')).toHaveText("1");
+      await page.keyboard.press("Escape");
+      await rowB.click({ button: "right" });
+      await expect(page.locator("[data-ctx-toggle-unread]")).toContainText("Mark as read");
+      await page.locator("[data-ctx-toggle-unread]").click();
+      await expect(badge).toHaveCount(0);
+    }
+    alpha.stdin!.write(JSON.stringify({ cmd: "run_turn", outcome: "completed" }) + "\n");
+    await expect.poll(async () => {
+      const records = JSON.parse(await readFile(join(stateDir, "session-read-state.json"), "utf8"));
+      return records["local:0h7alpha"]?.state;
+    }).toBe("read");
+    await expect(rowA.locator("[data-unread-badge]")).toHaveCount(0);
+
     // Right-click active Alpha -> Mark as unread -> unread dot appears and stays.
     await rowA.click({ button: "right" });
     const ctxToggle = page.locator("[data-ctx-toggle-unread]");
-    await expect(ctxToggle).toHaveText("Mark as unread");
+    await expect(ctxToggle).toContainText("Mark as unread");
     await ctxToggle.click();
     await expect(rowA.locator(".state i")).toBeVisible();
 
+    // A remount restores the selection without acknowledging the reminder.
+    await expect.poll(async () => {
+      const records = JSON.parse(await readFile(join(stateDir, "session-read-state.json"), "utf8"));
+      return records["local:0h7alpha"]?.state;
+    }).toBe("manual");
+    await page.reload();
+    await expect(rowA).toHaveClass(/chosen/);
+    await expect(rowA.locator("[data-unread-badge]")).toBeVisible();
+
     // Right-click inactive Beta -> Mark as unread -> both have unread dots, Clear all unreads appears.
     await rowB.click({ button: "right" });
-    await expect(page.locator("[data-ctx-toggle-unread]")).toHaveText("Mark as unread");
+    await expect(page.locator("[data-ctx-toggle-unread]")).toContainText("Mark as unread");
     await page.locator("[data-ctx-toggle-unread]").click();
     await expect(rowB.locator(".state i")).toBeVisible();
 
@@ -586,7 +624,7 @@ test("H7: stale delayed auto-unread rejection after switching sessions does not 
 
     let delayFirstReject = false;
     let clearRpcCount = 0;
-    let firstRejectSettled = false;
+    let rejectPending!: () => void;
     await page.routeWebSocket(/\/api\/bridge/, (ws) => {
       const server = ws.connectToServer();
       ws.onMessage((raw) => {
@@ -605,8 +643,7 @@ test("H7: stale delayed auto-unread rejection after switching sessions does not 
               if (delayFirstReject) {
                 delayFirstReject = false;
                 const reqId = msg.id;
-                setTimeout(() => {
-                  firstRejectSettled = true;
+                rejectPending = () => {
                   ws.send(
                     JSON.stringify({
                       id: reqId,
@@ -616,7 +653,7 @@ test("H7: stale delayed auto-unread rejection after switching sessions does not 
                       },
                     }),
                   );
-                }, 400);
+                };
                 return;
               }
             }
@@ -644,20 +681,19 @@ test("H7: stale delayed auto-unread rejection after switching sessions does not 
     await page.locator("[data-ctx-toggle-unread]").click();
     await expect(rowB.locator(".state i")).toBeVisible();
 
-    // Switch to Beta with a delayed (~400ms) rejection for set_session_unread(false).
+    // Switch to Beta with a delayed rejection for set_session_unread(false).
     clearRpcCount = 0;
     delayFirstReject = true;
     await rowB.locator("button.fill").click();
     await expect(rowB).toHaveClass(/chosen/);
     await expect.poll(() => clearRpcCount).toBe(1);
 
-    // Switch back to Alpha before the 400ms rejection settles.
+    // Switch back to Alpha before the rejection settles.
     await rowA.locator("button.fill").click();
     await expect(rowA).toHaveClass(/chosen/);
 
     // Wait for the delayed rejection to settle and verify no stale error toast appears.
-    await expect.poll(() => firstRejectSettled).toBe(true);
-    await page.waitForTimeout(100);
+    rejectPending();
     await expect(page.locator('.toast[role="status"]')).toHaveCount(0);
     await expect(rowB.locator(".state i")).toBeVisible();
 
@@ -667,7 +703,7 @@ test("H7: stale delayed auto-unread rejection after switching sessions does not 
     await expect.poll(() => clearRpcCount).toBe(2);
     await expect(rowB.locator(".state i")).toHaveCount(0);
 
-    // (b) Switching away and returning BEFORE the delayed rejection settles -> .finally() bumps retry and clears dot.
+    // (b) Switching away and returning BEFORE the delayed rejection settles -> the new visit retries and clears dot.
     await rowA.locator("button.fill").click();
     await expect(rowA).toHaveClass(/chosen/);
     await rowB.click({ button: "right" });
@@ -675,21 +711,19 @@ test("H7: stale delayed auto-unread rejection after switching sessions does not 
     await expect(rowB.locator(".state i")).toBeVisible();
 
     clearRpcCount = 0;
-    firstRejectSettled = false;
     delayFirstReject = true;
     await rowB.locator("button.fill").click();
     await expect(rowB).toHaveClass(/chosen/);
     await expect.poll(() => clearRpcCount).toBe(1);
 
-    // Switch away to Alpha and return to Beta BEFORE the 400ms rejection settles.
+    // Switch away to Alpha and return to Beta BEFORE the rejection settles.
     await rowA.locator("button.fill").click();
     await expect(rowA).toHaveClass(/chosen/);
     await rowB.locator("button.fill").click();
     await expect(rowB).toHaveClass(/chosen/);
-    expect(firstRejectSettled).toBe(false);
 
     // Once the stale rejection settles, no stale error toast appears and a fresh retry clears the unread dot.
-    await expect.poll(() => firstRejectSettled).toBe(true);
+    rejectPending();
     await expect.poll(() => clearRpcCount).toBe(2);
     await expect(rowB.locator(".state i")).toHaveCount(0);
     await expect(page.locator('.toast[role="status"]')).toHaveCount(0);
