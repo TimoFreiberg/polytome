@@ -2089,11 +2089,9 @@ test("Opus WebKit Polish #18: Load older history bar is centered and auto-loads 
   expect(justify).toBe("center");
   expect(loadOlderCalls).toBe(0);
 
-  // Scroll near the top -> automatically triggers load_older_history and preserves scroll position.
-  await thread.evaluate((el) => {
-    el.scrollTop = 40;
-    el.dispatchEvent(new Event("scroll"));
-  });
+  // Scroll near the top via user keyboard input -> automatically triggers load_older_history and preserves scroll position.
+  await thread.click({ position: { x: 40, y: 40 } });
+  await page.keyboard.press("Home");
 
   await expect.poll(() => loadOlderCalls).toBe(1);
   await expect(page.locator('[data-turn="t-1"]')).toBeVisible();

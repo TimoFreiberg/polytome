@@ -364,12 +364,15 @@ test("streaming auto-follow disengages on small upward scroll and resumes on dow
   );
   expect(initialMetrics.dist).toBeLessThanOrEqual(2);
 
-  // Small upward scroll of 12px (well within the 24px FOLLOW_SNAP_PX zone).
-  const targetUpScrollTop = await scroller.evaluate((el) => {
-    const next = el.scrollHeight - el.clientHeight - 12;
-    el.scrollTop = next;
-    return el.scrollTop;
-  });
+  // Small upward user wheel scroll (well within the 24px FOLLOW_SNAP_PX zone).
+  await scroller.hover();
+  await page.mouse.wheel(0, -12);
+  await expect
+    .poll(() =>
+      scroller.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
+    )
+    .toBeGreaterThan(1);
+  const targetUpScrollTop = await scroller.evaluate((el) => el.scrollTop);
 
   // Let scroll event settle.
   await page.waitForTimeout(80);
@@ -409,11 +412,17 @@ test("streaming auto-follow disengages on small upward scroll and resumes on dow
   expect(afterUpChunk.dist).toBeGreaterThan(100);
   expect(Math.abs(afterUpChunk.scrollTop - targetUpScrollTop)).toBeLessThan(40);
 
-  // Now scroll DOWN into the bottom proximity zone (within 24px).
-  await scroller.evaluate((el) => {
-    el.scrollTop = el.scrollHeight - el.clientHeight - 16;
-  });
-  await page.waitForTimeout(80);
+  // Now scroll DOWN into the bottom proximity zone via real user wheel input.
+  await scroller.hover();
+  const distToBottom = await scroller.evaluate(
+    (el) => el.scrollHeight - el.scrollTop - el.clientHeight,
+  );
+  await page.mouse.wheel(0, distToBottom + 40);
+  await expect
+    .poll(() =>
+      scroller.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
+    )
+    .toBeLessThanOrEqual(24);
 
   // Emit another streaming chunk; follow should now be re-engaged and pin to bottom.
   const chunk2 = Array.from(

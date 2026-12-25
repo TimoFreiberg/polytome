@@ -3257,6 +3257,7 @@ function clearFindHighlights() {
 const FOLLOW_SNAP_PX = 24;
 const JUMP_PILL_PX = 120;
 const LOCKED_RESTORE_SETTLE_MS = 150;
+const USER_SCROLL_INTENT_MS = 350;
 const SCROLL_KEYS = new Set([
   "ArrowUp",
   "ArrowDown",
@@ -3354,15 +3355,15 @@ export function Transcript(p: {
     activeSessionKey: string | undefined = undefined,
     follow = true,
     lastScrollTop = 0,
-    lastClientHeight = 0,
     lockedRestoreTop: number | null = null,
     lockedRestoreSettleTimer: number | undefined = undefined,
     lockedRestoreSettleTarget: number | null = null,
-    programmaticScrollTop: number | null = null,
-    programmaticScrollRaf = 0,
     postLayoutScrollRaf = 0,
+    userScrollIntent: "up" | "down" | "any" | null = null,
+    userScrollIntentTimer: number | undefined = undefined,
+    pointerScrolling = false,
+    lastTouchY: number | null = null,
     readingAnchor: { node: HTMLElement; offsetTop: number } | null = null,
-    adjustingAnchor = false,
     hydratedInitialItems = p.items.length > 0;
   const [lightbox, setLightbox] = createSignal<{
     images: LightboxImage[];
@@ -3619,12 +3620,8 @@ export function Transcript(p: {
     if (r.height === 0 && r.width === 0) return;
     const delta = r.top - box.top - readingAnchor.offsetTop;
     if (Math.abs(delta) > 1) {
-      adjustingAnchor = true;
       writeScrollTop(el.scrollTop + delta);
       persistScroll();
-      requestAnimationFrame(() => {
-        adjustingAnchor = false;
-      });
     }
   }
 
@@ -3641,39 +3638,41 @@ export function Transcript(p: {
     clearLockedRestoreSettleTimer();
   }
 
-  function clearProgrammaticScrollGuard() {
-    programmaticScrollTop = null;
-    if (programmaticScrollRaf) {
-      cancelAnimationFrame(programmaticScrollRaf);
-      programmaticScrollRaf = 0;
+  function clearUserScrollIntent() {
+    userScrollIntent = null;
+    if (userScrollIntentTimer !== undefined) {
+      window.clearTimeout(userScrollIntentTimer);
+      userScrollIntentTimer = undefined;
+    }
+  }
+
+  function noteUserScrollIntent(dir: "up" | "down" | "any") {
+    userScrollIntent = pointerScrolling ? "any" : dir;
+    if (userScrollIntentTimer !== undefined) {
+      window.clearTimeout(userScrollIntentTimer);
+      userScrollIntentTimer = undefined;
+    }
+    if (!pointerScrolling) {
+      userScrollIntentTimer = window.setTimeout(() => {
+        userScrollIntentTimer = undefined;
+        userScrollIntent = null;
+      }, USER_SCROLL_INTENT_MS);
     }
   }
 
   function cancelScrollMaintenance() {
     clearLockedRestoreSettleTimer();
-    clearProgrammaticScrollGuard();
+    clearUserScrollIntent();
     if (postLayoutScrollRaf) {
       cancelAnimationFrame(postLayoutScrollRaf);
       postLayoutScrollRaf = 0;
     }
   }
 
-  function markProgrammaticScroll() {
-    if (!el) return;
-    const applied = el.scrollTop;
-    lastScrollTop = applied;
-    programmaticScrollTop = applied;
-    if (programmaticScrollRaf) cancelAnimationFrame(programmaticScrollRaf);
-    programmaticScrollRaf = requestAnimationFrame(() => {
-      programmaticScrollRaf = 0;
-      programmaticScrollTop = null;
-    });
-  }
-
   function writeScrollTop(target: number) {
     if (!el) return;
     el.scrollTop = target;
-    markProgrammaticScroll();
+    lastScrollTop = el.scrollTop;
   }
 
   function persistScroll(sessionKey = activeSessionKey ?? p.sessionKey) {
@@ -3762,16 +3761,17 @@ export function Transcript(p: {
       pinToBottom();
       schedulePostLayoutScroll();
     }
-    lastClientHeight = el.clientHeight;
     updateActiveMinimapTurn();
     if (!follow && lockedRestoreTop === null) captureReadingAnchor();
   }
 
   function resumeFollow() {
     if (!el) return;
+    clearUserScrollIntent();
     clearLockedRestore();
     follow = true;
     pinToBottom();
+    schedulePostLayoutScroll();
     updateActiveMinimapTurn();
   }
 
@@ -3783,6 +3783,7 @@ export function Transcript(p: {
 
   function jumpToTurn(turnId: string) {
     if (!el || !content) return;
+    clearUserScrollIntent();
     clearLockedRestore();
     const target = content.querySelector<HTMLElement>(
       `article[data-turn="${CSS.escape(turnId)}"]`,
@@ -3792,7 +3793,7 @@ export function Transcript(p: {
       const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
       follow = dist <= FOLLOW_SNAP_PX;
       setShowJumpPill(!follow && dist > JUMP_PILL_PX);
-      markProgrammaticScroll();
+      lastScrollTop = el.scrollTop;
       if (!follow) captureReadingAnchor();
       persistScroll();
     }
@@ -4013,6 +4014,7 @@ export function Transcript(p: {
     CSS.highlights?.delete("pt-search");
     setSearchPromptId(section === "prompt" ? targetTurnId : null);
     setSearchJumpRevealTurnId(section === "activity" ? targetTurnId : null);
+    clearUserScrollIntent();
     clearLockedRestore();
     follow = false;
     updateJumpPill();
@@ -4210,6 +4212,7 @@ export function Transcript(p: {
     const rect = r.getBoundingClientRect();
     const box = el.getBoundingClientRect();
     if (rect.height === 0 && rect.width === 0) return;
+    clearUserScrollIntent();
     follow = false;
     clearLockedRestore();
     if (center || rect.top < box.top + 36 || rect.bottom > box.bottom - 36) {
@@ -4458,13 +4461,13 @@ export function Transcript(p: {
     restoreScrollForSession(p.sessionKey);
 
     const observer = new ResizeObserver(() => {
-      lastClientHeight = el.clientHeight;
       if (lockedRestoreTop !== null) {
         applyLockedRestore();
         return;
       }
       if (follow) {
         pinToBottom();
+        schedulePostLayoutScroll();
       } else {
         restoreReadingAnchor();
         updateJumpPill();
@@ -4479,7 +4482,10 @@ export function Transcript(p: {
         return;
       }
       if (!follow) restoreReadingAnchor();
-      else pinToBottom();
+      else {
+        pinToBottom();
+        schedulePostLayoutScroll();
+      }
     };
     el.addEventListener("load", onImgLoad, true);
     const onDetailsToggle = () => {
@@ -4489,6 +4495,7 @@ export function Transcript(p: {
       }
       if (follow) {
         pinToBottom();
+        schedulePostLayoutScroll();
         scheduleMinimapUpdate();
       } else {
         restoreReadingAnchor();
@@ -4496,14 +4503,18 @@ export function Transcript(p: {
     };
     content.addEventListener("toggle", onDetailsToggle, true);
     const onResumeFollow = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ session_key?: string }>).detail;
+      const detail = (
+        ev as CustomEvent<{ session_key?: string; if_following?: boolean }>
+      ).detail;
       if (detail?.session_key && detail.session_key !== p.sessionKey) return;
+      if (detail?.if_following && !follow) return;
       resumeFollow();
     };
     window.addEventListener("pt-resume-follow", onResumeFollow);
     const onPrepareHistoryPrepend = (ev: Event) => {
       const detail = (ev as CustomEvent<{ session_key?: string }>).detail;
       if (detail?.session_key && detail.session_key !== p.sessionKey) return;
+      clearUserScrollIntent();
       clearLockedRestore();
       follow = false;
       captureReadingAnchor();
@@ -4525,6 +4536,7 @@ export function Transcript(p: {
         `[data-turn="${CSS.escape(detail.turn_id)}"]`,
       );
       if (!turnEl) return;
+      clearUserScrollIntent();
       clearLockedRestore();
       follow = false;
       const foldedOperator = turnEl.querySelector<HTMLElement>(
@@ -4562,7 +4574,7 @@ export function Transcript(p: {
         const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
         follow = dist <= FOLLOW_SNAP_PX;
         setShowJumpPill(!follow && dist > JUMP_PILL_PX);
-        markProgrammaticScroll();
+        lastScrollTop = el.scrollTop;
         if (!follow) captureReadingAnchor();
         persistScroll();
       };
@@ -4691,9 +4703,26 @@ export function Transcript(p: {
           },
         })
       : undefined;
+    const onPointerEnd = () => {
+      if (!pointerScrolling) return;
+      pointerScrolling = false;
+      if (userScrollIntentTimer !== undefined) {
+        window.clearTimeout(userScrollIntentTimer);
+      }
+      userScrollIntentTimer = window.setTimeout(() => {
+        userScrollIntentTimer = undefined;
+        userScrollIntent = null;
+      }, 150);
+    };
+    window.addEventListener("pointerup", onPointerEnd);
+    window.addEventListener("pointercancel", onPointerEnd);
     onCleanup(() => {
       disposePromptNav?.();
       observer.disconnect();
+      clearUserScrollIntent();
+      pointerScrolling = false;
+      window.removeEventListener("pointerup", onPointerEnd);
+      window.removeEventListener("pointercancel", onPointerEnd);
       el.removeEventListener("load", onImgLoad, true);
       content.removeEventListener("toggle", onDetailsToggle, true);
       window.removeEventListener("pt-resume-follow", onResumeFollow);
@@ -4819,12 +4848,65 @@ export function Transcript(p: {
             return;
           }
           clearLockedRestore();
+          if (e.deltaY < 0) {
+            noteUserScrollIntent("up");
+            if (
+              follow &&
+              el.scrollHeight > el.clientHeight + 1 &&
+              el.scrollTop > 0
+            ) {
+              follow = false;
+              persistScroll();
+            }
+          } else if (e.deltaY > 0) {
+            noteUserScrollIntent("down");
+            if (
+              !follow &&
+              el.scrollHeight - el.scrollTop - el.clientHeight <= FOLLOW_SNAP_PX
+            ) {
+              follow = true;
+              setShowJumpPill(false);
+              persistScroll();
+            }
+          }
         }}
-        onPointerDown={() => {
+        onPointerDown={(e) => {
           clearLockedRestore();
+          if (e.target === el) {
+            pointerScrolling = true;
+            noteUserScrollIntent("any");
+          }
         }}
-        onTouchStart={() => {
+        onTouchStart={(e) => {
           clearLockedRestore();
+          lastTouchY = e.touches[0]?.clientY ?? null;
+        }}
+        onTouchMove={(e) => {
+          const y = e.touches[0]?.clientY;
+          if (y === undefined) return;
+          if (lastTouchY !== null) {
+            const dy = y - lastTouchY;
+            if (dy > 1) {
+              noteUserScrollIntent("up");
+              if (
+                follow &&
+                el.scrollHeight > el.clientHeight + 1 &&
+                el.scrollTop > 0
+              ) {
+                follow = false;
+                persistScroll();
+              }
+            } else if (dy < -1) {
+              noteUserScrollIntent("down");
+            }
+          }
+          lastTouchY = y;
+        }}
+        onTouchEnd={() => {
+          lastTouchY = null;
+        }}
+        onTouchCancel={() => {
+          lastTouchY = null;
         }}
         onKeyDown={(e) => {
           if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -4838,41 +4920,61 @@ export function Transcript(p: {
             return;
           }
           clearLockedRestore();
+          const isUp =
+            e.key === "ArrowUp" ||
+            e.key === "PageUp" ||
+            e.key === "Home" ||
+            (e.key === " " && e.shiftKey);
+          if (isUp) {
+            noteUserScrollIntent("up");
+            if (
+              follow &&
+              el.scrollHeight > el.clientHeight + 1 &&
+              el.scrollTop > 0
+            ) {
+              follow = false;
+              persistScroll();
+            }
+          } else {
+            noteUserScrollIntent("down");
+          }
         }}
         onScroll={() => {
-          if (
-            programmaticScrollTop !== null &&
-            Math.abs(el.scrollTop - programmaticScrollTop) <= 2
-          ) {
-            return;
-          }
-          clearProgrammaticScrollGuard();
           const prevScrollTop = lastScrollTop;
-          if (Math.abs(el.scrollTop - prevScrollTop) < 0.5) return;
-          if (follow && el.clientHeight < lastClientHeight - 1) return;
-          if (Math.abs(el.scrollTop - prevScrollTop) > 2 && summaryTip())
+          const nextScrollTop = el.scrollTop;
+          if (Math.abs(nextScrollTop - prevScrollTop) < 0.5) return;
+          if (Math.abs(nextScrollTop - prevScrollTop) > 2 && summaryTip())
             clearTip();
-          lastScrollTop = el.scrollTop;
+          lastScrollTop = nextScrollTop;
           if (lockedRestoreTop !== null) {
             updateJumpPill();
             scheduleMinimapUpdate();
             return;
           }
           const distFromBottom =
-            el.scrollHeight - el.scrollTop - el.clientHeight;
-          const scrolledDown = el.scrollTop > prevScrollTop;
-          const scrolledUp = el.scrollTop < prevScrollTop;
-          if (!adjustingAnchor) {
-            if (scrolledUp) {
-              if (distFromBottom > 1) {
-                follow = false;
-              }
-            } else if (scrolledDown && distFromBottom <= FOLLOW_SNAP_PX) {
+            el.scrollHeight - nextScrollTop - el.clientHeight;
+          const scrolledDown = nextScrollTop > prevScrollTop;
+          const scrolledUp = nextScrollTop < prevScrollTop;
+          const intent = userScrollIntent;
+          if (intent !== null) {
+            if (
+              follow &&
+              scrolledUp &&
+              (intent === "up" || intent === "any") &&
+              distFromBottom > 1
+            ) {
+              follow = false;
+            } else if (
+              !follow &&
+              scrolledDown &&
+              (intent === "down" || intent === "any") &&
+              distFromBottom <= FOLLOW_SNAP_PX
+            ) {
               follow = true;
             }
           }
           setShowJumpPill(!follow && distFromBottom > JUMP_PILL_PX);
-          if (!adjustingAnchor && !follow) captureReadingAnchor();
+          if (!follow && intent !== null) captureReadingAnchor();
           persistScroll();
           scheduleMinimapUpdate();
         }}
@@ -4991,6 +5093,7 @@ export function Transcript(p: {
                             clearLockedRestore();
                             follow = true;
                             pinToBottom();
+                            schedulePostLayoutScroll();
                             scheduleMinimapUpdate();
                           }
                         }}

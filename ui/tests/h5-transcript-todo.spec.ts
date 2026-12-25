@@ -334,17 +334,17 @@ test("H5: ResizeObserver scroll-pinning, jump-pill threshold, history prepend st
   const thread = page.locator('[data-pane="chat"] .thread');
   await expect(page.locator('[data-turn="t-3"]')).toBeVisible();
 
-  // 1. Jump-pill threshold separation: 40px up hides pill; 220px up shows pill.
-  await thread.evaluate((el) => {
-    el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 40);
-    el.dispatchEvent(new Event("scroll"));
-  });
+  // 1. Jump-pill threshold separation: small upward wheel hides pill; larger upward wheel shows pill.
+  await thread.hover();
+  await page.mouse.wheel(0, -40);
+  await expect
+    .poll(() =>
+      thread.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
+    )
+    .toBeGreaterThan(10);
   await expect(page.locator("[data-jump-latest]")).toHaveCount(0);
 
-  await thread.evaluate((el) => {
-    el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 240);
-    el.dispatchEvent(new Event("scroll"));
-  });
+  await page.mouse.wheel(0, -240);
   await expect(page.locator("[data-jump-latest]")).toBeVisible();
 
   // 2. Layout shrink bringing viewport near bottom must NOT hijack follow = true.
@@ -459,10 +459,8 @@ test("FR #3: Enter submit keeps composer focused with no transcript highlight bo
     });
 
   // 1. Busy/queued session: scroll up, send via Enter -> resumes follow, keeps composer focused, no border on .thread.
-  await thread.evaluate((el) => {
-    el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 260);
-    el.dispatchEvent(new Event("scroll"));
-  });
+  await thread.hover();
+  await page.mouse.wheel(0, -300);
   await expect(page.locator("[data-jump-latest]")).toBeVisible();
 
   await composer.click();
@@ -494,10 +492,8 @@ test("FR #3: Enter submit keeps composer focused with no transcript highlight bo
     sessions: [makeSummary(false)],
   });
 
-  await thread.evaluate((el) => {
-    el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 260);
-    el.dispatchEvent(new Event("scroll"));
-  });
+  await thread.hover();
+  await page.mouse.wheel(0, -300);
   await expect(page.locator("[data-jump-latest]")).toBeVisible();
 
   await composer.click();

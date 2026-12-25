@@ -2957,11 +2957,10 @@ test("REQ-008 reading, folding, copy, granular point-jump, scroll restore, and f
   await expect(p.locator('[data-turn="t-rich"] .activity')).toHaveCount(0);
 
   // 6. Scroll position preservation across session switches (even when new turns arrive while away), Jump to latest, and minimap current/preview.
-  await thread.evaluate((el) => {
-    el.scrollTop = 180;
-    el.dispatchEvent(new Event("scroll"));
-  });
+  await thread.hover();
+  await p.mouse.wheel(0, -600);
   await expect(p.locator("[data-jump-latest]")).toBeVisible();
+  const savedScrollTop = await thread.evaluate((el) => el.scrollTop);
   await expect(p.locator(".minimap button.current")).toHaveCount(1);
   await p.locator(".minimap button").first().hover();
   await expect(p.locator("[data-minimap-preview]")).toBeVisible();
@@ -2976,7 +2975,7 @@ test("REQ-008 reading, folding, copy, granular point-jump, scroll restore, and f
   await p.locator(".session", { hasText: "Session Alpha" }).click();
   await expect(p.locator('[data-turn="t-while-away"]')).toBeVisible();
   const restoredTop = await thread.evaluate((el) => el.scrollTop);
-  expect(Math.abs(restoredTop - 180)).toBeLessThan(30);
+  expect(Math.abs(restoredTop - savedScrollTop)).toBeLessThan(30);
 
   // 7. Cmd+F Find-in-conversation reveals match inside folded Worked tool output and re-folds temporary disclosure on Escape!
   // Note: t-live was manually expanded earlier, while t-rich is collapsed.
@@ -3368,15 +3367,15 @@ test("REQ-009 Cmd+F fixes (refresh stability, Istanbul Unicode, inline Markdown)
   await p.setViewportSize({ width: 1180, height: 800 });
   await expect.poll(gapAtBottom).toBeLessThan(12);
 
-  // Scroll up to scrollTop = 275 (reading earlier text, follow = false) -> composer grow/shrink preserves scrollTop = 275!
-  await thread.evaluate((el) => {
-    el.scrollTop = 275;
-    el.dispatchEvent(new Event("scroll"));
-  });
+  // Scroll up via real user wheel (reading earlier text, follow = false) -> composer grow/shrink preserves scrollTop!
+  await thread.hover();
+  await p.mouse.wheel(0, -600);
+  await expect(p.locator("[data-jump-latest]")).toBeVisible();
+  const readingScrollTop = await thread.evaluate((el) => el.scrollTop);
   await composer.fill(Array.from({ length: 10 }, (_, i) => `Draft ${i + 1}`).join("\n"));
-  expect(Math.abs((await thread.evaluate((el) => el.scrollTop)) - 275)).toBeLessThan(6);
+  expect(Math.abs((await thread.evaluate((el) => el.scrollTop)) - readingScrollTop)).toBeLessThan(6);
   await composer.fill("");
-  expect(Math.abs((await thread.evaluate((el) => el.scrollTop)) - 275)).toBeLessThan(6);
+  expect(Math.abs((await thread.evaluate((el) => el.scrollTop)) - readingScrollTop)).toBeLessThan(6);
 
   // 2. Cmd+F: Unicode "stanbul" in "İstanbul", inline Markdown "**Fixed** the file", folded "**Folded** inline", and active match stability on new turn!
   await p.locator('[data-pane="chat"]').click({ position: { x: 14, y: 14 } });
@@ -3929,18 +3928,9 @@ test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-p
     hasText: "Anchor paragraph 6:",
   });
   await anchorPara.scrollIntoViewIfNeeded();
-  await thread.evaluate((el) => {
-    const paras = Array.from(
-      el.querySelectorAll<HTMLElement>('[data-turn="t-code"] .markdown p'),
-    );
-    const para = paras.find((n) =>
-      (n.textContent || "").includes("Anchor paragraph 6:"),
-    )!;
-    const boxTop = el.getBoundingClientRect().top;
-    const paraTop = para.getBoundingClientRect().top;
-    el.scrollTop = Math.max(200, el.scrollTop + (paraTop - boxTop) - 48);
-    el.dispatchEvent(new Event("scroll"));
-  });
+  await thread.hover();
+  await p.mouse.wheel(0, -160);
+  await expect(p.locator("[data-jump-latest]")).toBeVisible();
   const yBeforeExpand = await anchorPara.evaluate(
     (el) => el.getBoundingClientRect().top,
   );
@@ -5517,10 +5507,8 @@ test("REQ-013: bottom-follow pinning, reading stability, delayed send scroll, an
     hasText: "History paragraph 10:",
   });
   await anchorPara.scrollIntoViewIfNeeded();
-  await thread.evaluate((el) => {
-    el.scrollTop = Math.max(120, el.scrollTop - 60);
-    el.dispatchEvent(new Event("scroll"));
-  });
+  await thread.hover();
+  await p.mouse.wheel(0, -180);
   await expect(p.locator("[data-jump-latest]")).toBeVisible();
   const anchorTopBefore = await anchorPara.evaluate(
     (el) => el.getBoundingClientRect().top,
@@ -5550,10 +5538,8 @@ test("REQ-013: bottom-follow pinning, reading stability, delayed send scroll, an
   await expect(p.locator("[data-jump-latest]")).toHaveCount(0);
 
   // Intentional scroll up while delayed send_prompt is still in flight must NOT be overridden when ack resolves!
-  await thread.evaluate((el) => {
-    el.scrollTop = 180;
-    el.dispatchEvent(new Event("scroll"));
-  });
+  await thread.hover();
+  await p.mouse.wheel(0, -600);
   await expect(p.locator("[data-jump-latest]")).toBeVisible();
   const scrolledTopBeforeAck = await thread.evaluate((el) => el.scrollTop);
   holdSend = false;

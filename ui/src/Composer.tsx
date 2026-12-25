@@ -4346,6 +4346,7 @@ export function Composer(p: {
     info("");
     try {
       let targetHistKey = histKey;
+      let targetSessionKey = id;
       if (text.startsWith("/")) {
         if (!(await command(raw))) {
           cancelDraftSubmission(id, draft);
@@ -4362,6 +4363,7 @@ export function Composer(p: {
           images: images(),
           client_draft_id: draft,
         });
+        targetSessionKey = launched.session_key;
         targetHistKey = "prompt-history:" + launched.session_key;
       } else if (text.startsWith("!")) {
         let result = await call({
@@ -4394,6 +4396,13 @@ export function Composer(p: {
       resetReverseSearchState();
       pasteUndoStack = [];
       reconcileAcceptedDraft(id, draft, writeDraftStore);
+      if (!text.startsWith("/")) {
+        window.dispatchEvent(
+          new CustomEvent("pt-resume-follow", {
+            detail: { session_key: targetSessionKey, if_following: true },
+          }),
+        );
+      }
     } catch (e) {
       cancelDraftSubmission(id, draft);
       info(formatError(e), "error");

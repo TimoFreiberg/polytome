@@ -73,6 +73,14 @@ async function setupTwoSessionMock(
   opts: {
     getSessionATurns: (subscribeCount: number) => unknown[];
     sessionBTurns: unknown[];
+    onSendPrompt?: (
+      req: {
+        session_key: string;
+        client_draft_id: string;
+        text: string;
+      },
+      emit: (ev: Record<string, unknown>) => void,
+    ) => void;
   },
 ) {
   let emit!: (ev: Record<string, unknown>) => void;
@@ -138,6 +146,14 @@ async function setupTwoSessionMock(
         };
       } else if (req.type === "session_evidence") {
         data = { session_key: req.session_key, entries: [] };
+      } else if (req.type === "send_prompt") {
+        data = {
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        };
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+        opts.onSendPrompt?.(req, emit);
+        return;
       }
       ws.send(JSON.stringify({ id, res: { ok: true, data } }));
     });
@@ -273,15 +289,12 @@ test("scrolled-up session restores saved scrollTop across session switch even wh
   const thread = page.locator('[data-pane="chat"] .thread');
   await expect(page.locator('[data-turn="a-4"]')).toBeVisible();
 
-  // Scroll partway up in Session Alpha and verify we are unpinned.
-  const targetTop = 760;
-  await thread.evaluate((el, top) => {
-    el.scrollTop = top;
-    el.dispatchEvent(new Event("scroll"));
-  }, targetTop);
+  // Scroll partway up in Session Alpha with real user wheel input and verify we are unpinned.
+  await thread.hover();
+  await page.mouse.wheel(0, -1600);
   await expect(page.locator("[data-jump-latest]")).toBeVisible();
-  const savedTop = await thread.evaluate((el) => el.scrollTop);
-  expect(Math.abs(savedTop - targetTop)).toBeLessThanOrEqual(4);
+  const targetTop = await thread.evaluate((el) => el.scrollTop);
+  expect(targetTop).toBeGreaterThan(200);
 
   // Switch to Session Beta.
   await page.locator(".session", { hasText: "Session Beta" }).click();
@@ -390,13 +403,12 @@ test("continuous streaming updates do not keep unpinned session locked to stale 
   const thread = page.locator('[data-pane="chat"] .thread');
   await expect(page.locator('[data-turn="a-4"]')).toBeVisible();
 
-  // Scroll partway up in Session Alpha so a-1 is above the viewport and a-2/a-3 are in view.
-  const targetTop = 760;
-  await thread.evaluate((el, top) => {
-    el.scrollTop = top;
-    el.dispatchEvent(new Event("scroll"));
-  }, targetTop);
+  // Scroll partway up in Session Alpha with real user wheel input so a-1 is above the viewport and a-2/a-3 are in view.
+  await thread.hover();
+  await page.mouse.wheel(0, -1600);
   await expect(page.locator("[data-jump-latest]")).toBeVisible();
+  const targetTop = await thread.evaluate((el) => el.scrollTop);
+  expect(targetTop).toBeGreaterThan(200);
 
   // Switch to Session Beta and return to Session Alpha.
   await page.locator(".session", { hasText: "Session Beta" }).click();
@@ -481,4 +493,211 @@ test("continuous streaming updates do not keep unpinned session locked to stale 
   expect(
     Math.abs(afterResize!.anchorOffsetTop - beforeResize!.anchorOffsetTop),
   ).toBeLessThanOrEqual(8);
+});
+
+test("sending a multi-line prompt keeps transcript pinned to bottom as composer shrinks and new turn renders", async ({
+  page,
+}) => {
+  const fullTurns = [
+    makeTurn("a-1", "Alpha turn 1", makeLongParagraphs("A1", 10)),
+    makeTurn("a-2", "Alpha turn 2", makeLongParagraphs("A2", 10)),
+    makeTurn("a-3", "Alpha turn 3", makeLongParagraphs("A3", 10)),
+  ];
+  const betaTurns = [
+    makeTurn("b-1", "Beta turn 1", "Short beta transcript."),
+  ];
+
+  let sentText = "";
+  const mock = await setupTwoSessionMock(page, {
+    getSessionATurns: () => fullTurns,
+    sessionBTurns: betaTurns,
+    onSendPrompt: (req, emit) => {
+      sentText = req.text;
+      emit({
+        type: "session_turn_delta",
+        session_key: req.session_key,
+        fyi_updates: [],
+        queued_inputs: [],
+        turn: {
+          kind: "turn",
+          turn_id: "a-sent",
+          generation: 1,
+          prompt_id: "p-a-sent",
+          user_prompt: { text: req.text, images_count: 0 },
+          activity_groups: [],
+          pre_answer_prose: [],
+          final_answer_markdown: "",
+          completion: {
+            state: "in_progress",
+            started_at_ms: Date.now(),
+            ended_at_ms: null,
+            duration_ms: null,
+          },
+          started_at_ms: Date.now(),
+          ended_at_ms: null,
+        },
+      });
+    },
+  });
+
+  await page.setViewportSize({ width: 1100, height: 680 });
+  await page.goto("/?pt_token=test");
+
+  const thread = page.locator('[data-pane="chat"] .thread');
+  const composer = page.locator("[data-composer]");
+  await expect(page.locator('[data-turn="a-3"]')).toBeVisible();
+
+  // Confirm transcript starts pinned to the bottom.
+  const bottomGap = () =>
+    thread.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight);
+  await expect.poll(bottomGap).toBeLessThanOrEqual(12);
+
+  const initialComposerHeight = await composer.evaluate(
+    (el) => el.getBoundingClientRect().height,
+  );
+  const initialThreadHeight = await thread.evaluate((el) => el.clientHeight);
+
+  // Fill a tall multi-line prompt so the composer grows and .thread shrinks.
+  const multiLinePrompt = Array.from(
+    { length: 10 },
+    (_, i) => `Multi-line prompt row ${i + 1} with extra detail`,
+  ).join("\n");
+  await composer.fill(multiLinePrompt);
+
+  await expect
+    .poll(() => composer.evaluate((el) => el.getBoundingClientRect().height))
+    .toBeGreaterThan(initialComposerHeight + 60);
+  const grownComposerHeight = await composer.evaluate(
+    (el) => el.getBoundingClientRect().height,
+  );
+  const shrunkThreadHeight = await thread.evaluate((el) => el.clientHeight);
+  expect(shrunkThreadHeight).toBeLessThan(initialThreadHeight - 40);
+
+  // Submit with Enter: composer clears and shrinks while the new turn appends.
+  await composer.press("Enter");
+
+  const sentTurn = page.locator('[data-turn="a-sent"]');
+  await expect(sentTurn).toBeVisible();
+  expect(sentText).toContain("Multi-line prompt row 10");
+
+  // Composer shrunk back down and .thread grew back.
+  await expect
+    .poll(() => composer.evaluate((el) => el.getBoundingClientRect().height))
+    .toBeLessThan(grownComposerHeight - 50);
+  await expect
+    .poll(() => thread.evaluate((el) => el.clientHeight))
+    .toBeGreaterThan(shrunkThreadHeight + 40);
+
+  // Transcript must remain pinned to the very bottom with the sent prompt fully in view.
+  await expect.poll(bottomGap).toBeLessThanOrEqual(4);
+  await expect(page.locator("[data-jump-latest]")).toHaveCount(0);
+
+  const visibility = await thread.evaluate((el) => {
+    const turn = el.querySelector<HTMLElement>('[data-turn="a-sent"]');
+    if (!turn) return null;
+    const threadRect = el.getBoundingClientRect();
+    const turnRect = turn.getBoundingClientRect();
+    return {
+      turnTop: turnRect.top,
+      turnBottom: turnRect.bottom,
+      threadTop: threadRect.top,
+      threadBottom: threadRect.bottom,
+    };
+  });
+  expect(visibility).not.toBeNull();
+  expect(visibility!.turnTop).toBeGreaterThanOrEqual(visibility!.threadTop - 2);
+  expect(visibility!.turnBottom).toBeLessThanOrEqual(
+    visibility!.threadBottom + 2,
+  );
+
+  // Follow must still be active when the assistant reply streams in.
+  mock.emit({
+    type: "session_turn_delta",
+    session_key: "local:alpha",
+    fyi_updates: [],
+    queued_inputs: [],
+    turn: makeTurn("a-sent", sentText, makeLongParagraphs("Reply", 6)),
+  });
+  await expect(sentTurn.locator(".markdown")).toContainText("Reply paragraph 6");
+  await expect.poll(bottomGap).toBeLessThanOrEqual(4);
+  await expect(page.locator("[data-jump-latest]")).toHaveCount(0);
+});
+
+test("non-user scrollTop clamps and layout changes never unpin follow; explicit user actions unpin and re-pin cleanly", async ({
+  page,
+}) => {
+  const fullTurns = [
+    makeTurn("a-1", "Alpha turn 1", makeLongParagraphs("A1", 10)),
+    makeTurn("a-2", "Alpha turn 2", makeLongParagraphs("A2", 10)),
+    makeTurn("a-3", "Alpha turn 3", makeLongParagraphs("A3", 10)),
+    makeTurn("a-4", "Alpha turn 4", makeLongParagraphs("A4", 10)),
+  ];
+  const betaTurns = [
+    makeTurn("b-1", "Beta turn 1", "Short beta transcript."),
+  ];
+
+  const mock = await setupTwoSessionMock(page, {
+    getSessionATurns: () => fullTurns,
+    sessionBTurns: betaTurns,
+  });
+
+  await page.setViewportSize({ width: 1100, height: 680 });
+  await page.goto("/?pt_token=test");
+
+  const thread = page.locator('[data-pane="chat"] .thread');
+  const jumpPill = page.locator("[data-jump-latest]");
+  await expect(page.locator('[data-turn="a-4"]')).toBeVisible();
+
+  const bottomGap = () =>
+    thread.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight);
+  await expect.poll(bottomGap).toBeLessThanOrEqual(4);
+
+  // 1. Synthetic scrollTop clamp / layout shift without user input must NOT unpin follow.
+  await thread.evaluate((el) => {
+    el.scrollTop = Math.max(0, el.scrollTop - 220);
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await expect(jumpPill).toHaveCount(0);
+
+  // Appending content immediately re-pins to bottom because follow stayed true.
+  mock.emit({
+    type: "session_turn_delta",
+    session_key: "local:alpha",
+    fyi_updates: [],
+    queued_inputs: [],
+    turn: makeTurn("a-5", "Alpha turn 5", makeLongParagraphs("A5", 4)),
+  });
+  await expect(page.locator('[data-turn="a-5"]')).toBeVisible();
+  await expect.poll(bottomGap).toBeLessThanOrEqual(4);
+  await expect(jumpPill).toHaveCount(0);
+
+  // 2. Explicit upward wheel unpins follow; downward wheel back to bottom re-pins follow.
+  await thread.hover();
+  await page.mouse.wheel(0, -400);
+  await expect(jumpPill).toBeVisible();
+  await page.mouse.wheel(0, 600);
+  await expect.poll(bottomGap).toBeLessThanOrEqual(4);
+  await expect(jumpPill).toHaveCount(0);
+
+  // 3. Explicit upward keyboard scroll key (Home) unpins follow; Jump to latest re-pins.
+  await thread.click({ position: { x: 40, y: 40 } });
+  await page.keyboard.press("Home");
+  await expect(jumpPill).toBeVisible();
+  await jumpPill.click();
+  await expect.poll(bottomGap).toBeLessThanOrEqual(4);
+  await expect(jumpPill).toHaveCount(0);
+
+  // 4. Explicit left-side minimap bar click unpins follow; Jump to latest re-pins.
+  await page.locator(".minimap button").first().click();
+  await expect(jumpPill).toBeVisible();
+  await jumpPill.click();
+  await expect.poll(bottomGap).toBeLessThanOrEqual(4);
+  await expect(jumpPill).toHaveCount(0);
+
+  // 5. Explicit in-transcript Cmd+F match jump unpins follow.
+  await page.locator('[data-pane="chat"]').click({ position: { x: 14, y: 14 } });
+  await page.keyboard.press("Meta+KeyF");
+  await page.locator("[data-find-input]").fill("A1 paragraph 1:");
+  await expect(page.locator("[data-find-count]")).toHaveText("1 / 1");
+  await expect(jumpPill).toBeVisible();
 });
