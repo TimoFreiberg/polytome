@@ -182,7 +182,7 @@ const SSH_CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 static SSH_STDIN_NULL_CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
 
-async fn ssh_supports_stdin_null(ssh_bin: &std::ffi::OsStr) -> bool {
+async fn ssh_supports_stdin_null(ssh_bin: &std::ffi::OsStr) -> Result<bool, FleetError> {
     let key = PathBuf::from(ssh_bin);
     let cache = SSH_STDIN_NULL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(&supported) = cache
@@ -190,7 +190,7 @@ async fn ssh_supports_stdin_null(ssh_bin: &std::ffi::OsStr) -> bool {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&key)
     {
-        return supported;
+        return Ok(supported);
     }
 
     let null_config = if cfg!(windows) { "NUL" } else { "/dev/null" };
@@ -202,20 +202,25 @@ async fn ssh_supports_stdin_null(ssh_bin: &std::ffi::OsStr) -> bool {
         .stderr(Stdio::null())
         .kill_on_drop(true);
 
-    let Ok(mut child) = cmd.spawn() else {
-        return false;
-    };
-    let Ok(Ok(status)) = tokio::time::timeout(SSH_CAPABILITY_PROBE_TIMEOUT, child.wait()).await
-    else {
-        return false;
-    };
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| FleetError::Spawn(format!("ssh StdinNull probe: {error}")))?;
+    let status = tokio::time::timeout(SSH_CAPABILITY_PROBE_TIMEOUT, child.wait())
+        .await
+        .map_err(|_| FleetError::Timeout("ssh StdinNull probe timed out".to_string()))??;
+
+    if status.code().is_none() {
+        return Err(FleetError::Ssh(format!(
+            "ssh StdinNull probe terminated without exit code ({status})"
+        )));
+    }
 
     let supported = status.success();
     cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(key, supported);
-    supported
+    Ok(supported)
 }
 
 fn ssh_exec_args(alias: &str, supports_stdin_null: bool) -> Vec<&str> {
@@ -269,7 +274,7 @@ async fn run_ssh_command(
 
     validate_ssh_alias(alias)?;
     let script = format_sh_stdin(command)?;
-    let supports_stdin_null = ssh_supports_stdin_null(ssh_bin).await;
+    let supports_stdin_null = ssh_supports_stdin_null(ssh_bin).await?;
     let mut cmd = tokio::process::Command::new(ssh_bin);
     apply_augmented_path(&mut cmd);
     cmd.args(ssh_exec_args(alias, supports_stdin_null))
@@ -324,7 +329,7 @@ async fn run_ssh_diff(
 ) -> Result<SshOutput, FleetError> {
     validate_ssh_alias(alias)?;
     let script = format_sh_stdin(command)?;
-    let supports_stdin_null = ssh_supports_stdin_null(ssh_bin).await;
+    let supports_stdin_null = ssh_supports_stdin_null(ssh_bin).await?;
     let mut cmd = tokio::process::Command::new(ssh_bin);
     apply_augmented_path(&mut cmd);
     cmd.args(ssh_exec_args(alias, supports_stdin_null));
@@ -368,7 +373,7 @@ pub(crate) async fn run_ssh_command_stream(
 
     validate_ssh_alias(alias)?;
     let script = format_sh_stdin(command)?;
-    let supports_stdin_null = ssh_supports_stdin_null(ssh_bin).await;
+    let supports_stdin_null = ssh_supports_stdin_null(ssh_bin).await?;
     let mut cmd = tokio::process::Command::new(ssh_bin);
     apply_augmented_path(&mut cmd);
     cmd.args(ssh_exec_args(alias, supports_stdin_null))
@@ -2326,6 +2331,136 @@ mod tests {
             vec!["-G -F /dev/null -o StdinNull=no localhost".to_string()],
             "probe must run exactly once per ssh_bin path even when unsupported"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_stdin_null_probe_inconclusive_failures_error_without_caching_or_exec() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pt-fleet-ssh-stdinnull-inconclusive-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let sentinel = dir.join("exec.sentinel");
+        let argv_log = dir.join("ssh.argv");
+        let fake_ssh = dir.join("ssh-signal");
+        let signal_script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "if [ \"$1\" = \"-G\" ]; then\n",
+                "  kill -TERM $$\n",
+                "fi\n",
+                "echo executed > '{sentinel}'\n",
+                "exit 0\n",
+            ),
+            sentinel = sentinel.display(),
+        );
+        std::fs::write(&fake_ssh, signal_script).expect("write signal ssh");
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod signal ssh");
+
+        // 1. Signal termination in the probe must fail across all exec paths without running ssh.
+        let cmd_err = run_ssh_command(fake_ssh.as_os_str(), "sig-host", "printf 'hi\\n'")
+            .await
+            .expect_err("run_ssh_command must fail when probe is killed by signal");
+        assert!(
+            matches!(cmd_err, FleetError::Ssh(_)),
+            "expected FleetError::Ssh from run_ssh_command, got: {cmd_err:?}"
+        );
+
+        let stream_err = run_ssh_command_stream(
+            fake_ssh.as_os_str(),
+            "sig-host",
+            "printf 'hi\\n'",
+            &mut |_| Ok(()),
+        )
+        .await
+        .expect_err("run_ssh_command_stream must fail when probe is killed by signal");
+        assert!(
+            matches!(stream_err, FleetError::Ssh(_)),
+            "expected FleetError::Ssh from run_ssh_command_stream, got: {stream_err:?}"
+        );
+
+        let diff_err = run_ssh_diff(fake_ssh.as_os_str(), "sig-host", "printf 'hi\\n'")
+            .await
+            .expect_err("run_ssh_diff must fail when probe is killed by signal");
+        assert!(
+            matches!(diff_err, FleetError::Ssh(_)),
+            "expected FleetError::Ssh from run_ssh_diff, got: {diff_err:?}"
+        );
+
+        assert!(
+            !sentinel.exists(),
+            "real ssh command must not run when StdinNull probe fails inconclusively"
+        );
+
+        // 2. Replace the same ssh_bin path with a working binary; the prior failure must not be cached.
+        let working_script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "if [ \"$1\" = \"-G\" ]; then\n",
+                "  exit 0\n",
+                "fi\n",
+                ": > '{argv_log}'\n",
+                "for arg in \"$@\"; do\n",
+                "  printf '%s\\n' \"$arg\" >> '{argv_log}'\n",
+                "done\n",
+                "exec /bin/sh -s\n",
+            ),
+            argv_log = argv_log.display(),
+        );
+        std::fs::write(&fake_ssh, &working_script).expect("overwrite with working ssh");
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod working ssh");
+
+        let expected_argv = "-T\n-o\nBatchMode=yes\n-o\nStdinNull=no\nsig-host\n/bin/sh\n-s\n";
+        let out = run_ssh_command(fake_ssh.as_os_str(), "sig-host", "printf 'recovered\\n'")
+            .await
+            .expect("subsequent call after fixing ssh binary must succeed");
+        assert_eq!(out.status, Some(0));
+        assert_eq!(out.stdout, "recovered\n");
+        assert_eq!(std::fs::read_to_string(&argv_log).unwrap(), expected_argv);
+
+        // 3. Spawn failure must also return FleetError::Spawn across all exec paths and remain uncached.
+        let missing_ssh = dir.join("ssh-missing");
+        let spawn_cmd_err = run_ssh_command(missing_ssh.as_os_str(), "sig-host", "true")
+            .await
+            .expect_err("run_ssh_command must fail when probe cannot spawn");
+        assert!(
+            matches!(spawn_cmd_err, FleetError::Spawn(_)),
+            "expected FleetError::Spawn, got: {spawn_cmd_err:?}"
+        );
+        let spawn_stream_err =
+            run_ssh_command_stream(missing_ssh.as_os_str(), "sig-host", "true", &mut |_| Ok(()))
+                .await
+                .expect_err("run_ssh_command_stream must fail when probe cannot spawn");
+        assert!(
+            matches!(spawn_stream_err, FleetError::Spawn(_)),
+            "expected FleetError::Spawn, got: {spawn_stream_err:?}"
+        );
+        let spawn_diff_err = run_ssh_diff(missing_ssh.as_os_str(), "sig-host", "true")
+            .await
+            .expect_err("run_ssh_diff must fail when probe cannot spawn");
+        assert!(
+            matches!(spawn_diff_err, FleetError::Spawn(_)),
+            "expected FleetError::Spawn, got: {spawn_diff_err:?}"
+        );
+
+        std::fs::write(&missing_ssh, &working_script).expect("create previously missing ssh");
+        std::fs::set_permissions(&missing_ssh, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod previously missing ssh");
+
+        let recovered = run_ssh_command(missing_ssh.as_os_str(), "sig-host", "printf 'spawn-ok\\n'")
+            .await
+            .expect("call after creating ssh binary must succeed");
+        assert_eq!(recovered.status, Some(0));
+        assert_eq!(recovered.stdout, "spawn-ok\n");
+        assert_eq!(std::fs::read_to_string(&argv_log).unwrap(), expected_argv);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

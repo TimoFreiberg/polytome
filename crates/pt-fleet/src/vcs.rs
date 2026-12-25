@@ -1115,7 +1115,7 @@ mod tests {
         let fake_ssh = dir.join("ssh");
         // Emit an unbounded stdout stream so a buffering implementation would hang or OOM.
         let script = format!(
-            "#!/bin/sh\necho $$ > '{tmp}'\nmv '{tmp}' '{pid}'\nexec yes 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n",
+            "#!/bin/sh\nif [ \"$1\" = \"-G\" ]; then exit 0; fi\necho $$ > '{tmp}'\nmv '{tmp}' '{pid}'\nexec yes 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n",
             tmp = pidtmp.display(),
             pid = pidfile.display(),
         );
