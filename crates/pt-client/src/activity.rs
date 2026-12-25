@@ -139,6 +139,7 @@ pub struct SessionActivityMachine {
     turn_order: HashMap<String, u64>,
     latest_turn_seq: Option<u64>,
     finalized_turns: HashSet<String>,
+    inferred_finalized_turns: HashMap<String, TurnOutcomeClass>,
     unread_completion: bool,
     unread_error: bool,
     acknowledged_error: Option<String>,
@@ -222,7 +223,8 @@ impl SessionActivityMachine {
             TurnOutcomeClass::Completed
         };
         if let Some(id) = self.active_turn_id.take().or(self.pending_outcome_turn_id.take()) {
-            self.finalized_turns.insert(id);
+            self.finalized_turns.insert(id.clone());
+            self.inferred_finalized_turns.insert(id, outcome.clone());
         }
         self.anonymous_turn_in_flight = false;
         self.pending_outcome_anonymous = false;
@@ -364,6 +366,7 @@ pub fn apply_activity_transition(
             machine.pending_outcome_turn_id = None;
             machine.pending_outcome_anonymous = false;
             machine.cancel_requested = false;
+            machine.inferred_finalized_turns.clear();
             machine.errors.turn = None;
             machine.errors.history = None;
             machine.errors.jobs = None;
@@ -473,6 +476,7 @@ pub fn apply_activity_transition(
                     machine.pending_outcome_turn_id = None;
                     machine.pending_outcome_anonymous = false;
                     machine.cancel_requested = false;
+                    machine.inferred_finalized_turns.clear();
                     machine.errors.clear(SessionErrorDomain::Turn);
                     machine.unread_completion = false;
                     machine.unread_error = false;
@@ -486,6 +490,7 @@ pub fn apply_activity_transition(
                 {
                     machine.anonymous_turn_in_flight = true;
                     machine.cancel_requested = false;
+                    machine.inferred_finalized_turns.clear();
                     machine.errors.clear(SessionErrorDomain::Turn);
                     machine.unread_completion = false;
                     machine.unread_error = false;
@@ -562,6 +567,7 @@ pub fn apply_activity_transition(
                 return *machine != before;
             }
             machine.cancel_requested = false;
+            machine.inferred_finalized_turns.clear();
             // New turn retires ONLY the previous turn's error and unread state;
             // non-turn error domains (history, jobs, resync, systemic) are preserved.
             machine.errors.clear(SessionErrorDomain::Turn);
@@ -576,6 +582,7 @@ pub fn apply_activity_transition(
                 return *machine != before;
             }
             machine.cancel_requested = false;
+            machine.inferred_finalized_turns.clear();
             machine.anonymous_turn_in_flight = true;
             machine.pending_outcome_turn_id = None;
             machine.pending_outcome_anonymous = false;
@@ -587,6 +594,18 @@ pub fn apply_activity_transition(
 
         ActivityTransition::TurnOutcome { turn_id, outcome } => {
             if turn_id.is_empty() {
+                return false;
+            }
+            // Allow a single authoritative outcome to promote or correct an inferred
+            // outcome for the same non-superseded turn without double-notifying.
+            if let Some(inferred_outcome) = machine.inferred_finalized_turns.remove(&turn_id) {
+                if machine.is_strictly_older_turn(&turn_id) || machine.turn_in_flight() {
+                    return false;
+                }
+                if inferred_outcome != outcome {
+                    machine.finish_turn(outcome);
+                    return true;
+                }
                 return false;
             }
             // Ignore duplicate outcomes for already-finalized turns.
@@ -1158,5 +1177,125 @@ mod tests {
         assert!(!m3.is_outcome_pending());
         assert!(!m3.turn_in_flight());
         assert!(m3.unread_completion());
+    }
+
+    #[test]
+    fn inferred_completion_can_be_corrected_once_by_authoritative_outcome() {
+        // Case A: Authoritative Failed after inferred Completed clears unread_completion
+        // and surfaces the error; a subsequent duplicate outcome is rejected.
+        let mut m = SessionActivityMachine::new();
+        m.apply(ActivityTransition::TurnStarted { turn_id: "t1".into() });
+        m.apply(ActivityTransition::TurnDisappearedWithoutOutcome);
+        assert_eq!(m.finalize_idle_turn(), Some(TurnOutcomeClass::Completed));
+        assert!(m.unread_completion());
+        assert!(!m.unread_error());
+
+        assert!(m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t1".into(),
+            outcome: TurnOutcomeClass::Failed {
+                message: "harness crash".into(),
+            },
+        }));
+        assert!(!m.unread_completion());
+        assert!(m.unread_error());
+        assert_eq!(m.error_domains().turn.as_deref(), Some("harness crash"));
+        assert!(!m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t1".into(),
+            outcome: TurnOutcomeClass::Completed,
+        }));
+        assert!(!m.unread_completion());
+        assert_eq!(m.error_domains().turn.as_deref(), Some("harness crash"));
+
+        // Case B: Authoritative Cancelled after inferred Completed clears unread_completion.
+        let mut m2 = SessionActivityMachine::new();
+        m2.apply(ActivityTransition::TurnStarted { turn_id: "t1".into() });
+        m2.apply(ActivityTransition::TurnDisappearedWithoutOutcome);
+        assert_eq!(m2.finalize_idle_turn(), Some(TurnOutcomeClass::Completed));
+        assert!(m2.unread_completion());
+
+        assert!(m2.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t1".into(),
+            outcome: TurnOutcomeClass::Cancelled,
+        }));
+        assert!(!m2.unread_completion());
+        assert!(!m2.unread_error());
+        assert!(!m2.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t1".into(),
+            outcome: TurnOutcomeClass::Failed {
+                message: "late duplicate".into(),
+            },
+        }));
+        assert!(!m2.unread_error());
+
+        // Case C: Authoritative Completed after inferred Completed promotes without
+        // double-notifying, and blocks any later correction.
+        let mut m3 = SessionActivityMachine::new();
+        m3.apply(ActivityTransition::TurnStarted { turn_id: "t1".into() });
+        m3.apply(ActivityTransition::TurnDisappearedWithoutOutcome);
+        assert_eq!(m3.finalize_idle_turn(), Some(TurnOutcomeClass::Completed));
+        m3.apply(ActivityTransition::SetUnread { unread: false });
+        assert!(!m3.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t1".into(),
+            outcome: TurnOutcomeClass::Completed,
+        }));
+        assert!(!m3.unread_completion());
+        assert!(!m3.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t1".into(),
+            outcome: TurnOutcomeClass::Failed {
+                message: "too late".into(),
+            },
+        }));
+        assert!(!m3.unread_error());
+
+        // Case D: Superseded inferred turn cannot overwrite a newer turn's state.
+        let mut m4 = SessionActivityMachine::new();
+        m4.apply(ActivityTransition::TurnStarted { turn_id: "t1".into() });
+        m4.apply(ActivityTransition::TurnDisappearedWithoutOutcome);
+        assert_eq!(m4.finalize_idle_turn(), Some(TurnOutcomeClass::Completed));
+        m4.apply(ActivityTransition::TurnStarted { turn_id: "t2".into() });
+        assert!(!m4.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t1".into(),
+            outcome: TurnOutcomeClass::Failed {
+                message: "stale failure".into(),
+            },
+        }));
+        assert_eq!(m4.active_turn_id(), Some("t2"));
+        assert!(m4.error_domains().turn.is_none());
+    }
+
+    #[test]
+    fn inferred_idle_after_authoritative_outcome_preserves_authoritative_state() {
+        for (outcome, expect_error) in [
+            (
+                TurnOutcomeClass::Failed {
+                    message: "harness crash".into(),
+                },
+                true,
+            ),
+            (TurnOutcomeClass::Cancelled, false),
+        ] {
+            let mut m = SessionActivityMachine::new();
+            m.apply(ActivityTransition::TurnStarted { turn_id: "t1".into() });
+            assert!(m.apply(ActivityTransition::TurnOutcome {
+                turn_id: "t1".into(),
+                outcome,
+            }));
+            m.apply(ActivityTransition::ReconcileBaseline {
+                finalized_turn_ids: vec!["t1".into()],
+                confirmed_outcomes: vec![],
+                active_turn_id: None,
+                anonymous_turn_in_flight: false,
+                systemic_error: None,
+            });
+            assert_eq!(m.finalize_idle_turn(), None);
+            assert!(!m.turn_in_flight());
+            assert!(!m.unread_completion());
+            assert_eq!(m.unread_error(), expect_error);
+            if expect_error {
+                assert_eq!(m.error_domains().turn.as_deref(), Some("harness crash"));
+            } else {
+                assert!(m.error_domains().turn.is_none());
+            }
+        }
     }
 }
