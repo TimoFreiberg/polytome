@@ -1491,6 +1491,21 @@ impl Inner {
         }
     }
 
+    fn matching_reap_diagnostic_entry(
+        &self,
+        session_key: &str,
+        daemon_sig: &Option<String>,
+        instance_token: Option<u64>,
+    ) -> Option<ReapDiagnosticEntry> {
+        let token = instance_token?;
+        self.reap_diagnostics.lock().ok().and_then(|diags| {
+            diags
+                .get(session_key)
+                .filter(|entry| entry.matches_instance(daemon_sig, token))
+                .cloned()
+        })
+    }
+
     pub(crate) fn get_reload_status(&self, session_key: &str) -> Option<SessionReloadStatus> {
         self.reload_states
             .lock()
@@ -4335,17 +4350,49 @@ fn reap_instance_matches_runtime(
         })
 }
 
+fn strip_reap_message<'a>(
+    current: Option<&'a str>,
+    previous_reap: Option<&str>,
+) -> Option<&'a str> {
+    let current = current.filter(|s| !s.is_empty())?;
+    let Some(prev) = previous_reap.filter(|s| !s.is_empty()) else {
+        return Some(current);
+    };
+    if current == prev {
+        return None;
+    }
+    if let Some(prefix) = current.strip_suffix(prev) {
+        if let Some(base) = prefix.strip_suffix("; ") {
+            return (!base.is_empty()).then_some(base);
+        }
+    }
+    Some(current)
+}
+
+fn compose_discreet_error(base: Option<&str>, reap_msg: Option<&str>) -> Option<String> {
+    match (
+        base.filter(|s| !s.is_empty()),
+        reap_msg.filter(|s| !s.is_empty()),
+    ) {
+        (Some(base), Some(reap)) => Some(format!("{base}; {reap}")),
+        (Some(base), None) => Some(base.to_string()),
+        (None, Some(reap)) => Some(reap.to_string()),
+        (None, None) => None,
+    }
+}
+
 fn apply_reap_diagnostic_update(
     discreet_error: &mut Option<String>,
     update: &ReapDiagnosticUpdate,
 ) -> bool {
-    let should_replace = match (&*discreet_error, &update.previous_message) {
-        (None, _) => true,
-        (Some(current), Some(previous)) => current == previous,
-        (Some(_), None) => false,
-    };
-    if should_replace && *discreet_error != update.new_message {
-        *discreet_error = update.new_message.clone();
+    let base = strip_reap_message(
+        discreet_error.as_deref(),
+        update.previous_message.as_deref(),
+    )
+    .map(str::to_string);
+    let next = compose_discreet_error(base.as_deref(), update.new_message.as_deref());
+    if *discreet_error != next {
+        *discreet_error = next;
         true
     } else {
         false
@@ -4875,17 +4922,23 @@ async fn sweep_idle_local_daemons(inner: &Arc<Inner>) -> usize {
                             rt,
                         ) {
                             inner.record_session_busy(&candidate.session_key);
-                            let surfaced = inner
-                                .record_reap_diagnostic(
-                                    &candidate.session_key,
-                                    &candidate.daemon_sig,
-                                    candidate.managed.instance_token,
-                                    ReapDiagnosticKind::UnconfirmedShutdown,
-                                    &message,
-                                )
-                                .and_then(|update| update.new_message)
-                                .unwrap_or(message);
-                            rt.summary.activity.discreet_error = Some(surfaced);
+                            if let Some(update) = inner.record_reap_diagnostic(
+                                &candidate.session_key,
+                                &candidate.daemon_sig,
+                                candidate.managed.instance_token,
+                                ReapDiagnosticKind::UnconfirmedShutdown,
+                                &message,
+                            ) {
+                                apply_reap_diagnostic_update(
+                                    &mut rt.summary.activity.discreet_error,
+                                    &update,
+                                );
+                            } else {
+                                rt.summary.activity.discreet_error = compose_discreet_error(
+                                    rt.summary.activity.discreet_error.as_deref(),
+                                    Some(message.as_str()),
+                                );
+                            }
                             rt.summary.archive_risk = ArchiveRiskSummary {
                                 requires_double_confirm: true,
                                 at_risk_items: vec![format!("shutdown unconfirmed ({detail})")],
@@ -4920,17 +4973,23 @@ async fn sweep_idle_local_daemons(inner: &Arc<Inner>) -> usize {
                             rt,
                         ) {
                             inner.record_session_busy(&candidate.session_key);
-                            let surfaced = inner
-                                .record_reap_diagnostic(
-                                    &candidate.session_key,
-                                    &candidate.daemon_sig,
-                                    candidate.managed.instance_token,
-                                    ReapDiagnosticKind::UnconfirmedShutdown,
-                                    &message,
-                                )
-                                .and_then(|update| update.new_message)
-                                .unwrap_or(message);
-                            rt.summary.activity.discreet_error = Some(surfaced);
+                            if let Some(update) = inner.record_reap_diagnostic(
+                                &candidate.session_key,
+                                &candidate.daemon_sig,
+                                candidate.managed.instance_token,
+                                ReapDiagnosticKind::UnconfirmedShutdown,
+                                &message,
+                            ) {
+                                apply_reap_diagnostic_update(
+                                    &mut rt.summary.activity.discreet_error,
+                                    &update,
+                                );
+                            } else {
+                                rt.summary.activity.discreet_error = compose_discreet_error(
+                                    rt.summary.activity.discreet_error.as_deref(),
+                                    Some(message.as_str()),
+                                );
+                            }
                             rt.summary.archive_risk = ArchiveRiskSummary {
                                 requires_double_confirm: true,
                                 at_risk_items: vec![format!("shutdown unconfirmed ({detail})")],
@@ -5225,7 +5284,7 @@ async fn commit_scope_and_collect_polls(
             inner.clear_reap_tracking(key);
             inner.clear_reap_diagnostic(key);
         }
-        for (key, rt) in &fleet.sessions {
+        for (key, rt) in &mut fleet.sessions {
             if rt.ssh_alias.is_some() {
                 continue;
             }
@@ -5237,12 +5296,25 @@ async fn commit_scope_and_collect_polls(
                 None
             };
             if let Some(inst) = managed_live {
+                let current_sig = daemon_signature(rt);
                 inner.ensure_live_reap_tracking(key, invalidated_keys.contains(key));
                 inner.clear_reap_diagnostic_if_mismatched(
                     key,
-                    &daemon_signature(rt),
+                    &current_sig,
                     inst.instance_token,
                 );
+                if let Some(reap_diag) = inner
+                    .matching_reap_diagnostic_entry(key, &current_sig, Some(inst.instance_token))
+                    .and_then(|entry| entry.formatted_message())
+                {
+                    let base = strip_reap_message(
+                        rt.summary.activity.discreet_error.as_deref(),
+                        Some(reap_diag.as_str()),
+                    )
+                    .map(str::to_string);
+                    rt.summary.activity.discreet_error =
+                        compose_discreet_error(base.as_deref(), Some(reap_diag.as_str()));
+                }
                 if is_activity_busy(&rt.summary.activity) {
                     inner.record_session_busy(key);
                 }
@@ -5378,15 +5450,35 @@ async fn run_polls_and_apply(
                     .filter(|item| item.starts_with("shutdown unconfirmed ("))
                     .cloned()
                     .collect();
-                let previous_error = rt.summary.activity.discreet_error.clone();
+                let current_sig = daemon_signature(rt);
+                let current_token = inner
+                    .managed_local_instance(&outcome.session_key)
+                    .filter(|inst| managed_instance_matches_runtime(inst, rt))
+                    .map(|inst| inst.instance_token);
+                let reap_entry = inner.matching_reap_diagnostic_entry(
+                    &outcome.session_key,
+                    &current_sig,
+                    current_token,
+                );
+                let reap_diag = reap_entry
+                    .as_ref()
+                    .and_then(ReapDiagnosticEntry::formatted_message);
+                let has_reap_shutdown_warning = reap_entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.shutdown_warning.is_some());
+                let previous_base_error = strip_reap_message(
+                    rt.summary.activity.discreet_error.as_deref(),
+                    reap_diag.as_deref(),
+                )
+                .map(str::to_string);
                 if is_activity_busy(&outcome.activity) {
                     inner.record_session_busy(&outcome.session_key);
                 }
                 rt.summary.activity = outcome.activity;
                 rt.summary.archive_risk = outcome.archive_risk;
                 if !unconfirmed_items.is_empty() {
-                    if rt.summary.activity.discreet_error.is_none() {
-                        rt.summary.activity.discreet_error = previous_error;
+                    if rt.summary.activity.discreet_error.is_none() && !has_reap_shutdown_warning {
+                        rt.summary.activity.discreet_error = previous_base_error;
                     }
                     rt.summary.archive_risk.requires_double_confirm = true;
                     for item in unconfirmed_items {
@@ -5395,29 +5487,10 @@ async fn run_polls_and_apply(
                         }
                     }
                 }
-                if rt.summary.activity.discreet_error.is_none() {
-                    let current_sig = daemon_signature(rt);
-                    let current_token = inner
-                        .managed_local_instance(&outcome.session_key)
-                        .filter(|inst| managed_instance_matches_runtime(inst, rt))
-                        .map(|inst| inst.instance_token);
-                    if let Some(reap_diag) = inner
-                        .reap_diagnostics
-                        .lock()
-                        .ok()
-                        .and_then(|diags| {
-                            diags
-                                .get(&outcome.session_key)
-                                .filter(|entry| {
-                                    entry.daemon_sig == current_sig
-                                        && Some(entry.instance_token) == current_token
-                                })
-                                .and_then(ReapDiagnosticEntry::formatted_message)
-                        })
-                    {
-                        rt.summary.activity.discreet_error = Some(reap_diag);
-                    }
-                }
+                rt.summary.activity.discreet_error = compose_discreet_error(
+                    rt.summary.activity.discreet_error.as_deref(),
+                    reap_diag.as_deref(),
+                );
             }
         }
         if updated {
@@ -24249,5 +24322,269 @@ mod tests {
         drop(core);
         handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn auto_reap_composes_unrelated_error_with_shutdown_warning_and_probe_diagnostic() {
+        // Part 1: Unconfirmed shutdown -> intervening unrelated poll error -> /tui-attachment
+        // unknown field (`future_lease_mode`) -> clean verification retires ONLY the probe
+        // diagnostic while keeping both the unrelated error and the unconfirmed shutdown warning.
+        {
+            let (tmp, core, handle, session_key) = setup_reap_test_core(
+                "0reapcomp1",
+                Duration::from_millis(40),
+                Duration::from_secs(60),
+            )
+            .await;
+
+            handle
+                .controller()
+                .set_terminate_behavior(pt_sim::SimTerminateBehavior::Ignore);
+
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+            assert!(
+                core.idle_reap_diagnostic(&session_key)
+                    .is_some_and(|d| d.contains("idle auto-reap failed")),
+                "unconfirmed shutdown failure should be recorded"
+            );
+
+            // Trigger an intervening unrelated poll error via a failed turn + fleet refresh poll.
+            handle
+                .controller()
+                .run_scripted_turn(pt_sim::ScriptedTurn::new().with_outcome("failed"));
+            refresh_local_fleet(&core.inner, true)
+                .await
+                .expect("refresh after failed turn");
+
+            let boot_after_poll = core.rpc(json!({ "type": "get_bootstrap" })).await;
+            assert_eq!(boot_after_poll["ok"], json!(true));
+            let discreet_after_poll = boot_after_poll["data"]["sessions"]
+                .as_array()
+                .expect("sessions array")
+                .iter()
+                .find(|s| s["session_key"] == json!(session_key))
+                .expect("session present")["activity"]["discreet_error"]
+                .as_str()
+                .expect("discreet_error present after poll");
+            assert!(
+                discreet_after_poll.contains("Turn failed")
+                    && discreet_after_poll.contains("idle auto-reap failed"),
+                "poll must compose unrelated error and unconfirmed shutdown warning: {discreet_after_poll}"
+            );
+
+            // Now introduce an unknown wire field on /tui-attachment and run a sweep.
+            let mut events = core.subscribe();
+            let mut extra = BTreeMap::new();
+            extra.insert("future_lease_mode".to_string(), json!("shared"));
+            handle.controller().set_tui_attachment_extra_fields(extra);
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+
+            let event_discreet = tokio::time::timeout(Duration::from_millis(200), async {
+                while let Ok(ev) = events.recv().await {
+                    if ev["type"] == json!("sessions_updated") {
+                        if let Some(err) = ev["sessions"]
+                            .as_array()
+                            .and_then(|arr| {
+                                arr.iter().find(|s| s["session_key"] == json!(session_key))
+                            })
+                            .and_then(|s| s["activity"]["discreet_error"].as_str())
+                        {
+                            return Some(err.to_string());
+                        }
+                    }
+                }
+                None
+            })
+            .await
+            .ok()
+            .flatten()
+            .expect("probe diagnostic alongside unrelated error must emit sessions_updated");
+            assert!(
+                event_discreet.contains("Turn failed")
+                    && event_discreet.contains("idle auto-reap failed")
+                    && event_discreet.contains("future_lease_mode"),
+                "sessions_updated payload must compose unrelated error, shutdown warning, and probe diagnostic: {event_discreet}"
+            );
+
+            let boot_during_probe = core.rpc(json!({ "type": "get_bootstrap" })).await;
+            assert_eq!(boot_during_probe["ok"], json!(true));
+            let discreet_during_probe = boot_during_probe["data"]["sessions"]
+                .as_array()
+                .expect("sessions array")
+                .iter()
+                .find(|s| s["session_key"] == json!(session_key))
+                .expect("session present")["activity"]["discreet_error"]
+                .as_str()
+                .expect("discreet_error present during probe failure");
+            assert!(
+                discreet_during_probe.contains("Turn failed")
+                    && discreet_during_probe.contains("idle auto-reap failed")
+                    && discreet_during_probe.contains("future_lease_mode"),
+                "bootstrap discreet_error must compose unrelated error, shutdown warning, and probe diagnostic: {discreet_during_probe}"
+            );
+
+            // Re-running a fleet refresh poll must keep the exact same composition without
+            // duplicating or dropping any part.
+            refresh_local_fleet(&core.inner, true)
+                .await
+                .expect("refresh during active probe diagnostic");
+            let boot_after_repoll = core.rpc(json!({ "type": "get_bootstrap" })).await;
+            let discreet_after_repoll = boot_after_repoll["data"]["sessions"]
+                .as_array()
+                .expect("sessions array")
+                .iter()
+                .find(|s| s["session_key"] == json!(session_key))
+                .expect("session present")["activity"]["discreet_error"]
+                .as_str()
+                .expect("discreet_error present after re-poll");
+            assert_eq!(
+                discreet_after_repoll, discreet_during_probe,
+                "re-poll must preserve exact composed discreet_error without duplication"
+            );
+
+            // Clear the unknown field and attach a TUI so clean verification retires ONLY the
+            // probe diagnostic.
+            handle
+                .controller()
+                .set_tui_attachment_extra_fields(BTreeMap::new());
+            handle
+                .controller()
+                .set_tui_attachment(Some(pt_wire::TuiAttachmentSnapshot {
+                    active_pid: 4242,
+                    active_process_start_token: Some(99),
+                    active_terminal_label: Some("ttys003".to_string()),
+                    expires_at: "2099-01-01T00:00:00Z".to_string(),
+                    last_seen_at: "2026-12-25T00:00:00Z".to_string(),
+                    unknown_fields: BTreeMap::new(),
+                }));
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+
+            let boot_after_clear = core.rpc(json!({ "type": "get_bootstrap" })).await;
+            assert_eq!(boot_after_clear["ok"], json!(true));
+            let discreet_after_clear = boot_after_clear["data"]["sessions"]
+                .as_array()
+                .expect("sessions array")
+                .iter()
+                .find(|s| s["session_key"] == json!(session_key))
+                .expect("session present")["activity"]["discreet_error"]
+                .as_str()
+                .expect("discreet_error must remain set after clean verification");
+            assert!(
+                discreet_after_clear.contains("Turn failed")
+                    && discreet_after_clear.contains("idle auto-reap failed")
+                    && !discreet_after_clear.contains("future_lease_mode"),
+                "clean verification must remove ONLY probe diagnostic while keeping unrelated error and shutdown warning: {discreet_after_clear}"
+            );
+
+            drop(core);
+            handle.shutdown().await;
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        // Part 2: First-time probe failure with an existing unrelated error surfaces immediately
+        // in both sessions_updated and get_bootstrap.
+        {
+            let (tmp, core, handle, session_key) = setup_reap_test_core(
+                "0reapcomp2",
+                Duration::from_millis(40),
+                Duration::from_secs(60),
+            )
+            .await;
+
+            handle
+                .controller()
+                .run_scripted_turn(pt_sim::ScriptedTurn::new().with_outcome("failed"));
+            refresh_local_fleet(&core.inner, true)
+                .await
+                .expect("refresh after failed turn");
+
+            let mut events = core.subscribe();
+            let mut extra = BTreeMap::new();
+            extra.insert("future_lease_mode".to_string(), json!("exclusive"));
+            handle.controller().set_tui_attachment_extra_fields(extra);
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+
+            let event_discreet = tokio::time::timeout(Duration::from_millis(200), async {
+                while let Ok(ev) = events.recv().await {
+                    if ev["type"] == json!("sessions_updated") {
+                        if let Some(err) = ev["sessions"]
+                            .as_array()
+                            .and_then(|arr| {
+                                arr.iter().find(|s| s["session_key"] == json!(session_key))
+                            })
+                            .and_then(|s| s["activity"]["discreet_error"].as_str())
+                        {
+                            return Some(err.to_string());
+                        }
+                    }
+                }
+                None
+            })
+            .await
+            .ok()
+            .flatten()
+            .expect("first-time probe failure with existing unrelated error must emit sessions_updated");
+            assert!(
+                event_discreet.contains("Turn failed")
+                    && event_discreet.contains("future_lease_mode"),
+                "sessions_updated must expose both existing unrelated error and first-time probe diagnostic: {event_discreet}"
+            );
+
+            let boot = core.rpc(json!({ "type": "get_bootstrap" })).await;
+            assert_eq!(boot["ok"], json!(true));
+            let discreet_error = boot["data"]["sessions"]
+                .as_array()
+                .expect("sessions array")
+                .iter()
+                .find(|s| s["session_key"] == json!(session_key))
+                .expect("session present")["activity"]["discreet_error"]
+                .as_str()
+                .expect("discreet_error present");
+            assert!(
+                discreet_error.contains("Turn failed")
+                    && discreet_error.contains("future_lease_mode"),
+                "bootstrap must expose both existing unrelated error and first-time probe diagnostic: {discreet_error}"
+            );
+
+            // Clean verification removes ONLY the probe diagnostic while leaving the unrelated error.
+            handle
+                .controller()
+                .set_tui_attachment_extra_fields(BTreeMap::new());
+            handle
+                .controller()
+                .set_tui_attachment(Some(pt_wire::TuiAttachmentSnapshot {
+                    active_pid: 4242,
+                    active_process_start_token: Some(99),
+                    active_terminal_label: Some("ttys004".to_string()),
+                    expires_at: "2099-01-01T00:00:00Z".to_string(),
+                    last_seen_at: "2026-12-25T00:00:00Z".to_string(),
+                    unknown_fields: BTreeMap::new(),
+                }));
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+
+            let boot_after_clear = core.rpc(json!({ "type": "get_bootstrap" })).await;
+            let discreet_after_clear = boot_after_clear["data"]["sessions"]
+                .as_array()
+                .expect("sessions array")
+                .iter()
+                .find(|s| s["session_key"] == json!(session_key))
+                .expect("session present")["activity"]["discreet_error"]
+                .as_str()
+                .expect("unrelated error must remain after clean verification");
+            assert!(
+                discreet_after_clear.contains("Turn failed")
+                    && !discreet_after_clear.contains("future_lease_mode"),
+                "clean verification must remove ONLY probe diagnostic while keeping unrelated error: {discreet_after_clear}"
+            );
+
+            drop(core);
+            handle.shutdown().await;
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 }
