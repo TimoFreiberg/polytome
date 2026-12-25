@@ -245,6 +245,31 @@ fn try_deleted_workspace_fallback(
     })
 }
 
+/// Options controlling transcript link resolution behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolveTranscriptOptions {
+    pub literal: bool,
+    /// Allow resolving existing absolute paths outside `project_root` (local host only).
+    /// Must be `false` for remote helpers whose `HostFs` read path rejects absolute paths.
+    pub allow_external_absolute: bool,
+}
+
+impl ResolveTranscriptOptions {
+    pub const fn local(literal: bool) -> Self {
+        Self {
+            literal,
+            allow_external_absolute: true,
+        }
+    }
+
+    pub const fn remote(literal: bool) -> Self {
+        Self {
+            literal,
+            allow_external_absolute: false,
+        }
+    }
+}
+
 struct ResolveCtx<'a> {
     canon_root: &'a Path,
     raw_root: &'a Path,
@@ -255,6 +280,7 @@ struct ResolveCtx<'a> {
     cwd_rel: Option<&'a str>,
     cwd_ws: Option<&'a str>,
     literal: bool,
+    allow_external_absolute: bool,
 }
 
 /// Resolve a batch of transcript link candidates against a host's project root and session evidence.
@@ -266,6 +292,28 @@ pub async fn resolve_transcript_paths(
     prompt_id: Option<&str>,
     candidates: &[String],
     literal: bool,
+) -> Result<ResolveTranscriptPathsResponse, HostFsError> {
+    resolve_transcript_paths_with_options(
+        host_id,
+        project_root,
+        evidence,
+        turn_index,
+        prompt_id,
+        candidates,
+        ResolveTranscriptOptions::local(literal),
+    )
+    .await
+}
+
+/// Resolve a batch of transcript link candidates with explicit resolution options.
+pub async fn resolve_transcript_paths_with_options(
+    host_id: &str,
+    project_root: &Path,
+    evidence: &[EvidenceEntry],
+    turn_index: Option<u64>,
+    prompt_id: Option<&str>,
+    candidates: &[String],
+    options: ResolveTranscriptOptions,
 ) -> Result<ResolveTranscriptPathsResponse, HostFsError> {
     if host_id != "local" {
         return Err(HostFsError::UnsupportedRemote(host_id.to_string()));
@@ -280,7 +328,7 @@ pub async fn resolve_transcript_paths(
     if !canon_root.is_dir() {
         return Err(HostFsError::NotADirectory(project_root.display().to_string()));
     }
-    let catalog_entries = if literal {
+    let catalog_entries = if options.literal {
         Vec::new()
     } else {
         host_fs_for_host(host_id)
@@ -288,7 +336,7 @@ pub async fn resolve_transcript_paths(
             .await?
             .entries
     };
-    let cwd_rel = if literal {
+    let cwd_rel = if options.literal {
         None
     } else {
         turn_cwd_rel(&canon_root, project_root, evidence, turn_index)
@@ -307,7 +355,8 @@ pub async fn resolve_transcript_paths(
         prompt_id,
         cwd_rel: cwd_rel.as_deref(),
         cwd_ws,
-        literal,
+        literal: options.literal,
+        allow_external_absolute: options.allow_external_absolute,
     };
     let matches = candidates.iter().map(|raw| resolve_one(&ctx, raw)).collect();
     Ok(ResolveTranscriptPathsResponse { matches })
@@ -374,22 +423,24 @@ fn resolve_one(ctx: &ResolveCtx<'_>, raw: &str) -> ResolvedTranscriptPath {
                 retained_diff_preview: preview,
             };
         }
-        let abs_candidate = Path::new(&parsed.path);
-        if !abs_candidate.components().any(|c| matches!(c, Component::ParentDir)) {
-            if let Ok(canon) = std::fs::canonicalize(abs_candidate) {
-                let is_credential = canon.components().any(|c| match c {
-                    Component::Normal(name) => name
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case("credential.json"),
-                    _ => false,
-                });
-                if canon.is_file() && !is_credential {
-                    let abs_str = canon.to_string_lossy().into_owned();
-                    return resolved(
-                        raw,
-                        Some(make_target(abs_str, canon, line, col, FileLinkSource::Explicit, None)),
-                        Vec::new(),
-                    );
+        if ctx.allow_external_absolute {
+            let abs_candidate = Path::new(&parsed.path);
+            if !abs_candidate.components().any(|c| matches!(c, Component::ParentDir)) {
+                if let Ok(canon) = std::fs::canonicalize(abs_candidate) {
+                    let is_credential = canon.components().any(|c| match c {
+                        Component::Normal(name) => name
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case("credential.json"),
+                        _ => false,
+                    });
+                    if canon.is_file() && !is_credential {
+                        let abs_str = canon.to_string_lossy().into_owned();
+                        return resolved(
+                            raw,
+                            Some(make_target(abs_str, canon, line, col, FileLinkSource::Explicit, None)),
+                            Vec::new(),
+                        );
+                    }
                 }
             }
         }
@@ -1036,5 +1087,85 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn remote_mode_disables_out_of_root_absolute_fallback_while_preserving_in_root_targets() {
+        let root = temp_repo("remote-abs-guard");
+        let outside = std::env::temp_dir().join(format!("pt-file-links-remote-out-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_md = outside.join("report.md");
+        std::fs::write(&outside_md, "# outside\n").unwrap();
+
+        let canon_root = std::fs::canonicalize(&root).unwrap();
+        let in_root_abs = canon_root.join("src/long_file.ts");
+        let in_root_with_line = format!("{}:10:2", in_root_abs.display());
+        let outside_str = outside_md.to_string_lossy().into_owned();
+
+        // Non-literal remote mode: rejects out-of-root absolute file, keeps in-root relative target.
+        let remote_non_lit = resolve_transcript_paths_with_options(
+            "local",
+            &root,
+            &[],
+            None,
+            None,
+            &[outside_str.clone(), in_root_with_line],
+            ResolveTranscriptOptions::remote(false),
+        )
+        .await
+        .unwrap();
+        assert!(
+            remote_non_lit.matches[0].best.is_none(),
+            "remote non-literal mode must not resolve out-of-root absolute paths"
+        );
+        let in_root_best = remote_non_lit.matches[1]
+            .best
+            .as_ref()
+            .expect("in-root absolute path must resolve remotely");
+        assert_eq!(in_root_best.rel_path, "src/long_file.ts");
+        assert_eq!((in_root_best.line, in_root_best.col), (Some(10), Some(2)));
+
+        // Literal remote mode: rejects out-of-root absolute file, keeps in-root relative target.
+        let remote_lit = resolve_transcript_paths_with_options(
+            "local",
+            &root,
+            &[],
+            None,
+            None,
+            &[outside_str.clone(), in_root_abs.to_string_lossy().into_owned()],
+            ResolveTranscriptOptions::remote(true),
+        )
+        .await
+        .unwrap();
+        assert!(
+            remote_lit.matches[0].best.is_none(),
+            "remote literal mode must not resolve out-of-root absolute paths"
+        );
+        let in_root_lit_best = remote_lit.matches[1]
+            .best
+            .as_ref()
+            .expect("in-root literal absolute path must resolve remotely");
+        assert_eq!(in_root_lit_best.rel_path, "src/long_file.ts");
+        assert_eq!((in_root_lit_best.line, in_root_lit_best.col), (None, None));
+
+        // Local mode still resolves external absolute paths unchanged.
+        let local_res = resolve_transcript_paths(
+            "local",
+            &root,
+            &[],
+            None,
+            None,
+            &[outside_str],
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            local_res.matches[0].best.is_some(),
+            "local mode must still resolve external absolute files"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

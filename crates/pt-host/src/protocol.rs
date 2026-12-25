@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex};
 use pt_bridge::{
     AppendPromptHistoryResponse, ArtifactEntry, ConfigWatcherStatus, EvidenceEntry, FsCatalogResponse,
     FsEntry, FsListResponse, FsReadImageResponse, FsReadResponse, FsWatchEvent, FsWatchResponse,
-    FsWriteResponse, PromptHistoryResponse, ResolveTranscriptPathsResponse, TerminalAttachResponse,
-    TerminalInfo,
+    FsWriteResponse, PromptHistoryResponse, ResolveTranscriptPathsResponse,
+    SearchSessionFilesResponse, TerminalAttachResponse, TerminalInfo,
 };
 use pt_fleet::HostFsError;
 use serde::{Deserialize, Serialize};
@@ -417,6 +417,12 @@ pub enum HelperWireError {
         max_bytes: u64,
         message: String,
     },
+    #[error("response payload ({length} bytes) exceeds maximum frame size ({max_bytes} bytes): {message}")]
+    FrameTooLarge {
+        length: u64,
+        max_bytes: u64,
+        message: String,
+    },
     #[error("unsupported image format: {message}")]
     UnsupportedImageFormat { message: String },
     #[error("unsupported operation: {message}")]
@@ -502,6 +508,10 @@ impl HelperWireError {
             Self::FileTooLarge {
                 size, max_bytes, ..
             } => HostFsError::FileTooLarge { size, max_bytes },
+            Self::FrameTooLarge { message, .. } => HostFsError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                message,
+            )),
             Self::UnsupportedImageFormat { message } => HostFsError::UnsupportedImageFormat(message),
             Self::Unsupported { message } => HostFsError::UnsupportedRemote(message),
             other => HostFsError::Io(std::io::Error::other(other.to_string())),
@@ -638,6 +648,14 @@ pub enum ControlRequest {
         root: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_entries: Option<usize>,
+    },
+    FsSearchProjectFiles {
+        root: String,
+        query: String,
+        #[serde(default)]
+        include_ignored: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
     },
     ResolveTranscriptPaths {
         project_root: String,
@@ -868,6 +886,7 @@ pub enum ControlResponse {
     FsReadImage(FsReadImageResponse),
     FsWriteTextCas(FsWriteResponse),
     FsCatalog(FsCatalogResponse),
+    FsSearchProjectFiles(SearchSessionFilesResponse),
     ResolveTranscriptPaths(ResolveTranscriptPathsResponse),
 
     // --- File Watching ---
@@ -1055,6 +1074,11 @@ impl FrameWriter {
             max_frame_bytes,
         };
         (fw, handle)
+    }
+
+    /// Maximum payload bytes allowed per outbound frame.
+    pub fn max_frame_bytes(&self) -> usize {
+        self.max_frame_bytes
     }
 
     /// Enqueue a high-priority frame (control RPC, cancel, window update, or event).

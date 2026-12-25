@@ -601,6 +601,12 @@ export function FileTree(p: {
     void req
       .then((res) => {
         if (params.seq !== filterSeq) return;
+        if (res?.unavailable) {
+          setFilterError(res.unavailable_reason || "File search is unavailable on this host");
+          setFilterResults([]);
+          setFilterStatus("error");
+          return;
+        }
         if (!Array.isArray(res?.entries)) {
           setFilterResults(null);
           setFilterStatus("ready");

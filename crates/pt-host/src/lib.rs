@@ -10,6 +10,7 @@ pub mod file_links;
 pub mod helper_client;
 pub mod helper_install;
 pub mod helper_manifest;
+pub mod project_search;
 pub mod prompt_history;
 pub mod protocol;
 pub mod pty;
@@ -23,9 +24,10 @@ pub use artifact_policy::{
     ArtifactResolutionRequest, ResolvedArtifact, SubassetError, MAX_ARTIFACT_BYTES,
 };
 pub use config_watch::{ConfigWatcherHandle, DEFAULT_CONFIG_WATCH_DEBOUNCE};
+pub use file_links::ResolveTranscriptOptions;
 pub use helper_client::{
     HelperClient, HelperClientConfig, HelperClientError, HelperConnectionError, InFlightRequest,
-    InboundStream,
+    InboundStream, DEFAULT_HELPER_CONNECT_TIMEOUT, DEFAULT_HELPER_RPC_TIMEOUT,
 };
 pub use helper_install::{
     format_helper_binary_name, install_remote_helper, parse_helper_binary_name,

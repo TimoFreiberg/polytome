@@ -20,8 +20,9 @@ use pt_bridge::{
 };
 use pt_fleet::{FleetError, HostFsError, SshRunner};
 use pt_host::{
-    ControlRequest, ControlResponse, HelperClient, HelperClientError, HelperEvent, HelperWireError,
-    ProtocolError, PtyError, ScrollbackRing, StreamHub, WatcherError, DEFAULT_SCROLLBACK_BYTES,
+    ControlRequest, ControlResponse, HelperClient, HelperClientConfig, HelperClientError,
+    HelperEvent, HelperWireError, ProtocolError, PtyError, ScrollbackRing, StreamHub, WatcherError,
+    DEFAULT_HELPER_CONNECT_TIMEOUT, DEFAULT_HELPER_RPC_TIMEOUT, DEFAULT_SCROLLBACK_BYTES,
     HELPER_PROTOCOL_VERSION,
 };
 use thiserror::Error;
@@ -564,6 +565,21 @@ impl ArchivedRemotePtys {
 // Per-Host Helper Manager (H4 / H5 / H6 / H7)
 // ============================================================================
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HelperManagerTimeouts {
+    pub(crate) connect: Duration,
+    pub(crate) rpc: Duration,
+}
+
+impl Default for HelperManagerTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: DEFAULT_HELPER_CONNECT_TIMEOUT,
+            rpc: DEFAULT_HELPER_RPC_TIMEOUT,
+        }
+    }
+}
+
 #[derive(Default)]
 struct HostHelperSlot {
     client: Option<HelperClient>,
@@ -593,6 +609,7 @@ struct RemoteWatchRegistry {
 pub(crate) struct HelperManager {
     ssh_runner: Arc<dyn SshRunner>,
     streams: StreamHub,
+    timeouts: HelperManagerTimeouts,
     slots: StdMutex<HashMap<String, Arc<AsyncMutex<HostHelperSlot>>>>,
     live_clients: StdMutex<HashMap<String, HelperClient>>,
     event_tasks: StdMutex<HashMap<String, JoinHandle<()>>>,
@@ -603,10 +620,19 @@ pub(crate) struct HelperManager {
 
 impl HelperManager {
     pub(crate) fn new(ssh_runner: Arc<dyn SshRunner>, streams: StreamHub) -> Self {
+        Self::with_timeouts(ssh_runner, streams, HelperManagerTimeouts::default())
+    }
+
+    pub(crate) fn with_timeouts(
+        ssh_runner: Arc<dyn SshRunner>,
+        streams: StreamHub,
+        timeouts: HelperManagerTimeouts,
+    ) -> Self {
         let remote_ptys = Arc::new(RemotePtyRegistry::new(streams.clone()));
         Self {
             ssh_runner,
             streams,
+            timeouts,
             slots: StdMutex::new(HashMap::new()),
             live_clients: StdMutex::new(HashMap::new()),
             event_tasks: StdMutex::new(HashMap::new()),
@@ -656,22 +682,35 @@ impl HelperManager {
         cfg: &SshHostConfig,
     ) -> Result<(HelperClient, RemoteHelperEnvInfo), HelperConnectError> {
         let script = helper_launch_script();
-        let stream = self
-            .ssh_runner
-            .spawn_exec_stream(&cfg.alias, &script)
-            .await
-            .map_err(|err| match err {
-                FleetError::Ssh(msg) if msg.contains("duplex exec stream not supported") => {
-                    HelperConnectError::UnsupportedTransport(host_id.to_string())
-                }
-                other => HelperConnectError::Transport {
-                    host_id: host_id.to_string(),
-                    message: other.to_string(),
-                },
-            })?;
+        let stream = tokio::time::timeout(
+            self.timeouts.connect,
+            self.ssh_runner.spawn_exec_stream(&cfg.alias, &script),
+        )
+        .await
+        .map_err(|_| HelperConnectError::Transport {
+            host_id: host_id.to_string(),
+            message: format!(
+                "timed out after {}ms starting SSH helper exec stream",
+                self.timeouts.connect.as_millis()
+            ),
+        })?
+        .map_err(|err| match err {
+            FleetError::Ssh(msg) if msg.contains("duplex exec stream not supported") => {
+                HelperConnectError::UnsupportedTransport(host_id.to_string())
+            }
+            other => HelperConnectError::Transport {
+                host_id: host_id.to_string(),
+                message: other.to_string(),
+            },
+        })?;
 
         let (reader, writer, stderr) = stream.into_split();
-        let client = HelperClient::connect(reader, writer)
+        let client_config = HelperClientConfig {
+            connect_timeout: Some(self.timeouts.connect),
+            request_timeout: Some(self.timeouts.rpc),
+            ..HelperClientConfig::default()
+        };
+        let client = HelperClient::connect_with_config(reader, writer, client_config)
             .await
             .map_err(|err| match err {
                 HelperClientError::ProtocolMismatch { expected, actual } => {
@@ -696,19 +735,40 @@ impl HelperManager {
                         }
                     }
                 }
+                HelperClientError::Timeout { operation, timeout } => {
+                    HelperConnectError::Transport {
+                        host_id: host_id.to_string(),
+                        message: format!(
+                            "helper {operation} timed out after {}ms",
+                            timeout.as_millis()
+                        ),
+                    }
+                }
                 other => HelperConnectError::Transport {
                     host_id: host_id.to_string(),
                     message: other.to_string(),
                 },
             })?;
 
-        let hello_resp = client
-            .hello(None)
+        let hello_resp = match client
+            .request_with_timeout(
+                pt_host::ControlRequest::Hello {
+                    client_protocol_version: HELPER_PROTOCOL_VERSION,
+                    config_path_override: None,
+                },
+                Some(self.timeouts.connect),
+            )
             .await
-            .map_err(|err| HelperConnectError::Transport {
-                host_id: host_id.to_string(),
-                message: format!("hello handshake failed: {err}"),
-            })?;
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                client.close();
+                return Err(HelperConnectError::Transport {
+                    host_id: host_id.to_string(),
+                    message: format!("hello handshake failed: {err}"),
+                });
+            }
+        };
 
         let env_info = match hello_resp {
             ControlResponse::Hello {
@@ -727,6 +787,7 @@ impl HelperManager {
                 config_root,
             },
             _ => {
+                client.close();
                 return Err(HelperConnectError::Transport {
                     host_id: host_id.to_string(),
                     message: "unexpected response to Hello handshake".to_string(),
@@ -795,8 +856,42 @@ impl HelperManager {
         generation
     }
 
+    /// Tear down any cached helper in `slot` (closing the client, aborting its event pump,
+    /// clearing remote watch IDs, and marking remote PTYs disconnected).
+    fn evict_slot_locked(&self, host_id: &str, slot: &mut HostHelperSlot, manual: bool) {
+        let prev_gen = slot.generation;
+        if manual {
+            slot.manual_disconnect = true;
+        }
+        slot.generation = slot.generation.wrapping_add(1);
+        if let Some(client) = slot.client.take() {
+            client.close();
+        }
+        slot.env_info = None;
+        slot.last_config = None;
+        self.live_clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(host_id);
+        if let Some(handle) = self
+            .event_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(host_id)
+        {
+            handle.abort();
+        }
+        self.clear_remote_watch_ids(host_id);
+        if prev_gen > 0 {
+            self.remote_ptys.mark_host_disconnected(host_id, prev_gen);
+        }
+    }
+
     /// Return the active [`HelperClient`] and its connection generation for `host_id`,
     /// lazily spawning `pt-ssh-helper` over `SshRunner::spawn_exec_stream` if needed.
+    ///
+    /// Always validates `config` before reusing a cached client so removing or modifying a
+    /// host configuration immediately disconnects and evicts stale helper connections.
     pub(crate) async fn get_or_connect_with_gen(
         self: &Arc<Self>,
         host_id: &str,
@@ -805,28 +900,19 @@ impl HelperManager {
         let slot_lock = self.slot_for(host_id);
         let mut slot = slot_lock.lock().await;
 
-        if let Some(existing) = slot.client.as_ref().filter(|c| !c.is_closed()).cloned() {
-            if let Some(cfg) = config {
-                slot.last_config = Some(cfg.clone());
-            }
-            return Ok((existing, slot.generation));
-        }
-        if slot.client.is_some() {
-            if slot.generation > 0 {
-                self.remote_ptys
-                    .mark_host_disconnected(host_id, slot.generation);
-            }
-            slot.client = None;
-            slot.env_info = None;
-            self.live_clients
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(host_id);
-        }
-
         let Some(cfg) = config else {
+            if slot.client.is_some() || slot.last_config.is_some() {
+                self.evict_slot_locked(host_id, &mut slot, true);
+            }
             return Err(HelperConnectError::UnconfiguredHost(host_id.to_string()));
         };
+
+        if let Some(existing) = slot.client.as_ref() {
+            if !existing.is_closed() && slot.last_config.as_ref() == Some(cfg) {
+                return Ok((existing.clone(), slot.generation));
+            }
+            self.evict_slot_locked(host_id, &mut slot, false);
+        }
 
         let (client, env_info) = self.connect_fresh(host_id, cfg).await?;
         let generation = self
@@ -904,6 +990,35 @@ impl HelperManager {
         })
     }
 
+    /// Proactively disconnect and evict any cached helper whose host alias was removed or
+    /// whose [`SshHostConfig`] changed.
+    pub(crate) async fn sync_configured_hosts(&self, configured: &[SshHostConfig]) {
+        let snapshot: Vec<(String, Arc<AsyncMutex<HostHelperSlot>>)> = {
+            let slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slots
+                .iter()
+                .map(|(host_id, lock)| (host_id.clone(), Arc::clone(lock)))
+                .collect()
+        };
+
+        for (host_id, slot_lock) in snapshot {
+            let matching_cfg = host_id
+                .strip_prefix("ssh:")
+                .and_then(|alias| configured.iter().find(|h| h.alias == alias));
+            let mut slot = slot_lock.lock().await;
+            let should_evict = match matching_cfg {
+                None => slot.client.is_some() || slot.last_config.is_some(),
+                Some(cfg) => slot.last_config.as_ref() != Some(cfg),
+            };
+            if should_evict {
+                self.evict_slot_locked(&host_id, &mut slot, true);
+            }
+        }
+    }
+
     /// Return the cached [`RemoteHelperEnvInfo`] for `host_id`, if connected.
     #[allow(dead_code)]
     pub(crate) async fn env_info(&self, host_id: &str) -> Option<RemoteHelperEnvInfo> {
@@ -925,10 +1040,14 @@ impl HelperManager {
         host_id: &str,
         client: HelperClient,
         env_info: Option<RemoteHelperEnvInfo>,
+        config: Option<SshHostConfig>,
     ) {
         let slot_lock = self.slot_for(host_id);
         let mut slot = slot_lock.lock().await;
-        self.activate_client(host_id, &mut slot, client, env_info, None, true)
+        if let Some(prev) = slot.client.take() {
+            prev.close();
+        }
+        self.activate_client(host_id, &mut slot, client, env_info, config, true)
             .await;
     }
 
@@ -938,29 +1057,7 @@ impl HelperManager {
     pub(crate) async fn disconnect(&self, host_id: &str) {
         let slot_lock = self.slot_for(host_id);
         let mut slot = slot_lock.lock().await;
-        let prev_gen = slot.generation;
-        slot.manual_disconnect = true;
-        slot.generation = slot.generation.wrapping_add(1);
-        if let Some(client) = slot.client.take() {
-            client.close();
-        }
-        slot.env_info = None;
-        self.live_clients
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(host_id);
-        if let Some(handle) = self
-            .event_tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(host_id)
-        {
-            handle.abort();
-        }
-        self.clear_remote_watch_ids(host_id);
-        if prev_gen > 0 {
-            self.remote_ptys.mark_host_disconnected(host_id, prev_gen);
-        }
+        self.evict_slot_locked(host_id, &mut slot, true);
     }
 
     /// Synchronously tear down all helper connections, background event tasks, remote
@@ -1763,4 +1860,431 @@ pub(crate) fn helper_launch_script() -> String {
          fi\n\
          exec \"$helper\" --stdio\n"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use pt_fleet::{BoxFuture, HostFs, LocalHostFs, SshExecStream, SshOutput, TunnelStream};
+    use pt_host::{
+        format_ready_marker, read_frame, write_frame, ControlRequest, ControlResponse, Frame,
+        FrameKind, HelperWireError, RemoteHostFs, MAX_FRAME_BYTES,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    #[derive(Clone, Copy)]
+    enum MockBehavior {
+        StallBeforeReady,
+        StallOnHello,
+        StallOnFsRead,
+        StallOnCasWriteCommit,
+        Healthy,
+    }
+
+    struct ScriptedSshRunner {
+        behaviors: Vec<MockBehavior>,
+        spawn_count: Arc<AtomicUsize>,
+        cas_write_count: Arc<AtomicUsize>,
+    }
+
+    impl ScriptedSshRunner {
+        fn new(behaviors: Vec<MockBehavior>) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let spawn_count = Arc::new(AtomicUsize::new(0));
+            let cas_write_count = Arc::new(AtomicUsize::new(0));
+            (
+                Self {
+                    behaviors,
+                    spawn_count: Arc::clone(&spawn_count),
+                    cas_write_count: Arc::clone(&cas_write_count),
+                },
+                spawn_count,
+                cas_write_count,
+            )
+        }
+    }
+
+    impl SshRunner for ScriptedSshRunner {
+        fn run_command<'a>(
+            &'a self,
+            _alias: &'a str,
+            _script: &'a str,
+        ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+            Box::pin(async {
+                Ok(SshOutput {
+                    status: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            })
+        }
+
+        fn open_tunnel<'a>(
+            &'a self,
+            alias: &'a str,
+            _remote_port: u16,
+        ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+            let alias = alias.to_string();
+            Box::pin(async move { Err(FleetError::Ssh(format!("no tunnel in test ({alias})"))) })
+        }
+
+        fn spawn_exec_stream<'a>(
+            &'a self,
+            _alias: &'a str,
+            _script: &'a str,
+        ) -> BoxFuture<'a, Result<SshExecStream, FleetError>> {
+            let idx = self.spawn_count.fetch_add(1, Ordering::SeqCst);
+            let behavior = self
+                .behaviors
+                .get(idx)
+                .copied()
+                .unwrap_or(MockBehavior::Healthy);
+            let cas_write_count = Arc::clone(&self.cas_write_count);
+
+            Box::pin(async move {
+                let (client_read, mut server_write) = tokio::io::duplex(64 * 1024);
+                let (mut server_read, client_write) = tokio::io::duplex(64 * 1024);
+
+                tokio::spawn(async move {
+                    if matches!(behavior, MockBehavior::StallBeforeReady) {
+                        // Hold stream open indefinitely without writing ready marker.
+                        let _keep = (server_read, server_write);
+                        std::future::pending::<()>().await;
+                        return;
+                    }
+
+                    let marker = format_ready_marker(HELPER_PROTOCOL_VERSION);
+                    if server_write.write_all(marker.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if server_write.flush().await.is_err() {
+                        return;
+                    }
+
+                    while let Ok(Some(frame)) = read_frame(&mut server_read, MAX_FRAME_BYTES).await
+                    {
+                        if frame.kind != FrameKind::ControlRequest {
+                            continue;
+                        }
+                        let req: ControlRequest = match serde_json::from_slice(&frame.payload) {
+                            Ok(r) => r,
+                            Err(_) => break,
+                        };
+                        match (&req, behavior) {
+                            (ControlRequest::Hello { .. }, MockBehavior::StallOnHello) => {
+                                let _keep = (server_read, server_write);
+                                std::future::pending::<()>().await;
+                                return;
+                            }
+                            (ControlRequest::FsReadText { .. }, MockBehavior::StallOnFsRead) => {
+                                let _keep = (server_read, server_write);
+                                std::future::pending::<()>().await;
+                                return;
+                            }
+                            (
+                                ControlRequest::FsWriteTextCas {
+                                    root,
+                                    rel_path,
+                                    content,
+                                    ..
+                                },
+                                MockBehavior::StallOnCasWriteCommit,
+                            ) => {
+                                cas_write_count.fetch_add(1, Ordering::SeqCst);
+                                let _ = std::fs::write(Path::new(root).join(rel_path), content);
+                                // Stall without replying to simulate lost/stalled CAS reply.
+                                let _keep = (server_read, server_write);
+                                std::future::pending::<()>().await;
+                                return;
+                            }
+                            _ => {}
+                        }
+
+                        let res: Result<ControlResponse, HelperWireError> = match req {
+                            ControlRequest::Hello { .. } => Ok(ControlResponse::Hello {
+                                protocol_version: HELPER_PROTOCOL_VERSION,
+                                pid: 1000 + idx as u32,
+                                os: "linux".to_string(),
+                                arch: "x86_64".to_string(),
+                                home_dir: Some("/remote/home".to_string()),
+                                config_root: None,
+                            }),
+                            ControlRequest::Ping { nonce } => Ok(ControlResponse::Pong { nonce }),
+                            ControlRequest::FsReadText {
+                                root,
+                                rel_path,
+                                max_bytes,
+                            } => LocalHostFs
+                                .read_text(Path::new(&root), &rel_path, max_bytes)
+                                .await
+                                .map(ControlResponse::FsReadText)
+                                .map_err(HelperWireError::from),
+                            ControlRequest::FsWriteTextCas {
+                                root,
+                                rel_path,
+                                content,
+                                expected_sha256,
+                            } => {
+                                cas_write_count.fetch_add(1, Ordering::SeqCst);
+                                LocalHostFs
+                                    .write_text_cas(
+                                        Path::new(&root),
+                                        &rel_path,
+                                        &content,
+                                        expected_sha256.as_deref(),
+                                    )
+                                    .await
+                                    .map(ControlResponse::FsWriteTextCas)
+                                    .map_err(HelperWireError::from)
+                            }
+                            _ => Err(HelperWireError::Unsupported {
+                                message: "unsupported in mock".to_string(),
+                            }),
+                        };
+                        let reply = match res {
+                            Ok(resp) => {
+                                Frame::json(FrameKind::ControlResponse, frame.id, &resp).unwrap()
+                            }
+                            Err(err) => {
+                                Frame::json(FrameKind::ControlError, frame.id, &err).unwrap()
+                            }
+                        };
+                        if write_frame(&mut server_write, &reply, MAX_FRAME_BYTES)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if server_write.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                Ok(SshExecStream::from_parts(
+                    Box::new(client_read),
+                    Box::new(client_write),
+                ))
+            })
+        }
+    }
+
+    fn host_cfg(alias: &str, data_path: Option<&str>) -> SshHostConfig {
+        SshHostConfig {
+            alias: alias.to_string(),
+            data_path: data_path.map(str::to_string),
+            polytoken_bin: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_startup_and_hello_timeout_then_recover_cleanly() {
+        let (runner, spawns, _) = ScriptedSshRunner::new(vec![
+            MockBehavior::StallBeforeReady,
+            MockBehavior::StallOnHello,
+            MockBehavior::Healthy,
+        ]);
+        let mgr = Arc::new(HelperManager::with_timeouts(
+            Arc::new(runner),
+            StreamHub::default(),
+            HelperManagerTimeouts {
+                connect: Duration::from_millis(80),
+                rpc: Duration::from_millis(120),
+            },
+        ));
+        let cfg = host_cfg("devbox", None);
+
+        // 1. Stalled before ready marker times out promptly and releases per-host mutex.
+        let err1 = mgr
+            .get_or_connect("ssh:devbox", Some(&cfg))
+            .await
+            .err()
+            .expect("stalled ready marker must time out");
+        assert!(
+            matches!(err1, HelperConnectError::Transport { ref message, .. } if message.contains("timed out")),
+            "expected timeout transport error, got {err1:?}"
+        );
+
+        // 2. Stalled on Hello handshake times out promptly and tears down the client.
+        let err2 = mgr
+            .get_or_connect("ssh:devbox", Some(&cfg))
+            .await
+            .err()
+            .expect("stalled hello must time out");
+        assert!(
+            matches!(err2, HelperConnectError::Transport { ref message, .. } if message.contains("timed out")),
+            "expected hello timeout transport error, got {err2:?}"
+        );
+
+        // 3. Subsequent attempt connects cleanly to healthy helper.
+        let client = mgr
+            .get_or_connect("ssh:devbox", Some(&cfg))
+            .await
+            .expect("third attempt should connect cleanly");
+        assert_eq!(client.ping(42).await.expect("ping"), 42);
+        assert_eq!(spawns.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn stalled_rpc_times_out_evicts_client_and_reconnects() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-helper-mgr-rpc-timeout-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("hello.txt"), "ok\n").unwrap();
+
+        let (runner, spawns, _) = ScriptedSshRunner::new(vec![
+            MockBehavior::StallOnFsRead,
+            MockBehavior::Healthy,
+        ]);
+        let mgr = Arc::new(HelperManager::with_timeouts(
+            Arc::new(runner),
+            StreamHub::default(),
+            HelperManagerTimeouts {
+                connect: Duration::from_millis(200),
+                rpc: Duration::from_millis(80),
+            },
+        ));
+        let cfg = host_cfg("devbox", None);
+
+        let client1 = mgr
+            .get_or_connect("ssh:devbox", Some(&cfg))
+            .await
+            .expect("connect 1");
+        let fs1 = RemoteHostFs::new("ssh:devbox", client1.clone());
+        let err = fs1
+            .read_text(&tmp, "hello.txt", None)
+            .await
+            .expect_err("stalled read must time out");
+        assert!(
+            matches!(err, HostFsError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut Io error, got {err:?}"
+        );
+        assert!(
+            client1.is_closed(),
+            "timed-out client must be closed immediately so it cannot be reused"
+        );
+
+        // Next lookup evicts the closed client and connects a fresh healthy helper.
+        let client2 = mgr
+            .get_or_connect("ssh:devbox", Some(&cfg))
+            .await
+            .expect("reconnect 2");
+        assert!(!client2.is_closed());
+        let read = RemoteHostFs::new("ssh:devbox", client2)
+            .read_text(&tmp, "hello.txt", None)
+            .await
+            .expect("read after reconnect");
+        assert_eq!(read.content, "ok\n");
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn timed_out_cas_save_is_outcome_unknown_and_never_auto_retries() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-helper-mgr-cas-timeout-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("doc.txt"), "before\n").unwrap();
+
+        let (runner, _, cas_writes) = ScriptedSshRunner::new(vec![
+            MockBehavior::StallOnCasWriteCommit,
+            MockBehavior::Healthy,
+        ]);
+        let mgr = Arc::new(HelperManager::with_timeouts(
+            Arc::new(runner),
+            StreamHub::default(),
+            HelperManagerTimeouts {
+                connect: Duration::from_millis(200),
+                rpc: Duration::from_millis(80),
+            },
+        ));
+        let cfg = host_cfg("devbox", None);
+
+        let client = mgr
+            .get_or_connect("ssh:devbox", Some(&cfg))
+            .await
+            .expect("connect");
+        let fs = RemoteHostFs::new("ssh:devbox", client.clone());
+        let err = fs
+            .write_text_cas(&tmp, "doc.txt", "after\n", None)
+            .await
+            .expect_err("stalled CAS save must time out");
+        match err {
+            HostFsError::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut);
+                assert!(
+                    io_err.to_string().contains("save outcome is unknown"),
+                    "unexpected CAS timeout error: {io_err}"
+                );
+            }
+            other => panic!("expected TimedOut Io error, got {other:?}"),
+        }
+        assert!(client.is_closed(), "timed-out CAS save must close client");
+        assert_eq!(
+            cas_writes.load(Ordering::SeqCst),
+            1,
+            "CAS write must NEVER be auto-retried on timeout"
+        );
+        assert_eq!(std::fs::read_to_string(tmp.join("doc.txt")).unwrap(), "after\n");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn removing_or_modifying_host_disconnects_cached_helper_and_blocks_reuse() {
+        let (runner, spawns, _) = ScriptedSshRunner::new(vec![
+            MockBehavior::Healthy,
+            MockBehavior::Healthy,
+        ]);
+        let mgr = Arc::new(HelperManager::with_timeouts(
+            Arc::new(runner),
+            StreamHub::default(),
+            HelperManagerTimeouts {
+                connect: Duration::from_millis(200),
+                rpc: Duration::from_millis(200),
+            },
+        ));
+        let cfg_v1 = host_cfg("devbox", Some("/data/v1"));
+        let cfg_v2 = host_cfg("devbox", Some("/data/v2"));
+
+        let c1 = mgr
+            .get_or_connect("ssh:devbox", Some(&cfg_v1))
+            .await
+            .expect("connect v1");
+        assert!(!c1.is_closed());
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+
+        // Same config reuses cached client.
+        let c1_again = mgr
+            .get_or_connect("ssh:devbox", Some(&cfg_v1))
+            .await
+            .expect("reuse v1");
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert!(!c1_again.is_closed());
+
+        // Modifying host config proactively disconnects c1 and forces a fresh connection.
+        mgr.sync_configured_hosts(&[cfg_v2.clone()]).await;
+        assert!(c1.is_closed(), "modifying host config must disconnect cached helper");
+
+        let c2 = mgr
+            .get_or_connect("ssh:devbox", Some(&cfg_v2))
+            .await
+            .expect("connect v2");
+        assert!(!c2.is_closed());
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+
+        // Removing host config via get_or_connect(None) disconnects c2 and blocks reuse.
+        let unconfigured = mgr.get_or_connect("ssh:devbox", None).await;
+        assert!(matches!(
+            unconfigured,
+            Err(HelperConnectError::UnconfiguredHost(ref id)) if id == "ssh:devbox"
+        ));
+        assert!(c2.is_closed(), "unconfigured host must close cached helper");
+    }
 }

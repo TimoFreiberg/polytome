@@ -9,7 +9,7 @@ use std::path::Path;
 
 use pt_bridge::{
     EvidenceEntry, FsCatalogResponse, FsEntry, FsListResponse, FsReadImageResponse, FsReadResponse,
-    FsWriteResponse, ResolveTranscriptPathsResponse,
+    FsWriteResponse, ResolveTranscriptPathsResponse, SearchSessionFilesResponse,
 };
 use pt_fleet::{BoxFuture, HostFs, HostFsError};
 
@@ -67,6 +67,32 @@ impl RemoteHostFs {
             _ => Err(unexpected_response_error("resolve_transcript_paths")),
         }
     }
+
+    /// Search project files on the remote host via `pt-ssh-helper`, filtering on the helper
+    /// before applying `limit` and honoring `include_ignored`.
+    pub async fn search_project_files(
+        &self,
+        root: &Path,
+        query: &str,
+        include_ignored: bool,
+        limit: Option<usize>,
+    ) -> Result<SearchSessionFilesResponse, HostFsError> {
+        let resp = self
+            .client
+            .request(ControlRequest::FsSearchProjectFiles {
+                root: root.to_string_lossy().into_owned(),
+                query: query.to_string(),
+                include_ignored,
+                limit,
+            })
+            .await
+            .map_err(|err| map_client_error(&self.host_id, err))?;
+
+        match resp {
+            ControlResponse::FsSearchProjectFiles(found) => Ok(found),
+            _ => Err(unexpected_response_error("fs_search_project_files")),
+        }
+    }
 }
 
 fn map_client_error(host_id: &str, err: HelperClientError) -> HostFsError {
@@ -82,6 +108,13 @@ fn map_client_error(host_id: &str, err: HelperClientError) -> HostFsError {
         HelperClientError::Cancelled => HostFsError::Io(std::io::Error::new(
             std::io::ErrorKind::Interrupted,
             format!("SSH helper request cancelled for {host_id}"),
+        )),
+        HelperClientError::Timeout { timeout, .. } => HostFsError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "SSH helper request timed out on {host_id} after {}ms",
+                timeout.as_millis()
+            ),
         )),
         other => HostFsError::Io(std::io::Error::other(format!(
             "SSH helper error on {host_id}: {other}"
@@ -106,6 +139,14 @@ fn map_cas_write_error(host_id: &str, rel_path: &str, err: HelperClientError) ->
                 ),
             ))
         }
+        HelperClientError::Timeout { timeout, .. } => HostFsError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "SSH helper timed out on {host_id} after {}ms while saving {rel_path}; \
+                 save outcome is unknown — reload the file to verify its current hash before retrying",
+                timeout.as_millis()
+            ),
+        )),
         other => map_client_error(host_id, other),
     }
 }

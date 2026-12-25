@@ -211,6 +211,9 @@ export interface SearchSessionFilesResponse {
     path: string;
     kind: "file" | "dir" | "skill" | "subagent";
   }>;
+  truncated?: boolean;
+  unavailable?: boolean;
+  unavailable_reason?: string;
 }
 
 export interface ReadVfsResponse {

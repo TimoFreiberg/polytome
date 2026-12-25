@@ -1050,7 +1050,10 @@ impl DaemonClient {
                 }
             }
         }
-        Ok(SearchSessionFilesResponse { entries })
+        Ok(SearchSessionFilesResponse {
+            entries,
+            ..Default::default()
+        })
     }
 
     pub async fn get_vfs(&self, path: Option<&str>) -> Result<ReadVfsResponse, ClientError> {

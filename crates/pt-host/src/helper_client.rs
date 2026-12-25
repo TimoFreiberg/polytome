@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
@@ -22,6 +23,12 @@ const EVENT_BROADCAST_CAPACITY: usize = 256;
 const ERROR_BROADCAST_CAPACITY: usize = 64;
 const INBOUND_STREAM_QUEUE_CAPACITY: usize = 32;
 
+/// Default timeout for waiting on the helper's opening ready marker.
+pub const DEFAULT_HELPER_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default timeout for waiting on a control RPC response.
+pub const DEFAULT_HELPER_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Configuration for [`HelperClient`].
 #[derive(Debug, Clone, Copy)]
 pub struct HelperClientConfig {
@@ -29,6 +36,8 @@ pub struct HelperClientConfig {
     pub max_in_flight: usize,
     pub max_banner_bytes: usize,
     pub initial_stream_window: u32,
+    pub connect_timeout: Option<Duration>,
+    pub request_timeout: Option<Duration>,
 }
 
 impl Default for HelperClientConfig {
@@ -38,6 +47,8 @@ impl Default for HelperClientConfig {
             max_in_flight: MAX_IN_FLIGHT_REQUESTS,
             max_banner_bytes: MAX_BANNER_BYTES,
             initial_stream_window: DEFAULT_STREAM_WINDOW_BYTES,
+            connect_timeout: Some(DEFAULT_HELPER_CONNECT_TIMEOUT),
+            request_timeout: Some(DEFAULT_HELPER_RPC_TIMEOUT),
         }
     }
 }
@@ -80,6 +91,11 @@ pub enum HelperClientError {
     Disconnected,
     #[error("request cancelled")]
     Cancelled,
+    #[error("helper {operation} timed out after {}ms", timeout.as_millis())]
+    Timeout {
+        operation: &'static str,
+        timeout: Duration,
+    },
     #[error("unexpected response variant (expected {expected})")]
     UnexpectedResponse { expected: &'static str },
 }
@@ -402,14 +418,22 @@ impl HelperClient {
         W: AsyncWrite + Send + Unpin + 'static,
     {
         let mut buf_reader = BufReader::new(reader);
-        read_ready_marker(&mut buf_reader, config.max_banner_bytes)
-            .await
-            .map_err(|err| match err {
-                ProtocolError::ProtocolMismatch { expected, actual } => {
-                    HelperClientError::ProtocolMismatch { expected, actual }
-                }
-                other => HelperClientError::Protocol(other),
-            })?;
+        let ready_fut = read_ready_marker(&mut buf_reader, config.max_banner_bytes);
+        let ready_res = match config.connect_timeout {
+            Some(timeout) => tokio::time::timeout(timeout, ready_fut)
+                .await
+                .map_err(|_| HelperClientError::Timeout {
+                    operation: "ready_marker",
+                    timeout,
+                })?,
+            None => ready_fut.await,
+        };
+        ready_res.map_err(|err| match err {
+            ProtocolError::ProtocolMismatch { expected, actual } => {
+                HelperClientError::ProtocolMismatch { expected, actual }
+            }
+            other => HelperClientError::Protocol(other),
+        })?;
 
         let (frame_writer, writer_handle) = FrameWriter::spawn(writer, config.max_frame_bytes);
         let (events_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
@@ -558,12 +582,46 @@ impl HelperClient {
         })
     }
 
-    /// Send a control RPC request and await its response.
+    /// Send a control RPC request and await its response using the configured RPC timeout.
+    ///
+    /// If the request times out, the underlying client transport is closed immediately so a
+    /// wedged helper connection cannot be reused.
     pub async fn request(
         &self,
         req: ControlRequest,
     ) -> Result<ControlResponse, HelperClientError> {
-        self.start_request(req).await?.wait().await
+        self.request_with_timeout(req, self.inner().config.request_timeout)
+            .await
+    }
+
+    /// Send a control RPC request with an explicit timeout override.
+    ///
+    /// On timeout, the underlying client transport is closed immediately so a wedged
+    /// connection is invalidated and evicted on the next caller lookup.
+    pub async fn request_with_timeout(
+        &self,
+        req: ControlRequest,
+        timeout: Option<Duration>,
+    ) -> Result<ControlResponse, HelperClientError> {
+        match timeout {
+            Some(dur) => {
+                match tokio::time::timeout(dur, async {
+                    self.start_request(req).await?.wait().await
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => {
+                        self.close();
+                        Err(HelperClientError::Timeout {
+                            operation: "control_request",
+                            timeout: dur,
+                        })
+                    }
+                }
+            }
+            None => self.start_request(req).await?.wait().await,
+        }
     }
 
     /// Cancel an in-flight control request by request ID, waking any locally associated

@@ -26,8 +26,7 @@ use pt_bridge::{
     SessionActivitySummary, SessionAttachedState, SessionCatalogState, SessionErrorDomain,
     SessionEvidenceResponse, SessionHeaderState, SessionLifecycleState, SessionReloadPhase,
     SessionReloadStatus,
-    SessionSearchEntry,
-    SessionSearchEntryKind, SessionSummary, SessionViewSnapshot, ShowDesktopNotificationResponse,
+    SessionSummary, SessionViewSnapshot, ShowDesktopNotificationResponse,
     SnapshotReplaceReason, SshHelperStatus, SshHostConfig, StorePersistenceWarning,
     StoreRecoveryWarning,
     TerminalListResponse,
@@ -8112,7 +8111,7 @@ async fn run_ssh_prefs_worker(
             + 1;
         let result = match inner.store.save_preferences(req.preferences).await {
             Ok(()) => {
-                {
+                let current_hosts = {
                     let mut fleet = inner.fleet.lock().await;
                     if generation > fleet.applied_ssh_prefs_gen {
                         fleet.applied_ssh_prefs_gen = generation;
@@ -8126,7 +8125,9 @@ async fn run_ssh_prefs_worker(
                             .retain(|alias| valid_aliases.contains(alias.as_str()));
                         fleet.ssh_hosts = req.ssh_hosts;
                     }
-                }
+                    fleet.ssh_hosts.clone()
+                };
+                inner.helpers.sync_configured_hosts(&current_hosts).await;
                 let _ = refresh_fleet(&inner, true).await;
                 if req.sync_desktop {
                     let sessions = inner.fleet.lock().await.sessions_vec();
@@ -12464,145 +12465,48 @@ async fn search_project_files(
     }
 
     if host_id != "local" {
-        let Ok(fs) = host_fs_for_host(inner, host_id).await else {
-            return Ok(SearchSessionFilesResponse {
-                entries: Vec::new(),
-            });
+        let client = match helper_client_for_host(inner, host_id).await {
+            Ok(client) => client,
+            Err(err) => {
+                return Ok(SearchSessionFilesResponse {
+                    entries: Vec::new(),
+                    truncated: false,
+                    unavailable: true,
+                    unavailable_reason: Some(err.to_string()),
+                });
+            }
         };
         let root = PathBuf::from(&canon_path);
-        let Ok(catalog) = fs.catalog(&root, Some(2500)).await else {
-            return Ok(SearchSessionFilesResponse {
+        return match RemoteHostFs::new(host_id, client)
+            .search_project_files(&root, query, include_ignored.unwrap_or(false), Some(max_results))
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(err) => Ok(SearchSessionFilesResponse {
                 entries: Vec::new(),
-            });
+                truncated: false,
+                unavailable: true,
+                unavailable_reason: Some(err.to_string()),
+            }),
         };
-        let needle = query.trim().to_ascii_lowercase();
-        let mut entries: Vec<SessionSearchEntry> = catalog
-            .entries
-            .into_iter()
-            .filter(|entry| needle.is_empty() || matches_query(&needle, &[&entry.rel_path]))
-            .map(|entry| SessionSearchEntry {
-                path: entry.rel_path,
-                kind: SessionSearchEntryKind::File,
-            })
-            .collect();
-        entries.sort_by(|a, b| {
-            let a_exact = a.path.to_ascii_lowercase().contains(&needle);
-            let b_exact = b.path.to_ascii_lowercase().contains(&needle);
-            b_exact
-                .cmp(&a_exact)
-                .then_with(|| a.path.len().cmp(&b.path.len()))
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        entries.truncate(max_results);
-        return Ok(SearchSessionFilesResponse { entries });
     }
 
     let root = PathBuf::from(&canon_path);
     let query_owned = query.to_string();
     let include_ignored = include_ignored.unwrap_or(false);
-    let entries = tokio::task::spawn_blocking(move || {
-        walk_local_project_files(&root, &query_owned, include_ignored, max_results)
+    let resp = tokio::task::spawn_blocking(move || {
+        pt_host::project_search::search_project_files_local(
+            &root,
+            &query_owned,
+            include_ignored,
+            Some(max_results),
+        )
+        .unwrap_or_default()
     })
     .await
     .map_err(|err| rpc_error("internal_error", format!("file search task failed: {err}")))?;
 
-    Ok(SearchSessionFilesResponse { entries })
-}
-
-fn has_vcs_component(rel: &Path) -> bool {
-    rel.components().any(|component| {
-        matches!(
-            component,
-            std::path::Component::Normal(name)
-                if name == std::ffi::OsStr::new(".git") || name == std::ffi::OsStr::new(".jj")
-        )
-    })
-}
-
-fn walk_local_project_files(
-    root: &Path,
-    query: &str,
-    include_ignored: bool,
-    max_results: usize,
-) -> Vec<SessionSearchEntry> {
-    let Ok(canon_root) = std::fs::canonicalize(root) else {
-        return Vec::new();
-    };
-    if !canon_root.is_dir() {
-        return Vec::new();
-    }
-
-    let needle = query.trim().to_ascii_lowercase();
-    let mut entries = Vec::new();
-    let mut visited = 0usize;
-    const MAX_VISITED: usize = 2500;
-    let candidate_cap = max_results.saturating_mul(4);
-
-    let mut builder = ignore::WalkBuilder::new(&canon_root);
-    builder
-        .follow_links(false)
-        .hidden(!include_ignored)
-        .git_ignore(!include_ignored)
-        .ignore(!include_ignored)
-        .git_exclude(!include_ignored)
-        .git_global(false)
-        .parents(false)
-        .require_git(false)
-        .sort_by_file_name(|a, b| a.cmp(b))
-        .filter_entry(|entry| {
-            entry.depth() == 0
-                || !matches!(entry.file_name().to_str(), Some(".git" | ".jj"))
-        });
-
-    for entry in builder.build().flatten() {
-        if entry.depth() == 0 {
-            continue;
-        }
-        visited += 1;
-        if visited > MAX_VISITED || entries.len() >= candidate_cap {
-            break;
-        }
-        let path = entry.path();
-        let is_dir = if entry.path_is_symlink() {
-            let Ok(target) = std::fs::canonicalize(path) else {
-                continue;
-            };
-            let Ok(rel_target) = target.strip_prefix(&canon_root) else {
-                continue;
-            };
-            if has_vcs_component(rel_target) {
-                continue;
-            }
-            target.is_dir()
-        } else {
-            entry.file_type().is_some_and(|ft| ft.is_dir())
-        };
-        let Ok(rel) = path.strip_prefix(&canon_root) else {
-            continue;
-        };
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if needle.is_empty() || matches_query(&needle, &[&rel_str]) {
-            entries.push(SessionSearchEntry {
-                path: rel_str,
-                kind: if is_dir {
-                    SessionSearchEntryKind::Dir
-                } else {
-                    SessionSearchEntryKind::File
-                },
-            });
-        }
-    }
-
-    entries.sort_by(|a, b| {
-        let a_exact = a.path.to_ascii_lowercase().contains(&needle);
-        let b_exact = b.path.to_ascii_lowercase().contains(&needle);
-        b_exact
-            .cmp(&a_exact)
-            .then_with(|| a.path.len().cmp(&b.path.len()))
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    entries.truncate(max_results);
-    entries
+    Ok(resp)
 }
 
 async fn invalidate_local_search_index(inner: &Arc<Inner>, session_key: &str) {
@@ -26823,6 +26727,19 @@ mod tests {
                                     .await
                                     .map(ControlResponse::FsCatalog)
                                     .map_err(HelperWireError::from),
+                                ControlRequest::FsSearchProjectFiles {
+                                    root,
+                                    query,
+                                    include_ignored,
+                                    limit,
+                                } => pt_host::project_search::search_project_files_local(
+                                    Path::new(&root),
+                                    &query,
+                                    include_ignored,
+                                    limit,
+                                )
+                                .map(ControlResponse::FsSearchProjectFiles)
+                                .map_err(HelperWireError::from),
                                 ControlRequest::ResolveTranscriptPaths {
                                     project_root,
                                     candidates,
@@ -26830,14 +26747,14 @@ mod tests {
                                     turn_index,
                                     prompt_id,
                                     literal,
-                                } => pt_host::file_links::resolve_transcript_paths(
+                                } => pt_host::file_links::resolve_transcript_paths_with_options(
                                     "local",
                                     Path::new(&project_root),
                                     &evidence,
                                     turn_index,
                                     prompt_id.as_deref(),
                                     &candidates,
-                                    literal,
+                                    pt_host::ResolveTranscriptOptions::remote(literal),
                                 )
                                 .await
                                 .map(ControlResponse::ResolveTranscriptPaths)
@@ -26970,7 +26887,8 @@ mod tests {
         assert_eq!(conflict["error"]["code"], json!("file_conflict"));
         assert_eq!(conflict["error"]["raw"]["current_hash"], json!(sha2));
 
-        // 3. search_project_files for remote draft uses remote catalog; unconfigured host returns empty
+        // 3. search_project_files for remote draft uses remote search RPC;
+        //    completed empty search is distinguished from unavailable helper.
         let search = core
             .rpc(json!({
                 "type": "search_project_files",
@@ -26981,11 +26899,29 @@ mod tests {
             }))
             .await;
         assert_eq!(search["ok"], json!(true), "search failed: {search}");
+        assert!(search["data"]["unavailable"].is_null() || search["data"]["unavailable"] == json!(false));
         assert!(search["data"]["entries"]
             .as_array()
             .unwrap()
             .iter()
             .any(|e| e["path"] == "src/app.rs"));
+
+        let empty_search = core
+            .rpc(json!({
+                "type": "search_project_files",
+                "host_id": "ssh:devbox",
+                "project_path": &repo_str,
+                "query": "definitely_no_such_file_xyz",
+                "limit": 10
+            }))
+            .await;
+        assert_eq!(empty_search["ok"], json!(true));
+        assert!(empty_search["data"]["entries"].as_array().unwrap().is_empty());
+        assert!(
+            empty_search["data"]["unavailable"].is_null()
+                || empty_search["data"]["unavailable"] == json!(false),
+            "completed empty search must not be marked unavailable: {empty_search}"
+        );
 
         let no_helper_search = core
             .rpc(json!({
@@ -26998,6 +26934,14 @@ mod tests {
             .await;
         assert_eq!(no_helper_search["ok"], json!(true));
         assert!(no_helper_search["data"]["entries"].as_array().unwrap().is_empty());
+        assert_eq!(
+            no_helper_search["data"]["unavailable"],
+            json!(true),
+            "unavailable helper must be distinguished from empty search: {no_helper_search}"
+        );
+        assert!(no_helper_search["data"]["unavailable_reason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
 
         // 4. resolve_transcript_paths routes through helper for remote host
         let links = core
@@ -27062,6 +27006,40 @@ mod tests {
             .await;
         assert_eq!(editor_err["ok"], json!(false));
         assert_eq!(editor_err["error"]["code"], json!("unsupported_remote"));
+
+        // 7. Removing SSH host via configure_ssh_hosts disconnects cached helper and blocks reuse.
+        assert!(
+            core.inner.helpers.env_info("ssh:devbox").await.is_some(),
+            "helper should be connected before host removal"
+        );
+        let removed_cfg = core
+            .rpc(json!({
+                "type": "configure_ssh_hosts",
+                "hosts": []
+            }))
+            .await;
+        assert_eq!(removed_cfg["ok"], json!(true), "configure_ssh_hosts failed: {removed_cfg}");
+        assert!(
+            core.inner.helpers.env_info("ssh:devbox").await.is_none(),
+            "removing host must disconnect cached helper"
+        );
+        let blocked_host_read = core
+            .rpc(json!({
+                "type": "fs_read",
+                "host_id": "ssh:devbox",
+                "project_root": &repo_str,
+                "rel_path": "src/app.rs"
+            }))
+            .await;
+        assert_eq!(
+            blocked_host_read["ok"],
+            json!(false),
+            "removed host must block fs_read: {blocked_host_read}"
+        );
+        assert_eq!(
+            blocked_host_read["error"]["code"],
+            json!("unsupported_remote")
+        );
 
         let term_err = core
             .rpc(json!({

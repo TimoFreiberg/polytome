@@ -41,15 +41,37 @@ impl Drop for TempDir {
     }
 }
 
+struct SpawnedHelper {
+    child: tokio::process::Child,
+    _isolated_env: TempDir,
+}
+
 async fn spawn_helper_with_env(
     envs: &[(&str, &str)],
-) -> (tokio::process::Child, HelperClient, RemoteHostFs) {
+) -> (SpawnedHelper, HelperClient, RemoteHostFs) {
+    let iso = TempDir::new("helper-env");
+    let iso_home = iso.path().join("home");
+    let iso_xdg_config = iso.path().join("xdg-config");
+    let iso_xdg_data = iso.path().join("xdg-data");
+    let iso_xdg_cache = iso.path().join("xdg-cache");
+    let iso_gitconfig = iso.path().join("gitconfig");
+    for dir in [&iso_home, &iso_xdg_config, &iso_xdg_data, &iso_xdg_cache] {
+        std::fs::create_dir_all(dir).expect("create isolated env dir");
+    }
+    std::fs::write(&iso_gitconfig, "").expect("create empty gitconfig");
+
     let mut cmd = Command::new(helper_bin());
     cmd.arg("--stdio")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .kill_on_drop(true)
+        .env("HOME", &iso_home)
+        .env("XDG_CONFIG_HOME", &iso_xdg_config)
+        .env("XDG_DATA_HOME", &iso_xdg_data)
+        .env("XDG_CACHE_HOME", &iso_xdg_cache)
+        .env("GIT_CONFIG_GLOBAL", &iso_gitconfig)
+        .env("GIT_CONFIG_NOSYSTEM", "1");
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -60,13 +82,24 @@ async fn spawn_helper_with_env(
         .await
         .expect("connect to pt-ssh-helper");
     let remote = RemoteHostFs::new("ssh:parity-test", client.clone());
-    (child, client, remote)
+    (
+        SpawnedHelper {
+            child,
+            _isolated_env: iso,
+        },
+        client,
+        remote,
+    )
 }
 
-async fn shutdown_helper(mut child: tokio::process::Child, client: HelperClient, remote: RemoteHostFs) {
+async fn shutdown_helper(
+    mut spawned: SpawnedHelper,
+    client: HelperClient,
+    remote: RemoteHostFs,
+) {
     drop(remote);
     drop(client);
-    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+    let status = tokio::time::timeout(Duration::from_secs(3), spawned.child.wait())
         .await
         .expect("helper exit timeout")
         .expect("wait helper");
@@ -487,6 +520,77 @@ async fn resolve_transcript_paths_matches_local_parity() {
     assert_eq!(remote_res.matches[1].best.as_ref().unwrap().col, Some(5));
     assert!(remote_res.matches[3].best.is_none());
     assert!(remote_res.matches[4].best.is_none());
+
+    // Out-of-root absolute paths must NOT resolve remotely (in either literal or non-literal mode),
+    // while in-root absolute paths still resolve to their relative target.
+    let outside_abs = outside.join("secret.txt").to_string_lossy().into_owned();
+    let in_root_abs = canon.join("src/long_file.ts").to_string_lossy().into_owned();
+    for literal in [false, true] {
+        let abs_res = remote
+            .resolve_transcript_paths(
+                &root,
+                &[],
+                None,
+                None,
+                &[outside_abs.clone(), in_root_abs.clone()],
+                literal,
+            )
+            .await
+            .unwrap();
+        assert!(
+            abs_res.matches[0].best.is_none(),
+            "remote resolve_transcript_paths(literal={literal}) must reject out-of-root absolute path"
+        );
+        assert_eq!(
+            abs_res.matches[1]
+                .best
+                .as_ref()
+                .expect("in-root absolute path must resolve remotely")
+                .rel_path,
+            "src/long_file.ts"
+        );
+    }
+
+    shutdown_helper(child, client, remote).await;
+}
+
+#[tokio::test]
+async fn remote_search_project_files_finds_matches_past_2500_and_honors_include_ignored() {
+    let tmp = TempDir::new("remote-search-2500");
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(root.join("many")).unwrap();
+    std::fs::write(root.join(".gitignore"), "ignored_remote.log\n").unwrap();
+    std::fs::write(root.join("ignored_remote.log"), "ignored\n").unwrap();
+    for i in 0..2600usize {
+        std::fs::write(root.join("many").join(format!("item_{i:04}.txt")), "x").unwrap();
+    }
+    std::fs::write(root.join("zzz_past_2500_target.rs"), "pub fn found() {}\n").unwrap();
+
+    let (child, client, remote) = spawn_helper_with_env(&[]).await;
+
+    // Exact match beyond 2,500 files must be found by helper-side filtering.
+    let found = remote
+        .search_project_files(&root, "zzz_past_2500_target", false, Some(10))
+        .await
+        .expect("remote search beyond 2500");
+    assert!(!found.unavailable);
+    assert!(!found.truncated);
+    assert_eq!(found.entries.len(), 1);
+    assert_eq!(found.entries[0].path, "zzz_past_2500_target.rs");
+
+    // include_ignored: false hides gitignored file; include_ignored: true reveals it.
+    let hidden = remote
+        .search_project_files(&root, "ignored_remote.log", false, Some(10))
+        .await
+        .expect("remote search include_ignored=false");
+    assert!(hidden.entries.is_empty());
+
+    let shown = remote
+        .search_project_files(&root, "ignored_remote.log", true, Some(10))
+        .await
+        .expect("remote search include_ignored=true");
+    assert_eq!(shown.entries.len(), 1);
+    assert_eq!(shown.entries[0].path, "ignored_remote.log");
 
     shutdown_helper(child, client, remote).await;
 }

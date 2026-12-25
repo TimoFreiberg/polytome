@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 base64 = "0.22"
+ignore = "0.4"
 notify = "8"
 portable-pty = "0.9"
 pt-bridge = { path = "../pt-bridge" }

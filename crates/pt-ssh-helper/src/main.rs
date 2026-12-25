@@ -17,8 +17,9 @@ use pt_fleet::{home_dir, resolve_polytoken_config_root, HostFs, LocalHostFs};
 use pt_host::{
     read_frame, write_ready_marker, ControlRequest, ControlResponse, Frame, FrameKind, FrameWriter,
     FsWatcherManager, HelperEvent, HelperWireError, OutboundStreamSender, ProtocolError,
-    PtyManager, StreamHub, StreamSubscription, BULK_CHUNK_BYTES, DEFAULT_STREAM_WINDOW_BYTES,
-    HELPER_PROTOCOL_VERSION, MAX_FRAME_BYTES, MAX_IN_FLIGHT_REQUESTS, STREAM_WINDOW_LOW_WATER,
+    PtyManager, ResolveTranscriptOptions, StreamHub, StreamSubscription, WriteQueueError,
+    BULK_CHUNK_BYTES, DEFAULT_STREAM_WINDOW_BYTES, HELPER_PROTOCOL_VERSION, MAX_FRAME_BYTES,
+    MAX_IN_FLIGHT_REQUESTS, STREAM_WINDOW_LOW_WATER,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::BufReader;
@@ -26,6 +27,13 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 const INBOUND_UPLOAD_QUEUE_CAPACITY: usize = 32;
+
+/// Frame-safe ceiling for `FsReadText` `max_bytes` so a caller cannot force reading
+/// more raw bytes than can possibly fit in a single `MAX_FRAME_BYTES` JSON reply.
+const MAX_FRAME_SAFE_TEXT_BYTES: usize = MAX_FRAME_BYTES - 64 * 1024;
+
+/// Frame-safe ceiling for `FsReadImage` `max_bytes` (base64 expands 4/3x).
+const MAX_FRAME_SAFE_IMAGE_BYTES: usize = (MAX_FRAME_BYTES - 64 * 1024) * 3 / 4;
 
 enum InboundStreamEvent {
     Data(Vec<u8>),
@@ -860,8 +868,9 @@ async fn dispatch_request(
             rel_path,
             max_bytes,
         } => {
+            let bounded_max = max_bytes.map(|m| m.min(MAX_FRAME_SAFE_TEXT_BYTES));
             let resp = LocalHostFs
-                .read_text(std::path::Path::new(&root), &rel_path, max_bytes)
+                .read_text(std::path::Path::new(&root), &rel_path, bounded_max)
                 .await?;
             Ok(RequestOutcome::ok(ControlResponse::FsReadText(resp)))
         }
@@ -870,8 +879,9 @@ async fn dispatch_request(
             rel_path,
             max_bytes,
         } => {
+            let bounded_max = max_bytes.map(|m| m.min(MAX_FRAME_SAFE_IMAGE_BYTES));
             let resp = LocalHostFs
-                .read_image(std::path::Path::new(&root), &rel_path, max_bytes)
+                .read_image(std::path::Path::new(&root), &rel_path, bounded_max)
                 .await?;
             Ok(RequestOutcome::ok(ControlResponse::FsReadImage(resp)))
         }
@@ -897,6 +907,29 @@ async fn dispatch_request(
                 .await?;
             Ok(RequestOutcome::ok(ControlResponse::FsCatalog(resp)))
         }
+        ControlRequest::FsSearchProjectFiles {
+            root,
+            query,
+            include_ignored,
+            limit,
+        } => {
+            let root_path = PathBuf::from(root);
+            let resp = tokio::task::spawn_blocking(move || {
+                pt_host::project_search::search_project_files_local(
+                    &root_path,
+                    &query,
+                    include_ignored,
+                    limit,
+                )
+            })
+            .await
+            .map_err(|err| HelperWireError::Internal {
+                message: err.to_string(),
+            })??;
+            Ok(RequestOutcome::ok(ControlResponse::FsSearchProjectFiles(
+                resp,
+            )))
+        }
         ControlRequest::ResolveTranscriptPaths {
             project_root,
             candidates,
@@ -905,14 +938,14 @@ async fn dispatch_request(
             prompt_id,
             literal,
         } => {
-            let resp = pt_host::file_links::resolve_transcript_paths(
+            let resp = pt_host::file_links::resolve_transcript_paths_with_options(
                 "local",
                 std::path::Path::new(&project_root),
                 &evidence,
                 turn_index,
                 prompt_id.as_deref(),
                 &candidates,
-                literal,
+                ResolveTranscriptOptions::remote(literal),
             )
             .await?;
             Ok(RequestOutcome::ok(
@@ -1122,7 +1155,24 @@ async fn forward_watch_events(
 async fn send_control_response(writer: &FrameWriter, req_id: u64, resp: &ControlResponse) {
     match Frame::json(FrameKind::ControlResponse, req_id, resp) {
         Ok(frame) => {
-            let _ = writer.send_high(frame).await;
+            if let Err(WriteQueueError::Protocol(ProtocolError::FrameTooLarge {
+                length,
+                max_bytes,
+            })) = writer.send_high(frame).await
+            {
+                send_control_error(
+                    writer,
+                    req_id,
+                    HelperWireError::FrameTooLarge {
+                        length: u64::from(length),
+                        max_bytes: max_bytes as u64,
+                        message: format!(
+                            "control response payload ({length} bytes) exceeds maximum frame size ({max_bytes} bytes)"
+                        ),
+                    },
+                )
+                .await;
+            }
         }
         Err(err) => {
             send_control_error(
@@ -1139,7 +1189,20 @@ async fn send_control_response(writer: &FrameWriter, req_id: u64, resp: &Control
 
 async fn send_control_error(writer: &FrameWriter, req_id: u64, err: HelperWireError) {
     if let Ok(frame) = Frame::json(FrameKind::ControlError, req_id, &err) {
-        let _ = writer.send_high(frame).await;
+        if let Err(WriteQueueError::Protocol(ProtocolError::FrameTooLarge {
+            length,
+            max_bytes,
+        })) = writer.send_high(frame).await
+        {
+            let fallback = HelperWireError::FrameTooLarge {
+                length: u64::from(length),
+                max_bytes: max_bytes as u64,
+                message: "error response exceeds maximum frame size".to_string(),
+            };
+            if let Ok(fallback_frame) = Frame::json(FrameKind::ControlError, req_id, &fallback) {
+                let _ = writer.send_high(fallback_frame).await;
+            }
+        }
     }
 }
 
@@ -1505,5 +1568,72 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_control_response_returns_typed_frame_too_large_without_wedging() {
+        let small_max_frame = 512usize;
+        let (mut reader_end, writer_end) = tokio::io::duplex(64 * 1024);
+        let (writer, writer_handle) = FrameWriter::spawn(writer_end, small_max_frame);
+        let state = Arc::new(ServerState::new(writer.clone()));
+
+        // 1. Send an Echo request whose JSON response exceeds small_max_frame (512 bytes).
+        let big_payload = "x".repeat(1024);
+        let echo_frame = Frame::json(
+            FrameKind::ControlRequest,
+            7,
+            &ControlRequest::Echo {
+                payload: big_payload,
+            },
+        )
+        .expect("encode Echo");
+        handle_inbound_frame(&state, echo_frame).await;
+
+        let err_frame = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_frame(&mut reader_end, MAX_FRAME_BYTES),
+        )
+        .await
+        .expect("oversized response must not hang client")
+        .expect("read error frame")
+        .expect("error frame present");
+        assert_eq!(err_frame.kind, FrameKind::ControlError);
+        assert_eq!(err_frame.id, 7);
+        let wire_err: HelperWireError =
+            serde_json::from_slice(&err_frame.payload).expect("decode FrameTooLarge");
+        match wire_err {
+            HelperWireError::FrameTooLarge {
+                length, max_bytes, ..
+            } => {
+                assert!(length > small_max_frame as u64);
+                assert_eq!(max_bytes, small_max_frame as u64);
+            }
+            other => panic!("expected FrameTooLarge, got {other:?}"),
+        }
+
+        // 2. Subsequent Ping on the same connection must succeed immediately (not wedged).
+        let ping_frame =
+            Frame::json(FrameKind::ControlRequest, 8, &ControlRequest::Ping { nonce: 99 })
+                .expect("encode Ping");
+        handle_inbound_frame(&state, ping_frame).await;
+
+        let pong_frame = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_frame(&mut reader_end, MAX_FRAME_BYTES),
+        )
+        .await
+        .expect("ping after oversized reply must not hang")
+        .expect("read pong frame")
+        .expect("pong frame present");
+        assert_eq!(pong_frame.kind, FrameKind::ControlResponse);
+        assert_eq!(pong_frame.id, 8);
+        let resp: ControlResponse =
+            serde_json::from_slice(&pong_frame.payload).expect("decode Pong");
+        assert!(matches!(resp, ControlResponse::Pong { nonce: 99 }));
+
+        state.shutdown();
+        drop(state);
+        drop(writer);
+        let _ = tokio::time::timeout(Duration::from_secs(2), writer_handle).await;
     }
 }
