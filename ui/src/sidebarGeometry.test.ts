@@ -221,4 +221,77 @@ describe("sidebarGeometry", () => {
       dispose();
     }
   });
+
+  test("installSidebarGeometryDiagnostics uses half-open bounds on shared row edges", () => {
+    const shell = document.createElement("div");
+    shell.className = "shell";
+    const sidebar = document.createElement("aside");
+    sidebar.className = "sidebar";
+    const scroller = document.createElement("div");
+    scroller.className = "fill scroll";
+    const rowA = document.createElement("div");
+    rowA.className = "session row";
+    rowA.dataset.sessionId = "local:s-a";
+    const rowB = document.createElement("div");
+    rowB.className = "session row";
+    rowB.dataset.sessionId = "local:s-b";
+
+    scroller.append(rowA, rowB);
+    sidebar.append(scroller);
+    shell.append(sidebar);
+    document.body.append(shell);
+
+    mockRect(scroller, { top: 100, bottom: 300 });
+    mockRect(rowA, { top: 110, bottom: 142 });
+    mockRect(rowB, { top: 142, bottom: 174 });
+
+    let sharedEdgeHit: HTMLElement = rowB;
+    document.elementFromPoint = vi.fn((_x: number, y: number) => {
+      if (y === 126) return rowA;
+      if (y === 158) return rowB;
+      if (y === 142) return sharedEdgeHit;
+      return null;
+    });
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    window.history.replaceState({}, "", "/?debug-sidebar-geometry");
+    const dispose = installSidebarGeometryDiagnostics();
+
+    try {
+      // Shared edge y = 142 belongs to rowB (half-open [top, bottom)): hitting rowB produces no warning.
+      sharedEdgeHit = rowB;
+      rowB.dispatchEvent(
+        new MouseEvent("pointerdown", {
+          bubbles: true,
+          clientX: 40,
+          clientY: 142,
+        }),
+      );
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      // Shared edge y = 142 hitting rowA triggers a mismatch warning against expected rowB.
+      sharedEdgeHit = rowA;
+      rowA.dispatchEvent(
+        new MouseEvent("pointerdown", {
+          bubbles: true,
+          clientX: 40,
+          clientY: 142,
+        }),
+      );
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenLastCalledWith(
+        "[pt-sidebar-geometry] divergence detected",
+        expect.objectContaining({
+          expectedSessionId: "local:s-b",
+          targetSessionId: "local:s-a",
+          hitSessionId: "local:s-a",
+          pointerMismatch: true,
+          ancestorScrolled: false,
+          snapshot: expect.objectContaining({ hitMismatches: [] }),
+        }),
+      );
+    } finally {
+      dispose();
+    }
+  });
 });

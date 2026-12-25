@@ -231,9 +231,9 @@ export function installSidebarGeometryDiagnostics(): () => void {
           const rr = row.getBoundingClientRect();
           return (
             e.clientX >= rr.left &&
-            e.clientX <= rr.right &&
+            e.clientX < rr.right &&
             e.clientY >= rr.top &&
-            e.clientY <= rr.bottom
+            e.clientY < rr.bottom
           );
         }) ?? null;
       const targetRow =
