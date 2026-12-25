@@ -390,6 +390,7 @@ fn decode_job_summary_strict_with_collector(
     Ok(job_summary_from_snapshot(job))
 }
 
+#[cfg(test)]
 fn decode_job_summary_strict(index: usize, value: &Value) -> Result<JobSummary, ClientError> {
     let mut collector = pt_wire::WireIssueCollector::default();
     decode_job_summary_strict_with_collector(index, "", value, &mut collector)

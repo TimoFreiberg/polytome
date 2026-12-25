@@ -3208,9 +3208,7 @@ fn reconcile_tracker_for_sync_boundary(
 ///
 /// - Feeds every intervening history item (`UserMessage` / `TurnOutcomeV1`) through the shared
 ///   activity state machine instead of inferring from a single snapshot or `notification_count`.
-/// - When an active turn disappears before its outcome is visible in history, keeps the turn
-///   pending WITHOUT advancing `history_offset`, `last_raw_index`, or `last_cursor` so the next
-///   poll retries fetching the tail.
+/// - Infer a private outcome only after an idle snapshot and complete history agree.
 fn apply_polled_activity_snapshot(
     tracker: &mut BackgroundTracker,
     sync: &SessionSyncSnapshotV1,
@@ -3228,6 +3226,47 @@ fn apply_polled_activity_snapshot(
     });
     let live_turn_in_flight = state.turn_in_flight || live_turn_state.is_some();
     let systemic_error = summarize_systemic_failure(&state.systemic_failure);
+
+    let record_cancellation = |activity: &mut SessionActivityMachine| {
+        if let Some(turn) = sync.turn.as_ref().filter(|turn| turn.cancel_requested) {
+            activity.record_cancellation(turn.prompt_id.as_deref());
+        }
+    };
+
+    let reconcile_live = |activity: &mut SessionActivityMachine,
+                          covered_total: Option<u64>,
+                          saw_outcome: bool| {
+        if let Some(turn_id) = &live_turn_id {
+            activity.apply(ActivityTransition::TurnStarted { turn_id: turn_id.clone() });
+        } else if live_turn_in_flight {
+            if !saw_outcome {
+                activity.apply(ActivityTransition::AnonymousTurnStarted);
+            }
+        } else if activity.turn_in_flight() {
+            if covered_total == Some(sync.history.total_items) {
+                record_cancellation(activity);
+                activity.finalize_idle_turn();
+                return;
+            }
+            // No complete tail, or history raced ahead of the idle snapshot.
+            activity.apply(ActivityTransition::TurnDisappearedWithoutOutcome);
+        }
+        record_cancellation(activity);
+    };
+
+    // A missing continuation on a short page cannot establish an idle boundary.
+    // Retry from fresh without committing partial fingerprints or offsets.
+    if let Some(Ok(tail)) = history_tail {
+        let start = if tail.restarted_from_fresh { 0 } else { initial_offset };
+        if tail.is_complete()
+            && (tail.pages.last().is_some_and(|page| page.value.truncated)
+                || tail.total_items.is_some_and(|total| start + (tail.item_count() as u64) < total))
+        {
+            tracker.history_tail_incomplete = true;
+            tracker.clear_history_continuation();
+            return;
+        }
+    }
 
     let history_rewound_in_tail = matches!(
         history_tail,
@@ -3271,7 +3310,7 @@ fn apply_polled_activity_snapshot(
                 let mut outcome_turn_ids = HashSet::new();
                 let mut post_baseline_items = Vec::new();
 
-                for item in tail.items() {
+                for (index, item) in tail.items().enumerate() {
                     tracker.record_item_fingerprint(item);
                     max_raw = Some(max_raw.map_or(item.raw_index, |cur| cur.max(item.raw_index)));
                     if let Some(ms) = item
@@ -3282,7 +3321,7 @@ fn apply_polled_activity_snapshot(
                     {
                         *last_active_at_ms = max_optional_u64(*last_active_at_ms, Some(ms));
                     }
-                    if item.raw_index >= baseline_limit {
+                    if effective_offset + index as u64 >= baseline_limit {
                         post_baseline_items.push(item);
                         continue;
                     }
@@ -3325,7 +3364,7 @@ fn apply_polled_activity_snapshot(
                     let effective_live_turn_id = if live_turn_already_finalized {
                         None
                     } else {
-                        live_turn_id
+                        live_turn_id.clone()
                     };
                     let anonymous_turn_in_flight = live_turn_in_flight
                         && effective_live_turn_id.is_none()
@@ -3343,6 +3382,7 @@ fn apply_polled_activity_snapshot(
                         anonymous_turn_in_flight,
                         systemic_error,
                     });
+                    record_cancellation(&mut tracker.activity);
                     tracker.initialized = true;
                     tracker.initial_baseline_total_items = None;
                     tracker.history_tail_incomplete = false;
@@ -3384,7 +3424,7 @@ fn apply_polled_activity_snapshot(
                 tracker.initialized = true;
                 tracker.initial_baseline_total_items = None;
 
-                let mut finalized_in_tail = HashSet::new();
+                let mut saw_outcome = false;
                 for item in post_baseline_items {
                     if prev_last_raw.is_some_and(|prev| item.raw_index <= prev) {
                         continue;
@@ -3399,7 +3439,7 @@ fn apply_polled_activity_snapshot(
                             }
                         }
                         PublicHistoryBodyV1::TurnOutcomeV1(outcome) => {
-                            finalized_in_tail.insert(outcome.prompt_id.clone());
+                            saw_outcome = true;
                             tracker.activity.apply(ActivityTransition::TurnOutcome {
                                 turn_id: outcome.prompt_id.clone(),
                                 outcome: classify_turn_outcome(&outcome.outcome, None),
@@ -3425,25 +3465,7 @@ fn apply_polled_activity_snapshot(
                 tracker.history_tail_incomplete = false;
                 tracker.clear_history_continuation();
 
-                if live_turn_in_flight {
-                    if let Some(turn_id) = live_turn_id {
-                        if !finalized_in_tail.contains(&turn_id)
-                            && !tracker.activity.is_turn_finalized(&turn_id)
-                        {
-                            tracker
-                                .activity
-                                .apply(ActivityTransition::TurnStarted { turn_id });
-                        }
-                    } else if finalized_in_tail.is_empty() {
-                        tracker
-                            .activity
-                            .apply(ActivityTransition::AnonymousTurnStarted);
-                    }
-                } else if tracker.activity.turn_in_flight() {
-                    tracker
-                        .activity
-                        .apply(ActivityTransition::TurnDisappearedWithoutOutcome);
-                }
+                reconcile_live(&mut tracker.activity, Some(covered_total), saw_outcome);
 
                 if !tracker.activity.is_outcome_pending() {
                     tracker.last_cursor = sync.cursor.clone();
@@ -3503,7 +3525,7 @@ fn apply_polled_activity_snapshot(
             };
             let mut next_raw = tracker.last_raw_index;
             let next_offset = effective_offset.saturating_add(tail.item_count() as u64);
-            let mut finalized_in_tail = HashSet::new();
+            let mut saw_outcome = false;
             for item in tail.items() {
                 if tracker
                     .last_raw_index
@@ -3530,7 +3552,7 @@ fn apply_polled_activity_snapshot(
                         }
                     }
                     PublicHistoryBodyV1::TurnOutcomeV1(outcome) => {
-                        finalized_in_tail.insert(outcome.prompt_id.clone());
+                        saw_outcome = true;
                         tracker.activity.apply(ActivityTransition::TurnOutcome {
                             turn_id: outcome.prompt_id.clone(),
                             outcome: classify_turn_outcome(&outcome.outcome, None),
@@ -3571,23 +3593,7 @@ fn apply_polled_activity_snapshot(
             tracker.history_tail_incomplete = false;
             tracker.clear_history_continuation();
 
-            if live_turn_in_flight {
-                if let Some(turn_id) = live_turn_id {
-                    if !finalized_in_tail.contains(&turn_id) {
-                        tracker
-                            .activity
-                            .apply(ActivityTransition::TurnStarted { turn_id });
-                    }
-                } else if finalized_in_tail.is_empty() {
-                    tracker
-                        .activity
-                        .apply(ActivityTransition::AnonymousTurnStarted);
-                }
-            } else if tracker.activity.turn_in_flight() {
-                tracker
-                    .activity
-                    .apply(ActivityTransition::TurnDisappearedWithoutOutcome);
-            }
+            reconcile_live(&mut tracker.activity, Some(covered_total), saw_outcome);
 
             // Only advance the history cursor once no active turn is awaiting outcome confirmation.
             if !tracker.activity.is_outcome_pending() {
@@ -3612,40 +3618,10 @@ fn apply_polled_activity_snapshot(
                     domain: SessionErrorDomain::History,
                     message: Some(format!("history tail fetch failed: {err_msg}")),
                 });
-            if live_turn_in_flight {
-                if let Some(turn_id) = live_turn_id {
-                    tracker
-                        .activity
-                        .apply(ActivityTransition::TurnStarted { turn_id });
-                } else {
-                    tracker
-                        .activity
-                        .apply(ActivityTransition::AnonymousTurnStarted);
-                }
-            } else if tracker.activity.turn_in_flight() {
-                tracker
-                    .activity
-                    .apply(ActivityTransition::TurnDisappearedWithoutOutcome);
-            }
             // Do not advance history_offset / last_raw_index / last_cursor on fetch failure.
+            reconcile_live(&mut tracker.activity, None, false);
         }
-        None => {
-            if live_turn_in_flight {
-                if let Some(turn_id) = live_turn_id {
-                    tracker
-                        .activity
-                        .apply(ActivityTransition::TurnStarted { turn_id });
-                } else {
-                    tracker
-                        .activity
-                        .apply(ActivityTransition::AnonymousTurnStarted);
-                }
-            } else if tracker.activity.turn_in_flight() {
-                tracker
-                    .activity
-                    .apply(ActivityTransition::TurnDisappearedWithoutOutcome);
-            }
-        }
+        None => reconcile_live(&mut tracker.activity, None, false),
     }
 }
 
@@ -18768,6 +18744,44 @@ mod tests {
     }
 
     #[test]
+    fn polled_private_outcome_waits_for_complete_tail_and_preserves_cancellation() {
+        let mut tracker = BackgroundTracker::default();
+        let mut last = None;
+        let mut busy = make_polled_sync("c1", Some(("t1", 1, "streaming")), 0);
+        busy.turn.as_mut().unwrap().cancel_requested = true;
+        busy.history.total_items = 1;
+        let start = make_history_tail(vec![user_history_item(0, "t1")], 1);
+        poll_step(&mut tracker, &busy, &make_polled_state(true, Value::Null), Some(Ok(&start)), &mut last);
+        let mut idle = make_polled_sync("c2", Some(("t1", 1, "idle")), 0);
+        idle.history.total_items = 1;
+        let state = make_polled_state(false, Value::Null);
+        let mut truncated = make_history_tail(vec![], 1);
+        truncated.pages[0].value.truncated = true;
+        for tail in [None, Some(Err("offline")), Some(Ok(&truncated))] {
+            poll_step(&mut tracker, &idle, &state, tail, &mut last);
+            assert!(tracker.activity.turn_in_flight());
+            assert_eq!(tracker.last_cursor, "c1");
+        }
+        poll_step(&mut tracker, &idle, &state, Some(Ok(&make_history_tail(vec![], 1))), &mut last);
+        assert!(tracker.activity.is_turn_finalized("t1"));
+        assert!(!tracker.activity.turn_in_flight());
+        assert!(!tracker.activity.unread_completion());
+        assert!(!tracker.activity.unread_error());
+        assert_eq!(tracker.last_cursor, "c2");
+    }
+
+    #[test]
+    fn initial_idle_history_with_sparse_raw_indices_is_already_read() {
+        let mut tracker = BackgroundTracker::default();
+        let mut idle = make_polled_sync("c1", None, 0);
+        idle.history.total_items = 1;
+        let tail = make_history_tail(vec![user_history_item(7, "old")], 1);
+        poll_step(&mut tracker, &idle, &make_polled_state(false, Value::Null), Some(Ok(&tail)), &mut None);
+        assert!(tracker.activity.is_turn_finalized("old"));
+        assert!(!tracker.activity.unread_completion());
+    }
+
+    #[test]
     fn polled_activity_incomplete_history_tail_resumes_cursor_without_stranding_mid_turn() {
         let mut tracker = BackgroundTracker::default();
         let mut last_active = None;
@@ -21846,14 +21860,28 @@ mod tests {
         assert_eq!(tracker.history_offset, 0);
         assert_eq!(tracker.last_raw_index, None);
 
-        // Replacement items at reused indices (0, 1) are processed cleanly under the new epoch.
-        let replacement_tail = make_history_tail(
-            vec![
-                user_history_item(0, "replacement-t1"),
-                outcome_history_item(1, "replacement-t1", "succeeded"),
-            ],
-            initial_count as u64,
-        );
+        // Replacement items at reused indices are processed cleanly under the new epoch.
+        let mut replacement_items = vec![user_history_item(0, "replacement-t1")];
+        for idx in 1..initial_count.saturating_sub(1) {
+            replacement_items.push(json!({
+                "raw_index": idx as u64,
+                "lineage": "main",
+                "prompt_id": "replacement-t1",
+                "emitted_at": "2026-12-20T12:00:01Z",
+                "attribution": { "provenance": "model", "secret_coverage": "none" },
+                "body": {
+                    "type": "assistant_message",
+                    "blocks": [{ "type": "text", "text": { "text": "replacement reply", "truncated": false } }],
+                }
+            }));
+        }
+        replacement_items.push(outcome_history_item(
+            (initial_count - 1) as u64,
+            "replacement-t1",
+            "succeeded",
+        ));
+        assert_eq!(replacement_items.len(), initial_count);
+        let replacement_tail = make_history_tail(replacement_items, initial_count as u64);
         let state = make_polled_state(false, Value::Null);
         let mut last_active = None;
         apply_polled_activity_snapshot(
@@ -22767,6 +22795,41 @@ mod tests {
         drop(core);
         handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn private_outcome_makes_polled_session_unread_archivable_and_reapable() {
+        let (tmp, core, handle, key) = setup_reap_test_core(
+            "0private01",
+            Duration::from_millis(50),
+            Duration::from_secs(60),
+        ).await;
+        let controller = handle.controller();
+        controller.run_scripted_turn(
+            pt_sim::ScriptedTurn::new()
+                .with_user_prompt("hello")
+                .without_turn_outcome()
+                .leave_open(),
+        );
+        refresh_local_fleet(&core.inner, false).await.unwrap();
+        assert!(core.inner.fleet.lock().await.sessions[&key].summary.activity.turn_in_flight);
+        controller.finish_without_public_outcome("hi");
+        refresh_local_fleet(&core.inner, false).await.unwrap();
+        {
+            let fleet = core.inner.fleet.lock().await;
+            let summary = &fleet.sessions[&key].summary;
+            assert!(!summary.activity.turn_in_flight);
+            assert!(summary.activity.unread_completion);
+            assert!(!summary.archive_risk.requires_double_confirm);
+            assert!(summary.archive_risk.at_risk_items.is_empty());
+            assert_eq!(fleet.bg_trackers[&key].history_offset, 2);
+        }
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(sweep_idle_local_daemons(&core.inner).await, 1);
+        assert!(controller.terminated());
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]

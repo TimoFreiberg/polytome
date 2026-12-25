@@ -1526,6 +1526,22 @@ impl SimController {
         st.queue_revision += 1;
     }
 
+    /// Finish an open turn with only the assistant reply in public history.
+    /// SessionIdle is the sole terminal signal, as when outcome events are missed.
+    pub fn finish_without_public_outcome(&self, reply: &str) {
+        let mut st = self.shared.state();
+        let prompt_id = st.turn.as_ref().and_then(|turn| turn.prompt_id.clone())
+            .expect("an open scripted turn");
+        let block = PublicBlockV1::Text(PublicTextBlockV1 {
+            text: bounded_text(reply),
+            presentation: None,
+            unknown_fields: BTreeMap::new(),
+        });
+        st.last_assistant_text = Some(reply.to_owned());
+        append_assistant_locked(&mut st, self.tx(), &prompt_id, vec![block]);
+        session_idle_locked(&mut st, self.tx(), &prompt_id);
+    }
+
     /// Runs a deterministic scripted turn, emitting sync records and live daemon events.
     pub fn run_scripted_turn<T: Into<ScriptedTurn>>(&self, script: T) -> TurnRunResult {
         let script = script.into();
@@ -1925,25 +1941,7 @@ impl SimController {
         }
 
         if !assistant_blocks.is_empty() {
-            let first_idx = push_history_item_locked(
-                &mut st,
-                PublicHistoryBodyV1::AssistantMessage(PublicAssistantMessageBodyV1 {
-                    blocks: assistant_blocks.clone(),
-                    unknown_fields: BTreeMap::new(),
-                }),
-                Some(prompt_id.clone()),
-            );
-            emit_sync_locked(
-                &mut st,
-                tx,
-                json_record(&SyncRecordKindV1::HistoryAppended(
-                    HistoryAppendedSyncRecord {
-                        count: 1,
-                        first_raw_index: first_idx,
-                        unknown_fields: BTreeMap::new(),
-                    },
-                )),
-            );
+            append_assistant_locked(&mut st, tx, &prompt_id, assistant_blocks.clone());
         }
 
         emit_event_locked(
@@ -2032,17 +2030,7 @@ impl SimController {
             st.turn_in_flight = true;
             st.active_blocks = assistant_blocks;
         } else {
-            emit_event_locked(
-                &mut st,
-                tx,
-                DaemonEvent::SessionIdle(SessionIdleDaemonEvent {
-                    prompt_id: prompt_id.clone(),
-                    unknown_fields: BTreeMap::new(),
-                }),
-            );
-            st.turn_in_flight = false;
-            st.turn = None;
-            st.active_blocks.clear();
+            session_idle_locked(&mut st, tx, &prompt_id);
         }
 
         TurnRunResult {
@@ -3086,6 +3074,42 @@ fn prompt_images_to_attachments(images: &[PromptImagePart]) -> Vec<PublicAttachm
             unknown_fields: BTreeMap::new(),
         })
         .collect()
+}
+
+fn append_assistant_locked(st: &mut SimState, tx: &broadcast::Sender<LiveFrame>, prompt_id: &str, blocks: Vec<PublicBlockV1>) {
+    let first_idx = push_history_item_locked(
+        st,
+        PublicHistoryBodyV1::AssistantMessage(PublicAssistantMessageBodyV1 {
+            blocks,
+            unknown_fields: BTreeMap::new(),
+        }),
+        Some(prompt_id.to_owned()),
+    );
+    emit_sync_locked(
+        st,
+        tx,
+        json_record(&SyncRecordKindV1::HistoryAppended(
+            HistoryAppendedSyncRecord {
+                count: 1,
+                first_raw_index: first_idx,
+                unknown_fields: BTreeMap::new(),
+            },
+        )),
+    );
+}
+
+fn session_idle_locked(st: &mut SimState, tx: &broadcast::Sender<LiveFrame>, prompt_id: &str) {
+    emit_event_locked(
+        st,
+        tx,
+        DaemonEvent::SessionIdle(SessionIdleDaemonEvent {
+            prompt_id: prompt_id.to_owned(),
+            unknown_fields: BTreeMap::new(),
+        }),
+    );
+    st.turn_in_flight = false;
+    st.turn = None;
+    st.active_blocks.clear();
 }
 
 fn push_history_item_locked(

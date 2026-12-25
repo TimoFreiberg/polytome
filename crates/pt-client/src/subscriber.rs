@@ -478,6 +478,13 @@ impl SessionSubscriber {
         // Memory bounds are enforced on reduced turns in `SessionReducer` while
         // preserving carried CWD and evidence state.
         let tail = fetch_history_tail(&self.client, usize::MAX).await?;
+        if !tail.is_complete()
+            || tail.pages.last().is_some_and(|page| page.value.truncated)
+            || tail.total_items != Some(tail.item_count() as u64)
+            || (tail.item_count() as u64) < sync.value.history.total_items
+        {
+            return Err(ClientError::Decode("incomplete baseline history".into()));
+        }
         let mut history_items = Vec::with_capacity(tail.item_count());
         let mut history_diagnostics = Vec::new();
         for Fetched { value, diagnostics } in tail.pages {
@@ -1353,14 +1360,26 @@ async fn handle_pending_outcome_retry(
         stop,
         pending,
         flush_deadline,
-        subscriber.fetch_history_delta(),
+        async {
+            let events = subscriber.fetch_history_delta().await?;
+            // A public outcome still wins, even if /sync lags. Otherwise an
+            // idle /sync warrants a full, ordered state + history reconciliation.
+            let idle = subscriber.is_outcome_pending()
+                && subscriber.client.get_sync().await.is_ok_and(|sync| {
+                    sync.value.turn.as_ref().is_none_or(|turn| turn.phase == "idle")
+                });
+            Ok::<_, ClientError>((events, idle))
+        },
     )
     .await
     else {
         return false;
     };
     match result {
-        Ok(events) => {
+        Ok((events, idle)) => {
+            if idle {
+                pending.merge_resync(SnapshotReplaceReason::Resync);
+            }
             if !forward_events(events_tx, control_rx, stop, pending, events).await {
                 return false;
             }
@@ -2495,6 +2514,40 @@ mod tests {
             "coalescing must stop at EpochStarted without draining trailing frames"
         );
         let _ = stop_tx;
+    }
+
+    #[tokio::test]
+    async fn session_idle_sse_reconciles_private_outcome_without_turn_completed() {
+        let sim = pt_sim::SimDaemon::start(pt_sim::SimConfig::new()).await.unwrap();
+        let controller = sim.controller();
+        let turn = controller.run_scripted_turn(
+            pt_sim::ScriptedTurn::new()
+                .with_user_prompt("hello")
+                .without_turn_outcome()
+                .leave_open(),
+        );
+        let client = Arc::new(DaemonClient::new(
+            sim.base_url(),
+            crate::token::ZeroizingToken::new(sim.token()),
+        ));
+        let subscription = start_subscription(
+            client,
+            SessionMetadata::local(sim.session_id(), "/tmp/pt-client-private-outcome"),
+            SessionSubscriberConfig::default(),
+        ).await.unwrap();
+        assert!(subscription.summary().activity.turn_in_flight);
+        controller.finish_without_public_outcome("hi");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while subscription.summary().activity.turn_in_flight {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("SessionIdle should trigger reconciliation");
+        let handoff = subscription.subscriber().handoff_snapshot();
+        assert!(handoff.activity_machine.is_turn_finalized(&turn.prompt_id));
+        assert!(handoff.activity_machine.unread_completion());
+        assert_eq!(handoff.history_offset, 2);
+        drop(subscription);
+        sim.shutdown().await;
     }
 
     #[tokio::test]

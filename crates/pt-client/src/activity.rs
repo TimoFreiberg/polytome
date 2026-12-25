@@ -132,6 +132,7 @@ pub struct SessionActivityMachine {
     anonymous_turn_in_flight: bool,
     pending_outcome_turn_id: Option<String>,
     pending_outcome_anonymous: bool,
+    cancel_requested: bool,
     next_turn_seq: u64,
     turn_order: HashMap<String, u64>,
     latest_turn_seq: Option<u64>,
@@ -192,6 +193,69 @@ impl SessionActivityMachine {
         confirmed_outcome_ids: &HashSet<&str>,
     ) -> bool {
         confirmed_outcome_ids.contains(turn_id) || self.finalized_turns.contains(turn_id)
+    }
+
+    pub fn record_cancellation(&mut self, prompt_id: Option<&str>) {
+        let tracked = self.active_turn_id().or(self.pending_outcome_turn_id());
+        if self.turn_in_flight() && (prompt_id.is_none() || tracked.is_none() || prompt_id == tracked) {
+            self.cancel_requested = true;
+        }
+    }
+
+    /// Call only after both live snapshots report idle and the entire history
+    /// checkpoint has been replayed. Polytoken can keep the outcome private.
+    pub fn finalize_idle_turn(&mut self) -> Option<TurnOutcomeClass> {
+        if !self.turn_in_flight() {
+            return None;
+        }
+        let outcome = if let Some(message) = self.errors.turn.clone() {
+            TurnOutcomeClass::Failed { message }
+        } else if self.cancel_requested {
+            TurnOutcomeClass::Cancelled
+        } else {
+            TurnOutcomeClass::Completed
+        };
+        if let Some(id) = self.active_turn_id.take().or(self.pending_outcome_turn_id.take()) {
+            self.finalized_turns.insert(id);
+        }
+        self.anonymous_turn_in_flight = false;
+        self.pending_outcome_anonymous = false;
+        self.finish_turn(outcome.clone());
+        Some(outcome)
+    }
+
+    fn finish_turn(&mut self, outcome: TurnOutcomeClass) {
+        self.cancel_requested = false;
+        match outcome {
+            TurnOutcomeClass::Completed => {
+                self.errors.clear(SessionErrorDomain::Turn);
+                self.unread_completion = true;
+                if self.errors.primary_error().is_none() {
+                    self.unread_error = false;
+                    self.acknowledged_error = None;
+                }
+            }
+            TurnOutcomeClass::Cancelled => {
+                // Cancellation clears turn error without signalling completion.
+                self.errors.clear(SessionErrorDomain::Turn);
+                self.unread_completion = false;
+                if self.errors.primary_error().is_none() {
+                    self.unread_error = false;
+                    self.acknowledged_error = None;
+                }
+            }
+            TurnOutcomeClass::Failed { message } => {
+                let msg = if message.trim().is_empty() {
+                    "Turn failed".to_string()
+                } else {
+                    message
+                };
+                self.errors.set(SessionErrorDomain::Turn, Some(msg));
+                self.unread_completion = false;
+                self.unread_error = true;
+                self.acknowledged_error = None;
+            }
+        }
     }
 
     pub fn unread_completion(&self) -> bool {
@@ -293,6 +357,7 @@ pub fn apply_activity_transition(
             machine.anonymous_turn_in_flight = false;
             machine.pending_outcome_turn_id = None;
             machine.pending_outcome_anonymous = false;
+            machine.cancel_requested = false;
             machine.errors.turn = None;
             machine.errors.history = None;
             machine.errors.jobs = None;
@@ -401,6 +466,7 @@ pub fn apply_activity_transition(
                     machine.anonymous_turn_in_flight = false;
                     machine.pending_outcome_turn_id = None;
                     machine.pending_outcome_anonymous = false;
+                    machine.cancel_requested = false;
                     machine.errors.clear(SessionErrorDomain::Turn);
                     machine.unread_completion = false;
                     machine.unread_error = false;
@@ -413,6 +479,7 @@ pub fn apply_activity_transition(
                     && !machine.pending_outcome_anonymous
                 {
                     machine.anonymous_turn_in_flight = true;
+                    machine.cancel_requested = false;
                     machine.errors.clear(SessionErrorDomain::Turn);
                     machine.unread_completion = false;
                     machine.unread_error = false;
@@ -465,7 +532,10 @@ pub fn apply_activity_transition(
             if turn_id.is_empty() {
                 return false;
             }
-            if machine.active_turn_id.as_deref() == Some(turn_id.as_str()) {
+            if machine.active_turn_id.as_deref() == Some(turn_id.as_str())
+                || machine.pending_outcome_turn_id.as_deref() == Some(turn_id.as_str())
+            {
+                machine.active_turn_id = Some(turn_id);
                 machine.pending_outcome_turn_id = None;
                 machine.pending_outcome_anonymous = false;
                 machine.anonymous_turn_in_flight = false;
@@ -476,11 +546,16 @@ pub fn apply_activity_transition(
             {
                 return false;
             }
+            let identifying_anonymous = machine.has_anonymous_activity();
             machine.register_turn(&turn_id);
             machine.active_turn_id = Some(turn_id);
             machine.anonymous_turn_in_flight = false;
             machine.pending_outcome_turn_id = None;
             machine.pending_outcome_anonymous = false;
+            if identifying_anonymous {
+                return *machine != before;
+            }
+            machine.cancel_requested = false;
             // New turn retires ONLY the previous turn's error and unread state;
             // non-turn error domains (history, jobs, resync, systemic) are preserved.
             machine.errors.clear(SessionErrorDomain::Turn);
@@ -494,6 +569,7 @@ pub fn apply_activity_transition(
                 machine.pending_outcome_anonymous = false;
                 return *machine != before;
             }
+            machine.cancel_requested = false;
             machine.anonymous_turn_in_flight = true;
             machine.pending_outcome_turn_id = None;
             machine.pending_outcome_anonymous = false;
@@ -542,36 +618,7 @@ pub fn apply_activity_transition(
             machine.anonymous_turn_in_flight = false;
             machine.pending_outcome_anonymous = false;
 
-            match outcome {
-                TurnOutcomeClass::Completed => {
-                    machine.errors.clear(SessionErrorDomain::Turn);
-                    machine.unread_completion = true;
-                    if machine.errors.primary_error().is_none() {
-                        machine.unread_error = false;
-                        machine.acknowledged_error = None;
-                    }
-                }
-                TurnOutcomeClass::Cancelled => {
-                    // Cancellation clears turn error without signalling completion.
-                    machine.errors.clear(SessionErrorDomain::Turn);
-                    machine.unread_completion = false;
-                    if machine.errors.primary_error().is_none() {
-                        machine.unread_error = false;
-                        machine.acknowledged_error = None;
-                    }
-                }
-                TurnOutcomeClass::Failed { message } => {
-                    let msg = if message.trim().is_empty() {
-                        "Turn failed".to_string()
-                    } else {
-                        message
-                    };
-                    machine.errors.set(SessionErrorDomain::Turn, Some(msg));
-                    machine.unread_completion = false;
-                    machine.unread_error = true;
-                    machine.acknowledged_error = None;
-                }
-            }
+            machine.finish_turn(outcome);
         }
 
         ActivityTransition::TurnError { turn_id, message } => {
@@ -640,6 +687,20 @@ pub fn apply_activity_transition(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anonymous_private_outcome_is_finalized_once() {
+        let mut machine = SessionActivityMachine::new();
+        assert_eq!(machine.finalize_idle_turn(), None);
+        machine.apply(ActivityTransition::AnonymousTurnStarted);
+        machine.apply(ActivityTransition::TurnDisappearedWithoutOutcome);
+        assert_eq!(machine.finalize_idle_turn(), Some(TurnOutcomeClass::Completed));
+        assert!(machine.unread_completion());
+        assert!(!machine.has_anonymous_activity());
+        machine.apply(ActivityTransition::SetUnread { unread: false });
+        assert_eq!(machine.finalize_idle_turn(), None);
+        assert!(!machine.unread_completion());
+    }
 
     #[test]
     fn new_turn_retires_previous_turn_error_and_unread_without_clobbering_other_domains() {
