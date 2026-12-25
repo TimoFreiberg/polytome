@@ -701,3 +701,119 @@ test("non-user scrollTop clamps and layout changes never unpin follow; explicit 
   await expect(page.locator("[data-find-count]")).toHaveText("1 / 1");
   await expect(jumpPill).toBeVisible();
 });
+
+test("downward touch fling with momentum past 350ms resumes follow at bottom and stays pinned on streamed updates", async ({
+  page,
+}) => {
+  const fullTurns = [
+    makeTurn("a-1", "Alpha turn 1", makeLongParagraphs("A1", 12)),
+    makeTurn("a-2", "Alpha turn 2", makeLongParagraphs("A2", 12)),
+    makeTurn("a-3", "Alpha turn 3", makeLongParagraphs("A3", 12)),
+    makeTurn("a-4", "Alpha turn 4", makeLongParagraphs("A4", 12)),
+  ];
+  const betaTurns = [
+    makeTurn("b-1", "Beta turn 1", "Short beta transcript."),
+  ];
+
+  const mock = await setupTwoSessionMock(page, {
+    getSessionATurns: () => fullTurns,
+    sessionBTurns: betaTurns,
+  });
+
+  await page.setViewportSize({ width: 1100, height: 680 });
+  await page.goto("/?pt_token=test");
+
+  const thread = page.locator('[data-pane="chat"] .thread');
+  const jumpPill = page.locator("[data-jump-latest]");
+  await expect(page.locator('[data-turn="a-4"]')).toBeVisible();
+
+  const bottomGap = () =>
+    thread.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight);
+  await expect.poll(bottomGap).toBeLessThanOrEqual(4);
+
+  // Scroll several screens up so we are far from the bottom and unpinned.
+  await thread.click({ position: { x: 40, y: 40 } });
+  await page.keyboard.press("Home");
+  await expect
+    .poll(() => thread.evaluate((el) => el.scrollTop))
+    .toBeLessThanOrEqual(4);
+  await expect(jumpPill).toBeVisible();
+  const startGap = await bottomGap();
+  expect(startGap).toBeGreaterThan(1000);
+
+  // Flick downward with touch and release while still well above the bottom (>24px away).
+  await thread.evaluate((el) => {
+    const dispatchTouch = (type: string, y?: number) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, "touches", {
+        value: y === undefined ? [] : [{ clientY: y }],
+      });
+      el.dispatchEvent(ev);
+    };
+    dispatchTouch("touchstart", 420);
+    dispatchTouch("touchmove", 340);
+    dispatchTouch("touchend");
+  });
+
+  // Still well away from the bottom right after release.
+  expect(await bottomGap()).toBeGreaterThan(1000);
+
+  // Simulate native momentum scrolling continuing past the initial 350ms timer
+  // with no further touch events by driving a continuous smooth scroll (>450ms total)
+  // that reaches the bottom after 350ms has elapsed.
+  const flingStart = Date.now();
+  const maxScroll = await thread.evaluate(
+    (el) => el.scrollHeight - el.clientHeight,
+  );
+  const checkpoints = [0.2, 0.4, 0.6, 0.8, 1.0];
+  for (let i = 0; i < checkpoints.length; i++) {
+    const target = Math.round(maxScroll * checkpoints[i]);
+    await thread.evaluate((el, top) => {
+      el.scrollTo({ top, behavior: "smooth" });
+    }, target);
+    if (i < checkpoints.length - 1) {
+      await page.waitForTimeout(110);
+    }
+  }
+
+  await expect.poll(bottomGap).toBeLessThanOrEqual(4);
+  expect(Date.now() - flingStart).toBeGreaterThan(350);
+  await expect(jumpPill).toHaveCount(0);
+
+  // Wait for momentum scrollend / inactivity cleanup before testing post-fling stability.
+  await page.waitForTimeout(100);
+  await thread.evaluate((el) => {
+    el.dispatchEvent(new Event("scrollend"));
+  });
+
+  // Subsequent streamed/appended content must stay pinned at the bottom because
+  // follow resumed when momentum reached the bottom.
+  mock.emit({
+    type: "session_turn_delta",
+    session_key: "local:alpha",
+    fyi_updates: [],
+    queued_inputs: [],
+    turn: makeTurn("a-5", "Alpha turn 5", makeLongParagraphs("A5", 8)),
+  });
+  await expect(page.locator('[data-turn="a-5"]')).toBeVisible();
+  await expect.poll(bottomGap).toBeLessThanOrEqual(4);
+  await expect(jumpPill).toHaveCount(0);
+
+  // After scrollend cleared user scroll intent, a non-user scrollTop shift must not unpin follow.
+  await thread.evaluate((el) => {
+    el.scrollTop = Math.max(0, el.scrollTop - 200);
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await expect(jumpPill).toHaveCount(0);
+
+  mock.emit({
+    type: "session_turn_delta",
+    session_key: "local:alpha",
+    fyi_updates: [],
+    queued_inputs: [],
+    turn: makeTurn("a-6", "Alpha turn 6", makeLongParagraphs("A6", 4)),
+  });
+  await expect(page.locator('[data-turn="a-6"]')).toBeVisible();
+  await expect.poll(bottomGap).toBeLessThanOrEqual(4);
+  await expect(jumpPill).toHaveCount(0);
+});

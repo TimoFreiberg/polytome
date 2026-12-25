@@ -3646,18 +3646,22 @@ export function Transcript(p: {
     }
   }
 
-  function noteUserScrollIntent(dir: "up" | "down" | "any") {
-    userScrollIntent = pointerScrolling ? "any" : dir;
+  function armUserScrollIntentTimer(ms = USER_SCROLL_INTENT_MS) {
     if (userScrollIntentTimer !== undefined) {
       window.clearTimeout(userScrollIntentTimer);
       userScrollIntentTimer = undefined;
     }
-    if (!pointerScrolling) {
+    if (!pointerScrolling && userScrollIntent !== null) {
       userScrollIntentTimer = window.setTimeout(() => {
         userScrollIntentTimer = undefined;
         userScrollIntent = null;
-      }, USER_SCROLL_INTENT_MS);
+      }, ms);
     }
+  }
+
+  function noteUserScrollIntent(dir: "up" | "down" | "any") {
+    userScrollIntent = pointerScrolling ? "any" : dir;
+    armUserScrollIntentTimer(USER_SCROLL_INTENT_MS);
   }
 
   function cancelScrollMaintenance() {
@@ -4706,14 +4710,13 @@ export function Transcript(p: {
     const onPointerEnd = () => {
       if (!pointerScrolling) return;
       pointerScrolling = false;
-      if (userScrollIntentTimer !== undefined) {
-        window.clearTimeout(userScrollIntentTimer);
-      }
-      userScrollIntentTimer = window.setTimeout(() => {
-        userScrollIntentTimer = undefined;
-        userScrollIntent = null;
-      }, 150);
+      armUserScrollIntentTimer(150);
     };
+    const onScrollEnd = () => {
+      if (pointerScrolling) return;
+      clearUserScrollIntent();
+    };
+    el.addEventListener("scrollend", onScrollEnd);
     window.addEventListener("pointerup", onPointerEnd);
     window.addEventListener("pointercancel", onPointerEnd);
     onCleanup(() => {
@@ -4721,6 +4724,7 @@ export function Transcript(p: {
       observer.disconnect();
       clearUserScrollIntent();
       pointerScrolling = false;
+      el.removeEventListener("scrollend", onScrollEnd);
       window.removeEventListener("pointerup", onPointerEnd);
       window.removeEventListener("pointercancel", onPointerEnd);
       el.removeEventListener("load", onImgLoad, true);
@@ -4898,6 +4902,15 @@ export function Transcript(p: {
               }
             } else if (dy < -1) {
               noteUserScrollIntent("down");
+              if (
+                !follow &&
+                el.scrollHeight - el.scrollTop - el.clientHeight <=
+                  FOLLOW_SNAP_PX
+              ) {
+                follow = true;
+                setShowJumpPill(false);
+                persistScroll();
+              }
             }
           }
           lastTouchY = y;
@@ -4956,25 +4969,25 @@ export function Transcript(p: {
           const scrolledDown = nextScrollTop > prevScrollTop;
           const scrolledUp = nextScrollTop < prevScrollTop;
           const intent = userScrollIntent;
-          if (intent !== null) {
-            if (
-              follow &&
-              scrolledUp &&
-              (intent === "up" || intent === "any") &&
-              distFromBottom > 1
-            ) {
+          const matchesIntent =
+            intent !== null &&
+            (intent === "any" ||
+              (intent === "down" && scrolledDown) ||
+              (intent === "up" && scrolledUp));
+          if (matchesIntent) {
+            armUserScrollIntentTimer(USER_SCROLL_INTENT_MS);
+            if (follow && scrolledUp && distFromBottom > 1) {
               follow = false;
             } else if (
               !follow &&
               scrolledDown &&
-              (intent === "down" || intent === "any") &&
               distFromBottom <= FOLLOW_SNAP_PX
             ) {
               follow = true;
             }
           }
           setShowJumpPill(!follow && distFromBottom > JUMP_PILL_PX);
-          if (!follow && intent !== null) captureReadingAnchor();
+          if (!follow && matchesIntent) captureReadingAnchor();
           persistScroll();
           scheduleMinimapUpdate();
         }}
