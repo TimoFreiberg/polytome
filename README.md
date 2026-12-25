@@ -5,14 +5,27 @@ Desktop workbench for [Polytoken](https://github.com/TimoFreiberg/polytoken) ses
 ## Install (macOS arm64)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/TimoFreiberg/polytome/main/scripts/install-macos.sh | bash
+(
+  set -euo pipefail
+  tmp="$(mktemp -t polytome-install.XXXXXX)"
+  trap 'rm -f "$tmp"' EXIT
+  curl -fsSL --proto '=https' --proto-redir '=https' \
+    https://raw.githubusercontent.com/TimoFreiberg/polytome/main/scripts/install-macos.sh -o "$tmp"
+  bash "$tmp"
+)
 ```
 
-By default this installs `Polytome.app` into `/Applications` (or `~/Applications` if `/Applications` is not writable). You can override the destination or pin a version:
+By default this installs `Polytome.app` into `/Applications` (or `~/Applications` if `/Applications` is not writable). You can override the destination or pin a version by passing environment variables to `bash`:
 
 ```bash
-INSTALL_DIR="$HOME/Applications" POLYTOME_VERSION=v0.1.1 \
-  curl -fsSL https://raw.githubusercontent.com/TimoFreiberg/polytome/main/scripts/install-macos.sh | bash
+(
+  set -euo pipefail
+  tmp="$(mktemp -t polytome-install.XXXXXX)"
+  trap 'rm -f "$tmp"' EXIT
+  curl -fsSL --proto '=https' --proto-redir '=https' \
+    https://raw.githubusercontent.com/TimoFreiberg/polytome/main/scripts/install-macos.sh -o "$tmp"
+  INSTALL_DIR="$HOME/Applications" POLYTOME_VERSION=v0.1.1 bash "$tmp"
+)
 ```
 
 Once installed, Polytome checks for and applies updates in-app (verified with both Tauri minisign and FIPS 204 ML-DSA-65 signatures).

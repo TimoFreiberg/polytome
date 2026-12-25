@@ -200,4 +200,27 @@ mod tests {
         let zeros = BASE64.encode(vec![0u8; 1952]);
         assert!(decode_verifying_key(&zeros).is_err());
     }
+
+    #[test]
+    fn macos_installer_pins_match_embedded_release_pubkeys() {
+        let installer = include_str!("../../../scripts/install-macos.sh");
+        let tauri_conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("parse tauri.conf.json");
+        let expected_updater_pub = tauri_conf["plugins"]["updater"]["pubkey"]
+            .as_str()
+            .expect("updater pubkey")
+            .trim();
+        let expected_mldsa_pub = include_str!("../ml-dsa-65.pub").trim();
+
+        let expected_updater_line = format!("PINNED_UPDATER_PUBKEY=\"{expected_updater_pub}\"");
+        let expected_mldsa_line = format!("PINNED_MLDSA65_PUBKEY=\"{expected_mldsa_pub}\"");
+        assert!(
+            installer.lines().any(|line| line == expected_updater_line),
+            "scripts/install-macos.sh PINNED_UPDATER_PUBKEY is out of sync with crates/pt-tauri/tauri.conf.json"
+        );
+        assert!(
+            installer.lines().any(|line| line == expected_mldsa_line),
+            "scripts/install-macos.sh PINNED_MLDSA65_PUBKEY is out of sync with crates/pt-tauri/ml-dsa-65.pub"
+        );
+    }
 }
