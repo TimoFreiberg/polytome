@@ -703,7 +703,11 @@ impl Core {
             .reap_diagnostics
             .lock()
             .ok()
-            .and_then(|diags| diags.get(session_key).map(|entry| entry.message.clone()))
+            .and_then(|diags| {
+                diags
+                    .get(session_key)
+                    .and_then(ReapDiagnosticEntry::formatted_message)
+            })
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
@@ -1191,10 +1195,35 @@ enum ReapDiagnosticKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ReapDiagnosticEntry {
-    message: String,
-    kind: ReapDiagnosticKind,
+    shutdown_warning: Option<String>,
+    probe_diagnostic: Option<String>,
     daemon_sig: Option<String>,
     instance_token: u64,
+}
+
+impl ReapDiagnosticEntry {
+    fn formatted_message(&self) -> Option<String> {
+        match (&self.shutdown_warning, &self.probe_diagnostic) {
+            (Some(shutdown), Some(probe)) => Some(format!("{shutdown}; {probe}")),
+            (Some(shutdown), None) => Some(shutdown.clone()),
+            (None, Some(probe)) => Some(probe.clone()),
+            (None, None) => None,
+        }
+    }
+
+    fn matches_instance(&self, daemon_sig: &Option<String>, instance_token: u64) -> bool {
+        self.daemon_sig == *daemon_sig && self.instance_token == instance_token
+    }
+
+    fn is_empty(&self) -> bool {
+        self.shutdown_warning.is_none() && self.probe_diagnostic.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReapDiagnosticUpdate {
+    previous_message: Option<String>,
+    new_message: Option<String>,
 }
 
 fn is_activity_busy(activity: &SessionActivitySummary) -> bool {
@@ -1372,21 +1401,72 @@ impl Inner {
         }
     }
 
-    fn record_reap_diagnostic(&self, session_key: &str, entry: ReapDiagnosticEntry) -> bool {
-        if let Ok(mut diags) = self.reap_diagnostics.lock() {
-            if entry.kind == ReapDiagnosticKind::Probe
-                && diags.get(session_key).is_some_and(|existing| {
-                    existing.kind == ReapDiagnosticKind::UnconfirmedShutdown
-                        && existing.daemon_sig == entry.daemon_sig
-                        && existing.instance_token == entry.instance_token
-                })
-            {
-                return false;
+    fn record_reap_diagnostic(
+        &self,
+        session_key: &str,
+        daemon_sig: &Option<String>,
+        instance_token: u64,
+        kind: ReapDiagnosticKind,
+        detail: &str,
+    ) -> Option<ReapDiagnosticUpdate> {
+        let mut diags = self.reap_diagnostics.lock().ok()?;
+        let (previous_message, new_message) = match diags.get_mut(session_key) {
+            Some(existing) if existing.matches_instance(daemon_sig, instance_token) => {
+                let previous = existing.formatted_message();
+                match kind {
+                    ReapDiagnosticKind::Probe => {
+                        existing.probe_diagnostic = Some(detail.to_string());
+                    }
+                    ReapDiagnosticKind::UnconfirmedShutdown => {
+                        existing.shutdown_warning = Some(detail.to_string());
+                    }
+                }
+                let updated = existing.formatted_message();
+                (previous, updated)
             }
-            diags.insert(session_key.to_string(), entry);
-            return true;
+            _ => {
+                let entry = ReapDiagnosticEntry {
+                    shutdown_warning: (kind == ReapDiagnosticKind::UnconfirmedShutdown)
+                        .then(|| detail.to_string()),
+                    probe_diagnostic: (kind == ReapDiagnosticKind::Probe)
+                        .then(|| detail.to_string()),
+                    daemon_sig: daemon_sig.clone(),
+                    instance_token,
+                };
+                let updated = entry.formatted_message();
+                diags.insert(session_key.to_string(), entry);
+                (None, updated)
+            }
+        };
+        Some(ReapDiagnosticUpdate {
+            previous_message,
+            new_message,
+        })
+    }
+
+    fn clear_reap_probe_diagnostic(
+        &self,
+        session_key: &str,
+        daemon_sig: &Option<String>,
+        instance_token: u64,
+    ) -> Option<ReapDiagnosticUpdate> {
+        let mut diags = self.reap_diagnostics.lock().ok()?;
+        let existing = diags.get_mut(session_key)?;
+        if !existing.matches_instance(daemon_sig, instance_token)
+            || existing.probe_diagnostic.is_none()
+        {
+            return None;
         }
-        false
+        let previous_message = existing.formatted_message();
+        existing.probe_diagnostic = None;
+        let new_message = existing.formatted_message();
+        if existing.is_empty() {
+            diags.remove(session_key);
+        }
+        Some(ReapDiagnosticUpdate {
+            previous_message,
+            new_message,
+        })
     }
 
     fn clear_reap_diagnostic(&self, session_key: &str) {
@@ -1402,9 +1482,10 @@ impl Inner {
         instance_token: u64,
     ) {
         if let Ok(mut diags) = self.reap_diagnostics.lock() {
-            if diags.get(session_key).is_some_and(|entry| {
-                entry.daemon_sig != *daemon_sig || entry.instance_token != instance_token
-            }) {
+            if diags
+                .get(session_key)
+                .is_some_and(|entry| !entry.matches_instance(daemon_sig, instance_token))
+            {
                 diags.remove(session_key);
             }
         }
@@ -4254,6 +4335,23 @@ fn reap_instance_matches_runtime(
         })
 }
 
+fn apply_reap_diagnostic_update(
+    discreet_error: &mut Option<String>,
+    update: &ReapDiagnosticUpdate,
+) -> bool {
+    let should_replace = match (&*discreet_error, &update.previous_message) {
+        (None, _) => true,
+        (Some(current), Some(previous)) => current == previous,
+        (Some(_), None) => false,
+    };
+    if should_replace && *discreet_error != update.new_message {
+        *discreet_error = update.new_message.clone();
+        true
+    } else {
+        false
+    }
+}
+
 async fn surface_reap_diagnostic_on_session(
     inner: &Arc<Inner>,
     session_key: &str,
@@ -4267,25 +4365,21 @@ async fn surface_reap_diagnostic_on_session(
         let mut fleet = inner.fleet.lock().await;
         if let Some(rt) = fleet.sessions.get_mut(session_key) {
             if reap_instance_matches_runtime(inner, session_key, daemon_sig, instance_token, rt) {
-                let recorded = inner.record_reap_diagnostic(
-                    session_key,
-                    ReapDiagnosticEntry {
-                        message: detail.to_string(),
-                        kind,
-                        daemon_sig: daemon_sig.clone(),
-                        instance_token,
-                    },
-                );
-                if recorded {
-                    rt.summary.activity.discreet_error = Some(detail.to_string());
-                }
+                let discreet_updated = inner
+                    .record_reap_diagnostic(session_key, daemon_sig, instance_token, kind, detail)
+                    .is_some_and(|update| {
+                        apply_reap_diagnostic_update(
+                            &mut rt.summary.activity.discreet_error,
+                            &update,
+                        )
+                    });
                 if let Some(shutdown_detail) = unconfirmed_shutdown_detail {
                     rt.summary.archive_risk = ArchiveRiskSummary {
                         requires_double_confirm: true,
                         at_risk_items: vec![format!("shutdown unconfirmed ({shutdown_detail})")],
                     };
                 }
-                recorded || unconfirmed_shutdown_detail.is_some()
+                discreet_updated || unconfirmed_shutdown_detail.is_some()
             } else {
                 false
             }
@@ -4312,28 +4406,11 @@ async fn clear_resolved_reap_probe_diagnostic(
         if !reap_instance_matches_runtime(inner, session_key, daemon_sig, instance_token, rt) {
             return;
         }
-        let removed_msg = inner.reap_diagnostics.lock().ok().and_then(|mut diags| {
-            let should_remove = diags.get(session_key).is_some_and(|entry| {
-                entry.kind == ReapDiagnosticKind::Probe
-                    && entry.daemon_sig == *daemon_sig
-                    && entry.instance_token == instance_token
-            });
-            if should_remove {
-                diags.remove(session_key).map(|entry| entry.message)
-            } else {
-                None
-            }
-        });
-        if let Some(removed_msg) = removed_msg {
-            if rt.summary.activity.discreet_error.as_deref() == Some(removed_msg.as_str()) {
-                rt.summary.activity.discreet_error = None;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        }
+        inner
+            .clear_reap_probe_diagnostic(session_key, daemon_sig, instance_token)
+            .is_some_and(|update| {
+                apply_reap_diagnostic_update(&mut rt.summary.activity.discreet_error, &update)
+            })
     };
     if updated {
         inner.emit_sessions_updated().await;
@@ -4798,16 +4875,17 @@ async fn sweep_idle_local_daemons(inner: &Arc<Inner>) -> usize {
                             rt,
                         ) {
                             inner.record_session_busy(&candidate.session_key);
-                            inner.record_reap_diagnostic(
-                                &candidate.session_key,
-                                ReapDiagnosticEntry {
-                                    message: message.clone(),
-                                    kind: ReapDiagnosticKind::UnconfirmedShutdown,
-                                    daemon_sig: candidate.daemon_sig.clone(),
-                                    instance_token: candidate.managed.instance_token,
-                                },
-                            );
-                            rt.summary.activity.discreet_error = Some(message);
+                            let surfaced = inner
+                                .record_reap_diagnostic(
+                                    &candidate.session_key,
+                                    &candidate.daemon_sig,
+                                    candidate.managed.instance_token,
+                                    ReapDiagnosticKind::UnconfirmedShutdown,
+                                    &message,
+                                )
+                                .and_then(|update| update.new_message)
+                                .unwrap_or(message);
+                            rt.summary.activity.discreet_error = Some(surfaced);
                             rt.summary.archive_risk = ArchiveRiskSummary {
                                 requires_double_confirm: true,
                                 at_risk_items: vec![format!("shutdown unconfirmed ({detail})")],
@@ -4842,16 +4920,17 @@ async fn sweep_idle_local_daemons(inner: &Arc<Inner>) -> usize {
                             rt,
                         ) {
                             inner.record_session_busy(&candidate.session_key);
-                            inner.record_reap_diagnostic(
-                                &candidate.session_key,
-                                ReapDiagnosticEntry {
-                                    message: message.clone(),
-                                    kind: ReapDiagnosticKind::UnconfirmedShutdown,
-                                    daemon_sig: candidate.daemon_sig.clone(),
-                                    instance_token: candidate.managed.instance_token,
-                                },
-                            );
-                            rt.summary.activity.discreet_error = Some(message);
+                            let surfaced = inner
+                                .record_reap_diagnostic(
+                                    &candidate.session_key,
+                                    &candidate.daemon_sig,
+                                    candidate.managed.instance_token,
+                                    ReapDiagnosticKind::UnconfirmedShutdown,
+                                    &message,
+                                )
+                                .and_then(|update| update.new_message)
+                                .unwrap_or(message);
+                            rt.summary.activity.discreet_error = Some(surfaced);
                             rt.summary.archive_risk = ArchiveRiskSummary {
                                 requires_double_confirm: true,
                                 at_risk_items: vec![format!("shutdown unconfirmed ({detail})")],
@@ -5333,7 +5412,7 @@ async fn run_polls_and_apply(
                                     entry.daemon_sig == current_sig
                                         && Some(entry.instance_token) == current_token
                                 })
-                                .map(|entry| entry.message.clone())
+                                .and_then(ReapDiagnosticEntry::formatted_message)
                         })
                     {
                         rt.summary.activity.discreet_error = Some(reap_diag);
@@ -24059,8 +24138,68 @@ mod tests {
             "unconfirmed shutdown failure should be recorded"
         );
 
-        // Attach a TUI so the next sweep runs a clean all-probe verification without retrying
-        // /terminate, then wait past the idle threshold.
+        // Intervening sweep with an unknown wire field on /tui-attachment must surface BOTH the
+        // existing unconfirmed-shutdown warning AND the new wire probe diagnostic.
+        let mut events = core.subscribe();
+        let mut extra = BTreeMap::new();
+        extra.insert("future_lease_mode".to_string(), json!("shared"));
+        handle.controller().set_tui_attachment_extra_fields(extra);
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+
+        let saw_probe_update = tokio::time::timeout(Duration::from_millis(200), async {
+            while let Ok(ev) = events.recv().await {
+                if ev["type"] == json!("sessions_updated") {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            saw_probe_update,
+            "new probe diagnostic alongside unconfirmed shutdown must emit sessions_updated"
+        );
+
+        let combined_cached = core
+            .idle_reap_diagnostic(&session_key)
+            .expect("combined diagnostic should be cached");
+        assert!(
+            combined_cached.contains("idle auto-reap failed")
+                && combined_cached.contains("future_lease_mode"),
+            "cached diagnostic must retain unconfirmed shutdown warning AND expose unknown field: {combined_cached}"
+        );
+        let boot_during_probe = core.rpc(json!({ "type": "get_bootstrap" })).await;
+        assert_eq!(boot_during_probe["ok"], json!(true));
+        let entry_during_probe = boot_during_probe["data"]["sessions"]
+            .as_array()
+            .expect("sessions array")
+            .iter()
+            .find(|s| s["session_key"] == json!(session_key))
+            .expect("session present");
+        let discreet_during_probe = entry_during_probe["activity"]["discreet_error"]
+            .as_str()
+            .expect("discreet_error present during probe failure");
+        assert!(
+            discreet_during_probe.contains("idle auto-reap failed")
+                && discreet_during_probe.contains("future_lease_mode"),
+            "bootstrap discreet_error must expose both unconfirmed shutdown warning and unknown field: {discreet_during_probe}"
+        );
+        assert!(
+            entry_during_probe["archive_risk"]["at_risk_items"]
+                .as_array()
+                .is_some_and(|items| items
+                    .iter()
+                    .any(|item| item.as_str().is_some_and(|s| s.contains("shutdown unconfirmed")))),
+            "archive_risk must retain shutdown unconfirmed warning during probe failure: {entry_during_probe}"
+        );
+
+        // Clear the unknown field and attach a TUI so the next sweep runs a clean all-probe
+        // verification without retrying /terminate, then wait past the idle threshold.
+        handle
+            .controller()
+            .set_tui_attachment_extra_fields(BTreeMap::new());
         handle
             .controller()
             .set_tui_attachment(Some(pt_wire::TuiAttachmentSnapshot {
@@ -24074,10 +24213,13 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(70)).await;
         assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
 
+        let recovered_cached = core
+            .idle_reap_diagnostic(&session_key)
+            .expect("unconfirmed shutdown warning should remain cached");
         assert!(
-            core.idle_reap_diagnostic(&session_key)
-                .is_some_and(|d| d.contains("idle auto-reap failed")),
-            "clean verification probe must not wipe unconfirmed shutdown warning"
+            recovered_cached.contains("idle auto-reap failed")
+                && !recovered_cached.contains("future_lease_mode"),
+            "clean verification probe must clear probe diagnostic while keeping unconfirmed shutdown warning: {recovered_cached}"
         );
         let boot = core.rpc(json!({ "type": "get_bootstrap" })).await;
         assert_eq!(boot["ok"], json!(true));
@@ -24087,11 +24229,13 @@ mod tests {
             .iter()
             .find(|s| s["session_key"] == json!(session_key))
             .expect("session present");
+        let discreet_after_recovery = entry["activity"]["discreet_error"]
+            .as_str()
+            .expect("discreet_error must remain set after clean verification");
         assert!(
-            entry["activity"]["discreet_error"]
-                .as_str()
-                .is_some_and(|e| e.contains("idle auto-reap failed")),
-            "discreet_error must retain unconfirmed shutdown warning: {entry}"
+            discreet_after_recovery.contains("idle auto-reap failed")
+                && !discreet_after_recovery.contains("future_lease_mode"),
+            "discreet_error must revert to only the unconfirmed shutdown warning: {discreet_after_recovery}"
         );
         assert!(
             entry["archive_risk"]["at_risk_items"]
