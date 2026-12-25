@@ -167,13 +167,13 @@ async function setupH5Mock(
   };
 }
 
-test("H5: incremental block Markdown, selection stability, hidden-doc SmoothMarkdown flush, and folded-prompt Cmd+F aria-expanded", async ({
+test("H5: incremental block Markdown, selection stability, hidden-doc committed queue flush, and folded-prompt Cmd+F aria-expanded", async ({
   page,
 }) => {
   const longPrompt =
     "Line of context for folded prompt.\n".repeat(16) + "HIDDEN_NEEDLE_H5";
   const initialStream =
-    "Intro line.\n\n```ts\nconst answer = 42;\n```\n\nTail alpha paragraph.";
+    "Intro line.\n\n```ts\nconst answer = 42;\n```\n\nTail alpha paragraph.\n\n";
   const liveTurn = makeTurn("t-stream", "Stream code", initialStream, true);
 
   const mock = await setupH5Mock(page, {
@@ -201,7 +201,7 @@ test("H5: incremental block Markdown, selection stability, hidden-doc SmoothMark
     (pre as unknown as Record<string, string>).__h5Node = "preserved";
   });
   await copyBtn.click();
-  await expect(copyBtn).toHaveAttribute("title", "Copied");
+  await expect(copyBtn).toHaveClass(/copied/);
 
   // 2. Select "alpha" in the paragraph AFTER the .code-lang ("ts") block.
   await streamTurn.evaluate((turnEl) => {
@@ -219,8 +219,8 @@ test("H5: incremental block Markdown, selection stability, hidden-doc SmoothMark
     sel?.addRange(r);
   });
 
-  // Stream more text into the tail paragraph.
-  const nextStream = initialStream + " More streamed words.";
+  // Stream more text after the selected paragraph.
+  const nextStream = initialStream + "More streamed words.\n\n";
   mock.emit({
     type: "session_turn_delta",
     session_key: "local:h5",
@@ -238,7 +238,7 @@ test("H5: incremental block Markdown, selection stability, hidden-doc SmoothMark
     .first()
     .evaluate((pre) => (pre as unknown as Record<string, string>).__h5Node);
   expect(preserved).toBe("preserved");
-  await expect(copyBtn).toHaveAttribute("title", "Copied");
+  await expect(copyBtn).toHaveClass(/copied/);
 
   // Selection after .code-lang must not drift forward!
   const selectedText = await page.evaluate(
@@ -246,7 +246,7 @@ test("H5: incremental block Markdown, selection stability, hidden-doc SmoothMark
   );
   expect(selectedText).toBe("alpha");
 
-  // 3. SmoothMarkdown snaps immediately when document.hidden is true.
+  // 3. Committed units publish immediately when document.hidden is true.
   await page.evaluate(() => {
     Object.defineProperty(document, "hidden", {
       configurable: true,
@@ -254,7 +254,7 @@ test("H5: incremental block Markdown, selection stability, hidden-doc SmoothMark
     });
     document.dispatchEvent(new Event("visibilitychange"));
   });
-  const hugeSuffix = " " + "Occluded chunk ".repeat(45) + "END_OCCLUDED_H5";
+  const hugeSuffix = " " + "Occluded chunk ".repeat(45) + "END_OCCLUDED_H5\n\n";
   mock.emit({
     type: "session_turn_delta",
     session_key: "local:h5",
@@ -353,7 +353,7 @@ test("H5: ResizeObserver scroll-pinning, jump-pill threshold, history prepend st
     session_key: "local:h5",
     fyi_updates: [],
     queued_inputs: [],
-    turn: { ...liveTurn, final_answer_markdown: "Shrunk briefly." },
+    turn: { ...liveTurn, final_answer_markdown: "Shrunk briefly.\n\n" },
   });
   await expect(page.locator('[data-turn="t-3"] .markdown')).toHaveText(
     "Shrunk briefly.",
@@ -366,7 +366,7 @@ test("H5: ResizeObserver scroll-pinning, jump-pill threshold, history prepend st
     queued_inputs: [],
     turn: {
       ...liveTurn,
-      final_answer_markdown: filler + filler + "GROWN_TAIL_H5",
+      final_answer_markdown: filler + filler + "GROWN_TAIL_H5\n\n",
     },
   });
   await expect(page.locator('[data-turn="t-3"] .markdown')).toContainText(
@@ -526,4 +526,148 @@ test("FR #3: Enter submit keeps composer focused with no transcript highlight bo
   await expect(jumpPill).toHaveCount(0);
   await expect(thread).toBeFocused();
   expect((await readThreadOutline()).outlineStyle).toBe("none");
+});
+
+test("streaming Markdown keeps published words on their lines through EOF", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1080, height: 640 });
+  let source = "Stable opening.\n\n";
+  const live = makeTurn("geometry", "Stream prose", source, true);
+  const mock = await setupH5Mock(page, {
+    turns: [
+      makeTurn("history", "Previous", "Earlier content.\n\n".repeat(45)),
+      live,
+    ],
+    turnInFlight: true,
+  });
+  await page.goto("/?pt_token=test");
+  const md = page.locator('[data-turn="geometry"] .answer-wrap .markdown');
+  await expect(md).toContainText("Stable opening.");
+  const frame = () =>
+    page.evaluate(
+      () =>
+        new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+    );
+  await md.evaluate(async (el) => {
+    await document.fonts.ready;
+    el.style.width = "310px";
+  });
+  await expect
+    .poll(() =>
+      md.evaluate((el) => {
+        const thread = el.closest(".thread")!;
+        return thread.scrollHeight - thread.scrollTop - thread.clientHeight;
+      }),
+    )
+    .toBeLessThan(2);
+
+  const monitor = await md.evaluateHandle((el) => {
+    const thread = el.closest(".thread")!;
+    const start = thread.scrollTop;
+    let previous = start;
+    const words: { node: Node; word: string; top: number }[] = [];
+    const errors = new Set<string>();
+    const sizes = new Set<number>();
+    let raf = 0;
+    function observe() {
+      const offset = thread.scrollTop - thread.getBoundingClientRect().top;
+      if (thread.scrollTop < previous - 1) errors.add("scroll reversed");
+      previous = thread.scrollTop;
+      for (const block of el.querySelectorAll(".md-block"))
+        if (getComputedStyle(block).transform !== "none")
+          errors.add("transform");
+      if (el.querySelector('[data-file-link="foo.ts"]'))
+        errors.add("tentative link");
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let i = 0;
+      const range = document.createRange();
+      while (walker.nextNode()) {
+        const node = walker.currentNode as Text;
+        for (const match of node.data.matchAll(/\S+/g)) {
+          range.setStart(node, match.index);
+          range.setEnd(node, match.index + match[0].length);
+          const rect = range.getClientRects()[0];
+          if (!rect) continue;
+          const top = rect.top + offset;
+          const old = words[i++];
+          if (!old) words.push({ node, word: match[0], top });
+          else {
+            if (old.node !== node || old.word !== match[0])
+              errors.add("replaced " + old.word);
+            if (Math.abs(old.top - top) > 1)
+              errors.add("moved " + old.word + " by " + (top - old.top));
+          }
+        }
+      }
+      if (i !== words.length) errors.add("lost words");
+      sizes.add(i);
+      raf = requestAnimationFrame(observe);
+    }
+    observe();
+    return () => {
+      cancelAnimationFrame(raf);
+      return {
+        errors: [...errors],
+        growth: previous - start,
+        sizes: sizes.size,
+        gap: thread.scrollHeight - previous - thread.clientHeight,
+      };
+    };
+  });
+
+  async function send(chunk: string, done = false) {
+    source += chunk;
+    mock.emit({
+      type: "session_turn_delta",
+      session_key: "local:h5",
+      fyi_updates: [],
+      queued_inputs: [],
+      turn: done
+        ? makeTurn("geometry", "Stream prose", source)
+        : { ...live, final_answer_markdown: source },
+    });
+    await frame();
+    await frame();
+  }
+  await send("Simple prose near the edge of a line foo.ts");
+  await expect(md).not.toContainText("foo.ts");
+  await send("( middle of a wor");
+  await send("d " + "and more prose ".repeat(9) + "\n\n");
+  await expect(md).toContainText("foo.ts(");
+  await send("See /Users/developer/projects/really/long/path/file.rs");
+  await send(":128:9 and `inline");
+  await send(" code` then **strong");
+  await send(" words** and [read more](https://exam");
+  await send("ple.org) followed by ordinary words.\n\nEOF_suf");
+  await expect(md.locator(".file-link-copy")).toHaveCount(1);
+  await expect(md.locator("strong")).toHaveText("strong words");
+  await expect(md.locator("code")).toHaveText("inline code");
+  await expect(md.locator('a[href="https://example.org"]')).toHaveText(
+    "read more",
+  );
+  await expect(md).not.toContainText("EOF_suf");
+  await send('fix <b onclick="bad()">safe</b>', true);
+  await expect(md).toContainText("EOF_suffix");
+  await frame();
+  await frame();
+  const result = await monitor.evaluate((stop) => stop());
+  expect(result.errors).toEqual([]);
+  expect(result.sizes).toBeGreaterThan(5);
+  expect(result.growth).toBeGreaterThan(100);
+  expect(result.gap).toBeLessThanOrEqual(1);
+
+  mock.emit({
+    type: "session_transcript_appended",
+    session_key: "local:h5",
+    items: [makeTurn("snapshot", "One shot", source)],
+  });
+  const snapshot = page.locator(
+    '[data-turn="snapshot"] .answer-wrap .markdown',
+  );
+  await expect(snapshot).toContainText("EOF_suffix");
+  await expect(md.locator("[onclick]")).toHaveCount(0);
+  const blocks = (el: Element) =>
+    Array.from(el.children, (block) => block.innerHTML);
+  expect(await md.evaluate(blocks)).toEqual(await snapshot.evaluate(blocks));
 });

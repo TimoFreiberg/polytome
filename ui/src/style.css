@@ -334,6 +334,7 @@ small svg.lucide {
   container-type: inline-size;
 }
 .thread {
+  scrollbar-gutter: stable;
   height: 100%;
   padding: 0 clamp(16px, 4%, 48px) 44px clamp(32px, 4%, 48px);
   overflow-anchor: none;
@@ -2317,14 +2318,11 @@ iframe {
   margin-bottom: 0;
 }
 @keyframes md-block-fade-in {
-  from {
-    opacity: 0;
-    transform: translateY(2px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.markdown p :is(code, .file-link-group, .file-link) {
+  line-height: 1.2;
 }
 .md-block-enter {
   animation: md-block-fade-in 180ms ease-out both;
@@ -2373,6 +2371,8 @@ iframe {
   margin: 0.85em 0 0.3em;
 }
 .markdown p {
+  line-height: 1.65;
+  text-wrap: wrap;
   margin: 0 0 0.8em;
 }
 .markdown ul,
@@ -2637,6 +2637,8 @@ iframe {
   background: var(--hover);
 }
 .duration {
+  /* Keep the answer origin fixed when the running summary disappears. */
+  min-height: calc(1.65em + 6px);
   width: 100%;
   padding: 3px 0;
 }

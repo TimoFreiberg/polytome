@@ -327,7 +327,7 @@ test("streaming auto-follow disengages on small upward scroll and resumes on dow
     user_prompt: { text: "Stream output" },
     pre_answer_prose: [],
     activity_groups: [],
-    final_answer_markdown: "Initial streamed paragraph.",
+    final_answer_markdown: "Initial streamed paragraph.\n\n",
     completion: { state: "in_progress", started_at_ms: Date.now() },
   };
 
@@ -393,7 +393,7 @@ test("streaming auto-follow disengages on small upward scroll and resumes on dow
         user_prompt: { text: "Continue stream 1" },
         pre_answer_prose: [],
         activity_groups: [],
-        final_answer_markdown: chunk1,
+        final_answer_markdown: chunk1 + "\n\n",
         completion: { state: "in_progress", started_at_ms: Date.now() },
       },
     ],
@@ -440,7 +440,7 @@ test("streaming auto-follow disengages on small upward scroll and resumes on dow
         user_prompt: { text: "Continue stream 2" },
         pre_answer_prose: [],
         activity_groups: [],
-        final_answer_markdown: chunk2,
+        final_answer_markdown: chunk2 + "\n\n",
         completion: { state: "in_progress", started_at_ms: Date.now() },
       },
     ],

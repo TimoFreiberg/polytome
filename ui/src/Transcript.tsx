@@ -29,7 +29,8 @@ import {
   X,
 } from "lucide-solid";
 import DOMPurify from "dompurify";
-import { marked } from "marked";
+import { marked, type Token } from "marked";
+import { StreamingMarkdown, paragraphUnits, publishFrame, type RenderUnit } from "./streamingMarkdown";
 import type {
   ArtifactSandboxTicket,
   DiffPreviewSummary,
@@ -68,7 +69,7 @@ import {
   fileUriPath,
   linkifyTranscriptElement,
 } from "./links";
-import { decorateFencedCodeBlocks, highlightCodeElement } from "./codeHighlight";
+import { decorateFencedCodeBlocks } from "./codeHighlight";
 import { mountMermaidBlock } from "./mermaidBlock";
 import {
   formatUnexpectedSystemNoticeLabel,
@@ -234,13 +235,12 @@ const MARKDOWN_SANITIZE_CONFIG = {
     /^(?:https?:\/\/[^\s]+|file:\/\/[^\s]+|data:image\/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=]+|(?!(?:javascript|vbscript|data|file|blob|about)\s*:)(?:[^:\s]+(?::\d+(?::\d+)?)?(?:#[^\s]*)?|#[^\s]*))$/i,
 };
 
-const TAIL_HIGHLIGHT_MIN_INTERVAL_MS = 120;
 export type OpenArtifactTicketFn = (
   path: string,
 ) => Promise<ArtifactSandboxTicket>;
 
 type MarkdownBlock =
-  | { kind: "html"; html: string }
+  | { kind: "html"; fragment: DocumentFragment }
   | { kind: "embed"; src: string; title?: string };
 
 const EMBED_SCAN_RE =
@@ -293,7 +293,7 @@ function validateEmbedSrc(src: string): string | null {
   return null;
 }
 
-function sanitizeMarkdownHtml(rawHtml: string): string {
+function sanitizeMarkdownHtml(rawHtml: string): DocumentFragment {
   const frag = DOMPurify.sanitize(rawHtml, {
     ...MARKDOWN_SANITIZE_CONFIG,
     RETURN_DOM_FRAGMENT: true,
@@ -365,33 +365,21 @@ function sanitizeMarkdownHtml(rawHtml: string): string {
     img.setAttribute("data-md-image-state", "loading");
   }
 
-  const tmp = document.createElement("div");
-  tmp.append(frag);
-  return tmp.innerHTML;
+  return frag;
 }
 
-function lexMarkdownBlocks(
-  text: string,
-  streaming = false,
-  allowEmbeds = false,
-): MarkdownBlock[] {
-  if (allowEmbeds && streaming)
-    text = text.replace(
-      /<agent-embed\b(?:[^>"']|"[^"]*"|'[^']*')*(?:"[^"]*|'[^']*)?$/i,
-      "",
-    );
-  if (!text) return [];
-  const tokens = marked.lexer(text);
-  const links = tokens.links;
+function renderMarkdownBlocks(tokens: Token[], allowEmbeds: boolean): MarkdownBlock[] {
   const out: MarkdownBlock[] = [];
+  function addHtml(raw: string) {
+    const fragment = sanitizeMarkdownHtml(raw);
+    if (fragment.childElementCount || fragment.textContent?.trim())
+      out.push({ kind: "html", fragment });
+  }
   for (const tok of tokens) {
-    if (tok.type === "space" || tok.type === "def") continue;
-    const single = Object.assign([tok], { links }) as typeof tokens;
-    const rawHtml = marked.parser(single);
+    const rawHtml = marked.parser([tok]);
     if (!rawHtml) continue;
     if (!allowEmbeds || !/<agent-embed\b/i.test(rawHtml)) {
-      const clean = sanitizeMarkdownHtml(rawHtml);
-      if (clean.trim()) out.push({ kind: "html", html: clean });
+      addHtml(rawHtml);
       continue;
     }
     EMBED_SCAN_RE.lastIndex = 0;
@@ -400,16 +388,14 @@ function lexMarkdownBlocks(
     while ((match = EMBED_SCAN_RE.exec(rawHtml)) !== null) {
       if (match[1] === undefined) continue;
       if (match.index > lastIndex) {
-        const before = sanitizeMarkdownHtml(rawHtml.slice(lastIndex, match.index));
-        if (before.trim()) out.push({ kind: "html", html: before });
+        addHtml(rawHtml.slice(lastIndex, match.index));
       }
       const parsed = parseEmbedAttributes(match[1]);
       out.push({ kind: "embed", src: parsed.src, title: parsed.title });
       lastIndex = match.index + match[0].length;
     }
     if (lastIndex < rawHtml.length) {
-      const after = sanitizeMarkdownHtml(rawHtml.slice(lastIndex));
-      if (after.trim()) out.push({ kind: "html", html: after });
+      addHtml(rawHtml.slice(lastIndex));
     }
   }
   return out;
@@ -475,16 +461,6 @@ function AgentEmbed(p: {
       </div>
     </div>
   );
-}
-
-function makeMarkdownTextWalker(container: Node): TreeWalker {
-  return document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
-    acceptNode(n) {
-      return n.parentElement?.closest("[data-ui-control]")
-        ? NodeFilter.FILTER_REJECT
-        : NodeFilter.FILTER_ACCEPT;
-    },
-  });
 }
 
 const TABLE_COPY_SVG =
@@ -664,17 +640,13 @@ function decorateMarkdownTables(
 function decorateMarkdownBlock(
   blockEl: HTMLElement,
   opts: {
-    highlightNow: boolean;
-    allowMermaid: boolean;
     enableFileLinks: boolean;
     loadLocalImage?: (rawSrc: string) => Promise<string | null>;
     onExpandTable?: (payload: ExpandedTablePayload) => void;
   },
-): { needsHighlight: boolean; needsMermaid: boolean } {
-  const { needsHighlight, needsMermaid } = decorateFencedCodeBlocks(blockEl, {
-    highlightNow: opts.highlightNow,
+) {
+  decorateFencedCodeBlocks(blockEl, {
     onMermaid: (pre, source) => {
-      if (!opts.allowMermaid) return false;
       mountMermaidBlock(pre, source);
       return true;
     },
@@ -693,7 +665,6 @@ function decorateMarkdownBlock(
   if (opts.enableFileLinks) {
     linkifyTranscriptElement(blockEl);
   }
-  return { needsHighlight, needsMermaid };
 }
 
 function attachMarkdownImageLifecycle(
@@ -840,34 +811,11 @@ function attachMarkdownImageLifecycle(
   startLoad();
 }
 
-function highlightBlockCodeElements(blockEl: HTMLElement) {
-  for (const codeEl of Array.from(blockEl.querySelectorAll<HTMLElement>("pre > code"))) {
-    const langMatch = codeEl.className.match(/\blanguage-([a-zA-Z0-9_+-]+)/);
-    const langLabel = langMatch?.[1] || "";
-    if (langLabel && langLabel.toLowerCase() !== "mermaid") {
-      highlightCodeElement(codeEl, langLabel);
-    }
-  }
-}
-
-function upgradeDeferredMermaidBlocks(blockEl: HTMLElement) {
-  for (const pre of Array.from(blockEl.querySelectorAll<HTMLPreElement>("pre"))) {
-    const codeEl = pre.querySelector("code");
-    const langMatch = codeEl?.className.match(/\blanguage-([a-zA-Z0-9_+-]+)/);
-    if (!codeEl || langMatch?.[1]?.toLowerCase() !== "mermaid") continue;
-    const parent = pre.parentElement;
-    if (parent?.classList.contains("mermaid-block")) continue;
-    if (parent?.classList.contains("code-block")) {
-      parent.replaceWith(pre);
-    }
-    mountMermaidBlock(pre, codeEl.textContent ?? "");
-  }
-}
-
 export function Markdown(p: {
   sessionKey?: string;
   text: string;
   streaming?: boolean;
+  animateInitial?: () => boolean;
   onOpenFileLink?: (candidate: string) => void;
   openArtifactTicket?: OpenArtifactTicketFn;
   revokeArtifactTicket?: (sandboxUrl: string) => void;
@@ -881,200 +829,39 @@ export function Markdown(p: {
   onExpandTable?: (payload: ExpandedTablePayload) => void;
 }) {
   let root!: HTMLDivElement;
-  type RenderedBlock =
-    | {
-        kind: "html";
-        html: string;
-        el: HTMLDivElement;
-        needsHighlight: boolean;
-        needsMermaid: boolean;
-      }
-    | {
-        kind: "embed";
-        src: string;
-        title?: string;
-        el: HTMLDivElement;
-        dispose: () => void;
-      };
-  const blocks: RenderedBlock[] = [];
-  let lastTailHighlightAt = 0;
-  let tailHighlightTimer: number | undefined;
-  const parsedBlocks = createMemo(() =>
-    lexMarkdownBlocks(p.text, p.streaming, Boolean(p.openArtifactTicket)),
-  );
+  const buffer = new StreamingMarkdown();
+  const queue: RenderUnit[] = [];
+  const disposers: (() => void)[] = [];
+  let initial = true;
+  let frame = 0;
+  let started = 0;
 
-  function clearTailHighlightTimer() {
-    if (tailHighlightTimer !== undefined) {
-      window.clearTimeout(tailHighlightTimer);
-      tailHighlightTimer = undefined;
-    }
+  function clear() {
+    cancelAnimationFrame(frame);
+    frame = 0;
+    queue.length = 0;
+    for (const dispose of disposers.splice(0)) dispose();
   }
 
-  function boundaryOffset(container: Node, offset: number): number {
-    const pt = document.createRange();
-    pt.setStart(container, offset);
-    pt.collapse(true);
-    const walker = makeMarkdownTextWalker(root);
-    let pos = 0;
-    while (walker.nextNode()) {
-      const tn = walker.currentNode as Text;
-      if (tn === container) {
-        return pos + Math.min(offset, tn.data.length);
-      }
-      if (pt.comparePoint(tn, 0) >= 0) {
-        return pos;
-      }
-      if (pt.comparePoint(tn, tn.data.length) >= 0) {
-        return pos;
-      }
-      pos += tn.data.length;
-    }
-    return pos;
+  function flush() {
+    cancelAnimationFrame(frame);
+    frame = 0;
+    publishFrame(queue, true);
   }
 
-  function captureTextSelection(): { start: number; end: number } | null {
-    const sel = typeof getSelection === "function" ? getSelection() : null;
-    if (!sel || !sel.rangeCount || sel.isCollapsed) return null;
-    const r = sel.getRangeAt(0);
-    if (!root || !root.contains(r.startContainer) || !root.contains(r.endContainer))
-      return null;
-    const start = boundaryOffset(r.startContainer, r.startOffset);
-    const end = boundaryOffset(r.endContainer, r.endOffset);
-    return end > start ? { start, end } : null;
+  function step(now: number) {
+    frame = 0;
+    publishFrame(queue, now - started >= SMOOTH_BURST_CEILING_MS);
+    if (queue.length) frame = requestAnimationFrame(step);
   }
 
-  function restoreTextSelection(saved: { start: number; end: number }) {
-    const walker = makeMarkdownTextWalker(root);
-    let pos = 0;
-    let sNode: Text | null = null,
-      sOff = 0,
-      eNode: Text | null = null,
-      eOff = 0;
-    while (walker.nextNode()) {
-      const tn = walker.currentNode as Text;
-      const nextPos = pos + tn.data.length;
-      if (!sNode && saved.start >= pos && saved.start <= nextPos) {
-        sNode = tn;
-        sOff = saved.start - pos;
-      }
-      if (!eNode && saved.end >= pos && saved.end <= nextPos) {
-        eNode = tn;
-        eOff = saved.end - pos;
-        break;
-      }
-      pos = nextPos;
-    }
-    if (sNode && eNode) {
-      const r = document.createRange();
-      r.setStart(sNode, sOff);
-      r.setEnd(eNode, eOff);
-      const sel = getSelection();
-      sel?.removeAllRanges();
-      sel?.addRange(r);
-    }
-  }
-
-  function selectionIntersects(nodes: HTMLElement[]): boolean {
-    if (!nodes.length) return false;
-    const sel = typeof getSelection === "function" ? getSelection() : null;
-    if (!sel || !sel.rangeCount || sel.isCollapsed) return false;
-    const r = sel.getRangeAt(0);
-    if (!root || !root.contains(r.startContainer) || !root.contains(r.endContainer))
-      return false;
-    for (const node of nodes) {
-      if (r.intersectsNode(node)) return true;
-    }
-    return false;
-  }
-
-  function scheduleTailHighlight(delayMs: number) {
-    if (tailHighlightTimer !== undefined) return;
-    tailHighlightTimer = window.setTimeout(() => {
-      tailHighlightTimer = undefined;
-      if (!root) return;
-      const tail = blocks[blocks.length - 1];
-      if (!tail || tail.kind !== "html" || !tail.needsHighlight) return;
-      const saved = selectionIntersects([tail.el]) ? captureTextSelection() : null;
-      highlightBlockCodeElements(tail.el);
-      tail.needsHighlight = false;
-      lastTailHighlightAt = performance.now();
-      if (saved) restoreTextSelection(saved);
-    }, Math.max(16, delayMs));
-  }
-
-  createEffect(() => {
-    const nextBlocks = parsedBlocks();
-    const isStreaming = !!p.streaming;
-    if (!root) return;
-
-    const dirtyNodes: HTMLElement[] = [];
-    for (let i = nextBlocks.length; i < blocks.length; i += 1) {
-      dirtyNodes.push(blocks[i].el);
-    }
-    for (let i = 0; i < nextBlocks.length; i += 1) {
-      const existing = blocks[i];
-      const next = nextBlocks[i];
-      if (!existing) continue;
-      if (existing.kind !== next.kind) {
-        dirtyNodes.push(existing.el);
-      } else if (existing.kind === "html" && next.kind === "html") {
-        if (existing.html !== next.html) {
-          dirtyNodes.push(existing.el);
-        } else if (
-          (existing.needsHighlight || existing.needsMermaid) &&
-          (!isStreaming || i < nextBlocks.length - 1)
-        ) {
-          dirtyNodes.push(existing.el);
-        }
-      } else if (existing.kind === "embed" && next.kind === "embed") {
-        if (existing.src !== next.src || existing.title !== next.title) {
-          dirtyNodes.push(existing.el);
-        }
-      }
-    }
-    const willAppend = nextBlocks.length > blocks.length;
-    if (!dirtyNodes.length && !willAppend) {
-      if (!isStreaming) clearTailHighlightTimer();
-      return;
-    }
-
-    const savedSel = selectionIntersects(dirtyNodes)
-      ? captureTextSelection()
-      : null;
-
-    if (blocks.length > nextBlocks.length) {
-      for (let i = nextBlocks.length; i < blocks.length; i += 1) {
-        const removed = blocks[i];
-        if (removed.kind === "embed") removed.dispose();
-        removed.el.remove();
-      }
-      blocks.length = nextBlocks.length;
-    }
-
-    for (let i = 0; i < nextBlocks.length; i += 1) {
-      const next = nextBlocks[i];
-      const isTail = i === nextBlocks.length - 1;
-      const existing = blocks[i];
-
-      if (next.kind === "embed") {
-        if (
-          existing &&
-          existing.kind === "embed" &&
-          existing.src === next.src &&
-          existing.title === next.title
-        ) {
-          continue;
-        }
-        let blockEl: HTMLDivElement;
-        if (existing) {
-          if (existing.kind === "embed") existing.dispose();
-          blockEl = existing.el;
-          blockEl.textContent = "";
-        } else {
-          blockEl = document.createElement("div");
-          root.append(blockEl);
-        }
-        blockEl.className = "md-block md-embed-block";
+  function enqueue(next: MarkdownBlock, animate: boolean) {
+    const blockEl = document.createElement("div");
+    blockEl.className = animate ? "md-block md-block-enter" : "md-block";
+    if (next.kind === "embed") {
+      queue.push(() => {
+        blockEl.classList.add("md-embed-block");
+        root.append(blockEl);
         const dispose = render(
           () => (
             <AgentEmbed
@@ -1089,102 +876,79 @@ export function Markdown(p: {
           ),
           blockEl,
         );
-        const entry: RenderedBlock = {
-          kind: "embed",
-          src: next.src,
-          title: next.title,
-          el: blockEl,
-          dispose,
-        };
-        if (existing) {
-          blocks[i] = entry;
-        } else {
-          blocks.push(entry);
-        }
-        continue;
-      }
-
-      if (existing && existing.kind === "html" && existing.html === next.html) {
-        if (existing.needsHighlight && (!isStreaming || !isTail)) {
-          highlightBlockCodeElements(existing.el);
-          existing.needsHighlight = false;
-          if (isTail) lastTailHighlightAt = performance.now();
-        }
-        if (existing.needsMermaid && (!isStreaming || !isTail)) {
-          upgradeDeferredMermaidBlocks(existing.el);
-          existing.needsMermaid = false;
-        }
-        continue;
-      }
-
-      let blockEl: HTMLDivElement;
-      const isNewBlock = !existing;
-      if (existing) {
-        if (existing.kind === "embed") existing.dispose();
-        blockEl = existing.el;
-      } else {
-        blockEl = document.createElement("div");
-        root.append(blockEl);
-      }
-      blockEl.className =
-        isNewBlock && isStreaming ? "md-block md-block-enter" : "md-block";
-      blockEl.innerHTML = next.html;
-      let highlightNow = true;
-      let delayMs = 0;
-      if (isStreaming && isTail) {
-        const now = performance.now();
-        const elapsed = now - lastTailHighlightAt;
-        if (elapsed >= TAIL_HIGHLIGHT_MIN_INTERVAL_MS) {
-          highlightNow = true;
-          lastTailHighlightAt = now;
-        } else {
-          highlightNow = false;
-          delayMs = TAIL_HIGHLIGHT_MIN_INTERVAL_MS - elapsed;
-        }
-      }
-      const { needsHighlight, needsMermaid } = decorateMarkdownBlock(blockEl, {
-        highlightNow,
-        allowMermaid: !(isStreaming && isTail),
-        enableFileLinks: !!p.onOpenFileLink,
-        loadLocalImage: p.loadLocalImage,
-        onExpandTable: p.onExpandTable
-          ? (payload) =>
-              p.onExpandTable?.({
-                ...payload,
-                onOpenFileLink: p.onOpenFileLink,
-              })
-          : undefined,
+        disposers.push(dispose);
       });
-      const entry: RenderedBlock = {
-        kind: "html",
-        html: next.html,
-        el: blockEl,
-        needsHighlight,
-        needsMermaid,
-      };
-      if (existing) {
-        blocks[i] = entry;
-      } else {
-        blocks.push(entry);
-      }
-      if (needsHighlight && isStreaming && isTail) {
-        scheduleTailHighlight(delayMs);
-      }
+      return;
     }
 
-    if (!isStreaming) {
-      clearTailHighlightTimer();
+    blockEl.append(next.fragment);
+    const paragraph = blockEl.firstElementChild;
+    const pace =
+      animate &&
+      paragraph instanceof HTMLParagraphElement &&
+      blockEl.childElementCount === 1 &&
+      !blockEl.querySelector("img");
+    if (pace && p.onOpenFileLink) linkifyTranscriptElement(blockEl);
+    const units = pace ? paragraphUnits(paragraph) : [];
+    const first = units.shift();
+    queue.push(() => {
+      first?.();
+      root.append(blockEl);
+      if (!pace)
+        decorateMarkdownBlock(blockEl, {
+          enableFileLinks: !!p.onOpenFileLink,
+          loadLocalImage: p.loadLocalImage,
+          onExpandTable: p.onExpandTable
+            ? (payload) =>
+                p.onExpandTable?.({
+                  ...payload,
+                  onOpenFileLink: p.onOpenFileLink,
+                })
+            : undefined,
+        });
+    });
+    for (const unit of units) queue.push(unit);
+  }
+
+  const onVisibilityChange = () => {
+    if (isDocumentHidden()) flush();
+  };
+  createEffect(() => {
+    const live = !!p.streaming;
+    const { reset, tokens } = buffer.update(p.text, !live);
+    if (reset) {
+      clear();
+      // Leave DOM removal on unmount to Solid. Clearing early would clamp
+      // the thread before it saves the outgoing session's scroll position.
+      root.replaceChildren();
     }
-    if (savedSel) restoreTextSelection(savedSel);
+    const animate =
+      live &&
+      !reset &&
+      !prefersReducedMotion() &&
+      !isDocumentHidden() &&
+      (!initial || (p.animateInitial?.() ?? p.text.length <= 160));
+    initial = false;
+    for (const block of renderMarkdownBlocks(tokens, !!p.openArtifactTicket))
+      enqueue(block, animate);
+    if (!animate) flush();
+    else if (!frame && queue.length) {
+      started = performance.now();
+      frame = requestAnimationFrame(step);
+    }
   });
 
-  onCleanup(() => {
-    clearTailHighlightTimer();
-    for (const block of blocks) {
-      if (block.kind === "embed") block.dispose();
+  createEffect(() => {
+    if (p.streaming) {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      onCleanup(() =>
+        document.removeEventListener("visibilitychange", onVisibilityChange),
+      );
     }
-    blocks.length = 0;
   });
+
+  onCleanup(clear);
+
   const openMarkdownImageLightbox = (img: HTMLImageElement) => {
     if (!p.onOpenLightbox || !root) return;
     const readyImgs = Array.from(
@@ -1302,167 +1066,10 @@ function prefersReducedMotion(): boolean {
   }
 }
 
-function clampSurrogateSafe(str: string, len: number): number {
-  if (len <= 0) return 0;
-  if (len >= str.length) return str.length;
-  const code = str.charCodeAt(len - 1);
-  if (code >= 0xd800 && code <= 0xdbff) {
-    return Math.min(str.length, len + 1);
-  }
-  return len;
-}
-
 const SMOOTH_BURST_CEILING_MS = 150;
 
 function isDocumentHidden(): boolean {
   return typeof document !== "undefined" && !!document.hidden;
-}
-
-function SmoothMarkdown(p: {
-  sessionKey?: string;
-  text: () => string;
-  live: () => boolean;
-  animateInitial?: () => boolean;
-  onOpenFileLink?: (candidate: string) => void;
-  openArtifactTicket?: OpenArtifactTicketFn;
-  revokeArtifactTicket?: (sandboxUrl: string) => void;
-  onOpenEmbedInSidebar?: (src: string) => void;
-  loadLocalImage?: (rawSrc: string) => Promise<string | null>;
-  onOpenLightbox?: (
-    images: LightboxImage[],
-    index: number,
-    opener?: HTMLElement | null,
-  ) => void;
-  onExpandTable?: (payload: ExpandedTablePayload) => void;
-}) {
-  const initial = p.text();
-  const canAnimateMount =
-    p.live() &&
-    !prefersReducedMotion() &&
-    !isDocumentHidden() &&
-    initial.length > 0 &&
-    (p.animateInitial ? p.animateInitial() : initial.length <= 160);
-  let shownLen = canAnimateMount
-    ? clampSurrogateSafe(initial, Math.min(initial.length, 28))
-    : initial.length;
-  let targetText = initial;
-  let rafId = 0;
-  let backlogSince = shownLen < targetText.length ? performance.now() : 0;
-  const [displayed, setDisplayed] = createSignal(initial.slice(0, shownLen));
-
-  function stopAnim() {
-    if (rafId) {
-      cancelAnimationFrame(rafId);
-      rafId = 0;
-    }
-  }
-
-  function snapToTarget() {
-    stopAnim();
-    backlogSince = 0;
-    shownLen = targetText.length;
-    setDisplayed(targetText);
-  }
-
-  function stepFrame() {
-    rafId = 0;
-    if (!p.live() || prefersReducedMotion() || isDocumentHidden()) {
-      snapToTarget();
-      return;
-    }
-    const backlog = targetText.length - shownLen;
-    if (backlog <= 0) {
-      backlogSince = 0;
-      return;
-    }
-    const now = performance.now();
-    if (backlogSince === 0) backlogSince = now;
-    if (now - backlogSince >= SMOOTH_BURST_CEILING_MS) {
-      snapToTarget();
-      return;
-    }
-    const step = Math.max(4, Math.ceil(backlog * 0.22));
-    shownLen = clampSurrogateSafe(
-      targetText,
-      Math.min(targetText.length, shownLen + step),
-    );
-    setDisplayed(targetText.slice(0, shownLen));
-    if (shownLen < targetText.length) {
-      rafId = requestAnimationFrame(stepFrame);
-    } else {
-      backlogSince = 0;
-    }
-  }
-
-  function ensureRunning() {
-    if (!rafId && shownLen < targetText.length) {
-      if (backlogSince === 0) backlogSince = performance.now();
-      rafId = requestAnimationFrame(stepFrame);
-    }
-  }
-
-  if (shownLen < targetText.length) {
-    ensureRunning();
-  }
-
-  const onVisibilityChange = () => {
-    if (isDocumentHidden() && shownLen < targetText.length) {
-      snapToTarget();
-    }
-  };
-  if (typeof document !== "undefined") {
-    document.addEventListener("visibilitychange", onVisibilityChange);
-  }
-
-  createEffect(() => {
-    const next = p.text();
-    const isLive = p.live();
-    if (!isLive || prefersReducedMotion() || isDocumentHidden()) {
-      targetText = next;
-      snapToTarget();
-      return;
-    }
-    if (next === targetText) {
-      if (shownLen < targetText.length) ensureRunning();
-      return;
-    }
-    const prevTarget = targetText;
-    const isPrefixGrowth =
-      next.length > prevTarget.length && next.startsWith(prevTarget);
-    targetText = next;
-    if (!isPrefixGrowth) {
-      snapToTarget();
-      return;
-    }
-    if (shownLen === 0 && next.length > 0) {
-      shownLen = clampSurrogateSafe(next, Math.min(next.length, 28));
-      setDisplayed(next.slice(0, shownLen));
-    }
-    if (shownLen < next.length) {
-      ensureRunning();
-    }
-  });
-
-  onCleanup(() => {
-    stopAnim();
-    if (typeof document !== "undefined") {
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    }
-  });
-  return (
-    <Markdown
-      text={displayed()}
-      streaming={p.live()}
-      sessionKey={p.sessionKey}
-      onOpenFileLink={p.onOpenFileLink}
-      openArtifactTicket={p.openArtifactTicket}
-      revokeArtifactTicket={p.revokeArtifactTicket}
-      onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
-      loadLocalImage={p.loadLocalImage}
-      onOpenLightbox={p.onOpenLightbox}
-      onExpandTable={p.onExpandTable}
-    />
-  );
 }
 
 export function Json(p: { value: unknown }) {
@@ -3079,9 +2686,13 @@ function TurnView(p: {
           <div data-origin="Agent answer">
             <For each={splitOrder().trailingProse}>
               {(idx) => (
-                <SmoothMarkdown
-                  text={() => p.t().pre_answer_prose[idx] || ""}
-                  live={inProg}
+                <Markdown
+                  text={p.t().pre_answer_prose[idx] || ""}
+                  streaming={
+                    inProg() &&
+                    idx === splitOrder().trailingProse.at(-1) &&
+                    !p.t().final_answer_markdown
+                  }
                   animateInitial={p.animateLiveMounts}
                   sessionKey={p.sessionKey}
                   onOpenFileLink={p.onOpenFileLink}
@@ -3101,9 +2712,9 @@ function TurnView(p: {
         {(text) => (
           <div class="answer-wrap">
             <div data-origin="Agent answer">
-              <SmoothMarkdown
-                text={text}
-                live={inProg}
+              <Markdown
+                text={text()}
+                streaming={inProg()}
                 animateInitial={p.animateLiveMounts}
                 sessionKey={p.sessionKey}
                 onOpenFileLink={p.onOpenFileLink}
@@ -4228,6 +3839,27 @@ export function Transcript(p: {
     void q;
     void cs;
     queueMicrotask(() => recomputeFindMatches(false));
+  });
+
+  // Paced DOM appends can land after the last source update.
+  createEffect(() => {
+    if (!findOpen() || !findQuery().trim()) return;
+    const observer = new MutationObserver((records) => {
+      if (
+        records.some(({ target }) =>
+          (target instanceof Element ? target : target.parentElement)?.closest(
+            ".markdown",
+          ),
+        )
+      )
+        recomputeFindMatches(false);
+    });
+    observer.observe(content, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+    });
+    onCleanup(() => observer.disconnect());
   });
 
   function stepFind(delta: 1 | -1) {
