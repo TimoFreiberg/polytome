@@ -126,11 +126,20 @@ fn quarantine_corrupt_file(path: &Path, label: &str) -> Result<PathBuf> {
 }
 
 pub(crate) fn materialize_bundled_skills(state_dir: &Path) -> Result<PathBuf> {
-    const EMBED: &[u8] = include_bytes!("../assets/skills/polytome-embed/SKILL.md");
+    const EMBED: &[u8] = include_bytes!("../assets/skills/artifact-embed/SKILL.md");
     let dir = state_dir.join("bundled-skills");
-    let path = dir.join("polytome-embed/SKILL.md");
+    let path = dir.join("polytome:artifact-embed/SKILL.md");
     if std::fs::read(&path).ok().as_deref() != Some(EMBED) {
-        atomic_write_0600(&path, "Polytome embed skill", EMBED)?;
+        atomic_write_0600(&path, "Polytome artifact-embed skill", EMBED)?;
+    }
+    let legacy_dir = dir.join("polytome-embed");
+    if let Err(err) = std::fs::remove_dir_all(&legacy_dir) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            eprintln!(
+                "pt-core: could not remove legacy bundled skill {}: {err}",
+                legacy_dir.display()
+            );
+        }
     }
     Ok(dir)
 }
@@ -4639,6 +4648,39 @@ mod tests {
         assert!(quarantine_path.is_file(), "quarantine file must exist");
         #[cfg(unix)]
         assert_mode_0600(&quarantine_path);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn materialize_bundled_skills_writes_artifact_embed_and_cleans_legacy_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "polytome-bundled-skills-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let legacy_dir = dir.join("bundled-skills/polytome-embed");
+        std::fs::create_dir_all(&legacy_dir).expect("create legacy skill dir");
+        std::fs::write(legacy_dir.join("SKILL.md"), "legacy").expect("write legacy skill");
+
+        let bundled_dir = materialize_bundled_skills(&dir).expect("materialize bundled skills");
+        assert_eq!(bundled_dir, dir.join("bundled-skills"));
+        let expected_path = bundled_dir.join("polytome:artifact-embed/SKILL.md");
+        let source = include_bytes!("../assets/skills/artifact-embed/SKILL.md");
+        assert_eq!(
+            std::fs::read(&expected_path).expect("read materialized skill"),
+            source
+        );
+        assert!(
+            !legacy_dir.exists(),
+            "legacy bundled-skills/polytome-embed directory must be removed"
+        );
+
+        // Running again when legacy dir is already absent succeeds cleanly.
+        materialize_bundled_skills(&dir).expect("re-materialize bundled skills");
+        assert_eq!(
+            std::fs::read(&expected_path).expect("read re-materialized skill"),
+            source
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

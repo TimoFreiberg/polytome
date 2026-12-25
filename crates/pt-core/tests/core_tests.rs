@@ -4685,16 +4685,20 @@ echo session_id=model-test
 
         let (root, core, _sim) = fixture("neon").await;
         let dir = root.path().join("state/bundled-skills");
-        let path = dir.join("polytome-embed/SKILL.md");
-        let source = include_bytes!("../assets/skills/polytome-embed/SKILL.md");
+        let path = dir.join("polytome:artifact-embed/SKILL.md");
+        let source = include_bytes!("../assets/skills/artifact-embed/SKILL.md");
         assert_eq!(std::fs::read(&path).unwrap(), source);
         let original = std::fs::File::open(&path).unwrap();
+        let legacy_dir = dir.join("polytome-embed");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(legacy_dir.join("SKILL.md"), "legacy").unwrap();
         create(&core, &root, Some("neon"), "high").await;
         let args = || std::fs::read_to_string(root.path().join("data/args")).unwrap();
         assert!(args().contains(&format!(
             "new\n--no-attach\n--skills-dir\n{}\n",
             dir.display()
         )));
+        assert!(!legacy_dir.exists());
         assert_eq!(
             original.metadata().unwrap().ino(),
             path.metadata().unwrap().ino()
@@ -4728,7 +4732,7 @@ echo session_id=model-test
             .args(["validate", "skill"])
             .arg(
                 root.path()
-                    .join("state/bundled-skills/polytome-embed/SKILL.md"),
+                    .join("state/bundled-skills/polytome:artifact-embed/SKILL.md"),
             )
             .env("HOME", root.path())
             .env("XDG_CONFIG_HOME", root.path().join("config"))

@@ -1,5 +1,5 @@
 ---
-name: polytome-embed
+name: polytome:artifact-embed
 description: Show inline interactive HTML/SVG widgets, charts, diagrams, and visual artifacts in Polytome via <agent-embed>.
 polytoken: true
 ---
@@ -15,7 +15,7 @@ Put this tag on its own line in assistant Markdown, outside code spans and fence
 
 Use an absolute path, a workspace-relative path or a local `file:///` URI. Omit the title attribute to use the filename. Remote URLs cannot be embed sources.
 
-To show a scratch or workspace file in Polytome’s session Overview, print its full absolute path at least once in your response, or embed it or link to it.
+{% if scratch_space_enabled %}To surface a file in session scratch space (`{{ scratch_space_path }}`) as a user-directed artifact—including in Polytome’s session Overview—mention its filename or full path in your response, link to it, or embed it via `<agent-embed>`. Unmentioned scratch files stay internal and ephemeral. This applies to both embed sources and standalone scratch files you want the user to see. For workspace files, print the full absolute path, link to it, or embed it to show it in the session Overview.{% else %}To show a workspace file in Polytome’s session Overview, print its full absolute path at least once in your response, or embed it or link to it.{% endif %}
 
 ## Sandbox
 
