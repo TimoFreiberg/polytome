@@ -359,8 +359,10 @@ fn resolve_one(ctx: &ResolveCtx<'_>, raw: &str) -> ResolvedTranscriptPath {
             .filter(|r| !r.is_empty())
         {
             let preview = find_retained_diff_preview(ctx, &rel);
-            if let Some(fb) = try_deleted_workspace_fallback(raw, ctx.canon_root, &rel, line, col, preview.clone()) {
-                return fb;
+            if !ctx.literal {
+                if let Some(fb) = try_deleted_workspace_fallback(raw, ctx.canon_root, &rel, line, col, preview.clone()) {
+                    return fb;
+                }
             }
             return ResolvedTranscriptPath {
                 candidate: raw.to_string(),
@@ -966,5 +968,73 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[tokio::test]
+    async fn literal_absolute_deleted_workspace_does_not_fall_back_to_root() {
+        let root = temp_repo("literal-ws-fallback");
+        let canon = std::fs::canonicalize(&root).unwrap();
+        std::fs::write(root.join("report.md:12"), "# Root Colon Report\n").unwrap();
+        std::fs::remove_dir_all(root.join(".workspaces/a")).unwrap();
+
+        let gone_colon = canon
+            .join(".workspaces/a/report.md:12")
+            .to_string_lossy()
+            .into_owned();
+        let gone_notes = canon
+            .join(".workspaces/a/notes.md")
+            .to_string_lossy()
+            .into_owned();
+
+        // Literal absolute requests into a removed workspace must never open the repo-root copy.
+        let lit_res = resolve_transcript_paths(
+            "local",
+            &root,
+            &[],
+            None,
+            None,
+            &[gone_colon, gone_notes.clone()],
+            true,
+        )
+        .await
+        .unwrap();
+        let lit_colon = &lit_res.matches[0];
+        assert!(lit_colon.best.is_none());
+        assert_eq!(lit_colon.rel_path.as_deref(), Some(".workspaces/a/report.md:12"));
+        assert_eq!(lit_colon.fallback_banner.as_deref(), Some("File no longer exists"));
+        assert!(lit_colon.deleted_workspace.is_none());
+
+        let lit_notes = &lit_res.matches[1];
+        assert!(lit_notes.best.is_none());
+        assert_eq!(lit_notes.rel_path.as_deref(), Some(".workspaces/a/notes.md"));
+        assert_eq!(lit_notes.fallback_banner.as_deref(), Some("File no longer exists"));
+        assert!(lit_notes.deleted_workspace.is_none());
+
+        // Non-literal transcript requests preserve deleted-workspace fallback to the repo root.
+        let tx_res = resolve_transcript_paths(
+            "local",
+            &root,
+            &[],
+            None,
+            None,
+            &[gone_notes],
+            false,
+        )
+        .await
+        .unwrap();
+        let tx_notes = &tx_res.matches[0];
+        let best = tx_notes
+            .best
+            .as_ref()
+            .expect("non-literal lookup should fall back to repo root");
+        assert_eq!(best.rel_path, "notes.md");
+        assert_eq!(best.source, FileLinkSource::WorkspaceFallback);
+        assert_eq!(tx_notes.deleted_workspace.as_deref(), Some("a"));
+        assert_eq!(
+            tx_notes.fallback_banner.as_deref(),
+            Some("Opened from repo root; workspace removed")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
