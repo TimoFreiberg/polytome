@@ -13,15 +13,15 @@ const ORIGIN: &str = "https://phone.test.ts.net";
 const ART: &str = "https://phone.test.ts.net:8443";
 const USER: &str = "alice@example.test";
 
-fn args(root: &Path) -> Args {
-    Args {
+fn resolved(root: &Path) -> ResolvedConfig {
+    ResolvedConfig {
         port: 0,
         artifact_port: 0,
         public_origin: ORIGIN.into(),
         artifact_origin: ART.into(),
         allow_tailscale_user: USER.into(),
         state_dir: root.join("remote"),
-        dist: root.join("dist"),
+        dist: Some(root.join("dist")),
         helper_dir: None,
     }
 }
@@ -29,7 +29,7 @@ fn args(root: &Path) -> Args {
 #[test]
 fn rejects_insecure_or_ambiguous_origins() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut args = args(tmp.path());
+    let mut cfg = resolved(tmp.path());
     for bad in [
         "http://phone.test.ts.net",
         "https://foo/path",
@@ -39,8 +39,8 @@ fn rejects_insecure_or_ambiguous_origins() {
         "https://foo:443",
         ART,
     ] {
-        args.public_origin = bad.into();
-        assert!(Policy::new(&args).is_err(), "{bad}");
+        cfg.public_origin = bad.into();
+        assert!(Policy::new(&cfg).is_err(), "{bad}");
     }
 }
 
@@ -79,10 +79,11 @@ type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 impl Server {
     async fn start(root: &Path) -> Self {
-        let args = args(root);
-        let (policy, token) = Policy::new(&args).unwrap();
-        fs::create_dir_all(&args.dist).unwrap();
-        fs::write(args.dist.join("index.html"), "desktop").unwrap();
+        let cfg = resolved(root);
+        let (policy, token) = Policy::new(&cfg).unwrap();
+        let dist = cfg.dist.as_ref().unwrap();
+        fs::create_dir_all(dist).unwrap();
+        fs::write(dist.join("index.html"), "desktop").unwrap();
         let data = root.join("data");
         let project = root.join("project");
         fs::create_dir_all(&project).unwrap();
@@ -99,7 +100,7 @@ impl Server {
             "harness_type":"simulator","inferred_title":"fixture","parent_session_id":{"kind":"standalone"}
         }).to_string()).unwrap();
         fs::write(
-            args.state_dir.join("sidebar-membership.json"),
+            cfg.state_dir.join("sidebar-membership.json"),
             json!({
                 "working_order":["local:0wsdisc01"],"working_set":["local:0wsdisc01"],"archived":{}
             })
@@ -108,7 +109,7 @@ impl Server {
         .unwrap();
         let core = Arc::new(
             Core::with_options(CoreOptions {
-                state_dir_override: Some(args.state_dir),
+                state_dir_override: Some(cfg.state_dir),
                 polytoken_data_dir_override: Some(data),
                 polytoken_config_dir_override: Some(root.join("config")),
                 polytoken_bin_override: Some("/nonexistent/polytoken".into()),
@@ -121,7 +122,7 @@ impl Server {
         let sandbox = format!("http://127.0.0.1:{}", core.sandbox_port());
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let router = app(policy, core, &args.dist);
+        let router = app(policy, core, cfg.dist.as_deref());
         let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         Self {
             addr,
@@ -529,4 +530,84 @@ async fn chunked_25mb_attachment_upload_succeeds_over_websocket_cap() {
     .await;
     assert_eq!(too_big["res"]["ok"], false);
     assert_eq!(too_big["res"]["error"]["code"], "file_too_large");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn control_socket_mints_pairing_and_reports_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("remote");
+    fs::create_dir_all(&state).unwrap();
+    let cfg = resolved(tmp.path());
+    let (policy, _initial_token) = Policy::new(&cfg).unwrap();
+    let _guard = control::start_server(
+        &state,
+        Arc::new(control::ControlTarget {
+            public_origin: policy.public.clone(),
+            artifact_origin: policy.artifact.clone(),
+            allow_tailscale_user: policy.login.clone(),
+            port: 8787,
+            artifact_port: 8788,
+            devices: policy.devices.clone(),
+        }),
+    )
+    .unwrap();
+
+    let status_before = control::request_status(&state).await.unwrap();
+    assert_eq!(status_before.public_origin, ORIGIN);
+    assert_eq!(status_before.artifact_origin, ART);
+    assert_eq!(status_before.paired_devices, 0);
+
+    let url = control::request_pair(&state, Duration::from_secs(2))
+        .await
+        .unwrap();
+    let token = url
+        .strip_prefix(&format!("{ORIGIN}/pair?token="))
+        .expect("pairing url should match public origin");
+    assert!(policy.devices.valid(token));
+
+    policy.devices.pair(token, &policy.scope).await.unwrap();
+    let status_after = control::request_status(&state).await.unwrap();
+    assert_eq!(status_after.paired_devices, 1);
+}
+
+#[test]
+fn saved_config_loads_and_cli_flags_override() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("remote");
+    let dist = tmp.path().join("dist");
+    fs::create_dir_all(&dist).unwrap();
+    fs::write(dist.join("index.html"), "ok").unwrap();
+
+    let saved = config::HostConfig {
+        public_origin: ORIGIN.into(),
+        artifact_origin: ART.into(),
+        allow_tailscale_user: USER.into(),
+        port: 9101,
+        artifact_port: 9102,
+        https_port: Some(8443),
+        artifact_https_port: Some(8444),
+        dist: Some(dist.clone()),
+        helper_dir: None,
+    };
+    config::save_config(&state, &saved).unwrap();
+
+    let resolved_cfg = resolve_serve_config(Args {
+        port: Some(9200),
+        artifact_port: None,
+        public_origin: None,
+        artifact_origin: None,
+        allow_tailscale_user: None,
+        state_dir: Some(state),
+        dist: None,
+        helper_dir: None,
+        no_qr: true,
+    })
+    .unwrap();
+    assert_eq!(resolved_cfg.port, 9200);
+    assert_eq!(resolved_cfg.artifact_port, 9102);
+    assert_eq!(resolved_cfg.public_origin, ORIGIN);
+    assert_eq!(resolved_cfg.artifact_origin, ART);
+    assert_eq!(resolved_cfg.allow_tailscale_user, USER);
+    assert_eq!(resolved_cfg.dist, Some(dist));
 }

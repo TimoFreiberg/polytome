@@ -1,12 +1,48 @@
 # pt-remote-host
 
-Run as the desktop user on a trusted machine. Build the UI in `ui` with
-`npm run build`, then run from the repository root.
+Tailnet-only host for the Polytome Phone PWA. Shares your ordinary Polytoken
+sessions, config, and live daemons with the Polytoken TUI and Polytome Desktop,
+while keeping remote UI preferences and paired device credentials in a private
+state directory (`~/.local/state/pt-remote-host` by default).
+
+## One-command setup (persistent background service)
+
+Build the UI (`cd ui && npm run build`) and compile `pt-remote-host` (when
+`ui/dist` is present at build time, the UI bundle is embedded directly into the
+binary), then run:
+
+```sh
+pt-remote-host setup
+```
+
+`setup` automatically:
+1. Detects your Tailscale hostname and login from `tailscale status --json`.
+2. Inspects `tailscale serve status --json` and picks two unused Tailnet HTTPS
+   ports (defaulting to `8443` and `8444`, never overwriting existing routes).
+3. Saves `~/.local/state/pt-remote-host/config.json` and configures persistent
+   `tailscale serve --bg` for both ports (never Funnel).
+4. Installs and starts a user service (`launchd` on macOS, `systemd --user` on
+   Linux) so the host stays reachable across reboots.
+5. Prints a scannable terminal QR code and one-time `/pair?token=…` link.
+
+## Pairing, status, and uninstall
+
+- **Pair another device (zero downtime):** `pt-remote-host pair` mints a fresh
+  10-minute pairing token via `<state-dir>/control.sock` and prints a QR code.
+- **Check status:** `pt-remote-host status` shows origins, ports, version, and
+  paired device count.
+- **Tear down:** `pt-remote-host uninstall` stops/removes the user service and
+  disables the Tailscale Serve ports recorded in `config.json` (pass `--purge`
+  to also delete `<state-dir>`).
+
+## Manual foreground mode
+
+All flags can still be passed explicitly (or loaded from `config.json`):
 
 ```sh
 cargo run -p pt-remote-host -- \
-  --public-origin https://node.tailnet.ts.net \
-  --artifact-origin https://node.tailnet.ts.net:8443 \
+  --public-origin https://node.tailnet.ts.net:8443 \
+  --artifact-origin https://node.tailnet.ts.net:8444 \
   --allow-tailscale-user owner@example.com \
   --state-dir "$HOME/.local/state/pt-remote-host" \
   --port 8787 --artifact-port 8788 --dist ui/dist
@@ -16,30 +52,20 @@ Map the two HTTPS origins with **Tailscale Serve only** to
 `127.0.0.1:8787` and `127.0.0.1:8788`, respectively. Never use Funnel.
 Keep the original Host and Origin headers. Both endpoints trust Serve to
 replace the Tailscale-User-Login header. Local processes can forge that
-header, so protect the pairing link, logs and state directory. Use dedicated
-origins and avoid unrelated services on other ports of the same hostname
-because browsers share cookies across ports.
-
-The last three flags above show their defaults. Use canonical origins without
-trailing slashes or explicit default ports. The host reads desktop SSH preferences
-at startup and uses ordinary Polytoken config, binary and daemon discovery.
-Restart after changing SSH hosts. Remote preferences, drafts and sidebar
-membership are separate from desktop state.
+header, so protect the pairing link, logs, control socket, and state directory.
 
 ## Pairing and revocation
 
-Open the printed one-time link in the intended browser within ten minutes.
-GET `/pair?token=…` shows a confirmation. POST to the same URL consumes the
-token, sets the host-only HttpOnly cookie and redirects to `/mobile`.
-Restart for a fresh link. Each file in `<state-dir>/devices` represents one
-pairing, identified by a scoped SHA-256 digest. List files by creation time
-to identify a device. Removing its file revokes future HTTP requests and
-upgrades. Restart to close existing sockets and discard artifact tickets.
+Open the printed one-time link (or scan the QR code) in the intended browser
+within ten minutes. GET `/pair?token=…` shows a confirmation. POST to the same
+URL consumes the token, sets the host-only HttpOnly cookie and redirects to
+`/mobile`. Paired devices persist across restarts and upgrades in
+`<state-dir>/devices`. Removing a device file revokes future HTTP requests and
+upgrades; restarting closes existing sockets and discards artifact tickets.
 
 ## Phone integration
 
-- `/mobile` serves `mobile.html` when present at startup, falling back to
-  `index.html`. The app serves other built assets from the dist root.
+- `/mobile` serves `mobile.html` when present, falling back to `index.html`.
 - `connect()` in `ui/src/transport.ts` opens `/api/bridge` with the browser
   cookie. Use `connectionState().status`, `connectionState().lastUpdatedAt`
   (epoch milliseconds or null) and `retryReconnect()`. Keep drafts and cached

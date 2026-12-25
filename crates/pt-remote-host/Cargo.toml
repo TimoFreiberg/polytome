@@ -8,13 +8,15 @@ publish.workspace = true
 anyhow = "1"
 axum = { workspace = true, features = ["ws"] }
 clap.workspace = true
+mime_guess = "2"
 pt-bridge = { path = "../pt-bridge" }
 pt-core = { path = "../pt-core" }
 pt-headless-host = { path = "../pt-headless-host" }
+qrcode = { version = "0.14", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 tower-http = { version = "0.6", features = ["fs"] }
 url = "2"
 uuid.workspace = true

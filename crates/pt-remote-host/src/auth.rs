@@ -21,6 +21,7 @@ fn digest(value: &str) -> String {
         .collect()
 }
 
+#[derive(Debug)]
 pub enum PairError {
     Forbidden,
     Persist,
@@ -61,9 +62,31 @@ impl Devices {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.recursive(true).create(&directory)?;
+        let devices = Self {
+            directory,
+            pairing: Mutex::new(None),
+        };
+        let token = devices.mint_pairing();
+        Ok((devices, token))
+    }
+
+    /// Mints a fresh 10-minute one-time pairing token, replacing any previous unconsumed token.
+    pub fn mint_pairing(&self) -> String {
         let token = secret();
-        let pairing = Mutex::new(Some((digest(&token), Instant::now() + PAIR_TTL)));
-        Ok((Self { directory, pairing }, token))
+        let mut pair = self.pairing.lock().unwrap();
+        *pair = Some((digest(&token), Instant::now() + PAIR_TTL));
+        token
+    }
+
+    pub fn paired_count(&self) -> usize {
+        std::fs::read_dir(&self.directory)
+            .ok()
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                    .count()
+            })
+            .unwrap_or(0)
     }
 
     pub fn valid(&self, token: &str) -> bool {
