@@ -578,13 +578,13 @@ async fn dispatch_request(
             let resp = LocalHostFs
                 .list(std::path::Path::new(&root), &rel_path)
                 .await?;
-            Ok(ControlResponse::FsList(resp))
+            Ok(RequestOutcome::ok(ControlResponse::FsList(resp)))
         }
         ControlRequest::FsStat { root, rel_path } => {
             let entry = LocalHostFs
                 .stat(std::path::Path::new(&root), &rel_path)
                 .await?;
-            Ok(ControlResponse::FsStat(entry))
+            Ok(RequestOutcome::ok(ControlResponse::FsStat(entry)))
         }
         ControlRequest::FsReadText {
             root,
@@ -594,7 +594,7 @@ async fn dispatch_request(
             let resp = LocalHostFs
                 .read_text(std::path::Path::new(&root), &rel_path, max_bytes)
                 .await?;
-            Ok(ControlResponse::FsReadText(resp))
+            Ok(RequestOutcome::ok(ControlResponse::FsReadText(resp)))
         }
         ControlRequest::FsReadImage {
             root,
@@ -604,7 +604,7 @@ async fn dispatch_request(
             let resp = LocalHostFs
                 .read_image(std::path::Path::new(&root), &rel_path, max_bytes)
                 .await?;
-            Ok(ControlResponse::FsReadImage(resp))
+            Ok(RequestOutcome::ok(ControlResponse::FsReadImage(resp)))
         }
         ControlRequest::FsWriteTextCas {
             root,
@@ -620,13 +620,15 @@ async fn dispatch_request(
                     expected_sha256.as_deref(),
                 )
                 .await?;
-            Ok(ControlResponse::FsWriteTextCas(resp))
+            Ok(RequestOutcome::ok(ControlResponse::FsWriteTextCas(
+                resp,
+            )))
         }
         ControlRequest::FsCatalog { root, max_entries } => {
             let resp = LocalHostFs
                 .catalog(std::path::Path::new(&root), max_entries)
                 .await?;
-            Ok(ControlResponse::FsCatalog(resp))
+            Ok(RequestOutcome::ok(ControlResponse::FsCatalog(resp)))
         }
         ControlRequest::ResolveTranscriptPaths {
             project_root,
@@ -646,7 +648,9 @@ async fn dispatch_request(
                 literal,
             )
             .await?;
-            Ok(ControlResponse::ResolveTranscriptPaths(resp))
+            Ok(RequestOutcome::ok(
+                ControlResponse::ResolveTranscriptPaths(resp),
+            ))
         }
         ControlRequest::PtySpawn {
             session_key,
