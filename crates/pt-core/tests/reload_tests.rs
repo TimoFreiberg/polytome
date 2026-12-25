@@ -2054,4 +2054,102 @@ fi
         drop(core);
         sim.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn auto_reload_emits_jobs_unknown_wire_diagnostic_even_when_state_errors() {
+        let root = TempDir::new("auto-unknown-wire-partial");
+        let state = root.path().join("state");
+        let data = root.path().join("data");
+        let cfg_dir = root.path().join("config");
+        let project = root.path().join("project");
+        let staging = root.path().join("staging");
+        let queue = root.path().join("queue.txt");
+        let fake_bin = root.path().join("polytoken");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+
+        let cfg_file = cfg_dir.join("config.yaml");
+        std::fs::write(&cfg_file, r#"{"variables":{"provider":"INIT"}}"#).unwrap();
+
+        let sim = start_staged_sim(&staging, &project, "auto-unknown-wire-partial").await;
+        sim.controller()
+            .set_reload_behavior(SimReloadBehavior::FixtureProvider {
+                path: cfg_file.clone(),
+            });
+        // /jobs returns an unknown wire field while /state returns HTTP 500.
+        sim.controller()
+            .add_job("j-term", "shell_exec", "completed", "done");
+        let mut jobs_extra = BTreeMap::new();
+        jobs_extra.insert("mystery_partial_job_field".to_string(), json!(true));
+        sim.controller().set_jobs_extra_fields(jobs_extra);
+        sim.controller().set_state_error_status(Some(500));
+
+        std::fs::write(&queue, "auto-unknown-wire-partial\n").unwrap();
+        write_fake_polytoken(&fake_bin, &staging, &queue);
+
+        let core = Core::with_options(core_options_with_config(
+            &state,
+            &data,
+            Some(&cfg_dir),
+            &fake_bin,
+        ))
+        .await
+        .expect("start core");
+
+        let mut events_rx = core.subscribe();
+        let _ = expect_ok(
+            &core
+                .rpc(json!({
+                    "type": "create_session",
+                    "host_id": "local",
+                    "project_path": project.to_string_lossy(),
+                }))
+                .await,
+        );
+        let key = "local:auto-unknown-wire-partial";
+
+        atomic_write(&cfg_file, br#"{"variables":{"provider":"V2"}}"#);
+        let mut diag_event: Option<Value> = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(50), events_rx.recv()).await
+            {
+                let v = serde_json::to_value(&ev).unwrap();
+                if v["type"] == "session_unknown_wire" && v["session_key"] == key {
+                    diag_event = Some(v);
+                    break;
+                }
+            }
+        }
+        let diag_event = diag_event.expect(
+            "expected SessionUnknownWire diagnostic from /jobs even when /state returns HTTP 500",
+        );
+        assert!(
+            diag_event["diagnostic"]["unhandled_field_paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p.as_str().unwrap_or("").contains("mystery_partial_job_field")),
+            "diagnostic should name mystery_partial_job_field: {diag_event}"
+        );
+        assert_eq!(
+            sim.controller().reload_count(),
+            0,
+            "auto-reload must not proceed when /state errors and /jobs has an unknown wire field"
+        );
+
+        // Recover /state and clear the unknown wire field -> auto-reload proceeds.
+        sim.controller().set_state_error_status(None);
+        sim.controller().set_jobs_extra_fields(BTreeMap::new());
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                sim.controller().fixture_provider().as_deref() == Some("V2")
+            })
+            .await,
+            "auto-reload must proceed once /state recovers and unknown wire field clears"
+        );
+
+        drop(core);
+        sim.shutdown().await;
+    }
 }

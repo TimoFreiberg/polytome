@@ -1799,13 +1799,46 @@ impl SshHostProvider {
 
         let sessions_root = format!("{}/sessions-v1", self.data_path().trim_end_matches('/'));
         let record_file = format!("{sessions_root}/{session_id}/record.json");
+        let launch_token = uuid::Uuid::new_v4().simple().to_string();
         let command = format!(
-            "{}PT_PRE_ALIVE=0; rec_file={}; if [ -f \"$rec_file\" ]; then rpid=$(sed -n 's/.*\"pid\"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' \"$rec_file\" | head -n 1); if [ -n \"$rpid\" ] && [ \"$rpid\" -gt 0 ] 2>/dev/null; then kill -0 \"$rpid\" 2>/dev/null && PT_PRE_ALIVE=1; else PT_PRE_ALIVE=1; fi; fi; printf 'PT_PRE_ALIVE=%s\\n' \"$PT_PRE_ALIVE\"; POLYTOKEN_DATA_PATH={} {} continue {} --no-attach",
+            concat!(
+                "{}PT_PRE_ALIVE=0; rec_file={}; ",
+                "if [ -f \"$rec_file\" ]; then ",
+                "rpid=$(sed -n 's/.*\"pid\"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' \"$rec_file\" | head -n 1); ",
+                "if [ -n \"$rpid\" ] && [ \"$rpid\" -gt 0 ] 2>/dev/null; then ",
+                "kill -0 \"$rpid\" 2>/dev/null && PT_PRE_ALIVE=1; ",
+                "else PT_PRE_ALIVE=1; fi; ",
+                "fi; ",
+                "printf 'PT_PRE_ALIVE=%s\\n' \"$PT_PRE_ALIVE\"; ",
+                "POLYTOKEN_DATA_PATH={} PT_LAUNCH_TOKEN={} {} continue {} --no-attach; ",
+                "pt_status=$?; ",
+                "if [ \"$pt_status\" -ne 0 ]; then exit \"$pt_status\"; fi; ",
+                "PT_LAUNCH_TOKEN_MATCH=0; PT_LAUNCH_OWNED_PID=; ",
+                "if [ \"$PT_PRE_ALIVE\" = \"0\" ] && [ -f \"$rec_file\" ]; then ",
+                "post_pid=$(sed -n 's/.*\"pid\"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' \"$rec_file\" | head -n 1); ",
+                "if [ -n \"$post_pid\" ] && [ \"$post_pid\" -gt 0 ] 2>/dev/null && kill -0 \"$post_pid\" 2>/dev/null; then ",
+                "if [ -r \"/proc/$post_pid/environ\" ]; then ",
+                "if tr '\\0' '\\n' < \"/proc/$post_pid/environ\" 2>/dev/null | grep -Fx {} >/dev/null 2>&1; then ",
+                "PT_LAUNCH_TOKEN_MATCH=1; PT_LAUNCH_OWNED_PID=\"$post_pid\"; ",
+                "fi; ",
+                "elif ps eww -p \"$post_pid\" 2>/dev/null | grep -E {} >/dev/null 2>&1; then ",
+                "PT_LAUNCH_TOKEN_MATCH=1; PT_LAUNCH_OWNED_PID=\"$post_pid\"; ",
+                "fi; ",
+                "fi; ",
+                "fi; ",
+                "printf '\\nPT_LAUNCH_TOKEN_MATCH=%s\\n' \"$PT_LAUNCH_TOKEN_MATCH\"; ",
+                "if [ -n \"$PT_LAUNCH_OWNED_PID\" ]; then printf 'PT_LAUNCH_OWNED_PID=%s\\n' \"$PT_LAUNCH_OWNED_PID\"; fi"
+            ),
             REMOTE_PATH_EXPORT_PREFIX,
             quote_remote_tilde_path(&record_file),
             quote_remote_tilde_path(self.data_path()),
+            shell_quote(&launch_token),
             shell_quote(self.polytoken_bin()),
             shell_quote(session_id),
+            shell_quote(&format!("PT_LAUNCH_TOKEN={launch_token}")),
+            shell_quote(&format!(
+                "(^|[[:space:]])PT_LAUNCH_TOKEN={launch_token}([[:space:]]|$)"
+            )),
         );
         let output = self
             .runner
@@ -1819,8 +1852,16 @@ impl SshHostProvider {
             )));
         }
 
-        let pre_alive_reported =
-            crate::extract_output_field(&output.stdout, "PT_PRE_ALIVE").as_deref() == Some("1");
+        // Fail closed on missing or malformed PT_PRE_ALIVE: require explicit "0".
+        let pre_alive_explicitly_stopped =
+            crate::extract_output_field(&output.stdout, "PT_PRE_ALIVE").as_deref() == Some("0");
+        // Require process-level launch proof that the resulting daemon carries our unique
+        // PT_LAUNCH_TOKEN (not an externally revived daemon that `continue` merely reused).
+        let launch_token_matched =
+            crate::extract_output_field(&output.stdout, "PT_LAUNCH_TOKEN_MATCH").as_deref()
+                == Some("1");
+        let launch_owned_pid = crate::extract_output_field(&output.stdout, "PT_LAUNCH_OWNED_PID")
+            .and_then(|raw| raw.parse::<u32>().ok());
         let reported_session_id = crate::extract_output_field(&output.stdout, "session_id")
             .or_else(|| crate::extract_output_field(&output.stderr, "session_id"));
         let reported_pid = crate::extract_output_field(&output.stdout, "pid")
@@ -1857,16 +1898,17 @@ impl SshHostProvider {
             .is_none_or(|reported| reported == session_id);
         let pid_ok = reported_pid.is_none_or(|rpid| discovered_pid == Some(rpid));
         let port_ok = reported_port.is_none_or(|rport| discovered_port == Some(rport));
-        let has_instance_correlation = reported_pid.is_some() || reported_port.is_some();
+        let launch_proof_ok = launch_token_matched
+            && launch_owned_pid.is_some_and(|opid| opid > 0 && discovered_pid == Some(opid));
 
         let launched_by_polytome = confirmed_stopped
-            && !pre_alive_reported
+            && pre_alive_explicitly_stopped
+            && launch_proof_ok
             && is_live_healthy
             && !unchanged_pre_record
             && session_id_ok
             && pid_ok
-            && port_ok
-            && has_instance_correlation;
+            && port_ok;
 
         Ok(SshResumedSession {
             session: discovered,
@@ -2990,7 +3032,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resume_session_with_ownership_requires_confirmed_stopped_and_instance_correlation() {
+    async fn resume_session_with_ownership_requires_confirmed_stopped_and_launch_token_proof() {
         let config = SshHostConfig {
             alias: "devbox".to_string(),
             data_path: None,
@@ -2998,7 +3040,8 @@ mod tests {
             config_path: None,
         };
 
-        // Case 1: Stopped session revived by continue with matching PT_PRE_ALIVE=0 + pid + port -> managed.
+        // Case 1: Stopped session revived by continue with PT_PRE_ALIVE=0 + verified launch token
+        // and owned PID -> Polytome-owned.
         let runner = Arc::new(MockSshRunner::new());
         let mut stopped = MockRemoteSession::new("sess-stopped", "/srv/app", 4100, "tok-1");
         stopped.pid = 1111;
@@ -3009,7 +3052,7 @@ mod tests {
             "sess-stopped",
             2222,
             4200,
-            "PT_PRE_ALIVE=0\nsession_id=sess-stopped\npid=2222\nport=4200\n",
+            "PT_PRE_ALIVE=0\nsession_id=sess-stopped\npid=2222\nport=4200\nPT_LAUNCH_TOKEN_MATCH=1\nPT_LAUNCH_OWNED_PID=2222\n",
         );
         let provider = SshHostProvider::new(config.clone(), runner);
         let resumed = provider
@@ -3018,7 +3061,7 @@ mod tests {
             .expect("resume stopped session");
         assert!(
             resumed.launched_by_polytome,
-            "positively correlated launch from confirmed-stopped state must be Polytome-owned"
+            "launch-token-verified launch from confirmed-stopped state must be Polytome-owned"
         );
         assert_eq!(
             resumed.session.record.as_ref().and_then(|r| r.pid),
@@ -3034,7 +3077,7 @@ mod tests {
         runner.add_session("devbox", live);
         runner.set_continue_session_stdout(
             "devbox",
-            "PT_PRE_ALIVE=1\nsession_id=sess-live\npid=3333\nport=4101\n",
+            "PT_PRE_ALIVE=1\nsession_id=sess-live\npid=3333\nport=4101\nPT_LAUNCH_TOKEN_MATCH=0\n",
         );
         let provider = SshHostProvider::new(config.clone(), runner);
         let resumed = provider
@@ -3046,7 +3089,7 @@ mod tests {
             "already-live external SSH session must stay manual-only"
         );
 
-        // Case 3: Stopped during pre-check, but remote shell observed PT_PRE_ALIVE=1 (external race) -> manual-only.
+        // Case 3: Stopped during pre-check, but remote shell observed PT_PRE_ALIVE=1 -> manual-only.
         let runner = Arc::new(MockSshRunner::new());
         let mut raced = MockRemoteSession::new("sess-raced", "/srv/app", 4102, "tok-3");
         raced.pid = 4444;
@@ -3057,7 +3100,7 @@ mod tests {
             "sess-raced",
             5555,
             4202,
-            "PT_PRE_ALIVE=1\nsession_id=sess-raced\npid=5555\nport=4202\n",
+            "PT_PRE_ALIVE=1\nsession_id=sess-raced\npid=5555\nport=4202\nPT_LAUNCH_TOKEN_MATCH=0\n",
         );
         let provider = SshHostProvider::new(config.clone(), runner);
         let resumed = provider
@@ -3069,32 +3112,104 @@ mod tests {
             "PT_PRE_ALIVE=1 race must stay manual-only"
         );
 
-        // Case 4: Stopped during pre-check, but continue output omits pid/port (uncorrelated) -> manual-only.
+        // Case 4: Concurrent external revive AFTER kill -0 reported PT_PRE_ALIVE=0 and BEFORE
+        // continue resolved it. `continue` reuses the already-running external daemon and even
+        // prints its matching pid/port, but the external process does not carry PT_LAUNCH_TOKEN
+        // (PT_LAUNCH_TOKEN_MATCH=0) -> must fail closed as manual-only.
         let runner = Arc::new(MockSshRunner::new());
-        let mut uncorr = MockRemoteSession::new("sess-uncorr", "/srv/app", 4103, "tok-4");
-        uncorr.pid = 6666;
-        uncorr.pid_alive = false;
-        runner.add_session("devbox", uncorr);
+        let mut ext_race = MockRemoteSession::new("sess-ext-race", "/srv/app", 4103, "tok-4");
+        ext_race.pid = 6666;
+        ext_race.pid_alive = false;
+        runner.add_session("devbox", ext_race);
         runner.set_continue_session_revive(
             "devbox",
-            "sess-uncorr",
+            "sess-ext-race",
             7777,
             4203,
-            "PT_PRE_ALIVE=0\nsession_id=sess-uncorr\n",
+            "PT_PRE_ALIVE=0\nsession_id=sess-ext-race\npid=7777\nport=4203\nPT_LAUNCH_TOKEN_MATCH=0\n",
         );
         let provider = SshHostProvider::new(config.clone(), runner);
         let resumed = provider
-            .resume_session_with_ownership("sess-uncorr")
+            .resume_session_with_ownership("sess-ext-race")
             .await
-            .expect("resume uncorrelated session");
+            .expect("resume concurrently externally revived session");
         assert!(
             !resumed.launched_by_polytome,
-            "continue output without pid/port correlation must stay manual-only"
+            "concurrent external revive with matching pid/port but PT_LAUNCH_TOKEN_MATCH=0 must stay manual-only"
         );
 
-        // Case 5: Stopped during pre-check, but continue reports a different pid than discovered -> manual-only.
+        // Case 5: Missing PT_PRE_ALIVE -> must fail closed even if launch token/pid match.
         let runner = Arc::new(MockSshRunner::new());
-        let mut mismatch = MockRemoteSession::new("sess-mismatch", "/srv/app", 4104, "tok-5");
+        let mut missing_pre = MockRemoteSession::new("sess-missing-pre", "/srv/app", 4104, "tok-5");
+        missing_pre.pid = 8100;
+        missing_pre.pid_alive = false;
+        runner.add_session("devbox", missing_pre);
+        runner.set_continue_session_revive(
+            "devbox",
+            "sess-missing-pre",
+            8101,
+            4204,
+            "session_id=sess-missing-pre\npid=8101\nport=4204\nPT_LAUNCH_TOKEN_MATCH=1\nPT_LAUNCH_OWNED_PID=8101\n",
+        );
+        let provider = SshHostProvider::new(config.clone(), runner);
+        let resumed = provider
+            .resume_session_with_ownership("sess-missing-pre")
+            .await
+            .expect("resume with missing PT_PRE_ALIVE");
+        assert!(
+            !resumed.launched_by_polytome,
+            "missing PT_PRE_ALIVE must fail closed as manual-only"
+        );
+
+        // Case 6: Malformed PT_PRE_ALIVE -> must fail closed even if launch token/pid match.
+        let runner = Arc::new(MockSshRunner::new());
+        let mut bad_pre = MockRemoteSession::new("sess-bad-pre", "/srv/app", 4105, "tok-6");
+        bad_pre.pid = 8200;
+        bad_pre.pid_alive = false;
+        runner.add_session("devbox", bad_pre);
+        runner.set_continue_session_revive(
+            "devbox",
+            "sess-bad-pre",
+            8201,
+            4205,
+            "PT_PRE_ALIVE=unknown\nsession_id=sess-bad-pre\npid=8201\nport=4205\nPT_LAUNCH_TOKEN_MATCH=1\nPT_LAUNCH_OWNED_PID=8201\n",
+        );
+        let provider = SshHostProvider::new(config.clone(), runner);
+        let resumed = provider
+            .resume_session_with_ownership("sess-bad-pre")
+            .await
+            .expect("resume with malformed PT_PRE_ALIVE");
+        assert!(
+            !resumed.launched_by_polytome,
+            "malformed PT_PRE_ALIVE must fail closed as manual-only"
+        );
+
+        // Case 7: Endpoint metadata only (no PT_LAUNCH_TOKEN_MATCH) -> manual-only.
+        let runner = Arc::new(MockSshRunner::new());
+        let mut no_proof = MockRemoteSession::new("sess-no-proof", "/srv/app", 4106, "tok-7");
+        no_proof.pid = 8300;
+        no_proof.pid_alive = false;
+        runner.add_session("devbox", no_proof);
+        runner.set_continue_session_revive(
+            "devbox",
+            "sess-no-proof",
+            8301,
+            4206,
+            "PT_PRE_ALIVE=0\nsession_id=sess-no-proof\npid=8301\nport=4206\n",
+        );
+        let provider = SshHostProvider::new(config.clone(), runner);
+        let resumed = provider
+            .resume_session_with_ownership("sess-no-proof")
+            .await
+            .expect("resume without launch token proof");
+        assert!(
+            !resumed.launched_by_polytome,
+            "endpoint metadata matching alone without launch-token proof must stay manual-only"
+        );
+
+        // Case 8: Mismatched PT_LAUNCH_OWNED_PID vs discovered PID -> manual-only.
+        let runner = Arc::new(MockSshRunner::new());
+        let mut mismatch = MockRemoteSession::new("sess-mismatch", "/srv/app", 4107, "tok-8");
         mismatch.pid = 8888;
         mismatch.pid_alive = false;
         runner.add_session("devbox", mismatch);
@@ -3102,17 +3217,17 @@ mod tests {
             "devbox",
             "sess-mismatch",
             9999,
-            4204,
-            "PT_PRE_ALIVE=0\nsession_id=sess-mismatch\npid=9998\nport=4204\n",
+            4207,
+            "PT_PRE_ALIVE=0\nsession_id=sess-mismatch\npid=9999\nport=4207\nPT_LAUNCH_TOKEN_MATCH=1\nPT_LAUNCH_OWNED_PID=9998\n",
         );
         let provider = SshHostProvider::new(config, runner);
         let resumed = provider
             .resume_session_with_ownership("sess-mismatch")
             .await
-            .expect("resume mismatched-pid session");
+            .expect("resume mismatched owned PID");
         assert!(
             !resumed.launched_by_polytome,
-            "mismatched PID between continue output and discovered daemon must stay manual-only"
+            "mismatched PT_LAUNCH_OWNED_PID vs discovered daemon PID must stay manual-only"
         );
     }
 }

@@ -2398,6 +2398,22 @@ impl FleetState {
         *entry
     }
 
+    /// Atomically invalidate any in-flight SSH helper install/probe/recheck for `alias`
+    /// and clear its stale status and probing marker so subsequent operations or probes
+    /// cannot wedge on `Installing` or a stale `ssh_helper_probing` entry.
+    fn invalidate_ssh_helper_state(&mut self, alias: &str) {
+        self.bump_ssh_helper_op_gen(alias);
+        self.ssh_helper_status.remove(alias);
+        self.ssh_helper_probing.remove(alias);
+        self.ssh_config_roots.remove(alias);
+        let host_id = format!("ssh:{alias}");
+        for host in &mut self.hosts {
+            if host.host_id == host_id {
+                host.helper_status = None;
+            }
+        }
+    }
+
     fn is_current_ssh_helper_op(&self, alias: &str, op_gen: u64) -> bool {
         self.ssh_hosts.iter().any(|h| h.alias == alias)
             && self.ssh_helper_op_gen.get(alias).copied() == Some(op_gen)
@@ -7458,29 +7474,46 @@ async fn probe_auto_reload_admission(
     } else {
         Duration::from_secs(2)
     };
-    let fetched = tokio::time::timeout(probe_timeout, async {
-        tokio::join!(
-            connection.client.get_sync(),
-            connection.client.get_state(),
-            connection.client.get_jobs_fetched()
-        )
-    })
-    .await;
-    let Ok((Ok(sync), Ok(state), Ok(jobs))) = fetched else {
-        return AutoReloadProbe::Unreachable;
-    };
+    let (sync_res, state_res, jobs_res) = tokio::join!(
+        tokio::time::timeout(probe_timeout, connection.client.get_sync()),
+        tokio::time::timeout(probe_timeout, connection.client.get_state()),
+        tokio::time::timeout(probe_timeout, connection.client.get_jobs_fetched()),
+    );
+    let sync_ok = sync_res.ok().and_then(Result::ok);
+    let state_ok = state_res.ok().and_then(Result::ok);
+    let jobs_ok = jobs_res.ok().and_then(Result::ok);
 
-    if !inner.bind_or_verify_managed_epoch(session_key, expected_token, &sync.value.daemon_epoch) {
+    if let Some(ref sync) = sync_ok {
+        if !inner.bind_or_verify_managed_epoch(session_key, expected_token, &sync.value.daemon_epoch)
+        {
+            return AutoReloadProbe::Retired;
+        }
+    } else if !inner
+        .managed_local_instance(session_key)
+        .is_some_and(|inst| inst.instance_token == expected_token)
+    {
         return AutoReloadProbe::Retired;
     }
 
-    // Affirmative evidence of inactivity required: unknown wire diagnostics on /sync, /state,
-    // or /jobs, queued prompts, or unrecognized job statuses block automation.
+    // Inspect and emit unknown-wire diagnostics from ANY completed successful response for the
+    // current instance BEFORE returning `Unreachable` for missing/failed responses so an error
+    // or timeout on one endpoint cannot hide an unknown wire field on another.
     let mut reasons = Vec::new();
     for (endpoint, diags) in [
-        ("/sync", sync.diagnostics.as_slice()),
-        ("/state", state.diagnostics.as_slice()),
-        ("/jobs", jobs.diagnostics.as_slice()),
+        (
+            "/sync",
+            sync_ok.as_ref().map_or(&[][..], |f| f.diagnostics.as_slice()),
+        ),
+        (
+            "/state",
+            state_ok
+                .as_ref()
+                .map_or(&[][..], |f| f.diagnostics.as_slice()),
+        ),
+        (
+            "/jobs",
+            jobs_ok.as_ref().map_or(&[][..], |f| f.diagnostics.as_slice()),
+        ),
     ] {
         for diag in diags {
             let dedup_key = format!(
@@ -7505,6 +7538,10 @@ async fn probe_auto_reload_admission(
             ));
         }
     }
+
+    let (Some(sync), Some(state), Some(jobs)) = (sync_ok, state_ok, jobs_ok) else {
+        return AutoReloadProbe::Unreachable;
+    };
 
     let turn_in_flight = state.value.turn_in_flight
         || sync
@@ -8949,7 +8986,7 @@ async fn run_ssh_prefs_worker(
                             }
                         }
                         for alias in &changed_aliases {
-                            fleet.bump_ssh_helper_op_gen(alias);
+                            fleet.invalidate_ssh_helper_state(alias);
                         }
                         fleet
                             .ssh_helper_status
@@ -31881,13 +31918,14 @@ mod tests {
             "external already-live SSH daemon must stay manual-only even when fleet cache missed it"
         );
 
-        // Case B: Resume stopped SSH session when continue output cannot correlate pid/port.
+        // Case B: Resume stopped SSH session when concurrent external revive happened after
+        // `kill -0` reported PT_PRE_ALIVE=0 (matching pid/port, but PT_LAUNCH_TOKEN_MATCH=0).
         mock.set_continue_session_revive(
             "devbox",
             "ssh-uncorr",
             6102,
             4502,
-            "PT_PRE_ALIVE=0\nsession_id=ssh-uncorr\n",
+            "PT_PRE_ALIVE=0\nsession_id=ssh-uncorr\npid=6102\nport=4502\nPT_LAUNCH_TOKEN_MATCH=0\n",
         );
         let resp_uncorr = core
             .rpc(json!({
@@ -31899,22 +31937,22 @@ mod tests {
         assert_eq!(
             resp_uncorr["ok"],
             json!(true),
-            "resume uncorrelated: {resp_uncorr}"
+            "resume concurrently externally revived: {resp_uncorr}"
         );
         assert!(
             core.inner
                 .managed_local_instance("ssh:devbox:ssh-uncorr")
                 .is_none(),
-            "uncorrelated SSH resume must stay manual-only"
+            "concurrent external revive without launch-token proof must stay manual-only"
         );
 
-        // Case C: Resume stopped SSH session with positive pre-stopped + pid/port correlation.
+        // Case C: Resume stopped SSH session with PT_PRE_ALIVE=0 + verified launch token & PID.
         mock.set_continue_session_revive(
             "devbox",
             "ssh-owned",
             6103,
             4503,
-            "PT_PRE_ALIVE=0\nsession_id=ssh-owned\npid=6103\nport=4503\n",
+            "PT_PRE_ALIVE=0\nsession_id=ssh-owned\npid=6103\nport=4503\nPT_LAUNCH_TOKEN_MATCH=1\nPT_LAUNCH_OWNED_PID=6103\n",
         );
         let resp_owned = core
             .rpc(json!({
@@ -32217,6 +32255,282 @@ mod tests {
                 "removed host must not remain in ssh_helper_probing"
             );
         }
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_recheck_ssh_helper_edit_host_clears_installing_and_probing_without_wedging() {
+        use pt_fleet::{BoxFuture, SshExecStream, SshOutput, TunnelStream};
+        use pt_host::HelperInstallTimeouts;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct StagedEditRunner {
+            probe_calls: Arc<AtomicUsize>,
+            probe_queue: Arc<
+                StdMutex<
+                    std::collections::VecDeque<(
+                        Option<tokio::sync::oneshot::Sender<()>>,
+                        Option<tokio::sync::oneshot::Receiver<()>>,
+                        SshOutput,
+                    )>,
+                >,
+            >,
+        }
+
+        impl SshRunner for StagedEditRunner {
+            fn run_command<'a>(
+                &'a self,
+                _alias: &'a str,
+                command: &'a str,
+            ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+                let cmd = command.to_string();
+                let probe_calls = Arc::clone(&self.probe_calls);
+                let probe_queue = Arc::clone(&self.probe_queue);
+                Box::pin(async move {
+                    if cmd.contains("===SESSION") {
+                        return Ok(SshOutput {
+                            status: Some(0),
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        });
+                    }
+                    if cmd.contains("__PT_HELPER_PROBE_BEGIN__") {
+                        probe_calls.fetch_add(1, Ordering::SeqCst);
+                        let item = probe_queue.lock().unwrap().pop_front();
+                        if let Some((entered_tx, release_rx, output)) = item {
+                            if let Some(tx) = entered_tx {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = release_rx {
+                                let _ = rx.await;
+                            }
+                            return Ok(output);
+                        }
+                        return Ok(SshOutput {
+                            status: Some(0),
+                            stdout: format!(
+                                "__PT_HELPER_PROBE_BEGIN__\nUNAME_S=Linux\nUNAME_M=x86_64\nHOME=/home/u\nBIN=/home/u/.local/lib/polytome/pt-ssh-helper-{}-0123456789ab\n__PT_HELPER_PROBE_END__\n",
+                                pt_host::HELPER_PROTOCOL_VERSION
+                            ),
+                            stderr: String::new(),
+                        });
+                    }
+                    Ok(SshOutput {
+                        status: Some(0),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    })
+                })
+            }
+
+            fn open_tunnel<'a>(
+                &'a self,
+                _alias: &'a str,
+                _remote_port: u16,
+            ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+                Box::pin(async { Err(FleetError::Ssh("unused".into())) })
+            }
+
+            fn spawn_exec_stream<'a>(
+                &'a self,
+                _alias: &'a str,
+                _script: &'a str,
+            ) -> BoxFuture<'a, Result<SshExecStream, FleetError>> {
+                Box::pin(async { Err(FleetError::Ssh("unused".into())) })
+            }
+        }
+
+        let ready_out = SshOutput {
+            status: Some(0),
+            stdout: format!(
+                "__PT_HELPER_PROBE_BEGIN__\nUNAME_S=Linux\nUNAME_M=x86_64\nHOME=/home/u\nBIN=/home/u/.local/lib/polytome/pt-ssh-helper-{}-0123456789ab\n__PT_HELPER_PROBE_END__\n",
+                pt_host::HELPER_PROTOCOL_VERSION
+            ),
+            stderr: String::new(),
+        };
+        let fail_out = SshOutput {
+            status: Some(255),
+            stdout: String::new(),
+            stderr: "ssh: invalidated probe failed".to_string(),
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-edit-host-helper-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let probe_queue = Arc::new(StdMutex::new(std::collections::VecDeque::new()));
+        let runner = Arc::new(StagedEditRunner {
+            probe_calls: Arc::clone(&probe_calls),
+            probe_queue: Arc::clone(&probe_queue),
+        });
+
+        let core = Arc::new(
+            Core::with_ssh_runner(
+                CoreOptions {
+                    polytoken_data_dir_override: Some(tmp.join("data")),
+                    state_dir_override: Some(tmp.join("state")),
+                    helper_install_timeouts_override: Some(HelperInstallTimeouts {
+                        probe: Duration::from_secs(5),
+                        ..HelperInstallTimeouts::default()
+                    }),
+                    idle_daemon_auto_reap_enabled: false,
+                    ..CoreOptions::default()
+                },
+                runner,
+            )
+            .await
+            .expect("start core"),
+        );
+
+        // Seed host with Installing status and an in-flight probe marker (simulating an
+        // in-flight install/probe before the user edits the host without changing its alias).
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            fleet.ssh_hosts = vec![SshHostConfig {
+                alias: "devbox".to_string(),
+                data_path: Some("/old/data".to_string()),
+                polytoken_bin: None,
+                config_path: None,
+            }];
+            fleet.hosts.push(host_summary_for(
+                "devbox",
+                HostConnectionState::Connected,
+                None,
+            ));
+            fleet.bump_ssh_helper_op_gen("devbox");
+            fleet.ssh_helper_probing.insert("devbox".to_string());
+            fleet.set_ssh_helper_status("devbox", SshHelperStatus::Installing);
+        }
+
+        // Queue a fresh probe result that will be triggered by editing the host.
+        let (fresh_entered_tx, fresh_entered_rx) = tokio::sync::oneshot::channel();
+        probe_queue
+            .lock()
+            .unwrap()
+            .push_back((Some(fresh_entered_tx), None, ready_out.clone()));
+
+        // Edit the host's data_path without changing its alias.
+        let edit_resp = core
+            .rpc(json!({
+                "type": "configure_ssh_hosts",
+                "hosts": [{
+                    "alias": "devbox",
+                    "data_path": "/new/data",
+                }],
+            }))
+            .await;
+        assert_eq!(edit_resp["ok"], json!(true), "edit host: {edit_resp}");
+
+        // Fresh probe must be scheduled for the updated host (not blocked by stale probing marker).
+        tokio::time::timeout(Duration::from_secs(3), fresh_entered_rx)
+            .await
+            .expect("editing host must schedule a fresh probe")
+            .expect("fresh probe signal");
+
+        // Wait until the fresh probe completes and publishes Ready.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let ready = {
+                let fleet = core.inner.fleet.lock().await;
+                matches!(
+                    fleet.ssh_helper_status.get("devbox"),
+                    Some(SshHelperStatus::Ready { .. })
+                ) && !fleet.ssh_helper_probing.contains("devbox")
+            };
+            if ready {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fresh probe after host edit did not complete"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Subsequent recheck must NOT wedge on `already_installing`.
+        probe_queue
+            .lock()
+            .unwrap()
+            .push_back((None, None, ready_out.clone()));
+        let recheck_resp = core
+            .rpc(json!({
+                "type": "recheck_ssh_helper",
+                "host_id": "ssh:devbox",
+            }))
+            .await;
+        assert_eq!(
+            recheck_resp["ok"],
+            json!(true),
+            "recheck after editing host during Installing must not wedge on already_installing: {recheck_resp}"
+        );
+
+        // Subcase 2: Edit host while a slow recheck probe is actively in flight.
+        let (slow_entered_tx, slow_entered_rx) = tokio::sync::oneshot::channel();
+        let (slow_release_tx, slow_release_rx) = tokio::sync::oneshot::channel();
+        let (post_edit_entered_tx, post_edit_entered_rx) = tokio::sync::oneshot::channel();
+        {
+            let mut q = probe_queue.lock().unwrap();
+            q.push_back((Some(slow_entered_tx), Some(slow_release_rx), fail_out));
+            q.push_back((Some(post_edit_entered_tx), None, ready_out));
+        }
+
+        let core_slow = Arc::clone(&core);
+        let slow_recheck = tokio::spawn(async move {
+            core_slow
+                .rpc(json!({
+                    "type": "recheck_ssh_helper",
+                    "host_id": "ssh:devbox",
+                }))
+                .await
+        });
+        slow_entered_rx.await.expect("slow recheck entered probe");
+
+        // Edit the host while the slow probe is still running.
+        let edit2_resp = core
+            .rpc(json!({
+                "type": "configure_ssh_hosts",
+                "hosts": [{
+                    "alias": "devbox",
+                    "data_path": "/newer/data",
+                }],
+            }))
+            .await;
+        assert_eq!(edit2_resp["ok"], json!(true), "edit2 host: {edit2_resp}");
+
+        // Fresh probe must be scheduled immediately despite the invalidated slow probe.
+        tokio::time::timeout(Duration::from_secs(3), post_edit_entered_rx)
+            .await
+            .expect("editing host while probe in flight must schedule a fresh probe")
+            .expect("post-edit probe signal");
+
+        // Release the invalidated failing probe; it must NOT overwrite Ready or leave probing wedged.
+        let _ = slow_release_tx.send(());
+        let _ = slow_recheck.await.expect("join slow recheck");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let ok = {
+                let fleet = core.inner.fleet.lock().await;
+                matches!(
+                    fleet.ssh_helper_status.get("devbox"),
+                    Some(SshHelperStatus::Ready { .. })
+                ) && !fleet.ssh_helper_probing.contains("devbox")
+            };
+            if ok {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "status after edit2 did not settle to Ready"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert!(probe_calls.load(Ordering::SeqCst) >= 4);
 
         drop(core);
         let _ = std::fs::remove_dir_all(&tmp);

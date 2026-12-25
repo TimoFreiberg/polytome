@@ -1048,6 +1048,7 @@ struct SimState {
     pending_queued_reload: Option<SimReloadOutcome>,
     sync_summary_delay_ms: u64,
     state_delay_ms: u64,
+    state_error_status: Option<u16>,
     tui_attachment_delay_ms: u64,
     fail_permission_monitor_gets: usize,
     fail_autodrain_gets: usize,
@@ -1373,6 +1374,10 @@ impl SimController {
 
     pub fn set_state_delay_ms(&self, delay_ms: u64) {
         self.shared.state().state_delay_ms = delay_ms;
+    }
+
+    pub fn set_state_error_status(&self, status: Option<u16>) {
+        self.shared.state().state_error_status = status;
     }
 
     pub fn pid(&self) -> u32 {
@@ -2638,6 +2643,7 @@ impl SimDaemon {
             pending_queued_reload: None,
             sync_summary_delay_ms: 0,
             state_delay_ms: 0,
+            state_error_status: None,
             tui_attachment_delay_ms: 0,
             fail_permission_monitor_gets: 0,
             fail_autodrain_gets: 0,
@@ -3375,9 +3381,20 @@ async fn get_sync_summary(State(shared): State<Arc<SimShared>>) -> Response {
 }
 
 async fn get_state(State(shared): State<Arc<SimShared>>) -> Response {
-    let delay_ms = shared.state().state_delay_ms;
+    let (delay_ms, error_status) = {
+        let st = shared.state();
+        (st.state_delay_ms, st.state_error_status)
+    };
     if delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
+    if let Some(code) = error_status {
+        let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return (
+            status,
+            Json(json!({ "error": format!("simulated /state error ({code})") })),
+        )
+            .into_response();
     }
     let st = shared.state();
     let snapshot = SessionStateSnapshot {
