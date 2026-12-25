@@ -842,6 +842,108 @@ test("first-send failure after draft promotion displays error in promoted thread
   await expect(active(page).locator("[data-user-bubble]").last()).toHaveText("Uncertain first prompt");
 });
 
+test("follow-up typed before first-send failure preserves failed_prompt across edits and lets user restore without losing follow-up", async ({
+  page,
+}) => {
+  let rejectFirstSend!: () => void;
+  await openApp(page, undefined, async (req, reply) => {
+    if (req.type === "send_prompt" && req.text === "Original first prompt") {
+      await new Promise<void>((r) => {
+        rejectFirstSend = r;
+      });
+      reply.err("Daemon rejected first prompt");
+      return true;
+    }
+    return false;
+  });
+
+  await page.locator("[data-new-session]").click();
+  await page.locator('[data-pick-host="local"]').click();
+  await active(page).locator("[data-mobile-composer]").fill("Original first prompt");
+  await active(page).locator("[data-send]").click();
+
+  // Wait for draft promotion while first send is still pending, then type a follow-up.
+  await expect(active(page).locator("[data-new-draft]")).toHaveCount(0);
+  const composer = active(page).locator("[data-mobile-composer]");
+  await composer.fill("Follow-up in progress");
+
+  // First send fails: follow-up stays in composer, original appears in recovery card.
+  rejectFirstSend();
+  const card = active(page).locator("[data-failed-prompt]");
+  await expect(card).toBeVisible();
+  await expect(card.locator("[data-failed-prompt-text]")).toHaveText("Original first prompt");
+  await expect(composer).toHaveValue("Follow-up in progress");
+
+  // Editing the follow-up preserves failed_prompt.
+  await composer.fill("Follow-up edited");
+  await expect(card).toBeVisible();
+  await expect(card.locator("[data-failed-prompt-text]")).toHaveText("Original first prompt");
+
+  // Copying does not clear failed_prompt or touch the follow-up.
+  await card.locator("[data-copy-failed-prompt]").click();
+  await expect(page.locator("[data-toast]")).toHaveText(/Copied|Couldn't copy/);
+  await expect(card).toBeVisible();
+  await expect(composer).toHaveValue("Follow-up edited");
+
+  // Sending the follow-up clears composer text, yet failed_prompt remains available.
+  await active(page).locator("[data-send]").click();
+  await expect(composer).toHaveValue("");
+  await expect(card).toBeVisible();
+  await expect(card.locator("[data-failed-prompt-text]")).toHaveText("Original first prompt");
+
+  // Typing another note and tapping Restore preserves BOTH without overwriting the follow-up.
+  await composer.fill("Second note");
+  await card.locator("[data-restore-failed-prompt]").click();
+  await expect(card).toHaveCount(0);
+  await expect(composer).toHaveValue("Original first prompt\n\nSecond note");
+});
+
+test("late first-send success does not clear a newer follow-up send error", async ({ page }) => {
+  let resolveFirstSend!: () => void;
+  let failFollowUp = true;
+
+  await openApp(page, undefined, async (req, reply) => {
+    if (req.type === "send_prompt" && req.text === "Slow first prompt") {
+      await new Promise<void>((r) => {
+        resolveFirstSend = r;
+      });
+      return false;
+    }
+    if (req.type === "send_prompt" && req.text === "Failing follow-up" && failFollowUp) {
+      failFollowUp = false;
+      reply.err("Follow-up rejected");
+      return true;
+    }
+    return false;
+  });
+
+  await page.locator("[data-new-session]").click();
+  await page.locator('[data-pick-host="local"]').click();
+  await active(page).locator("[data-mobile-composer]").fill("Slow first prompt");
+  await active(page).locator("[data-send]").click();
+
+  // Wait for draft promotion while first send is still awaiting ack.
+  await expect(active(page).locator("[data-new-draft]")).toHaveCount(0);
+
+  // Send a follow-up that fails immediately.
+  const composer = active(page).locator("[data-mobile-composer]");
+  await composer.fill("Failing follow-up");
+  await active(page).locator("[data-send]").click();
+  const err = active(page).locator("[data-composer-error]");
+  await expect(err).toBeVisible();
+  await expect(err).toContainText("Follow-up rejected");
+
+  // Now the older first send resolves; it must NOT clear the newer follow-up error.
+  resolveFirstSend();
+  await expect(active(page).locator("[data-user-bubble]").last()).toHaveText("Slow first prompt");
+  await expect(err).toBeVisible();
+  await expect(err).toContainText("Follow-up rejected");
+
+  // A subsequent successful send DOES clear the error.
+  await active(page).locator("[data-send]").click();
+  await expect(err).toHaveCount(0);
+});
+
 // ─── Thread ─────────────────────────────────────────────────────────────────
 
 test("thread shows host once, bubbles, edited card, inline artifact and Overview tabs", async ({ page }) => {

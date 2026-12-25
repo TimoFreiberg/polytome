@@ -730,18 +730,43 @@ export function draftPartsText(parts: unknown[] | undefined): string {
     .join("");
 }
 
-// ─── Send errors ────────────────────────────────────────────────────────────
-
-export type SendErrors = Readonly<Record<string, string>>;
-
-export function setSendError(errors: SendErrors, id: string, message: string): SendErrors {
-  const msg = message.trim();
-  if (!msg) return clearSendError(errors, id);
-  return { ...errors, [id]: msg };
+export function combineFailedPromptText(failedText: string, currentText: string): string {
+  const failed = failedText.trim();
+  const current = currentText.trim();
+  if (!failed) return currentText;
+  if (!current) return failedText;
+  if (current === failed) return currentText;
+  return `${failedText.trimEnd()}\n\n${currentText.trimStart()}`;
 }
 
-export function clearSendError(errors: SendErrors, id: string): SendErrors {
-  if (!(id in errors)) return errors;
+// ─── Send errors ────────────────────────────────────────────────────────────
+
+export interface SendErrorEntry {
+  message: string;
+  attemptId: number;
+}
+
+export type SendErrors = Readonly<Record<string, SendErrorEntry>>;
+
+export function setSendError(
+  errors: SendErrors,
+  id: string,
+  message: string,
+  attemptId: number,
+): SendErrors {
+  const msg = message.trim();
+  if (!msg) return clearSendError(errors, id, attemptId);
+  return { ...errors, [id]: { message: msg, attemptId } };
+}
+
+export function clearSendError(
+  errors: SendErrors,
+  id: string,
+  attemptId?: number,
+): SendErrors {
+  const existing = errors[id];
+  if (!existing) return errors;
+  if (attemptId !== undefined && attemptId < existing.attemptId) return errors;
   const next = { ...errors };
   delete next[id];
   return next;
@@ -750,8 +775,9 @@ export function clearSendError(errors: SendErrors, id: string): SendErrors {
 export function transferSendError(errors: SendErrors, fromId: string, toId: string): SendErrors {
   if (fromId === toId || !(fromId in errors)) return errors;
   const next = { ...errors };
-  const msg = next[fromId];
+  const entry = next[fromId];
   delete next[fromId];
-  if (!(toId in next)) next[toId] = msg;
+  const existing = next[toId];
+  if (!existing || entry.attemptId > existing.attemptId) next[toId] = entry;
   return next;
 }

@@ -728,6 +728,7 @@ function Composer(p: { id: string }) {
   const running = () => !!activeTurn(view()?.transcript);
   const text = () => m.draft(p.id);
   const error = () => m.sendError(p.id);
+  const failed = () => m.failedPrompt(p.id);
   const canSend = () => !!text().trim() && !m.offline() && !sending();
 
   function grow() {
@@ -737,17 +738,23 @@ function Composer(p: { id: string }) {
   createEffect(on(text, () => queueMicrotask(grow)));
   onMount(grow);
 
+  async function copyFailedPrompt(promptText: string) {
+    const ok = await writeClipboard(promptText);
+    m.toast(ok ? "Copied" : "Couldn't copy");
+  }
+
   async function send() {
     const body = text().trim();
     if (!body || m.offline() || sending()) return;
     setSending(true);
+    const attemptId = m.nextSendAttempt();
     const client_draft_id = crypto.randomUUID();
     try {
       if (p.id.startsWith("new:")) {
         // The daemon starts on first send; live.ts reconciles draft revisions
         // and App.tsx replaces the draft id only where it is still on the stack.
         const res = await m.client.launchDraft(p.id, { text: body, images: [], client_draft_id });
-        m.clearSendError(res.session_key);
+        m.clearSendError(res.session_key, attemptId);
         if (res.disposition === "queued") m.toast("Queued");
         return;
       }
@@ -759,7 +766,7 @@ function Composer(p: { id: string }) {
       });
       if (ack.client_draft_id !== client_draft_id || !["accepted", "queued"].includes(ack.disposition))
         throw new Error("Unconfirmed prompt. Check the session before retrying.");
-      m.clearSendError(p.id);
+      m.clearSendError(p.id, attemptId);
       if (m.draft(p.id).trim() === body) m.setDraft(p.id, "");
       if (ack.disposition === "queued") m.toast("Queued");
     } catch (e) {
@@ -769,6 +776,7 @@ function Composer(p: { id: string }) {
         isTransportDisconnectError(e)
           ? "Not confirmed. Check the session before retrying."
           : formatError(e),
+        attemptId,
       );
       if (p.id.startsWith("new:")) m.syncDraftFromStore(p.id);
     } finally {
@@ -796,6 +804,45 @@ function Composer(p: { id: string }) {
             ✕
           </button>
         </div>
+      </Show>
+      <Show when={failed()}>
+        {(fp) => (
+          <div class="failed-prompt-card" role="status" data-failed-prompt>
+            <div class="failed-prompt-head">
+              <span class="failed-prompt-title">Unsent first prompt</span>
+              <div class="failed-prompt-actions">
+                <button
+                  type="button"
+                  class="failed-prompt-btn primary"
+                  data-restore-failed-prompt
+                  onClick={() => m.restoreFailedPrompt(p.id)}
+                >
+                  Restore
+                </button>
+                <button
+                  type="button"
+                  class="failed-prompt-btn"
+                  data-copy-failed-prompt
+                  onClick={() => void copyFailedPrompt(fp().text)}
+                >
+                  Copy
+                </button>
+                <button
+                  type="button"
+                  class="failed-prompt-btn"
+                  aria-label="Dismiss saved prompt"
+                  data-dismiss-failed-prompt
+                  onClick={() => m.dismissFailedPrompt(p.id)}
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+            <div class="failed-prompt-text" data-failed-prompt-text>
+              {fp().text}
+            </div>
+          </div>
+        )}
       </Show>
       <div class="composer-box">
         <button

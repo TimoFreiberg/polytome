@@ -31,9 +31,13 @@ export interface MobileCtx {
   draft: (id: string) => string;
   setDraft: (id: string, text: string) => void;
   syncDraftFromStore: (id: string) => void;
+  failedPrompt: (id: string) => { text: string; error: string } | null;
+  restoreFailedPrompt: (id: string) => void;
+  dismissFailedPrompt: (id: string) => void;
+  nextSendAttempt: () => number;
   sendError: (sessionId: string) => string;
-  setSendError: (sessionId: string, message: string) => void;
-  clearSendError: (sessionId: string) => void;
+  setSendError: (sessionId: string, message: string, attemptId: number) => void;
+  clearSendError: (sessionId: string, attemptId?: number) => void;
   scrollMemory: (key: string) => number | undefined;
   rememberScroll: (key: string, top: number) => void;
   submitted: () => ReadonlySet<string>;

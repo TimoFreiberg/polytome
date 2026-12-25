@@ -15,12 +15,20 @@ import {
 import { createStore } from "solid-js/store";
 import { connectionState } from "../transport";
 import type { Live } from "../live";
-import { getPromptDraft, hasUnsentDraft, recordDraftEdit } from "../drafts";
+import {
+  dismissFailedPromptDraft,
+  getPromptDraft,
+  hasUnsentDraft,
+  restoreFailedPromptDraft,
+  updatePromptDraftText,
+  watchPromptDraft,
+} from "../drafts";
 import { Ctx, type HistoryEntry, type MobileCtx } from "./ctx";
 import {
   ROOT,
   UI_STORAGE_KEY,
   clearSendError as clearSendErrorState,
+  combineFailedPromptText,
   draftPartsText,
   openThread,
   parseUi,
@@ -78,6 +86,8 @@ export function MobileApp(p: { client: Live }) {
   const [history, setHistory] = createStore<Record<string, HistoryEntry[]>>({});
   const [drafts, setDrafts] = createStore<Record<string, string | undefined>>({});
   const [sendErrors, setSendErrors] = createSignal<SendErrors>({});
+  let sendAttemptSeq = 0;
+  const nextSendAttempt = () => ++sendAttemptSeq;
   const promotedIds = new Map<string, string>();
   const resolveSessionId = (id: string) => promotedIds.get(id) ?? id;
   const [justResolved, setJustResolved] = createSignal<string | null>(null);
@@ -122,17 +132,15 @@ export function MobileApp(p: { client: Live }) {
   }
 
   const draft = (id: string) => {
-    const local = drafts[id];
+    const target = resolveSessionId(id);
+    const local = drafts[target];
     if (local !== undefined) return local;
-    return draftPartsText(getPromptDraft(id)?.parts);
+    return draftPartsText(getPromptDraft(target)?.parts);
   };
   const setDraft = (id: string, text: string) => {
-    setDrafts(id, text);
-    recordDraftEdit(
-      id,
-      { parts: text ? [text] : [], images: [] },
-      writeDraftStore,
-    );
+    const target = resolveSessionId(id);
+    setDrafts(target, text);
+    updatePromptDraftText(target, text, writeDraftStore);
   };
   const syncDraftFromStore = (id: string) => {
     const target = resolveSessionId(id);
@@ -142,6 +150,27 @@ export function MobileApp(p: { client: Live }) {
     if (text && !drafts[target]?.trim()) {
       setDrafts(target, text);
     }
+  };
+  const failedPrompt = (id: string) => {
+    const stored = watchPromptDraft(resolveSessionId(id));
+    const fp = stored?.failed_prompt;
+    if (!fp) return null;
+    const text = draftPartsText(fp.payload.parts);
+    if (!text.trim()) return null;
+    return { text, error: fp.error };
+  };
+  const restoreFailedPrompt = (id: string) => {
+    const target = resolveSessionId(id);
+    const stored = getPromptDraft(target);
+    const fp = stored?.failed_prompt;
+    if (!fp) return;
+    const failedText = draftPartsText(fp.payload.parts);
+    const combined = combineFailedPromptText(failedText, draft(target));
+    setDrafts(target, combined);
+    restoreFailedPromptDraft(target, combined, writeDraftStore);
+  };
+  const dismissFailedPrompt = (id: string) => {
+    dismissFailedPromptDraft(resolveSessionId(id), writeDraftStore);
   };
 
   const rows = createMemo<RowInfo[]>(() =>
@@ -278,11 +307,15 @@ export function MobileApp(p: { client: Live }) {
     draft,
     setDraft,
     syncDraftFromStore,
-    sendError: (id) => sendErrors()[resolveSessionId(id)] ?? "",
-    setSendError: (id, msg) =>
-      setSendErrors((cur) => setSendErrorState(cur, resolveSessionId(id), msg)),
-    clearSendError: (id) =>
-      setSendErrors((cur) => clearSendErrorState(cur, resolveSessionId(id))),
+    failedPrompt,
+    restoreFailedPrompt,
+    dismissFailedPrompt,
+    nextSendAttempt,
+    sendError: (id) => sendErrors()[resolveSessionId(id)]?.message ?? "",
+    setSendError: (id, msg, attemptId) =>
+      setSendErrors((cur) => setSendErrorState(cur, resolveSessionId(id), msg, attemptId)),
+    clearSendError: (id, attemptId) =>
+      setSendErrors((cur) => clearSendErrorState(cur, resolveSessionId(id), attemptId)),
     scrollMemory: (key) => scroll[key],
     rememberScroll: (key, top) => {
       delete scroll[key];

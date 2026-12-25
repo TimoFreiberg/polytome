@@ -1,6 +1,14 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  dismissFailedPromptDraft,
+  getPromptDraft,
+  recordRejectedFirstPrompt,
+  resetDraftRegistryForTest,
+  restoreFailedPromptDraft,
+  updatePromptDraftText,
+} from "../drafts";
 import {
   attachBackSwipe,
   attachRowSwipe,
@@ -16,6 +24,7 @@ import { focusableElements, trapSheetKeydown } from "./focus";
 
 afterEach(() => {
   document.body.innerHTML = "";
+  resetDraftRegistryForTest();
 });
 
 function scrollable(el: HTMLElement, scrollWidth: number, clientWidth: number) {
@@ -202,7 +211,7 @@ describe("sheet focus trap and keyboard dismissal", () => {
     expect(focusableElements(sheet).map((el) => el.id)).toEqual(["a", "b", "c"]);
   });
 
-  it("traps Tab and Shift+Tab inside the sheet and closes on Escape", () => {
+  it("allows native Tab inside the sheet and wraps only at boundaries without preventScroll", () => {
     const sheet = document.createElement("div");
     sheet.tabIndex = -1;
     sheet.innerHTML = '<button id="first">Close</button><button id="mid">Mid</button><button id="last">Done</button>';
@@ -211,6 +220,9 @@ describe("sheet focus trap and keyboard dismissal", () => {
     const mid = sheet.querySelector<HTMLButtonElement>("#mid")!;
     const last = sheet.querySelector<HTMLButtonElement>("#last")!;
 
+    const firstFocus = vi.spyOn(first, "focus");
+    const lastFocus = vi.spyOn(last, "focus");
+
     let closed = 0;
     const dispatchKey = (key: string, shiftKey = false) => {
       const e = new KeyboardEvent("keydown", { key, shiftKey, cancelable: true });
@@ -218,28 +230,86 @@ describe("sheet focus trap and keyboard dismissal", () => {
       return e;
     };
 
-    // Focus outside the sheet is pulled into it.
+    // Focus outside the sheet is pulled into it without preventScroll.
     document.body.focus();
     expect(dispatchKey("Tab").defaultPrevented).toBe(true);
     expect(document.activeElement).toBe(first);
+    expect(firstFocus).toHaveBeenLastCalledWith();
 
-    dispatchKey("Tab");
-    expect(document.activeElement).toBe(mid);
-
-    dispatchKey("Tab");
+    // Focus on the sheet container itself is pulled into the first/last control.
+    sheet.focus();
+    expect(dispatchKey("Tab", true).defaultPrevented).toBe(true);
     expect(document.activeElement).toBe(last);
+    expect(lastFocus).toHaveBeenLastCalledWith();
 
-    // Wraps forward from last to first.
-    dispatchKey("Tab");
+    // In-between Tab / Shift+Tab let native browser focus and scrolling run.
+    first.focus();
+    expect(dispatchKey("Tab").defaultPrevented).toBe(false);
+    mid.focus();
+    expect(dispatchKey("Tab").defaultPrevented).toBe(false);
+    expect(dispatchKey("Tab", true).defaultPrevented).toBe(false);
+    last.focus();
+    expect(dispatchKey("Tab", true).defaultPrevented).toBe(false);
+
+    // Wraps forward from last to first without preventScroll.
+    last.focus();
+    firstFocus.mockClear();
+    expect(dispatchKey("Tab").defaultPrevented).toBe(true);
     expect(document.activeElement).toBe(first);
+    expect(firstFocus).toHaveBeenCalledWith();
 
-    // Wraps backward from first to last.
-    dispatchKey("Tab", true);
+    // Wraps backward from first to last without preventScroll.
+    first.focus();
+    lastFocus.mockClear();
+    expect(dispatchKey("Tab", true).defaultPrevented).toBe(true);
     expect(document.activeElement).toBe(last);
+    expect(lastFocus).toHaveBeenCalledWith();
 
     // Escape closes the sheet.
     const esc = dispatchKey("Escape");
     expect(esc.defaultPrevented).toBe(true);
     expect(closed).toBe(1);
+  });
+});
+
+describe("mobile draft recovery preservation", () => {
+  it("preserves failed_prompt across follow-up edits and clears until explicitly restored or dismissed", () => {
+    const key = "local:s-recovery";
+    // Simulate typing a follow-up before the first send fails.
+    updatePromptDraftText(key, "Follow-up draft");
+    recordRejectedFirstPrompt(
+      key,
+      { parts: ["Original first prompt"], images: [] },
+      "First prompt was not sent: timeout",
+    );
+
+    expect(getPromptDraft(key)?.parts).toEqual(["Follow-up draft"]);
+    expect(getPromptDraft(key)?.failed_prompt?.payload.parts).toEqual(["Original first prompt"]);
+
+    // Further follow-up edits preserve failed_prompt.
+    updatePromptDraftText(key, "Follow-up draft edited");
+    expect(getPromptDraft(key)?.parts).toEqual(["Follow-up draft edited"]);
+    expect(getPromptDraft(key)?.failed_prompt?.payload.parts).toEqual(["Original first prompt"]);
+
+    // Clearing the follow-up (e.g. after follow-up send succeeds) still preserves failed_prompt.
+    updatePromptDraftText(key, "");
+    expect(getPromptDraft(key)?.parts).toEqual([]);
+    expect(getPromptDraft(key)?.failed_prompt?.payload.parts).toEqual(["Original first prompt"]);
+
+    // Restoring writes the combined/restored text and clears failed_prompt.
+    expect(restoreFailedPromptDraft(key, "Original first prompt")).toBe(true);
+    expect(getPromptDraft(key)?.parts).toEqual(["Original first prompt"]);
+    expect(getPromptDraft(key)?.failed_prompt).toBeNull();
+
+    // Dismissing clears failed_prompt while preserving the current follow-up text.
+    recordRejectedFirstPrompt(
+      key,
+      { parts: ["Another failed prompt"], images: [] },
+      "First prompt was not sent: error",
+    );
+    expect(getPromptDraft(key)?.failed_prompt?.payload.parts).toEqual(["Another failed prompt"]);
+    expect(dismissFailedPromptDraft(key)).toBe(true);
+    expect(getPromptDraft(key)?.parts).toEqual(["Original first prompt"]);
+    expect(getPromptDraft(key)?.failed_prompt).toBeNull();
   });
 });

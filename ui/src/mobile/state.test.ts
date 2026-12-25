@@ -7,6 +7,7 @@ import {
   archiveRiskText,
   buildAnswersResponse,
   clearSendError,
+  combineFailedPromptText,
   draftAnswersText,
   editedFiles,
   editedLabel,
@@ -379,21 +380,51 @@ describe("interviews", () => {
   });
 });
 
+describe("failed prompt recovery text", () => {
+  it("combines failed prompt with follow-up without losing either", () => {
+    expect(combineFailedPromptText("Original prompt", "")).toBe("Original prompt");
+    expect(combineFailedPromptText("Original prompt", "Follow-up")).toBe(
+      "Original prompt\n\nFollow-up",
+    );
+    expect(combineFailedPromptText("Original prompt", "Original prompt")).toBe("Original prompt");
+    expect(combineFailedPromptText("", "Follow-up")).toBe("Follow-up");
+  });
+});
+
 describe("send errors", () => {
-  it("persists, transfers on draft promotion, and clears errors by session id", () => {
-    let errors = setSendError({}, "new:1", "Not confirmed. Check the session before retrying.");
-    expect(errors["new:1"]).toBe("Not confirmed. Check the session before retrying.");
+  it("persists, transfers on draft promotion, and guards clears with send-attempt ids", () => {
+    let errors = setSendError({}, "new:1", "Not confirmed. Check the session before retrying.", 1);
+    expect(errors["new:1"]).toEqual({
+      message: "Not confirmed. Check the session before retrying.",
+      attemptId: 1,
+    });
 
     errors = transferSendError(errors, "new:1", "local:s1");
     expect(errors["new:1"]).toBeUndefined();
-    expect(errors["local:s1"]).toBe("Not confirmed. Check the session before retrying.");
+    expect(errors["local:s1"]).toEqual({
+      message: "Not confirmed. Check the session before retrying.",
+      attemptId: 1,
+    });
 
     // Preserves a newer error already recorded on the target id.
-    const both = { "new:2": "old", "local:s2": "newer" };
-    expect(transferSendError(both, "new:2", "local:s2")).toEqual({ "local:s2": "newer" });
+    const both = {
+      "new:2": { message: "old", attemptId: 1 },
+      "local:s2": { message: "newer", attemptId: 2 },
+    };
+    expect(transferSendError(both, "new:2", "local:s2")).toEqual({
+      "local:s2": { message: "newer", attemptId: 2 },
+    });
 
-    errors = clearSendError(errors, "local:s1");
-    expect(errors).toEqual({});
-    expect(clearSendError(errors, "missing")).toBe(errors);
+    // A late first-send success (attempt 1) must NOT clear a newer follow-up error (attempt 2).
+    let raced = setSendError({}, "local:s1", "Follow-up failed", 2);
+    expect(clearSendError(raced, "local:s1", 1)).toBe(raced);
+    expect(raced["local:s1"]?.message).toBe("Follow-up failed");
+
+    // A subsequent successful send (attempt >= 2) clears the error.
+    expect(clearSendError(raced, "local:s1", 3)).toEqual({});
+
+    // Explicit user dismiss (no attemptId) always clears the error.
+    expect(clearSendError(raced, "local:s1")).toEqual({});
+    expect(clearSendError({}, "missing")).toEqual({});
   });
 });

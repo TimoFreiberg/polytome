@@ -30,19 +30,25 @@ export function trapSheetKeydown(
   }
   if (e.key !== "Tab") return;
   const focusables = focusableElements(container);
-  e.preventDefault();
   if (focusables.length === 0) {
+    e.preventDefault();
     container.focus({ preventScroll: true });
     return;
   }
   const active = document.activeElement as HTMLElement | null;
   const idx = active ? focusables.indexOf(active) : -1;
   if (idx === -1) {
-    (e.shiftKey ? focusables[focusables.length - 1] : focusables[0]).focus({ preventScroll: true });
+    e.preventDefault();
+    (e.shiftKey ? focusables[focusables.length - 1] : focusables[0]).focus();
     return;
   }
-  const nextIdx = e.shiftKey
-    ? (idx - 1 + focusables.length) % focusables.length
-    : (idx + 1) % focusables.length;
-  focusables[nextIdx].focus({ preventScroll: true });
+  if (!e.shiftKey && idx === focusables.length - 1) {
+    e.preventDefault();
+    focusables[0].focus();
+    return;
+  }
+  if (e.shiftKey && idx === 0) {
+    e.preventDefault();
+    focusables[focusables.length - 1].focus();
+  }
 }

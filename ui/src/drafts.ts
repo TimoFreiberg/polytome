@@ -423,6 +423,10 @@ let storedDraftSessions: StoredDraftSession[] = [];
 const [unsentDraftMap, setUnsentDraftMap] = createSignal<
   Record<string, boolean>
 >({});
+const [promptDraftVersion, setPromptDraftVersion] = createSignal(0);
+function bumpPromptDraftVersion(): void {
+  setPromptDraftVersion((v) => v + 1);
+}
 const [draftWriteFailureMap, setDraftWriteFailureMap] = createSignal<
   Record<string, DraftWriteFailure>
 >({});
@@ -811,6 +815,7 @@ function recomputeUnsentDraftFlags(): void {
     }
   }
   setUnsentDraftMap(map);
+  bumpPromptDraftVersion();
 }
 
 export function refreshUnsentDraftFlags(): void {
@@ -818,6 +823,7 @@ export function refreshUnsentDraftFlags(): void {
 }
 
 export function setUnsentDraftFlag(sessionKey: string, hasDraft: boolean): void {
+  bumpPromptDraftVersion();
   setUnsentDraftMap((prev) => {
     if (!!prev[sessionKey] === hasDraft) return prev;
     const next = { ...prev };
@@ -1553,6 +1559,73 @@ function stateFor(sessionKey: string): SessionDraftState {
 
 export function getPromptDraft(sessionKey: string): DraftPayload | null {
   return cloneDraftPayload(promptDrafts.get(sessionKey));
+}
+
+export function watchPromptDraft(sessionKey: string): DraftPayload | null {
+  promptDraftVersion();
+  return getPromptDraft(sessionKey);
+}
+
+export function updatePromptDraftText(
+  sessionKey: string,
+  text: string,
+  writeStore?: DraftStoreWriter,
+  opts?: { editorToken?: symbol; immediate?: boolean },
+): boolean {
+  const existing = getPromptDraft(sessionKey);
+  const next: DraftPayload = {
+    parts: text ? [text] : [],
+    images: existing?.images ? existing.images.map((img) => ({ ...img })) : [],
+    recall_stash: existing?.recall_stash
+      ? cloneDraftBasePayload(existing.recall_stash)
+      : null,
+    failed_prompt: existing?.failed_prompt
+      ? {
+          payload: cloneDraftBasePayload(existing.failed_prompt.payload),
+          error: existing.failed_prompt.error,
+        }
+      : null,
+  };
+  return recordDraftEdit(sessionKey, next, writeStore, opts);
+}
+
+export function restoreFailedPromptDraft(
+  sessionKey: string,
+  nextText: string,
+  writeStore?: DraftStoreWriter,
+): boolean {
+  const existing = getPromptDraft(sessionKey);
+  if (!existing?.failed_prompt) return false;
+  const images = [
+    ...(existing.images ?? []).map((img) => ({ ...img })),
+    ...(existing.failed_prompt.payload.images ?? []).map((img) => ({ ...img })),
+  ];
+  const next: DraftPayload = {
+    parts: nextText ? [nextText] : [],
+    images,
+    recall_stash: existing.recall_stash
+      ? cloneDraftBasePayload(existing.recall_stash)
+      : null,
+    failed_prompt: null,
+  };
+  return recordDraftEdit(sessionKey, next, writeStore, { immediate: true });
+}
+
+export function dismissFailedPromptDraft(
+  sessionKey: string,
+  writeStore?: DraftStoreWriter,
+): boolean {
+  const existing = getPromptDraft(sessionKey);
+  if (!existing?.failed_prompt) return false;
+  const next: DraftPayload = {
+    parts: cloneDraftBasePayload(existing).parts,
+    images: cloneDraftBasePayload(existing).images,
+    recall_stash: existing.recall_stash
+      ? cloneDraftBasePayload(existing.recall_stash)
+      : null,
+    failed_prompt: null,
+  };
+  return recordDraftEdit(sessionKey, next, writeStore, { immediate: true });
 }
 
 function readCurrentDraft(sessionKey: string): DraftPayload | null {
@@ -2941,6 +3014,7 @@ export function hydrateDraftRegistry(
   }
   commentPending.clear();
   promptDrafts.clear();
+  bumpPromptDraftVersion();
   queuedPayloads.clear();
   recallRecoveryPayloads.clear();
   interviewDrafts.clear();
@@ -3118,6 +3192,7 @@ export function resetDraftRegistryForTest(): void {
   }
   commentPending.clear();
   promptDrafts.clear();
+  bumpPromptDraftVersion();
   queuedPayloads.clear();
   recallRecoveryPayloads.clear();
   interviewDrafts.clear();

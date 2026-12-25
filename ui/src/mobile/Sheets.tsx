@@ -99,8 +99,22 @@ function Sheet(p: {
       first.focus({ preventScroll: true });
     }
     const onKeyDown = (e: KeyboardEvent) => trapSheetKeydown(e, sheetEl, () => m.closeSheet());
+    const onFocusOut = (e: FocusEvent) => {
+      const next = e.relatedTarget as Node | null;
+      if (next && sheetEl.contains(next)) return;
+      queueMicrotask(() => {
+        if (!sheetEl.isConnected || !m.sheet()) return;
+        if (!sheetEl.contains(document.activeElement)) {
+          (focusableElements(sheetEl)[0] ?? sheetEl).focus({ preventScroll: true });
+        }
+      });
+    };
     document.addEventListener("keydown", onKeyDown);
-    onCleanup(() => document.removeEventListener("keydown", onKeyDown));
+    sheetEl.addEventListener("focusout", onFocusOut);
+    onCleanup(() => {
+      document.removeEventListener("keydown", onKeyDown);
+      sheetEl.removeEventListener("focusout", onFocusOut);
+    });
   });
   return (
     <div

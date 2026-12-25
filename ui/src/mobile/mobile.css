@@ -1370,6 +1370,55 @@ body {
   cursor: pointer;
   opacity: 0.85;
 }
+.failed-prompt-card {
+  margin: 0 2px 8px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: var(--rail);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.failed-prompt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.failed-prompt-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--warning);
+}
+.failed-prompt-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.failed-prompt-btn {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--fg);
+  font-size: 11.5px;
+  line-height: 1.2;
+  padding: 4px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.failed-prompt-btn.primary {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.failed-prompt-text {
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: var(--mut);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 84px;
+  overflow-y: auto;
+}
 .composer-box {
   display: flex;
   align-items: flex-end;
