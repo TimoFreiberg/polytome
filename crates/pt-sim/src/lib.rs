@@ -110,6 +110,10 @@ pub struct SimConfig {
     pub history_page_byte_limit: Option<usize>,
     pub history_checkpoint_ttl_secs: Option<u64>,
     pub max_history_checkpoints: Option<usize>,
+    /// When true, simulates Polytoken 0.10.6 `non_public` log records (`state_update`,
+    /// `turn_outcome_v1`) that advance `raw_index` and `sync.history.total_items` without
+    /// appearing in public `GET /history?checkpoint=...` pages.
+    pub private_turn_outcomes: bool,
 }
 
 impl SimConfig {
@@ -154,6 +158,11 @@ impl SimConfig {
 
     pub fn with_daemon_epoch(mut self, epoch: impl Into<String>) -> Self {
         self.daemon_epoch = Some(epoch.into());
+        self
+    }
+
+    pub fn with_private_turn_outcomes(mut self, enabled: bool) -> Self {
+        self.private_turn_outcomes = enabled;
         self
     }
 
@@ -997,6 +1006,9 @@ struct SimState {
     history: Vec<PublicHistoryItemV1>,
     tool_result_meta: HashMap<(u64, String), SimToolResultMeta>,
     next_raw_index: u64,
+    sync_history_total_items: u64,
+    private_turn_outcomes: bool,
+    history_get_count: u64,
     history_checkpoints: VecDeque<HistoryCheckpoint>,
     checkpoint_counter: u64,
     history_page_item_limit: usize,
@@ -1365,6 +1377,35 @@ impl SimController {
 
     pub fn pid(&self) -> u32 {
         self.shared.state().pid
+    }
+
+    /// Number of `GET /history` HTTP requests served by this simulator instance.
+    pub fn history_get_count(&self) -> u64 {
+        self.shared.state().history_get_count
+    }
+
+    /// Appends `count` non-public log records (e.g. `state_update`, `turn_outcome_v1`) that
+    /// advance `raw_index` and `sync.history.total_items` without appearing in public
+    /// `GET /history?checkpoint=...` responses.
+    pub fn append_non_public_records(&self, count: u64) -> u64 {
+        let mut st = self.shared.state();
+        let first_idx = st.next_raw_index;
+        st.next_raw_index += count;
+        st.sync_history_total_items += count;
+        if count > 0 {
+            emit_sync_locked(
+                &mut st,
+                self.tx(),
+                json_record(&SyncRecordKindV1::HistoryAppended(
+                    HistoryAppendedSyncRecord {
+                        count,
+                        first_raw_index: first_idx,
+                        unknown_fields: BTreeMap::new(),
+                    },
+                )),
+            );
+        }
+        first_idx
     }
 
     /// Emits a typed sync record into the durable replay journal and live stream.
@@ -1996,28 +2037,48 @@ impl SimController {
         let ended_at = script.ended_at.clone().unwrap_or_else(now_rfc3339);
 
         if !script.skip_turn_outcome {
-            let first_idx = push_history_item_locked(
-                &mut st,
-                PublicHistoryBodyV1::TurnOutcomeV1(PublicTurnOutcomeBodyV1 {
-                    prompt_id: prompt_id.clone(),
-                    outcome: outcome.clone(),
-                    ended_at: ended_at.clone(),
-                    superseded_by: superseded_by.clone(),
-                    unknown_fields: BTreeMap::new(),
-                }),
-                Some(prompt_id.clone()),
-            );
-            emit_sync_locked(
-                &mut st,
-                tx,
-                json_record(&SyncRecordKindV1::HistoryAppended(
-                    HistoryAppendedSyncRecord {
-                        count: 1,
-                        first_raw_index: first_idx,
+            if st.private_turn_outcomes {
+                // Simulate Polytoken 0.10.6 `non_public` records (`state_update` + `turn_outcome_v1`):
+                // both advance raw log indices and `sync.history.total_items` via HistoryAppended,
+                // while remaining absent from public `GET /history?checkpoint=...` pages.
+                let first_idx = st.next_raw_index;
+                st.next_raw_index += 2;
+                st.sync_history_total_items += 2;
+                emit_sync_locked(
+                    &mut st,
+                    tx,
+                    json_record(&SyncRecordKindV1::HistoryAppended(
+                        HistoryAppendedSyncRecord {
+                            count: 2,
+                            first_raw_index: first_idx,
+                            unknown_fields: BTreeMap::new(),
+                        },
+                    )),
+                );
+            } else {
+                let first_idx = push_history_item_locked(
+                    &mut st,
+                    PublicHistoryBodyV1::TurnOutcomeV1(PublicTurnOutcomeBodyV1 {
+                        prompt_id: prompt_id.clone(),
+                        outcome: outcome.clone(),
+                        ended_at: ended_at.clone(),
+                        superseded_by: superseded_by.clone(),
                         unknown_fields: BTreeMap::new(),
-                    },
-                )),
-            );
+                    }),
+                    Some(prompt_id.clone()),
+                );
+                emit_sync_locked(
+                    &mut st,
+                    tx,
+                    json_record(&SyncRecordKindV1::HistoryAppended(
+                        HistoryAppendedSyncRecord {
+                            count: 1,
+                            first_raw_index: first_idx,
+                            unknown_fields: BTreeMap::new(),
+                        },
+                    )),
+                );
+            }
             emit_event_locked(
                 &mut st,
                 tx,
@@ -2286,6 +2347,7 @@ impl SimController {
         st.history = items;
         st.tool_result_meta.clear();
         st.next_raw_index = st.history.len() as u64;
+        st.sync_history_total_items = st.history.len() as u64;
     }
 
     /// Seeds a completed scripted turn directly into session history (both public
@@ -2520,6 +2582,9 @@ impl SimDaemon {
             history: config.history,
             tool_result_meta: HashMap::new(),
             next_raw_index: history_len,
+            sync_history_total_items: history_len,
+            private_turn_outcomes: config.private_turn_outcomes,
+            history_get_count: 0,
             history_checkpoints: VecDeque::new(),
             checkpoint_counter: 0,
             history_page_item_limit: config
@@ -2589,6 +2654,10 @@ impl SimDaemon {
         for (user_prompt, turn) in &config.seeded_turns {
             seed_completed_turn_locked(&mut state, user_prompt.clone(), turn);
         }
+        // Matches Polytoken 0.10.6 startup: `sync.history.total_items` is seeded from the
+        // public history item count, while subsequent `HistoryAppended` events increment by
+        // raw record counts (including `non_public` records).
+        state.sync_history_total_items = state.history.len() as u64;
         for plugin in &config.plugins {
             let name = plugin.name.clone();
             state.plugins.push(plugin.clone());
@@ -3135,6 +3204,7 @@ fn push_history_item_locked(
 ) -> u64 {
     let raw_index = st.next_raw_index;
     st.next_raw_index += 1;
+    st.sync_history_total_items += 1;
     st.history.push(PublicHistoryItemV1 {
         raw_index,
         lineage: st.lineage.clone(),
@@ -3268,7 +3338,7 @@ fn build_sync_snapshot(st: &SimState) -> SessionSyncSnapshotV1 {
         history: PublicHistoryHandleV1 {
             checkpoint_id: "sim-history".to_string(),
             expires_at: now_plus_secs(3600),
-            total_items: st.history.len() as u64,
+            total_items: st.sync_history_total_items,
             next_page: None,
             unknown_fields: BTreeMap::new(),
         },
@@ -3298,7 +3368,7 @@ async fn get_sync_summary(State(shared): State<Arc<SimShared>>) -> Response {
         busy: st.turn_in_flight,
         attention: !st.pending_interrogatives.is_empty(),
         history_checkpoint: "sim-history".to_string(),
-        history_total_items: st.history.len() as u64,
+        history_total_items: st.sync_history_total_items,
         unknown_fields: BTreeMap::new(),
     };
     json_response(StatusCode::OK, &summary)
@@ -3555,17 +3625,23 @@ fn seed_completed_turn_locked(st: &mut SimState, user_prompt: String, script: &S
         );
     }
     if !script.skip_turn_outcome {
-        push_history_item_locked(
-            st,
-            PublicHistoryBodyV1::TurnOutcomeV1(PublicTurnOutcomeBodyV1 {
-                prompt_id: prompt_id.clone(),
-                outcome: script.outcome.clone().unwrap_or_else(|| "completed".to_string()),
-                ended_at: script.ended_at.clone().unwrap_or_else(now_rfc3339),
-                superseded_by: script.superseded_by.clone(),
-                unknown_fields: BTreeMap::new(),
-            }),
-            Some(prompt_id.clone()),
-        );
+        if st.private_turn_outcomes {
+            // Simulate non_public `state_update` + `turn_outcome_v1` records in log.jsonl.
+            st.next_raw_index += 2;
+            st.sync_history_total_items += 2;
+        } else {
+            push_history_item_locked(
+                st,
+                PublicHistoryBodyV1::TurnOutcomeV1(PublicTurnOutcomeBodyV1 {
+                    prompt_id: prompt_id.clone(),
+                    outcome: script.outcome.clone().unwrap_or_else(|| "completed".to_string()),
+                    ended_at: script.ended_at.clone().unwrap_or_else(now_rfc3339),
+                    superseded_by: script.superseded_by.clone(),
+                    unknown_fields: BTreeMap::new(),
+                }),
+                Some(prompt_id.clone()),
+            );
+        }
     }
     prompt_id
 }
@@ -3804,6 +3880,7 @@ async fn get_history(
     Query(query): Query<HistoryQuery>,
 ) -> Response {
     let mut st = shared.state();
+    st.history_get_count += 1;
     let explicit_offset = query.offset.unwrap_or(0);
     if query.checkpoint.is_none() {
         return match projected_history_snapshot(&st, explicit_offset, query.limit) {
@@ -5006,6 +5083,7 @@ async fn post_rewind(
         st.tool_result_meta
             .retain(|(raw_idx, _), _| *raw_idx < rewound_to);
         st.next_raw_index = st.history.len() as u64;
+        st.sync_history_total_items = st.history.len() as u64;
     }
     let cursor = emit_sync_locked(
         &mut st,

@@ -4238,11 +4238,14 @@ impl SessionReducer {
             state_value.turn_in_flight && active_turn_id.is_none() && !active_turn_already_finalized;
         let systemic_error = summarize_systemic_failure(&state_value.systemic_failure);
         // History can race ahead of an idle /sync. A prompt appended after that snapshot
-        // may still be waiting for its TurnStarted event to replay.
+        // may still be waiting for its TurnStarted event to replay. Because non_public
+        // records can only inflate sync.history.total_items above the public count,
+        // history_items.len() > sync_value.history.total_items implies public history
+        // grew after /sync without comparing raw_index against sync counts.
         let protected_turn_id = active_turn_id.as_deref().or_else(|| {
             let item = history_items.last()?;
             let id = item.prompt_id.as_deref()?;
-            (item.raw_index >= sync_value.history.total_items
+            ((history_items.len() as u64) > sync_value.history.total_items
                 && matches!(item.body, PublicHistoryBodyV1::UserMessage(_))
                 && !is_turn_already_finalized(id))
             .then_some(id)
@@ -4288,7 +4291,6 @@ impl SessionReducer {
         if active_turn_state.is_none()
             && !state_value.turn_in_flight
             && history_truncation.is_none()
-            && history_items.len() as u64 == sync_value.history.total_items
         {
             let pending = self.activity_machine.pending_outcome_turn_id().map(str::to_owned);
             let inferred = self.activity_machine.finalize_idle_turn();
@@ -10143,12 +10145,11 @@ mod tests {
         r.replace_baseline(make_idle_baseline(0, serde_json::Value::Null), SnapshotReplaceReason::Initial);
         send_sync_turn_started(&mut r, "2", 1, "t1");
         let mut baseline = make_idle_baseline(0, serde_json::Value::Null);
-        baseline.sync.value.history.total_items = 2;
+        // Simulate non_public records making sync.history.total_items (4) > public history len (2).
+        baseline.sync.value.history.total_items = 4;
         baseline.history_items.push(make_user_history_item(0, "t1", "hi", vec![]));
-        r.replace_baseline(baseline.clone(), SnapshotReplaceReason::Resync);
-        assert!(r.activity_machine().is_outcome_pending());
         baseline.history_items.push(serde_json::from_value(serde_json::json!({
-            "raw_index": 1, "lineage": "main", "prompt_id": "t1",
+            "raw_index": 2, "lineage": "main", "prompt_id": "t1",
             "attribution": { "provenance": "model", "secret_coverage": "none" },
             "body": { "type": "assistant_message", "blocks": [text_block("Hi")] }
         })).unwrap());
@@ -10789,10 +10790,16 @@ mod tests {
         send_sync_turn_started(&mut r, "2", 1, "t1");
         assert!(r.activity().turn_in_flight);
 
-        // Resync when /sync is idle and /history has t1's user message WITHOUT TurnOutcomeV1.
+        // Resync when /sync is idle and /history is truncated (incomplete) without TurnOutcomeV1.
         // Activity machine keeps t1 pending, and transcript must NOT infer CompletedCollapsed.
         let mut resync_pending = make_idle_baseline(0, serde_json::Value::Null);
         resync_pending.history_items.push(make_user_item(0, "t1"));
+        resync_pending.history_truncation = Some(BaselineHistoryTruncation {
+            loaded_items: 1,
+            total_items: Some(2),
+            max_pages: 1,
+            continuation_token: "more".into(),
+        });
         let _ = r.replace_baseline(resync_pending, SnapshotReplaceReason::Resync);
 
         assert!(r.activity_machine().is_outcome_pending());

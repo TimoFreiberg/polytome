@@ -497,7 +497,6 @@ impl SessionSubscriber {
         if !tail.is_complete()
             || tail.pages.last().is_some_and(|page| page.value.truncated)
             || tail.total_items != Some(tail.item_count() as u64)
-            || (tail.item_count() as u64) < sync.value.history.total_items
         {
             return Err(ClientError::Decode("incomplete baseline history".into()));
         }
@@ -2750,5 +2749,106 @@ mod tests {
 
         sim_a.shutdown().await;
         sim_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn subscribed_baseline_and_resync_succeed_with_non_public_records_and_finalize_idle_turn() {
+        let sim = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::new()
+                .with_private_turn_outcomes(true)
+                .with_seeded_turn(
+                    "seeded prompt",
+                    pt_sim::ScriptedTurn::new().with_final_prose("seeded answer"),
+                ),
+        )
+        .await
+        .expect("start sim");
+        // Append extra non_public records so sync.history.total_items > page.total_items
+        // and last_raw_index + 1 > page.total_items even before the next turn.
+        sim.controller().append_non_public_records(2);
+
+        let client = Arc::new(DaemonClient::new(
+            sim.base_url(),
+            crate::ZeroizingToken::new(sim.token().to_string()),
+        ));
+        let sync_before = client.get_sync().await.expect("sync before");
+        let page_before = client
+            .get_history(Some("fresh"), None, None)
+            .await
+            .expect("history before");
+        assert!(
+            page_before.value.total_items < sync_before.value.history.total_items,
+            "precondition: page.total_items ({}) < sync.history.total_items ({})",
+            page_before.value.total_items,
+            sync_before.value.history.total_items
+        );
+        assert!(
+            !page_before
+                .value
+                .items
+                .iter()
+                .any(|item| matches!(item.body, pt_wire::PublicHistoryBodyV1::TurnOutcomeV1(_))),
+            "precondition: TurnOutcomeV1 must be absent from public /history"
+        );
+
+        let subscriber = SessionSubscriber::new(
+            client.clone(),
+            SessionMetadata::local("private-outcomes", "/tmp/private-outcomes"),
+        );
+        subscriber
+            .load_baseline(SnapshotReplaceReason::Initial)
+            .await
+            .expect("initial baseline must not fail with incomplete baseline history");
+        assert!(!subscriber.summary().activity.unread_completion);
+
+        // Run a live turn with private (non_public) TurnOutcomeV1 while disconnected from SSE,
+        // then resync: must succeed without "incomplete baseline history" and finalize the idle turn.
+        let turn_res = sim.controller().run_scripted_turn(
+            pt_sim::ScriptedTurn::new().with_final_prose("follow up answer"),
+        );
+        // Inform the reducer that this turn was observed in flight before disconnecting, so
+        // resync must infer completion from idle /sync + complete public /history.
+        {
+            let mut reducer = subscriber.lock_reducer();
+            reducer.apply_activity_transition(crate::activity::ActivityTransition::TurnStarted {
+                turn_id: turn_res.prompt_id.clone(),
+            });
+        }
+
+        let sync_after = client.get_sync().await.expect("sync after");
+        let page_after = client
+            .get_history(Some("fresh"), None, None)
+            .await
+            .expect("history after");
+        let last_raw_index = page_after
+            .value
+            .items
+            .last()
+            .expect("history items")
+            .raw_index;
+        assert!(last_raw_index + 1 > page_after.value.total_items);
+        assert!(sync_after.value.history.total_items > page_after.value.total_items);
+        assert!(!page_after
+            .value
+            .items
+            .iter()
+            .any(|item| matches!(item.body, pt_wire::PublicHistoryBodyV1::TurnOutcomeV1(_))));
+
+        subscriber
+            .resync(SnapshotReplaceReason::Resync)
+            .await
+            .expect("resync must not fail with incomplete baseline history");
+        let activity = subscriber.summary().activity;
+        assert!(!activity.turn_in_flight);
+        assert!(
+            activity.unread_completion,
+            "idle resync with non_public turn_outcome_v1 must finalize turn and mark unread_completion"
+        );
+        assert!(subscriber
+            .handoff_snapshot()
+            .activity_machine
+            .is_turn_finalized(&turn_res.prompt_id));
+
+        sim.shutdown().await;
     }
 }
