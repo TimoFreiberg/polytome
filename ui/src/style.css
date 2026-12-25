@@ -8129,6 +8129,8 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .compose-wrap,
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .interview-overlay,
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .interview-collapsed,
+  .workbench-main:not(.floating) .chat-stage.has-overview-open > .fyi-banner,
+  .workbench-main:not(.floating) .chat-stage.has-overview-open > .stopped-banner,
   .workbench-main:not(.floating) .chat-stage.has-overview-open .find-bar {
     --ov-width: clamp(270px, calc(100cqi - 828px), 320px);
     --ov-reserve: calc(var(--ov-width) + 28px);
@@ -8144,7 +8146,9 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .todo-bar,
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .compose-wrap,
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .interview-overlay,
-  .workbench-main:not(.floating) .chat-stage.has-overview-open > .interview-collapsed {
+  .workbench-main:not(.floating) .chat-stage.has-overview-open > .interview-collapsed,
+  .workbench-main:not(.floating) .chat-stage.has-overview-open > .fyi-banner,
+  .workbench-main:not(.floating) .chat-stage.has-overview-open > .stopped-banner {
     width: min(var(--ov-col-w), 94%);
     margin-left: var(--ov-col-left);
     margin-right: auto;

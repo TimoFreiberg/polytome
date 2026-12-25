@@ -3474,3 +3474,168 @@ test("OverviewPopover excludes out-of-project scratch/external edits, reads, and
 
   expect(pageErrors).toEqual([]);
 });
+
+test("OverviewPopover shifts .fyi-banner and .stopped-banner into the left column without overlap at >=880px stage width", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const session = {
+    session_key: "local:fyi-overview-shift",
+    host_id: "local",
+    remote_host_label: null,
+    session_id: "fyi-overview-shift",
+    title: "FYI Banner Shift",
+    project_path: "/repo/demo",
+    project_name: "demo",
+    starred: false,
+    lifecycle: "stopped",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+  };
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [session],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: "FYI Banner Shift",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo/demo",
+            project_cwd: "/repo/demo",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [
+            {
+              kind: "turn",
+              turn_id: "t1",
+              prompt_id: "p1",
+              user_prompt: { text: "Check banner alignment" },
+              pre_answer_prose: [],
+              activity_groups: [],
+              final_answer_markdown: "Checking banner alignment with Overview open.",
+              completion: { state: "completed_collapsed", duration_ms: 800 },
+            },
+          ],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: ["FYI: background indexer finished warming the workspace cache."],
+          attached: {
+            jobs: [
+              {
+                handle: "shell-1",
+                job_kind: "shell",
+                status: "completed",
+                label: "cargo check",
+              },
+            ],
+            artifacts: [],
+            surfaces: [],
+            flags: [],
+            todos: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: req.session_key, entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+
+  const stage = p.locator(".chat-stage");
+  const fyiBanner = p.locator("[data-fyi-banner]");
+  const stoppedBanner = p.locator(".stopped-banner");
+  const composeWrap = p.locator(".compose-wrap");
+  const popover = p.locator("[data-overview-popover]");
+
+  await expect(fyiBanner).toBeVisible();
+  await expect(stoppedBanner).toBeVisible();
+  await expect(composeWrap).toBeVisible();
+
+  const stageBefore = await stage.boundingBox();
+  expect(stageBefore).not.toBeNull();
+  expect(stageBefore!.width).toBeGreaterThanOrEqual(880);
+
+  const fyiBefore = await fyiBanner.boundingBox();
+  const stoppedBefore = await stoppedBanner.boundingBox();
+  expect(fyiBefore).not.toBeNull();
+  expect(stoppedBefore).not.toBeNull();
+
+  await p.locator("[data-overview-trigger]").click();
+  await expect(popover).toBeVisible();
+  await expect(stage).toHaveClass(/has-overview-open/);
+
+  const overviewRect = await popover.boundingBox();
+  const fyiAfter = await fyiBanner.boundingBox();
+  const stoppedAfter = await stoppedBanner.boundingBox();
+  const composeAfter = await composeWrap.boundingBox();
+
+  expect(overviewRect).not.toBeNull();
+  expect(fyiAfter).not.toBeNull();
+  expect(stoppedAfter).not.toBeNull();
+  expect(composeAfter).not.toBeNull();
+
+  // Banners shift left into the reserved transcript/composer column and do not collide with Overview.
+  expect(fyiAfter!.x).toBeLessThan(fyiBefore!.x);
+  expect(stoppedAfter!.x).toBeLessThan(stoppedBefore!.x);
+  expect(fyiAfter!.x + fyiAfter!.width).toBeLessThanOrEqual(overviewRect!.x);
+  expect(stoppedAfter!.x + stoppedAfter!.width).toBeLessThanOrEqual(overviewRect!.x);
+  expect(Math.abs(fyiAfter!.x - composeAfter!.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(fyiAfter!.width - composeAfter!.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(stoppedAfter!.x - composeAfter!.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(stoppedAfter!.width - composeAfter!.width)).toBeLessThanOrEqual(1);
+
+  // Closing Overview restores the banners to the centered column.
+  await p.locator("[data-overview-trigger]").click();
+  await expect(popover).toBeHidden();
+  const fyiRestored = await fyiBanner.boundingBox();
+  const stoppedRestored = await stoppedBanner.boundingBox();
+  expect(Math.abs(fyiRestored!.x - fyiBefore!.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(stoppedRestored!.x - stoppedBefore!.x)).toBeLessThanOrEqual(1);
+
+  expect(pageErrors).toEqual([]);
+});
