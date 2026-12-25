@@ -3765,9 +3765,17 @@ impl SessionReducer {
         for slot in removed_slots {
             match slot {
                 TranscriptSlot::Turn(turn_id) => {
+                    self.preserved_non_success_outcomes.remove(&turn_id);
+                    self.activity_machine.clear_non_success_outcome(&turn_id);
                     if let Some(turn) = self.turns.remove(&turn_id) {
                         // An incremental history page can evict a turn before its delta flushes.
                         turn.index_mentions(&mut self.scratch_mentions);
+                        if let Some(pid) = turn.prompt_id.as_deref() {
+                            if pid != turn_id {
+                                self.preserved_non_success_outcomes.remove(pid);
+                                self.activity_machine.clear_non_success_outcome(pid);
+                            }
+                        }
                         let prompt_id = turn.prompt_id.or_else(|| Some(turn_id));
                         self.evicted_turns.push((turn.turn_index, prompt_id));
                     }
@@ -5043,6 +5051,7 @@ impl SessionReducer {
                     .turn_error_for(&turn_id)
                     .map(str::to_string);
                 let detail_for_activity;
+                let detailed_failure_to_preserve;
                 {
                     let turn = self.ensure_turn(&turn_id, start_hint);
                     turn.close_all_open_text_blocks();
@@ -5079,11 +5088,25 @@ impl SessionReducer {
                         }
                         _ => None,
                     };
+                    detailed_failure_to_preserve = match &turn.completion {
+                        TurnCompletionState::Failed {
+                            error_message,
+                            raw,
+                            ..
+                        } if !is_generic_turn_failure_message(error_message) || raw.is_some() => {
+                            Some(turn.completion.clone())
+                        }
+                        _ => None,
+                    };
                     turn.inferred_outcome = false;
                     turn.has_outcome = true;
                 }
-                self.preserved_non_success_outcomes.remove(&turn_id);
-                self.activity_machine.clear_non_success_outcome(&turn_id);
+                if let Some(detailed_failure) = detailed_failure_to_preserve {
+                    self.record_preserved_non_success_outcome(&turn_id, &detailed_failure);
+                } else {
+                    self.preserved_non_success_outcomes.remove(&turn_id);
+                    self.activity_machine.clear_non_success_outcome(&turn_id);
+                }
                 if mark_warm_on_complete && completed {
                     self.mark_warm(None, None, ended_ms.unwrap_or_else(now_ms));
                 }
@@ -12482,6 +12505,123 @@ mod tests {
             }
             other => panic!("expected HarnessError Failed completion for t3, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn model_error_and_raw_payload_survive_consecutive_baseline_replacements_after_later_success() {
+        let mut r = test_reducer();
+        r.replace_baseline(
+            make_idle_baseline(0, serde_json::Value::Null),
+            SnapshotReplaceReason::Initial,
+        );
+
+        let raw_error = serde_json::json!({
+            "type": "IterationCapReached",
+            "message": "pre_model_turn hook 'guard' blocked 25 times"
+        });
+
+        // Turn 1: ModelError followed by generic TurnOutcomeV1 { outcome: "errored" }.
+        send_sync_turn_started(&mut r, "2", 1, "t1");
+        send_daemon(
+            &mut r,
+            DaemonEvent::ModelError(pt_wire::ModelErrorDaemonEvent {
+                prompt_id: "t1".into(),
+                error: raw_error.clone(),
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        send_daemon(
+            &mut r,
+            DaemonEvent::TurnOutcomeV1(pt_wire::TurnOutcomeV1DaemonEvent {
+                prompt_id: "t1".into(),
+                outcome: "errored".into(),
+                superseded_by: None,
+                ended_at: "2026-12-20T12:00:05Z".into(),
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+
+        // Turn 2: later successful turn clears the activity error domain.
+        send_sync_turn_started(&mut r, "3", 2, "t2");
+        send_daemon(
+            &mut r,
+            DaemonEvent::TurnOutcomeV1(pt_wire::TurnOutcomeV1DaemonEvent {
+                prompt_id: "t2".into(),
+                outcome: "completed".into(),
+                superseded_by: None,
+                ended_at: "2026-12-20T12:00:10Z".into(),
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        assert_eq!(r.activity().error_domains.turn, None);
+
+        let make_outcome_item = |raw_index: u64, prompt_id: &str, outcome: &str, ended_at: &str| {
+            PublicHistoryItemV1 {
+                raw_index,
+                lineage: "main".into(),
+                attribution: pt_wire::PublicAttributionV1 {
+                    facet: None,
+                    model: None,
+                    provenance: "assistant".into(),
+                    secret_coverage: "none".into(),
+                    unknown_fields: BTreeMap::new(),
+                },
+                prompt_id: Some(prompt_id.into()),
+                emitted_at: Some(ended_at.into()),
+                body: PublicHistoryBodyV1::TurnOutcomeV1(pt_wire::PublicTurnOutcomeBodyV1 {
+                    prompt_id: prompt_id.into(),
+                    outcome: outcome.into(),
+                    ended_at: ended_at.into(),
+                    superseded_by: None,
+                    unknown_fields: BTreeMap::new(),
+                }),
+                unknown_fields: BTreeMap::new(),
+            }
+        };
+
+        let mut baseline = make_idle_baseline(4, serde_json::Value::Null);
+        baseline.sync.value.history.total_items = 4;
+        baseline.history_items = vec![
+            make_user_history_item(0, "t1", "first", vec![]),
+            make_outcome_item(1, "t1", "errored", "2026-12-20T12:00:05Z"),
+            make_user_history_item(2, "t2", "second", vec![]),
+            make_outcome_item(3, "t2", "completed", "2026-12-20T12:00:10Z"),
+        ];
+
+        // First baseline replacement replays generic "errored" for t1.
+        r.replace_baseline(baseline.clone(), SnapshotReplaceReason::Resync);
+        match &get_turn(&r, "t1").completion {
+            TurnCompletionState::Failed {
+                error_message, raw, ..
+            } => {
+                assert_eq!(
+                    error_message,
+                    "IterationCapReached: pre_model_turn hook 'guard' blocked 25 times"
+                );
+                assert_eq!(raw.as_ref(), Some(&raw_error));
+            }
+            other => panic!("expected Failed completion after first resync, got {other:?}"),
+        }
+
+        // Second consecutive baseline replacement must still preserve both message and raw payload.
+        r.replace_baseline(baseline, SnapshotReplaceReason::Resync);
+        match &get_turn(&r, "t1").completion {
+            TurnCompletionState::Failed {
+                error_message, raw, ..
+            } => {
+                assert_eq!(
+                    error_message,
+                    "IterationCapReached: pre_model_turn hook 'guard' blocked 25 times"
+                );
+                assert_eq!(raw.as_ref(), Some(&raw_error));
+            }
+            other => panic!("expected Failed completion after second resync, got {other:?}"),
+        }
+        assert!(matches!(
+            get_turn(&r, "t2").completion,
+            TurnCompletionState::CompletedCollapsed { .. }
+        ));
     }
 
     #[test]

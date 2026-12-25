@@ -598,6 +598,118 @@ describe("createSessionViewsStore", () => {
       id: "queued-1000-0",
     });
   });
+
+  it("merges hook warnings by ID during snapshot replay, retaining the highest count", () => {
+    const store = createSessionViewsStore();
+    const id = "local:hook-warning-replay";
+    const markerId = "hook-warning-t1-guard-pre_model_turn-blocked";
+
+    // Direction 1: snapshot has count 1, buffered replay event has count 2 -> updates to count 2.
+    const snap1 = makeSnapshot(id);
+    snap1.transcript = [
+      {
+        kind: "lifecycle_marker",
+        id: markerId,
+        marker_type: "system_notice",
+        notice_kind: "hook_warning",
+        rewind_target_id: "t1",
+        label: "Hook 'guard' blocked (pre_model_turn)",
+        detail: {
+          kind: "hook_warning",
+          hook_name: "guard",
+          event_type: "pre_model_turn",
+          outcome: "blocked",
+          count: 1,
+          pre_model_block: { reason: "first block" },
+          additional_context: null,
+        },
+      },
+    ];
+    store.replace(id, snap1);
+
+    store.applyEvent(
+      id,
+      {
+        type: "session_transcript_appended",
+        session_key: id,
+        items: [
+          {
+            kind: "lifecycle_marker",
+            id: markerId,
+            marker_type: "system_notice",
+            notice_kind: "hook_warning",
+            rewind_target_id: "t1",
+            label: "Hook 'guard' blocked (pre_model_turn) (2x)",
+            detail: {
+              kind: "hook_warning",
+              hook_name: "guard",
+              event_type: "pre_model_turn",
+              outcome: "blocked",
+              count: 2,
+              pre_model_block: { reason: "second block" },
+              additional_context: "extra",
+            },
+          },
+        ],
+      },
+      true,
+    );
+
+    expect(store.views[id]!.transcript).toHaveLength(1);
+    expect(store.views[id]!.transcript[0]).toMatchObject({
+      kind: "lifecycle_marker",
+      id: markerId,
+      label: "Hook 'guard' blocked (pre_model_turn) (2x)",
+      detail: {
+        kind: "hook_warning",
+        count: 2,
+        pre_model_block: { reason: "second block" },
+        additional_context: "extra",
+      },
+    });
+
+    // Direction 2: snapshot has count 2, stale buffered replay event has count 1 -> stays at count 2.
+    store.applyEvent(
+      id,
+      {
+        type: "session_transcript_appended",
+        session_key: id,
+        items: [
+          {
+            kind: "lifecycle_marker",
+            id: markerId,
+            marker_type: "system_notice",
+            notice_kind: "hook_warning",
+            rewind_target_id: "t1",
+            label: "Hook 'guard' blocked (pre_model_turn)",
+            detail: {
+              kind: "hook_warning",
+              hook_name: "guard",
+              event_type: "pre_model_turn",
+              outcome: "blocked",
+              count: 1,
+              pre_model_block: { reason: "stale block" },
+              additional_context: null,
+            },
+          },
+        ],
+      },
+      true,
+    );
+
+    expect(store.views[id]!.transcript).toHaveLength(1);
+    expect(store.views[id]!.transcript[0]).toMatchObject({
+      kind: "lifecycle_marker",
+      id: markerId,
+      label: "Hook 'guard' blocked (pre_model_turn) (2x)",
+      detail: {
+        kind: "hook_warning",
+        count: 2,
+        pre_model_block: { reason: "second block" },
+        additional_context: "extra",
+      },
+    });
+  });
 });
 
 describe("live() local draft archive/restore (H1) and retarget (M6)", () => {

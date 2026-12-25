@@ -81,6 +81,10 @@ if [[ -z "$OUT_DIR" ]]; then
   OUT_DIR="$TARGET_DIR/ssh-helper"
 fi
 
+while [[ "$OUT_DIR" != "/" && "$OUT_DIR" == */ ]]; do
+  OUT_DIR="${OUT_DIR%/}"
+done
+
 if [[ "$OUT_DIR" == "/" ]]; then
   echo "Error: refusing to write to /" >&2
   exit 1
@@ -390,22 +394,74 @@ else
   SELECTED_TARGETS=("${ALL_TARGETS[@]}")
 fi
 
-# Guard --out against destroying an unrelated nonempty directory.
-if [[ -e "$OUT_DIR" || -L "$OUT_DIR" ]]; then
-  if [[ ! -d "$OUT_DIR" ]]; then
-    echo "Error: output path exists and is not a directory: $OUT_DIR" >&2
-    exit 1
-  fi
-  RESOLVED_OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
-  if [[ "$RESOLVED_OUT_DIR" == "/" ]]; then
+# Guard --out against destroying an unrelated nonempty directory or following symlinks.
+validate_out_dir() {
+  local out_dir="$1"
+  while [[ "$out_dir" != "/" && "$out_dir" == */ ]]; do
+    out_dir="${out_dir%/}"
+  done
+  if [[ "$out_dir" == "/" ]]; then
     echo "Error: refusing to write to /" >&2
     exit 1
   fi
-  if [[ -n "$(find "$OUT_DIR" -mindepth 1 -maxdepth 1 -print -quit)" && ! -f "$OUT_DIR/$OWNER_MARKER" ]]; then
-    echo "Error: refusing to write into nonempty directory without ownership marker ($OWNER_MARKER): $OUT_DIR" >&2
+  if [[ -L "$out_dir" ]]; then
+    echo "Error: refusing to write through symlinked output directory: $out_dir" >&2
     exit 1
   fi
-fi
+  if [[ -e "$out_dir" ]]; then
+    if [[ ! -d "$out_dir" ]]; then
+      echo "Error: output path exists and is not a directory: $out_dir" >&2
+      exit 1
+    fi
+    local resolved_out_dir
+    if ! resolved_out_dir="$(cd "$out_dir" && pwd -P)"; then
+      echo "Error: failed to resolve output directory: $out_dir" >&2
+      exit 1
+    fi
+    if [[ "$resolved_out_dir" == "/" ]]; then
+      echo "Error: refusing to write to /" >&2
+      exit 1
+    fi
+    if [[ -L "$out_dir/$OWNER_MARKER" ]]; then
+      echo "Error: refusing to trust symlinked ownership marker: $out_dir/$OWNER_MARKER" >&2
+      exit 1
+    fi
+    if [[ -L "$out_dir/manifest.json" ]]; then
+      echo "Error: refusing to modify symlinked manifest: $out_dir/manifest.json" >&2
+      exit 1
+    fi
+    local first_entry
+    if ! first_entry="$(find "$out_dir" -mindepth 1 -maxdepth 1 -print -quit)"; then
+      echo "Error: failed to inspect output directory: $out_dir" >&2
+      exit 1
+    fi
+    if [[ -n "$first_entry" && ! -f "$out_dir/$OWNER_MARKER" ]]; then
+      echo "Error: refusing to write into nonempty directory without ownership marker ($OWNER_MARKER): $out_dir" >&2
+      exit 1
+    fi
+    local t target_dir helper_path
+    for t in "${ALL_TARGETS[@]}"; do
+      target_dir="$out_dir/$t"
+      if [[ -L "$target_dir" ]]; then
+        echo "Error: refusing to write through symlinked target directory: $target_dir" >&2
+        exit 1
+      fi
+      if [[ -e "$target_dir" ]]; then
+        if [[ ! -d "$target_dir" ]]; then
+          echo "Error: target output path exists and is not a directory: $target_dir" >&2
+          exit 1
+        fi
+        helper_path="$target_dir/pt-ssh-helper"
+        if [[ -L "$helper_path" ]]; then
+          echo "Error: refusing to modify symlinked helper binary: $helper_path" >&2
+          exit 1
+        fi
+      fi
+    done
+  fi
+}
+
+validate_out_dir "$OUT_DIR"
 
 # Verify all required rustup targets are installed up front (release mode requires all 4).
 INSTALLED_TARGETS="$(rustup target list --installed)"
@@ -502,7 +558,9 @@ fi
 write_manifest "$STAGING_DIR" "$PROTOCOL_VERSION" "${SELECTED_TARGETS[@]}"
 printf '%s\n' "# Managed by scripts/build-ssh-helpers.sh" > "$STAGING_DIR/$OWNER_MARKER"
 
-# All builds and manifest generation succeeded; replace only script-owned outputs in --out.
+# All builds and manifest generation succeeded; revalidate ownership and non-symlink
+# invariants immediately before mutating --out.
+validate_out_dir "$OUT_DIR"
 mkdir -p "$OUT_DIR"
 for t in "${ALL_TARGETS[@]}"; do
   rm -f "$OUT_DIR/$t/pt-ssh-helper"

@@ -450,6 +450,21 @@ function isAnonymousQueuedCompaction(item: TranscriptItem): boolean {
   );
 }
 
+function hookWarningCount(item: TranscriptItem): number | null {
+  if (item.kind !== "lifecycle_marker") return null;
+  const detail = item.detail;
+  if (!detail || typeof detail !== "object" || Array.isArray(detail)) {
+    return null;
+  }
+  const rec = detail as Record<string, unknown>;
+  const isHookWarning =
+    item.notice_kind === "hook_warning" || rec.kind === "hook_warning";
+  if (!isHookWarning) return null;
+  return typeof rec.count === "number" && Number.isFinite(rec.count)
+    ? rec.count
+    : null;
+}
+
 function transcriptItemIdentity(item: TranscriptItem): string {
   if (item.kind === "turn") return "turn:" + item.turn_id;
   if (item.kind === "lifecycle_marker") return "marker:" + item.id;
@@ -695,20 +710,48 @@ export function createSessionViewsStore(opts?: {
             if (appended.length === 0) return copied ? next : t;
             return [...next, ...appended];
           }
-          const seen = new Set(t.map(transcriptItemIdentity));
+          let next = t;
+          let copied = false;
+          const seen = new Map<string, number>();
+          for (let i = 0; i < t.length; i += 1) {
+            seen.set(transcriptItemIdentity(t[i]), i);
+          }
           let hasAnonymousQueued = t.some(isAnonymousQueuedCompaction);
           const fresh: TranscriptItem[] = [];
           for (const item of e.items) {
             const identity = transcriptItemIdentity(item);
-            if (seen.has(identity)) continue;
+            const existingIdx = seen.get(identity);
+            if (existingIdx !== undefined) {
+              const incomingCount = hookWarningCount(item);
+              if (incomingCount !== null) {
+                const existing =
+                  existingIdx < next.length
+                    ? next[existingIdx]
+                    : fresh[existingIdx - next.length];
+                const currentCount = hookWarningCount(existing);
+                if (currentCount !== null && incomingCount > currentCount) {
+                  if (existingIdx < next.length) {
+                    if (!copied) {
+                      next = [...next];
+                      copied = true;
+                    }
+                    next[existingIdx] = item;
+                  } else {
+                    fresh[existingIdx - next.length] = item;
+                  }
+                }
+              }
+              continue;
+            }
             if (isAnonymousQueuedCompaction(item)) {
               if (hasAnonymousQueued) continue;
               hasAnonymousQueued = true;
             }
-            seen.add(identity);
+            seen.set(identity, next.length + fresh.length);
             fresh.push(item);
           }
-          return fresh.length ? [...t, ...fresh] : t;
+          if (fresh.length === 0) return copied ? next : t;
+          return [...next, ...fresh];
         });
         break;
       }
