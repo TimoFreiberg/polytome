@@ -466,7 +466,7 @@ small svg.lucide {
   min-width: 120px;
   padding: 8px 10px 12px;
   background: var(--sidebar-bg);
-  overflow-x: hidden;
+  overflow: hidden;
   container-type: inline-size;
   container-name: sidebar;
   user-select: none;

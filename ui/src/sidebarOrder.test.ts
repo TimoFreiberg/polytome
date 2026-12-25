@@ -1,4 +1,6 @@
-import { expect, test } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import type { Session } from "./model";
 import {
   mergeVisiblePinOrder,
@@ -8,6 +10,7 @@ import {
   orderSessions,
   prependStarredPin,
   projectGroup,
+  startPinDrag,
 } from "./sidebarOrder";
 
 const row = (id: string, attrs: Partial<Session>): Session => ({
@@ -134,4 +137,219 @@ test("reordering visible stars keeps snoozed stars in their relative slots", () 
     "A",
     "C",
   ]);
+});
+
+describe("startPinDrag cleanup", () => {
+  const originalElementFromPoint = document.elementFromPoint;
+
+  afterEach(() => {
+    document.body.innerHTML = "";
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: originalElementFromPoint,
+    });
+    vi.restoreAllMocks();
+  });
+
+  function setupPinDom() {
+    const firstRow = document.createElement("div");
+    firstRow.setAttribute("data-session-id", "a");
+    const source = document.createElement("button");
+    firstRow.appendChild(source);
+
+    const secondRow = document.createElement("div");
+    secondRow.setAttribute("data-session-id", "b");
+    const targetBtn = document.createElement("button");
+    secondRow.appendChild(targetBtn);
+
+    document.body.append(firstRow, secondRow);
+
+    let capturedPointerId: number | null = null;
+    const setPointerCapture = vi.fn((pid: number) => {
+      capturedPointerId = pid;
+    });
+    const hasPointerCapture = vi.fn(
+      (pid: number) => capturedPointerId === pid,
+    );
+    const releasePointerCapture = vi.fn((pid: number) => {
+      if (capturedPointerId === pid) capturedPointerId = null;
+    });
+    Object.assign(source, {
+      setPointerCapture,
+      hasPointerCapture,
+      releasePointerCapture,
+    });
+
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: vi.fn(() => targetBtn),
+    });
+
+    return {
+      source,
+      secondRow,
+      setPointerCapture,
+      releasePointerCapture,
+    };
+  }
+
+  function makePointerEvent(
+    type: string,
+    init: {
+      button?: number;
+      isPrimary?: boolean;
+      pointerId?: number;
+      clientX?: number;
+      clientY?: number;
+    } = {},
+  ): PointerEvent {
+    const ev = new Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperties(ev, {
+      button: { value: init.button ?? 0 },
+      isPrimary: { value: init.isPrimary ?? true },
+      pointerId: { value: init.pointerId ?? 7 },
+      clientX: { value: init.clientX ?? 0 },
+      clientY: { value: init.clientY ?? 0 },
+    });
+    return ev as PointerEvent;
+  }
+
+  function beginActiveDrag(
+    source: HTMLElement,
+    save: (ids: string[]) => void,
+    pointerId = 7,
+  ) {
+    const down = makePointerEvent("pointerdown", {
+      button: 0,
+      isPrimary: true,
+      pointerId,
+      clientX: 10,
+      clientY: 10,
+    }) as PointerEvent & { currentTarget: HTMLElement };
+    Object.defineProperty(down, "currentTarget", { value: source });
+
+    const dispose = startPinDrag(down, ["a", "b"], "a", "data-session-id", save);
+    window.dispatchEvent(
+      makePointerEvent("pointermove", { pointerId, clientX: 10, clientY: 30 }),
+    );
+    return dispose;
+  }
+
+  test("cleans up window listeners, pointer capture, and data-pin-drop on window blur", () => {
+    const { source, secondRow, setPointerCapture, releasePointerCapture } =
+      setupPinDom();
+    const save = vi.fn();
+    const addSpy = vi.spyOn(window, "addEventListener");
+    const removeSpy = vi.spyOn(window, "removeEventListener");
+
+    beginActiveDrag(source, save);
+    expect(setPointerCapture).toHaveBeenCalledWith(7);
+    expect(secondRow.getAttribute("data-pin-drop")).toBe("after");
+
+    window.dispatchEvent(new Event("blur"));
+
+    expect(secondRow.hasAttribute("data-pin-drop")).toBe(false);
+    expect(releasePointerCapture).toHaveBeenCalledWith(7);
+    expect(save).not.toHaveBeenCalled();
+
+    const addedTypes = addSpy.mock.calls.map(([t]) => t);
+    const removedTypes = removeSpy.mock.calls.map(([t]) => t);
+    for (const type of ["pointermove", "pointerup", "pointercancel", "blur"]) {
+      expect(addedTypes).toContain(type);
+      expect(removedTypes).toContain(type);
+    }
+
+    // Subsequent pointer events must not resurrect drop markers or save.
+    window.dispatchEvent(
+      makePointerEvent("pointermove", { pointerId: 7, clientX: 10, clientY: 50 }),
+    );
+    window.dispatchEvent(
+      makePointerEvent("pointerup", { pointerId: 7, clientX: 10, clientY: 50 }),
+    );
+    expect(secondRow.hasAttribute("data-pin-drop")).toBe(false);
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  test("cleans up listeners and data-pin-drop on lostpointercapture", () => {
+    const { source, secondRow } = setupPinDom();
+    const save = vi.fn();
+    const removeSpy = vi.spyOn(window, "removeEventListener");
+
+    beginActiveDrag(source, save);
+    expect(secondRow.getAttribute("data-pin-drop")).toBe("after");
+
+    // Unrelated pointerId should be ignored.
+    source.dispatchEvent(
+      makePointerEvent("lostpointercapture", { pointerId: 99 }),
+    );
+    expect(secondRow.getAttribute("data-pin-drop")).toBe("after");
+
+    // Matching pointerId cleans up.
+    source.dispatchEvent(
+      makePointerEvent("lostpointercapture", { pointerId: 7 }),
+    );
+    expect(secondRow.hasAttribute("data-pin-drop")).toBe(false);
+    expect(save).not.toHaveBeenCalled();
+    for (const type of ["pointermove", "pointerup", "pointercancel", "blur"]) {
+      expect(removeSpy.mock.calls.map(([t]) => t)).toContain(type);
+    }
+
+    window.dispatchEvent(
+      makePointerEvent("pointerup", { pointerId: 7, clientX: 10, clientY: 50 }),
+    );
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  test("cleans up listeners, capture, and data-pin-drop on explicit dispose/unmount", () => {
+    const { source, secondRow, releasePointerCapture } = setupPinDom();
+    const save = vi.fn();
+    const removeSpy = vi.spyOn(window, "removeEventListener");
+
+    const dispose = beginActiveDrag(source, save);
+    expect(dispose).toBeTypeOf("function");
+    expect(secondRow.getAttribute("data-pin-drop")).toBe("after");
+
+    dispose?.();
+    // Idempotent second call should not throw or double-release.
+    dispose?.();
+
+    expect(secondRow.hasAttribute("data-pin-drop")).toBe(false);
+    expect(releasePointerCapture).toHaveBeenCalledTimes(1);
+    expect(save).not.toHaveBeenCalled();
+    for (const type of ["pointermove", "pointerup", "pointercancel", "blur"]) {
+      expect(removeSpy.mock.calls.map(([t]) => t)).toContain(type);
+    }
+
+    window.dispatchEvent(
+      makePointerEvent("pointermove", { pointerId: 7, clientX: 10, clientY: 50 }),
+    );
+    window.dispatchEvent(
+      makePointerEvent("pointerup", { pointerId: 7, clientX: 10, clientY: 50 }),
+    );
+    expect(secondRow.hasAttribute("data-pin-drop")).toBe(false);
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  test("completes reorder on pointerup and cleans up", () => {
+    const { source, secondRow } = setupPinDom();
+    const save = vi.fn();
+
+    beginActiveDrag(source, save);
+    expect(secondRow.getAttribute("data-pin-drop")).toBe("after");
+
+    window.dispatchEvent(
+      makePointerEvent("pointerup", { pointerId: 7, clientX: 10, clientY: 30 }),
+    );
+    expect(secondRow.hasAttribute("data-pin-drop")).toBe(false);
+    expect(save).toHaveBeenCalledWith(["b", "a"]);
+  });
+});
+
+test(".sidebar sets overflow: hidden so overflow-y does not compute to auto", () => {
+  const css = readFileSync(resolve(__dirname, "style.css"), "utf8");
+  const match = css.match(/^\.sidebar\s*\{([^}]*)\}/m);
+  expect(match).not.toBeNull();
+  const block = match![1]!;
+  expect(block).toMatch(/\boverflow:\s*hidden\s*;/);
+  expect(block).not.toMatch(/\boverflow-x:\s*hidden\s*;/);
 });

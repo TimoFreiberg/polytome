@@ -1282,6 +1282,7 @@ export function Shell(p: {
     number | null
   >(null);
   let stopLeftResizeDrag: (() => void) | undefined;
+  let stopPinDrag: (() => void) | undefined;
 
   createEffect(() => {
     const el = sidebarNode();
@@ -4417,6 +4418,7 @@ export function Shell(p: {
     clear();
     dismissHoverPreview();
     stopLeftResizeDrag?.();
+    stopPinDrag?.();
     window.removeEventListener("keydown", key);
     window.removeEventListener("paste", onStrayPaste);
     window.removeEventListener("blur", blur);
@@ -4926,7 +4928,8 @@ export function Shell(p: {
                         class="project fill"
                         onPointerDown={(e) => {
                           if (!pinned()) return;
-                          startPinDrag(
+                          stopPinDrag?.();
+                          stopPinDrag = startPinDrag(
                             e,
                             visiblePinnedProjects(),
                             projPinId(),
@@ -5069,7 +5072,8 @@ export function Shell(p: {
                                       class="fill"
                                       onPointerDown={(e) => {
                                         if (!x.starred) return;
-                                        startPinDrag(
+                                        stopPinDrag?.();
+                                        stopPinDrag = startPinDrag(
                                           e,
                                           visibleGroupStarredIds(g),
                                           x.id,

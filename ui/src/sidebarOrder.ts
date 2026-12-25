@@ -100,18 +100,47 @@ export function startPinDrag(
   from: string,
   attribute: "data-session-id" | "data-project-group",
   save: (ids: string[]) => void,
-) {
+): (() => void) | undefined {
   if (down.button !== 0 || !down.isPrimary || ids.length < 2) return;
   const source = down.currentTarget;
   let dragging = false;
+  let ended = false;
   let target: HTMLElement | null = null;
+  function cleanup() {
+    if (ended) return;
+    ended = true;
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", onPointerEnd);
+    window.removeEventListener("pointercancel", onPointerEnd);
+    window.removeEventListener("blur", cleanup);
+    source.removeEventListener("lostpointercapture", onLostCapture);
+    target?.removeAttribute("data-pin-drop");
+    target = null;
+    if (dragging) {
+      try {
+        if (source.hasPointerCapture?.(down.pointerId)) {
+          source.releasePointerCapture(down.pointerId);
+        }
+      } catch {
+        // Ignore if element is detached or capture was already released.
+      }
+    }
+  }
   function move(e: PointerEvent) {
     if (e.pointerId !== down.pointerId) return;
+    if (e.isTrusted && e.buttons === 0) {
+      cleanup();
+      return;
+    }
     if (!dragging) {
       if (Math.hypot(e.clientX - down.clientX, e.clientY - down.clientY) < 5)
         return;
       dragging = true;
-      source.setPointerCapture(e.pointerId);
+      try {
+        source.setPointerCapture?.(e.pointerId);
+      } catch {
+        // Synthetic or non-capturable pointer events may throw.
+      }
     }
     target?.removeAttribute("data-pin-drop");
     target =
@@ -126,23 +155,35 @@ export function startPinDrag(
         ids.indexOf(id) < ids.indexOf(from) ? "before" : "after",
       );
   }
-  function finish(e: PointerEvent) {
+  function onPointerEnd(e: PointerEvent) {
     if (e.pointerId !== down.pointerId) return;
-    window.removeEventListener("pointermove", move);
-    window.removeEventListener("pointerup", finish);
-    window.removeEventListener("pointercancel", finish);
-    target?.removeAttribute("data-pin-drop");
-    if (!dragging || e.type !== "pointerup") return;
+    const wasDragging = dragging;
+    const dropId = target?.getAttribute(attribute) ?? "";
+    cleanup();
+    if (!wasDragging || e.type !== "pointerup") return;
     const suppress = (click: MouseEvent) => {
       click.preventDefault();
       click.stopImmediatePropagation();
     };
     window.addEventListener("click", suppress, { capture: true, once: true });
     setTimeout(() => window.removeEventListener("click", suppress, true), 0);
-    const next = movePin(ids, from, target?.getAttribute(attribute) ?? "");
+    const next = movePin(ids, from, dropId);
     if (next) save(next);
   }
+  function onLostCapture(e: Event) {
+    if (
+      "pointerId" in e &&
+      typeof e.pointerId === "number" &&
+      e.pointerId !== down.pointerId
+    ) {
+      return;
+    }
+    cleanup();
+  }
   window.addEventListener("pointermove", move);
-  window.addEventListener("pointerup", finish);
-  window.addEventListener("pointercancel", finish);
+  window.addEventListener("pointerup", onPointerEnd);
+  window.addEventListener("pointercancel", onPointerEnd);
+  window.addEventListener("blur", cleanup);
+  source.addEventListener("lostpointercapture", onLostCapture);
+  return cleanup;
 }
