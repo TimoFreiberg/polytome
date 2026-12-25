@@ -332,7 +332,7 @@ small svg.lucide {
 }
 .thread {
   height: 100%;
-  padding: 0 clamp(16px, 4%, 48px) 44px;
+  padding: 0 clamp(16px, 4%, 48px) 44px clamp(32px, 4%, 48px);
   overflow-anchor: none;
 }
 .thread::before {
@@ -2877,10 +2877,10 @@ article img {
   position: absolute;
   top: 50%;
   transform: translateY(-50%);
-  right: 7px;
+  left: 7px;
   display: flex;
   flex-direction: column;
-  align-items: flex-end;
+  align-items: flex-start;
   max-height: min(60%, calc(100% - 80px));
   overflow-y: auto;
   overflow-x: hidden;
@@ -2909,7 +2909,7 @@ article img {
 }
 .minimap-preview {
   position: absolute;
-  right: 28px;
+  left: 28px;
   transform: translateY(-50%);
   max-width: min(260px, 60vw);
   padding: 4px 8px;
@@ -7997,14 +7997,14 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .interview-overlay,
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .interview-collapsed,
   .workbench-main:not(.floating) .chat-stage.has-overview-open .find-bar {
-    --ov-width: clamp(270px, calc(100cqi - 820px), 320px);
+    --ov-width: clamp(270px, calc(100cqi - 828px), 320px);
     --ov-reserve: calc(var(--ov-width) + 28px);
-    --ov-col-w: min(var(--thread-max-width), calc(100cqi - 24px - var(--ov-reserve)));
+    --ov-col-w: min(var(--thread-max-width), calc(100cqi - 32px - var(--ov-reserve)));
     --ov-col-left: min(calc((100cqi - var(--ov-col-w)) / 2), calc(100cqi - var(--ov-reserve) - var(--ov-col-w)));
     --ov-shift: max(0px, calc((var(--ov-col-w) - 100cqi) / 2 + var(--ov-reserve)));
   }
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .thread-wrap > .thread {
-    --ov-pad-l: min(clamp(16px, 4%, 48px), var(--ov-col-left));
+    --ov-pad-l: min(clamp(32px, 4%, 48px), var(--ov-col-left));
     padding-left: var(--ov-pad-l);
     padding-right: calc(var(--ov-pad-l) + 2 * var(--ov-shift));
   }

@@ -2982,6 +2982,24 @@ test("Overview popover uses collision-only responsive layout across wide, nudge,
               started_at_ms: Date.now() - 10_000,
               ended_at_ms: Date.now() - 9_850,
             },
+            {
+              kind: "turn",
+              turn_id: "t-2",
+              generation: 2,
+              prompt_id: "p-2",
+              rewind_target_id: "rw-2",
+              user_prompt: {
+                text: "Second turn so the left-side minimap renders alongside Overview.",
+                attachments: [],
+              },
+              activity_groups: [],
+              pre_answer_prose: [],
+              final_answer_markdown:
+                "Confirming the left-side minimap keeps clearance from transcript text even at the left floor.",
+              completion: { state: "completed_collapsed", duration_ms: 120 },
+              started_at_ms: Date.now() - 5_000,
+              ended_at_ms: Date.now() - 4_880,
+            },
           ],
           interrogatives: [],
           queued_inputs: [],
@@ -3022,6 +3040,7 @@ test("Overview popover uses collision-only responsive layout across wide, nudge,
       return {
         stage: rectOf(".chat-stage"),
         overview: rectOf("[data-overview-popover]"),
+        minimap: rectOf(".minimap"),
         turn: rectOf(".thread article[data-turn]"),
         composeWrap: rectOf(".compose-wrap"),
         todoBar: rectOf(".todo-bar"),
@@ -3076,7 +3095,8 @@ test("Overview popover uses collision-only responsive layout across wide, nudge,
   expect(Math.round(nudgeOpen.composeWrap!.width)).toBe(768);
   expect(Math.round(nudgeOpen.todoBar!.width)).toBe(768);
   expect(nudgeOpen.turn!.left).toBeLessThan(nudgeClosed.turn!.left);
-  expect(nudgeOpen.turn!.left - nudgeOpen.stage!.left).toBeGreaterThanOrEqual(24);
+  expect(nudgeOpen.turn!.left - nudgeOpen.stage!.left).toBeGreaterThanOrEqual(32);
+  expect(nudgeOpen.minimap!.right).toBeLessThanOrEqual(nudgeOpen.turn!.left);
   expect(nudgeOpen.turn!.right).toBeLessThanOrEqual(nudgeOpen.overview!.left - 12);
   expect(nudgeOpen.composeWrap!.right).toBeLessThanOrEqual(nudgeOpen.overview!.left - 12);
   expect(nudgeOpen.todoBar!.right).toBeLessThanOrEqual(nudgeOpen.overview!.left - 12);
@@ -3099,7 +3119,8 @@ test("Overview popover uses collision-only responsive layout across wide, nudge,
   expect(ovShrinkOpen.overview!.width).toBeGreaterThan(270);
   expect(ovShrinkOpen.overview!.width).toBeLessThan(320);
   expect(Math.round(ovShrinkOpen.turn!.width)).toBe(768);
-  expect(Math.round(ovShrinkOpen.composeWrap!.left - ovShrinkOpen.stage!.left)).toBe(24);
+  expect(Math.round(ovShrinkOpen.composeWrap!.left - ovShrinkOpen.stage!.left)).toBe(32);
+  expect(ovShrinkOpen.minimap!.right).toBeLessThanOrEqual(ovShrinkOpen.turn!.left);
   expect(ovShrinkOpen.turn!.right).toBeLessThanOrEqual(ovShrinkOpen.overview!.left - 12);
   await trigger.click();
   await expect(popover).toHaveCount(0);
@@ -3118,6 +3139,7 @@ test("Overview popover uses collision-only responsive layout across wide, nudge,
   expect(Math.round(txShrinkOpen.overview!.width)).toBe(270);
   expect(txShrinkOpen.turn!.width).toBeLessThan(768);
   expect(txShrinkOpen.turn!.width).toBeGreaterThanOrEqual(550);
+  expect(txShrinkOpen.minimap!.right).toBeLessThanOrEqual(txShrinkOpen.turn!.left);
   expect(txShrinkOpen.turn!.right).toBeLessThanOrEqual(txShrinkOpen.overview!.left - 12);
   expect(txShrinkOpen.composeWrap!.right).toBeLessThanOrEqual(txShrinkOpen.overview!.left - 12);
   expect(txShrinkOpen.todoBar!.right).toBeLessThanOrEqual(txShrinkOpen.overview!.left - 12);

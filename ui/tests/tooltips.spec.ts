@@ -423,9 +423,32 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     await expect(p.locator("[data-minimap-preview]")).toContainText(
       "First prompt for minimap check",
     );
+    const geom = await p.evaluate(() => {
+      const stage = document.querySelector(".chat-stage")!.getBoundingClientRect();
+      const minimap = document.querySelector(".minimap")!.getBoundingClientRect();
+      const preview = document.querySelector("[data-minimap-preview]")!.getBoundingClientRect();
+      const turn = document.querySelector(".thread article[data-turn]")!.getBoundingClientRect();
+      return { stage, minimap, preview, turn };
+    });
+    // Minimap sits on the left edge of .chat-stage, preview opens to its right, and neither overlaps .thread content.
+    expect(Math.round(geom.minimap.left - geom.stage.left)).toBe(7);
+    expect(geom.minimap.left - geom.stage.left).toBeLessThan(geom.stage.right - geom.minimap.right);
+    expect(Math.round(geom.preview.left - geom.stage.left)).toBe(28);
+    expect(geom.preview.left).toBeGreaterThan(geom.minimap.left);
+    expect(geom.minimap.right).toBeLessThanOrEqual(geom.turn.left);
     await p.waitForTimeout(250);
     await expect(p.locator("[data-pt-tooltip]")).toHaveCount(0);
     expect(await firstBtn.getAttribute("title")).toBeNull();
+
+    // Narrow viewport: minimap still clears .thread content without overlapping text.
+    await p.setViewportSize({ width: 640, height: 720 });
+    const narrowGeom = await p.evaluate(() => {
+      const minimap = document.querySelector(".minimap")!.getBoundingClientRect();
+      const turn = document.querySelector(".thread article[data-turn]")!.getBoundingClientRect();
+      return { minimap, turn };
+    });
+    expect(narrowGeom.minimap.right).toBeLessThanOrEqual(narrowGeom.turn.left);
+    await p.setViewportSize({ width: 1280, height: 720 });
 
     // Move mouse away so preview closes before testing keyboard focus.
     await p.mouse.move(640, 420);
