@@ -518,7 +518,13 @@ export function Composer(p: {
     [feedbackText, setFeedbackText] = createSignal(""),
     [dialogPending, setDialogPending] = createSignal(false),
     [dialogError, setDialogError] = createSignal<string | null>(null),
-    [content, update] = createSignal("");
+    [content, update] = createSignal(""),
+    [composerVisuallyEmpty, setComposerVisuallyEmpty] = createSignal(
+      !initial.parts.some((part) =>
+        typeof part === "string" ? part.length > 0 : true,
+      ),
+    );
+  const CARET_ANCHOR_CHAR = "\u200B";
   const dialogIdPrefix =
     "composer-dialog-" + Math.random().toString(36).slice(2, 9);
 
@@ -905,6 +911,7 @@ export function Composer(p: {
         setSnapshotPreview(null);
       }
       e.remove();
+      stripStaleCaretAnchors();
       removeReference(id, r.uid);
       save();
     };
@@ -1703,7 +1710,7 @@ export function Composer(p: {
         n.nodeType === Node.TEXT_NODE ||
         (n instanceof HTMLElement && n.hasAttribute("data-composer-run"))
       ) {
-        const txt = n.textContent || "";
+        const txt = (n.textContent || "").replaceAll(CARET_ANCHOR_CHAR, "");
         if (txt.length === 0) return;
         if (afterCodeBlock) {
           if (!txt.startsWith("\n")) list.push("\n");
@@ -2030,7 +2037,7 @@ export function Composer(p: {
     const sel = getSelection();
     if (sel && sel.rangeCount > 0 && !sel.isCollapsed) return false;
     if (
-      !(el.textContent || "").length &&
+      !(el.textContent || "").replaceAll(CARET_ANCHOR_CHAR, "").length &&
       !el.querySelector(".chip, [data-composer-code-block]")
     )
       return true;
@@ -2146,6 +2153,83 @@ export function Composer(p: {
     persistHistoryStep();
     return true;
   }
+  function isElVisuallyEmpty(): boolean {
+    if (!el) return true;
+    if (el.querySelector(".chip, [data-composer-code-block]")) return false;
+    return (el.textContent || "").replaceAll(CARET_ANCHOR_CHAR, "").length === 0;
+  }
+  function stripStaleCaretAnchors() {
+    if (!el) return;
+    const sel = getSelection();
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    const toUpdate: Text[] = [];
+    let node: Text | null;
+    while ((node = walker.nextNode() as Text | null)) {
+      if (!node.data.includes(CARET_ANCHOR_CHAR)) continue;
+      const isPureAnchorAfterChip =
+        node.data === CARET_ANCHOR_CHAR &&
+        node.previousSibling instanceof HTMLElement &&
+        node.previousSibling.classList.contains("chip");
+      if (!isPureAnchorAfterChip) {
+        toUpdate.push(node);
+      }
+    }
+    if (!toUpdate.length) return;
+    let anchorNode = sel?.anchorNode ?? null;
+    let anchorOffset = sel?.anchorOffset ?? 0;
+    let focusNode = sel?.focusNode ?? null;
+    let focusOffset = sel?.focusOffset ?? 0;
+    let selAdjusted = false;
+    for (const tn of toUpdate) {
+      const before = tn.data;
+      const next = before.replaceAll(CARET_ANCHOR_CHAR, "");
+      if (anchorNode === tn) {
+        const prefix = before.slice(0, anchorOffset);
+        const removedBefore =
+          prefix.length - prefix.replaceAll(CARET_ANCHOR_CHAR, "").length;
+        anchorOffset = Math.max(0, anchorOffset - removedBefore);
+        selAdjusted = true;
+      }
+      if (focusNode === tn) {
+        const prefix = before.slice(0, focusOffset);
+        const removedBefore =
+          prefix.length - prefix.replaceAll(CARET_ANCHOR_CHAR, "").length;
+        focusOffset = Math.max(0, focusOffset - removedBefore);
+        selAdjusted = true;
+      }
+      if (next.length === 0) {
+        const parent = tn.parentNode;
+        const idx = parent
+          ? Array.prototype.indexOf.call(parent.childNodes, tn)
+          : -1;
+        if (parent && idx >= 0) {
+          if (anchorNode === tn) {
+            anchorNode = parent;
+            anchorOffset = idx;
+            selAdjusted = true;
+          }
+          if (focusNode === tn) {
+            focusNode = parent;
+            focusOffset = idx;
+            selAdjusted = true;
+          }
+        }
+        tn.remove();
+      } else {
+        tn.data = next;
+      }
+    }
+    if (selAdjusted && sel && anchorNode && focusNode) {
+      try {
+        sel.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+        if (sel.rangeCount > 0) {
+          range = sel.getRangeAt(0).cloneRange();
+        }
+      } catch {
+        // Ignore selection restoration errors on detached nodes.
+      }
+    }
+  }
   function syncContent(): DraftPayload {
     const stash = stashedForRecall();
     const failed = rejectedFirstPrompt();
@@ -2166,6 +2250,7 @@ export function Composer(p: {
         )
         .join(""),
     );
+    setComposerVisuallyEmpty(isElVisuallyEmpty());
     return value;
   }
   function save(expectedGeneration?: number) {
@@ -2209,6 +2294,7 @@ export function Composer(p: {
     pastes.clear();
     setImages([]);
     update("");
+    setComposerVisuallyEmpty(true);
   }
   function remember() {
     let sel = getSelection();
@@ -2261,7 +2347,7 @@ export function Composer(p: {
     range = r.cloneRange();
     el.scrollTop = prevScrollTop;
   }
-  function insertReferenceChipIntoDom(item: ReferenceItem) {
+  function insertReferenceChipIntoDom(item: ReferenceItem): Range {
     surface?.prepare();
     const prevScrollTop = el.scrollTop;
     const n = chip(item);
@@ -2276,12 +2362,42 @@ export function Composer(p: {
       r.selectNodeContents(el);
       r.collapse(false);
     }
+    if (
+      r.collapsed &&
+      r.startContainer.nodeType === Node.TEXT_NODE &&
+      (r.startContainer as Text).data === CARET_ANCHOR_CHAR
+    ) {
+      const prevAnchor = r.startContainer as Text;
+      r.setStartAfter(prevAnchor);
+      r.collapse(true);
+      prevAnchor.remove();
+    }
     r.deleteContents();
     r.insertNode(n);
-    r.setStartAfter(n);
-    r.collapse(true);
+    const next = n.nextSibling;
+    if (
+      next &&
+      next.nodeType === Node.TEXT_NODE &&
+      (next as Text).data.length > 0
+    ) {
+      const nextText = next as Text;
+      r.setStart(nextText, nextText.data === CARET_ANCHOR_CHAR ? 1 : 0);
+      r.collapse(true);
+    } else {
+      let anchor: Text;
+      if (next && next.nodeType === Node.TEXT_NODE) {
+        anchor = next as Text;
+        anchor.data = CARET_ANCHOR_CHAR;
+      } else {
+        anchor = document.createTextNode(CARET_ANCHOR_CHAR);
+        n.after(anchor);
+      }
+      r.setStart(anchor, anchor.data.length);
+      r.collapse(true);
+    }
     range = r.cloneRange();
     el.scrollTop = prevScrollTop;
+    return r;
   }
   function reconcileDomWithStoreRefs(
     storeRefs: ReferenceItem[],
@@ -2295,8 +2411,10 @@ export function Composer(p: {
       applyingHistory
     )
       return;
+    const prevScrollTop = el.scrollTop;
     syncingFromStore = true;
     let changed = false;
+    let insertedCaretRange: Range | null = null;
     try {
       const byUid = new Map<string, ReferenceItem>();
       for (const item of storeRefs) {
@@ -2321,9 +2439,12 @@ export function Composer(p: {
       });
       for (const item of storeRefs) {
         if (!seen.has(item.uid)) {
-          insertReferenceChipIntoDom(item);
+          insertedCaretRange = insertReferenceChipIntoDom(item);
           changed = true;
         }
+      }
+      if (changed) {
+        stripStaleCaretAnchors();
       }
     } finally {
       syncingFromStore = false;
@@ -2334,6 +2455,20 @@ export function Composer(p: {
       } else {
         syncContent();
       }
+    }
+    if (
+      shouldSave &&
+      insertedCaretRange &&
+      !el.closest("[hidden]") &&
+      insertedCaretRange.startContainer.isConnected &&
+      el.contains(insertedCaretRange.startContainer)
+    ) {
+      el.focus({ preventScroll: true });
+      const sel = getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(insertedCaretRange);
+      range = insertedCaretRange.cloneRange();
+      el.scrollTop = prevScrollTop;
     }
   }
   createEffect(() => {
@@ -5502,6 +5637,7 @@ export function Composer(p: {
             historyIdx = -1;
             createdRecallStashThisWalk = false;
           }
+          stripStaleCaretAnchors();
           save();
         }}
         onDrop={(e) => void handleDrop(e)}
@@ -5848,6 +5984,11 @@ export function Composer(p: {
           }
         }}
       />
+      <Show when={!composing() && composerVisuallyEmpty()}>
+        <div class="composer-placeholder" aria-hidden="true">
+          Message session… (@ to reference, / for commands)
+        </div>
+      </Show>
       </div>
       <SessionFooter
         view={p.view}

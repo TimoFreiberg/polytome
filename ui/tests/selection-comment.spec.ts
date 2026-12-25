@@ -1269,4 +1269,124 @@ test.describe("FR #12, #13, #14, #26: Selection comment popup & composer scroll"
     await expect(hoverPreview).toContainText("Alpha");
     await expect(hoverPreview).not.toContainText("TERMINAL_PREEXISTING_LINE");
   });
+
+  test("empty focused composer renders sibling placeholder without ::before and holds collapsed caret", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await setupMock(page);
+    await page.goto("/");
+
+    const composer = page.locator("[data-composer]");
+    const placeholder = page.locator(".composer-source > .composer-placeholder");
+    await expect(composer).toBeVisible();
+    await expect(placeholder).toBeVisible();
+    await expect(placeholder).toContainText("Message session");
+
+    await composer.click();
+    await expect(composer).toBeFocused();
+
+    const state = await composer.evaluate((el) => {
+      const beforeContent = getComputedStyle(el, "::before").content;
+      const sel = window.getSelection();
+      const inside =
+        !!sel &&
+        sel.rangeCount > 0 &&
+        (sel.anchorNode === el || (sel.anchorNode != null && el.contains(sel.anchorNode)));
+      return {
+        beforeContent,
+        childCount: el.childNodes.length,
+        isCollapsed: sel?.isCollapsed ?? false,
+        inside,
+      };
+    });
+    expect(state.beforeContent).toBe("none");
+    expect(state.childCount).toBe(0);
+    expect(state.isCollapsed).toBe(true);
+    expect(state.inside).toBe(true);
+
+    // Typing hides the sibling placeholder; deleting restores it.
+    await page.keyboard.type("Hi");
+    await expect(placeholder).toHaveCount(0);
+    await page.keyboard.press("Backspace");
+    await page.keyboard.press("Backspace");
+    await expect(placeholder).toBeVisible();
+  });
+
+  test("adding a comment chip via .pin focuses composer with collapsed caret after the chip", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await setupMock(page);
+    await page.goto("/");
+
+    const composer = page.locator("[data-composer]");
+    const placeholder = page.locator(".composer-source > .composer-placeholder");
+    await expect(composer).toBeVisible();
+    await expect(placeholder).toBeVisible();
+
+    await selectParagraphText(page, 0);
+    const pin = page.locator(".pin");
+    await expect(pin).toBeVisible();
+    await pin.getByRole("button", { name: "Comment" }).click();
+    const textarea = pin.getByLabel("Reference comment");
+    await expect(textarea).toBeFocused();
+    await textarea.fill("Check this wording");
+    await pin.getByRole("button", { name: "Add to draft" }).click();
+    await expect(pin).toHaveCount(0);
+    await expect(composer.locator(".chip")).toHaveCount(1);
+    await expect(placeholder).toHaveCount(0);
+
+    // Composer must immediately receive focus with a collapsed caret after the chip.
+    await expect(composer).toBeFocused();
+    const caretState = await composer.evaluate((el) => {
+      const chip = el.querySelector<HTMLElement>(".chip");
+      const sel = window.getSelection();
+      if (!chip || !sel || sel.rangeCount === 0) {
+        return { ok: false, reason: "missing chip or selection" };
+      }
+      const r = sel.getRangeAt(0);
+      const afterChip = document.createRange();
+      afterChip.setStartAfter(chip);
+      afterChip.collapse(true);
+      const cmp = r.compareBoundaryPoints(Range.START_TO_START, afterChip);
+      return {
+        ok: true,
+        isCollapsed: sel.isCollapsed,
+        insideComposer:
+          sel.anchorNode === el ||
+          (sel.anchorNode != null && el.contains(sel.anchorNode)),
+        isAtOrAfterChip: cmp >= 0,
+        anchorIsTextNode: sel.anchorNode?.nodeType === Node.TEXT_NODE,
+      };
+    });
+    expect(caretState).toEqual({
+      ok: true,
+      isCollapsed: true,
+      insideComposer: true,
+      isAtOrAfterChip: true,
+      anchorIsTextNode: true,
+    });
+
+    // Typing immediately without clicking composer inserts text after the chip with no stray ZWSP.
+    await page.keyboard.type("follow-up note");
+    const domAfterType = await composer.evaluate((el) => {
+      const chip = el.querySelector<HTMLElement>(".chip")!;
+      let before = "";
+      for (let n = el.firstChild; n && n !== chip; n = n.nextSibling) {
+        before += n.textContent || "";
+      }
+      let after = "";
+      for (let n = chip.nextSibling; n; n = n.nextSibling) {
+        after += n.textContent || "";
+      }
+      return { before, after };
+    });
+    expect(domAfterType.before).toBe("");
+    expect(domAfterType.after).toBe("follow-up note");
+  });
 });

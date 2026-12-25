@@ -3165,7 +3165,23 @@ article img {
   outline: none;
   cursor: text;
   color: var(--fg);
+  caret-color: var(--fg);
   font-size: calc(15px * var(--pt-font-scale, 1));
+}
+.composer-placeholder {
+  position: absolute;
+  top: 0;
+  left: 5px;
+  right: 5px;
+  font-family: var(--sans);
+  font-size: calc(15px * var(--pt-font-scale, 1));
+  line-height: inherit;
+  color: var(--mut);
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 [data-composer] :is(.cm-md-inline-code, .cm-md-code-block) {
   font-family: var(--mono);
@@ -3180,11 +3196,6 @@ article img {
 }
 .compose [data-composer]:has(.chip) {
   padding-bottom: 28px;
-}
-[data-composer]:empty:before {
-  content: "Message session… (@ to reference, / for commands)";
-  color: var(--mut);
-  pointer-events: none;
 }
 .compose .row {
   gap: 4px;
