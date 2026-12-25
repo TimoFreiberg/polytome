@@ -818,6 +818,7 @@ pub enum SystemNoticeKind {
     SystemReminder,
     SessionLifecycle,
     HistoryWarning,
+    HookWarning,
     UnknownLifecycle,
 }
 

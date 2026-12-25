@@ -32,8 +32,8 @@ use pt_wire::{
 };
 
 use crate::activity::{
-    classify_turn_outcome, summarize_systemic_failure, ActivityTransition, SessionActivityMachine,
-    TurnOutcomeClass,
+    classify_turn_outcome, is_generic_turn_failure_message, summarize_systemic_failure,
+    ActivityTransition, SessionActivityMachine, TurnOutcomeClass,
 };
 use crate::client::Fetched;
 use crate::evidence::{filter_contained_evidence, merge_reopened_evidence, ProjectContainment};
@@ -401,6 +401,8 @@ struct TurnTracker {
     last_assistant_emitted_ms: Option<i64>,
     ended_at_ms: Option<i64>,
     completion: TurnCompletionState,
+    last_error_message: Option<String>,
+    last_error_raw: Option<serde_json::Value>,
     has_outcome: bool,
     inferred_outcome: bool,
 }
@@ -430,6 +432,8 @@ impl TurnTracker {
                 started_at_ms: started,
                 phase: None,
             },
+            last_error_message: None,
+            last_error_raw: None,
             has_outcome: false,
             inferred_outcome: false,
         }
@@ -1425,6 +1429,7 @@ pub struct SessionReducer {
     scratch_mentions: ScratchMentions,
     dirty_turns: Vec<String>,
     markers: HashMap<String, LifecycleMarkerItem>,
+    hook_warning_counts: HashMap<String, u64>,
     anonymous_compaction_ids: HashMap<u64, String>,
     unknown_order: Vec<String>,
     unknown_by_id: HashMap<String, UnknownWireDiagnostic>,
@@ -1602,6 +1607,8 @@ fn completion_from_outcome(
     outcome: &str,
     superseded_by: Option<String>,
     duration_ms: Option<u64>,
+    prior_error_message: Option<&str>,
+    prior_error_raw: Option<&serde_json::Value>,
 ) -> TurnCompletionState {
     let lower = outcome.to_ascii_lowercase();
     match lower.as_str() {
@@ -1619,16 +1626,135 @@ fn completion_from_outcome(
             duration_ms,
             reason: Some(outcome.to_string()),
         },
-        "failed" | "error" | "errored" => TurnCompletionState::Failed {
-            duration_ms,
-            error_message: outcome.to_string(),
-            raw: None,
-        },
+        "failed" | "error" | "errored" => {
+            let detailed = prior_error_message
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            TurnCompletionState::Failed {
+                duration_ms,
+                error_message: detailed
+                    .map(str::to_string)
+                    .unwrap_or_else(|| outcome.to_string()),
+                raw: if detailed.is_some() {
+                    prior_error_raw.cloned()
+                } else {
+                    None
+                },
+            }
+        }
         _ => TurnCompletionState::Failed {
             duration_ms,
             error_message: format!("turn outcome: {outcome}"),
             raw: Some(serde_json::json!({ "outcome": outcome })),
         },
+    }
+}
+
+fn format_model_error(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                value.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let detail = ["message", "reason", "error", "detail", "summary"]
+                .iter()
+                .find_map(|key| {
+                    map.get(*key)
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            let kind = ["type", "kind", "code", "name", "state"]
+                .iter()
+                .find_map(|key| {
+                    map.get(*key)
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            match (kind, detail) {
+                (Some(k), Some(d)) if !d.contains(k) => format!("{k}: {d}"),
+                (_, Some(d)) => d.to_string(),
+                (Some(k), None) if map.len() == 1 => k.to_string(),
+                (None, None) if map.len() == 1 => {
+                    if let Some((k, serde_json::Value::String(v))) = map.iter().next() {
+                        let trimmed = v.trim();
+                        if !trimmed.is_empty() {
+                            return format!("{k}: {trimmed}");
+                        }
+                    }
+                    value.to_string()
+                }
+                _ => value.to_string(),
+            }
+        }
+        _ => value.to_string(),
+    }
+}
+
+fn is_blocking_or_error_hook(event: &pt_wire::HookFiredDaemonEvent) -> bool {
+    if event
+        .pre_model_block
+        .as_ref()
+        .is_some_and(|v| !v.is_null())
+    {
+        return true;
+    }
+    let outcome = event.outcome.trim().to_ascii_lowercase();
+    matches!(
+        outcome.as_str(),
+        "block"
+            | "blocked"
+            | "pre_model_block"
+            | "deny"
+            | "denied"
+            | "reject"
+            | "rejected"
+            | "error"
+            | "errored"
+            | "fail"
+            | "failed"
+            | "failure"
+            | "timeout"
+            | "timed_out"
+            | "abort"
+            | "aborted"
+    ) || outcome.contains("block")
+        || outcome.contains("error")
+        || outcome.contains("fail")
+        || outcome.contains("deny")
+        || outcome.contains("timeout")
+}
+
+fn extract_hook_block_reason(event: &pt_wire::HookFiredDaemonEvent) -> Option<String> {
+    if let Some(block) = event.pre_model_block.as_ref().filter(|v| !v.is_null()) {
+        let formatted = format_model_error(block);
+        let trimmed = formatted.trim();
+        if !trimmed.is_empty() && trimmed != "{}" {
+            return Some(trimmed.to_string());
+        }
+    }
+    event
+        .additional_context
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn truncate_single_line(text: &str, max_chars: usize) -> String {
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
     }
 }
 
@@ -2562,6 +2688,7 @@ impl SessionReducer {
             scratch_mentions: ScratchMentions::default(),
             dirty_turns: Vec::new(),
             markers: HashMap::new(),
+            hook_warning_counts: HashMap::new(),
             anonymous_compaction_ids: HashMap::new(),
             unknown_order: Vec::new(),
             unknown_by_id: HashMap::new(),
@@ -3649,6 +3776,7 @@ impl SessionReducer {
                 TranscriptSlot::Marker(marker_id) => {
                     if marker_id != "history-evicted" {
                         self.markers.remove(&marker_id);
+                        self.hook_warning_counts.remove(&marker_id);
                     }
                 }
                 TranscriptSlot::Unknown(_) => {}
@@ -3932,6 +4060,7 @@ impl SessionReducer {
         self.evicted_turns.clear();
         self.evicted_turn_count = 0;
         let previous_markers = std::mem::take(&mut self.markers);
+        self.hook_warning_counts.clear();
         self.history_seen.clear();
         self.history_item_fingerprints.clear();
         self.history_item_count = 0;
@@ -3993,9 +4122,17 @@ impl SessionReducer {
         for item in &history_items {
             let _ = self.apply_history_item(item, false, false);
             if let PublicHistoryBodyV1::TurnOutcomeV1(body) = &item.body {
+                let detail = self.turns.get(&body.prompt_id).and_then(|t| match &t.completion {
+                    TurnCompletionState::Failed { error_message, .. }
+                        if !is_generic_turn_failure_message(error_message) =>
+                    {
+                        Some(error_message.as_str())
+                    }
+                    _ => None,
+                });
                 confirmed_outcomes.push((
                     body.prompt_id.clone(),
-                    classify_turn_outcome(&body.outcome, None),
+                    classify_turn_outcome(&body.outcome, detail),
                 ));
             }
         }
@@ -4607,6 +4744,106 @@ impl SessionReducer {
         }
     }
 
+    fn record_hook_fired(&mut self, event: &pt_wire::HookFiredDaemonEvent) -> Vec<BridgeEvent> {
+        if event.subagent_handle.is_some() || !is_blocking_or_error_hook(event) {
+            return Vec::new();
+        }
+        let turn_scope = self
+            .activity_machine
+            .active_turn_id()
+            .or_else(|| self.activity_machine.pending_outcome_turn_id())
+            .map(str::to_string)
+            .or_else(|| {
+                self.sync
+                    .as_ref()
+                    .and_then(|s| s.turn.as_ref())
+                    .and_then(|t| t.prompt_id.clone())
+            })
+            .or_else(|| self.latest_main_turn().and_then(|(_, pid)| pid));
+        let reason = extract_hook_block_reason(event);
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        turn_scope.as_deref().unwrap_or("").hash(&mut hasher);
+        event.hook_name.hash(&mut hasher);
+        event.event_type.hash(&mut hasher);
+        event.outcome.hash(&mut hasher);
+        reason.as_deref().unwrap_or("").hash(&mut hasher);
+        let marker_id = format!("hook-warning-{:016x}", hasher.finish());
+
+        let count = {
+            let entry = self.hook_warning_counts.entry(marker_id.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+
+        let hook_name = event.hook_name.trim();
+        let hook_name = if hook_name.is_empty() {
+            "unknown"
+        } else {
+            hook_name
+        };
+        let event_type = event.event_type.trim();
+        let is_block = event
+            .pre_model_block
+            .as_ref()
+            .is_some_and(|v| !v.is_null())
+            || event.outcome.to_ascii_lowercase().contains("block");
+        let prefix = if is_block {
+            if event_type.is_empty() {
+                format!("Hook '{hook_name}' blocked")
+            } else {
+                format!("Hook '{hook_name}' blocked ({event_type})")
+            }
+        } else {
+            let outcome = event.outcome.trim();
+            let outcome = if outcome.is_empty() { "error" } else { outcome };
+            if event_type.is_empty() {
+                format!("Hook '{hook_name}' {outcome}")
+            } else {
+                format!("Hook '{hook_name}' {outcome} ({event_type})")
+            }
+        };
+        let base_label = match reason.as_deref() {
+            Some(r) => format!("{prefix}: {}", truncate_single_line(r, 140)),
+            None => prefix,
+        };
+        let label = if count > 1 {
+            format!("{base_label} (×{count})")
+        } else {
+            base_label
+        };
+
+        let marker = LifecycleMarkerItem {
+            id: marker_id.clone(),
+            compaction: None,
+            marker_type: LifecycleMarkerType::SystemNotice,
+            notice_kind: Some(SystemNoticeKind::HookWarning),
+            rewind_target_id: turn_scope,
+            label,
+            detail: Some(serde_json::json!({
+                "kind": "hook_warning",
+                "hook_name": event.hook_name,
+                "event_type": event.event_type,
+                "outcome": event.outcome,
+                "count": count,
+                "pre_model_block": event.pre_model_block,
+                "additional_context": event.additional_context,
+            })),
+        };
+
+        if self.markers.contains_key(&marker_id) {
+            self.markers.insert(marker_id, marker.clone());
+            let mut events = self.flush_dirty_turns();
+            events.push(BridgeEvent::SessionTranscriptAppended {
+                session_key: self.metadata.session_key.clone(),
+                items: vec![TranscriptItem::LifecycleMarker(marker)],
+            });
+            events
+        } else {
+            self.add_marker(marker_id, marker, true)
+        }
+    }
+
     // ------------------------------------------------------------------
     // History projection
     // ------------------------------------------------------------------
@@ -4793,16 +5030,58 @@ impl SessionReducer {
                 let ended_ms = parse_rfc3339_ms(&body.ended_at).or(emitted_ms);
                 let start_hint = parse_uuid_v7_ms(&turn_id);
                 let completed = is_completed_outcome(&body.outcome);
-                let turn = self.ensure_turn(&turn_id, start_hint);
-                turn.close_all_open_text_blocks();
-                turn.clear_active_thinking();
-                turn.prompt_id = Some(turn_id.clone());
-                let duration_ms = turn.duration_ms(ended_ms);
-                turn.ended_at_ms = ended_ms;
-                turn.completion =
-                    completion_from_outcome(&body.outcome, body.superseded_by.clone(), duration_ms);
-                turn.inferred_outcome = false;
-                turn.has_outcome = true;
+                let preserved_error = match self.preserved_non_success_outcomes.get(&turn_id) {
+                    Some(TurnCompletionState::Failed {
+                        error_message,
+                        raw,
+                        ..
+                    }) => Some((error_message.clone(), raw.clone())),
+                    _ => None,
+                };
+                let activity_error = self
+                    .activity_machine
+                    .turn_error_for(&turn_id)
+                    .map(str::to_string);
+                let detail_for_activity;
+                {
+                    let turn = self.ensure_turn(&turn_id, start_hint);
+                    turn.close_all_open_text_blocks();
+                    turn.clear_active_thinking();
+                    turn.prompt_id = Some(turn_id.clone());
+                    let duration_ms = turn.duration_ms(ended_ms);
+                    turn.ended_at_ms = ended_ms;
+                    let (prior_msg, prior_raw) = if let Some(msg) = turn.last_error_message.clone()
+                    {
+                        (Some(msg), turn.last_error_raw.clone())
+                    } else if let Some((msg, raw)) = preserved_error {
+                        (Some(msg), raw)
+                    } else if let Some(msg) = activity_error {
+                        (Some(msg), None)
+                    } else {
+                        (None, None)
+                    };
+                    turn.completion = completion_from_outcome(
+                        &body.outcome,
+                        body.superseded_by.clone(),
+                        duration_ms,
+                        prior_msg.as_deref(),
+                        prior_raw.as_ref(),
+                    );
+                    if !matches!(turn.completion, TurnCompletionState::Failed { .. }) {
+                        turn.last_error_message = None;
+                        turn.last_error_raw = None;
+                    }
+                    detail_for_activity = match &turn.completion {
+                        TurnCompletionState::Failed { error_message, .. }
+                            if !is_generic_turn_failure_message(error_message) =>
+                        {
+                            Some(error_message.clone())
+                        }
+                        _ => None,
+                    };
+                    turn.inferred_outcome = false;
+                    turn.has_outcome = true;
+                }
                 self.preserved_non_success_outcomes.remove(&turn_id);
                 self.activity_machine.clear_non_success_outcome(&turn_id);
                 if mark_warm_on_complete && completed {
@@ -4811,7 +5090,10 @@ impl SessionReducer {
                 if emit {
                     self.activity_machine.apply(ActivityTransition::TurnOutcome {
                         turn_id: turn_id.clone(),
-                        outcome: classify_turn_outcome(&body.outcome, None),
+                        outcome: classify_turn_outcome(
+                            &body.outcome,
+                            detail_for_activity.as_deref(),
+                        ),
                     });
                     events.extend(self.turn_delta_events(&turn_id));
                     events
@@ -5561,7 +5843,12 @@ impl SessionReducer {
                 events.extend(self.flush_dirty_turns());
                 let ended_ms = parse_rfc3339_ms(&event.ended_at).unwrap_or(event_ms);
                 let completed = is_completed_outcome(&event.outcome);
+                let activity_error = self
+                    .activity_machine
+                    .turn_error_for(&event.prompt_id)
+                    .map(str::to_string);
                 let completion;
+                let detail_for_activity;
                 {
                     let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
                     turn.close_all_open_text_blocks();
@@ -5569,11 +5856,27 @@ impl SessionReducer {
                     turn.prompt_id = Some(event.prompt_id.clone());
                     let duration_ms = turn.duration_ms(Some(ended_ms));
                     turn.ended_at_ms = Some(ended_ms);
+                    let prior_msg = turn.last_error_message.clone().or(activity_error);
+                    let prior_raw = turn.last_error_raw.clone();
                     completion = completion_from_outcome(
                         &event.outcome,
                         event.superseded_by.clone(),
                         duration_ms,
+                        prior_msg.as_deref(),
+                        prior_raw.as_ref(),
                     );
+                    if !matches!(completion, TurnCompletionState::Failed { .. }) {
+                        turn.last_error_message = None;
+                        turn.last_error_raw = None;
+                    }
+                    detail_for_activity = match &completion {
+                        TurnCompletionState::Failed { error_message, .. }
+                            if !is_generic_turn_failure_message(error_message) =>
+                        {
+                            Some(error_message.clone())
+                        }
+                        _ => None,
+                    };
                     turn.completion = completion.clone();
                     turn.inferred_outcome = false;
                     turn.has_outcome = true;
@@ -5593,7 +5896,7 @@ impl SessionReducer {
                 }
                 self.activity_machine.apply(ActivityTransition::TurnOutcome {
                     turn_id: event.prompt_id.clone(),
-                    outcome: classify_turn_outcome(&event.outcome, None),
+                    outcome: classify_turn_outcome(&event.outcome, detail_for_activity.as_deref()),
                 });
                 events.extend(self.turn_delta_events(&event.prompt_id));
             }
@@ -5663,10 +5966,13 @@ impl SessionReducer {
                         turn.prompt_id = Some(event.prompt_id.clone());
                         let duration_ms = turn.duration_ms(Some(event_ms));
                         turn.ended_at_ms = Some(event_ms);
+                        let raw = serde_json::to_value(event).ok();
+                        turn.last_error_message = Some(event.reason.clone());
+                        turn.last_error_raw = raw.clone();
                         completion = TurnCompletionState::Failed {
                             duration_ms,
                             error_message: event.reason.clone(),
-                            raw: serde_json::to_value(event).ok(),
+                            raw,
                         };
                         turn.completion = completion.clone();
                         turn.inferred_outcome = false;
@@ -5736,13 +6042,40 @@ impl SessionReducer {
             }
             DaemonEvent::ModelError(event) => {
                 if event.subagent_handle.is_none() {
-                    let message = value_to_string(&event.error)
-                        .unwrap_or_else(|| event.error.to_string());
+                    let message = format_model_error(&event.error);
                     let turn_id = (!event.prompt_id.is_empty()).then(|| event.prompt_id.clone());
-                    self.activity_machine
-                        .apply(ActivityTransition::TurnError { turn_id, message });
+                    let target_turn_id = turn_id
+                        .clone()
+                        .or_else(|| self.activity_machine.active_turn_id().map(str::to_string))
+                        .or_else(|| {
+                            self.activity_machine
+                                .pending_outcome_turn_id()
+                                .map(str::to_string)
+                        });
+                    self.activity_machine.apply(ActivityTransition::TurnError {
+                        turn_id,
+                        message: message.clone(),
+                    });
+                    if let Some(tid) = target_turn_id.as_deref() {
+                        if !self.activity_machine.is_turn_finalized(tid)
+                            && self
+                                .activity_machine
+                                .active_turn_id()
+                                .is_none_or(|active| active == tid)
+                        {
+                            if let Some(turn) = self.turns.get_mut(tid) {
+                                if !turn.has_outcome {
+                                    turn.last_error_message = Some(message);
+                                    turn.last_error_raw = Some(event.error.clone());
+                                }
+                            }
+                        }
+                    }
                     events.extend(self.flush_dirty_turns());
                 }
+            }
+            DaemonEvent::HookFired(event) => {
+                events.extend(self.record_hook_fired(event));
             }
             DaemonEvent::Interrogative(_) | DaemonEvent::AskUserQuestion(_) => {
                 if let Some(pending) =
@@ -12033,5 +12366,272 @@ mod tests {
             .expect("truncated");
         assert_eq!(truncated.marker_type, LifecycleMarkerType::SystemNotice);
         assert_eq!(truncated.notice_kind, Some(SystemNoticeKind::HistoryWarning));
+    }
+
+    #[test]
+    fn model_error_preserved_across_generic_errored_turn_outcome_and_isolated_per_turn() {
+        let mut r = test_reducer();
+        r.replace_baseline(
+            make_idle_baseline(0, serde_json::Value::Null),
+            SnapshotReplaceReason::Initial,
+        );
+
+        // Turn 1: ModelError followed by generic TurnOutcomeV1 { outcome: "errored" }.
+        send_sync_turn_started(&mut r, "2", 1, "t1");
+        send_daemon(
+            &mut r,
+            DaemonEvent::ModelError(pt_wire::ModelErrorDaemonEvent {
+                prompt_id: "t1".into(),
+                error: serde_json::json!({
+                    "type": "IterationCapReached",
+                    "message": "pre_model_turn hook 'guard' blocked 25 times"
+                }),
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        assert!(r.activity().turn_in_flight);
+        assert_eq!(
+            r.activity().error_domains.turn.as_deref(),
+            Some("IterationCapReached: pre_model_turn hook 'guard' blocked 25 times")
+        );
+
+        send_daemon(
+            &mut r,
+            DaemonEvent::TurnOutcomeV1(pt_wire::TurnOutcomeV1DaemonEvent {
+                prompt_id: "t1".into(),
+                outcome: "errored".into(),
+                superseded_by: None,
+                ended_at: "2026-12-20T12:00:05Z".into(),
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        assert!(!r.activity().turn_in_flight);
+        assert_eq!(
+            r.activity().error_domains.turn.as_deref(),
+            Some("IterationCapReached: pre_model_turn hook 'guard' blocked 25 times")
+        );
+        match &get_turn(&r, "t1").completion {
+            TurnCompletionState::Failed {
+                error_message, raw, ..
+            } => {
+                assert_eq!(
+                    error_message,
+                    "IterationCapReached: pre_model_turn hook 'guard' blocked 25 times"
+                );
+                assert!(raw.is_some());
+            }
+            other => panic!("expected Failed completion for t1, got {other:?}"),
+        }
+
+        // Turn 2: fails with generic TurnOutcomeV1 and NO ModelError; must NOT inherit t1's error.
+        send_sync_turn_started(&mut r, "3", 2, "t2");
+        assert_eq!(r.activity().error_domains.turn, None);
+        send_daemon(
+            &mut r,
+            DaemonEvent::TurnOutcomeV1(pt_wire::TurnOutcomeV1DaemonEvent {
+                prompt_id: "t2".into(),
+                outcome: "errored".into(),
+                superseded_by: None,
+                ended_at: "2026-12-20T12:00:10Z".into(),
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        assert_eq!(
+            r.activity().error_domains.turn.as_deref(),
+            Some("Turn errored")
+        );
+        match &get_turn(&r, "t2").completion {
+            TurnCompletionState::Failed {
+                error_message, raw, ..
+            } => {
+                assert_eq!(error_message, "errored");
+                assert_eq!(raw, &None);
+            }
+            other => panic!("expected generic Failed completion for t2, got {other:?}"),
+        }
+
+        // Turn 3: HarnessError followed by generic TurnOutcomeV1 preserves HarnessError reason.
+        send_sync_turn_started(&mut r, "4", 3, "t3");
+        send_daemon(
+            &mut r,
+            DaemonEvent::HarnessError(pt_wire::HarnessErrorDaemonEvent {
+                prompt_id: "t3".into(),
+                reason: "hook runner crashed".into(),
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        send_daemon(
+            &mut r,
+            DaemonEvent::TurnOutcomeV1(pt_wire::TurnOutcomeV1DaemonEvent {
+                prompt_id: "t3".into(),
+                outcome: "errored".into(),
+                superseded_by: None,
+                ended_at: "2026-12-20T12:00:15Z".into(),
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        assert_eq!(
+            r.activity().error_domains.turn.as_deref(),
+            Some("hook runner crashed")
+        );
+        match &get_turn(&r, "t3").completion {
+            TurnCompletionState::Failed { error_message, .. } => {
+                assert_eq!(error_message, "hook runner crashed");
+            }
+            other => panic!("expected HarnessError Failed completion for t3, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hook_fired_surfaces_blocking_and_errored_hooks_coalesced_per_turn() {
+        let mut r = test_reducer();
+        r.replace_baseline(
+            make_idle_baseline(0, serde_json::Value::Null),
+            SnapshotReplaceReason::Initial,
+        );
+        send_sync_turn_started(&mut r, "2", 1, "t1");
+
+        // Routine non-blocking hook fire must not spam the transcript.
+        send_daemon(
+            &mut r,
+            DaemonEvent::HookFired(pt_wire::HookFiredDaemonEvent {
+                hook_name: "audit".into(),
+                event_type: "pre_model_turn".into(),
+                outcome: "allow".into(),
+                pre_model_block: None,
+                additional_context: None,
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        // Subagent-scoped blocking hook fire must be ignored for the main transcript.
+        send_daemon(
+            &mut r,
+            DaemonEvent::HookFired(pt_wire::HookFiredDaemonEvent {
+                hook_name: "guard".into(),
+                event_type: "pre_model_turn".into(),
+                outcome: "blocked".into(),
+                pre_model_block: Some(serde_json::json!({ "reason": "subagent blocked" })),
+                additional_context: None,
+                subagent_handle: Some("sub-1".into()),
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        let snap = r.snapshot();
+        assert!(
+            !snap
+                .transcript
+                .iter()
+                .any(|item| matches!(item, TranscriptItem::LifecycleMarker(_))),
+            "routine and subagent HookFired events must not emit main transcript markers"
+        );
+
+        // Repeated identical pre_model_block events in t1 coalesce into one marker with ×N.
+        for _ in 0..5 {
+            send_daemon(
+                &mut r,
+                DaemonEvent::HookFired(pt_wire::HookFiredDaemonEvent {
+                    hook_name: "guard".into(),
+                    event_type: "pre_model_turn".into(),
+                    outcome: "blocked".into(),
+                    pre_model_block: Some(serde_json::json!({
+                        "reason": "missing required approval token"
+                    })),
+                    additional_context: None,
+                    subagent_handle: None,
+                    unknown_fields: BTreeMap::new(),
+                }),
+            );
+        }
+
+        // Distinct errored hook in t1 produces a second marker.
+        send_daemon(
+            &mut r,
+            DaemonEvent::HookFired(pt_wire::HookFiredDaemonEvent {
+                hook_name: "lint-hook".into(),
+                event_type: "post_tool_use".into(),
+                outcome: "error".into(),
+                pre_model_block: None,
+                additional_context: Some("exit code 1".into()),
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+
+        let snap = r.snapshot();
+        let hook_markers: Vec<&LifecycleMarkerItem> = snap
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::LifecycleMarker(m)
+                    if m.notice_kind == Some(SystemNoticeKind::HookWarning) =>
+                {
+                    Some(m)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hook_markers.len(), 2);
+        assert_eq!(hook_markers[0].marker_type, LifecycleMarkerType::SystemNotice);
+        assert_eq!(hook_markers[0].rewind_target_id.as_deref(), Some("t1"));
+        assert_eq!(
+            hook_markers[0].label,
+            "Hook 'guard' blocked (pre_model_turn): missing required approval token (×5)"
+        );
+        assert_eq!(hook_markers[0].detail.as_ref().unwrap()["count"], 5);
+        assert_eq!(
+            hook_markers[1].label,
+            "Hook 'lint-hook' error (post_tool_use): exit code 1"
+        );
+        assert_eq!(hook_markers[1].detail.as_ref().unwrap()["count"], 1);
+
+        // Starting a fresh turn t2 creates a separate marker instead of merging into t1's.
+        send_daemon(
+            &mut r,
+            DaemonEvent::TurnOutcomeV1(pt_wire::TurnOutcomeV1DaemonEvent {
+                prompt_id: "t1".into(),
+                outcome: "errored".into(),
+                superseded_by: None,
+                ended_at: "2026-12-20T12:00:05Z".into(),
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        send_sync_turn_started(&mut r, "3", 2, "t2");
+        send_daemon(
+            &mut r,
+            DaemonEvent::HookFired(pt_wire::HookFiredDaemonEvent {
+                hook_name: "guard".into(),
+                event_type: "pre_model_turn".into(),
+                outcome: "blocked".into(),
+                pre_model_block: Some(serde_json::json!({
+                    "reason": "missing required approval token"
+                })),
+                additional_context: None,
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        let snap2 = r.snapshot();
+        let hook_markers2: Vec<&LifecycleMarkerItem> = snap2
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::LifecycleMarker(m)
+                    if m.notice_kind == Some(SystemNoticeKind::HookWarning) =>
+                {
+                    Some(m)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hook_markers2.len(), 3);
+        assert_eq!(hook_markers2[2].rewind_target_id.as_deref(), Some("t2"));
+        assert_eq!(
+            hook_markers2[2].label,
+            "Hook 'guard' blocked (pre_model_turn): missing required approval token"
+        );
+        assert_eq!(hook_markers2[2].detail.as_ref().unwrap()["count"], 1);
     }
 }

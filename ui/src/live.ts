@@ -670,7 +670,31 @@ export function createSessionViewsStore(opts?: {
       }
       case "session_transcript_appended": {
         set(id, "transcript", (t) => {
-          if (!isReplayAfterSnapshot) return [...t, ...e.items];
+          if (!isReplayAfterSnapshot) {
+            let next = t;
+            let copied = false;
+            const appended: TranscriptItem[] = [];
+            for (const item of e.items) {
+              if (item.kind === "lifecycle_marker") {
+                const existingIdx = next.findIndex(
+                  (existing) =>
+                    existing.kind === "lifecycle_marker" &&
+                    existing.id === item.id,
+                );
+                if (existingIdx >= 0) {
+                  if (!copied) {
+                    next = [...next];
+                    copied = true;
+                  }
+                  next[existingIdx] = item;
+                  continue;
+                }
+              }
+              appended.push(item);
+            }
+            if (appended.length === 0) return copied ? next : t;
+            return [...next, ...appended];
+          }
           const seen = new Set(t.map(transcriptItemIdentity));
           let hasAnonymousQueued = t.some(isAnonymousQueuedCompaction);
           const fresh: TranscriptItem[] = [];

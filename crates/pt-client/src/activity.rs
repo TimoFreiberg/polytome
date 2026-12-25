@@ -36,6 +36,15 @@ pub fn classify_turn_outcome(outcome: &str, detail: Option<&str>) -> TurnOutcome
     }
 }
 
+/// Returns `true` when a failure message is only a generic outcome label (such as
+/// `"errored"` or `"Turn failed"`) with no specific error detail.
+pub fn is_generic_turn_failure_message(message: &str) -> bool {
+    matches!(
+        message.trim().to_ascii_lowercase().as_str(),
+        "" | "error" | "errored" | "failed" | "turn error" | "turn errored" | "turn failed"
+    )
+}
+
 /// Extract a short human-readable summary from `SessionStateSnapshot.systemic_failure`.
 pub fn summarize_systemic_failure(value: &Value) -> Option<String> {
     if value.is_null() {
@@ -192,6 +201,7 @@ pub struct SessionActivityMachine {
     read: SessionReadState,
     acknowledged_error: Option<String>,
     errors: SessionErrorDomains,
+    turn_error_turn_id: Option<String>,
 }
 
 impl SessionActivityMachine {
@@ -246,6 +256,44 @@ impl SessionActivityMachine {
 
     pub fn non_success_turn_outcome(&self, turn_id: &str) -> Option<&TurnOutcomeClass> {
         self.non_success_turn_outcomes.get(turn_id)
+    }
+
+    /// Return the currently recorded turn error message if it belongs to `turn_id`.
+    pub fn turn_error_for(&self, turn_id: &str) -> Option<&str> {
+        if self.turn_error_turn_id.as_deref() == Some(turn_id) {
+            self.errors.turn.as_deref()
+        } else {
+            None
+        }
+    }
+
+    fn resolve_failed_outcome(
+        &self,
+        turn_id: &str,
+        outcome: TurnOutcomeClass,
+        had_anonymous_activity: bool,
+    ) -> TurnOutcomeClass {
+        match outcome {
+            TurnOutcomeClass::Failed { message } if is_generic_turn_failure_message(&message) => {
+                let same_turn = self.turn_error_turn_id.as_deref() == Some(turn_id)
+                    || (self.turn_error_turn_id.is_none() && had_anonymous_activity);
+                if same_turn {
+                    if let Some(existing) = self
+                        .errors
+                        .turn
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !is_generic_turn_failure_message(s))
+                    {
+                        return TurnOutcomeClass::Failed {
+                            message: existing.to_string(),
+                        };
+                    }
+                }
+                TurnOutcomeClass::Failed { message }
+            }
+            other => other,
+        }
     }
 
     pub fn record_non_success_outcome(&mut self, turn_id: &str, outcome: TurnOutcomeClass) {
@@ -329,23 +377,41 @@ impl SessionActivityMachine {
             TurnOutcomeClass::Failed { .. } => TurnResult::Failed,
             TurnOutcomeClass::Cancelled => TurnResult::Cancelled,
         };
-        self.read.observe(&(turn_id, result));
+        self.read.observe(&(turn_id.clone(), result));
         self.outcome_revision = self.outcome_revision.saturating_add(1);
         self.cancel_requested = false;
         match outcome {
             TurnOutcomeClass::Completed | TurnOutcomeClass::Cancelled => {
                 self.errors.clear(SessionErrorDomain::Turn);
+                self.turn_error_turn_id = None;
                 if self.errors.primary_error().is_none() {
                     self.acknowledged_error = None;
                 }
             }
             TurnOutcomeClass::Failed { message } => {
-                let msg = if message.trim().is_empty() {
+                let msg = if is_generic_turn_failure_message(&message)
+                    && self.turn_error_turn_id.as_deref() == Some(turn_id.as_str())
+                {
+                    self.errors
+                        .turn
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !is_generic_turn_failure_message(s))
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            if message.trim().is_empty() {
+                                "Turn failed".to_string()
+                            } else {
+                                message
+                            }
+                        })
+                } else if message.trim().is_empty() {
                     "Turn failed".to_string()
                 } else {
                     message
                 };
                 self.errors.set(SessionErrorDomain::Turn, Some(msg));
+                self.turn_error_turn_id = Some(turn_id);
                 self.acknowledged_error = None;
             }
         }
@@ -458,6 +524,7 @@ pub fn apply_activity_transition(
             machine.inferred_finalized_turns.clear();
             machine.non_success_turn_outcomes.clear();
             machine.errors.turn = None;
+            machine.turn_error_turn_id = None;
             machine.errors.history = None;
             machine.errors.jobs = None;
             machine.errors.resync = None;
@@ -562,6 +629,7 @@ pub fn apply_activity_transition(
                     machine.cancel_requested = false;
                     machine.inferred_finalized_turns.clear();
                     machine.errors.clear(SessionErrorDomain::Turn);
+                    machine.turn_error_turn_id = None;
                     machine.acknowledged_error = None;
                 }
             } else if effective_anonymous_in_flight {
@@ -574,6 +642,7 @@ pub fn apply_activity_transition(
                     machine.cancel_requested = false;
                     machine.inferred_finalized_turns.clear();
                     machine.errors.clear(SessionErrorDomain::Turn);
+                    machine.turn_error_turn_id = None;
                     machine.acknowledged_error = None;
                 } else {
                     machine.active_turn_id = None;
@@ -639,11 +708,14 @@ pub fn apply_activity_transition(
             }
             let identifying_anonymous = machine.has_anonymous_activity();
             machine.register_turn(&turn_id);
-            machine.active_turn_id = Some(turn_id);
+            machine.active_turn_id = Some(turn_id.clone());
             machine.anonymous_turn_in_flight = false;
             machine.pending_outcome_turn_id = None;
             machine.pending_outcome_anonymous = false;
             if identifying_anonymous {
+                if machine.turn_error_turn_id.is_none() && machine.errors.turn.is_some() {
+                    machine.turn_error_turn_id = Some(turn_id);
+                }
                 return *machine != before;
             }
             machine.cancel_requested = false;
@@ -651,6 +723,7 @@ pub fn apply_activity_transition(
             // New turn retires ONLY the previous turn's error;
             // non-turn error domains (history, jobs, resync, systemic) are preserved.
             machine.errors.clear(SessionErrorDomain::Turn);
+            machine.turn_error_turn_id = None;
             machine.acknowledged_error = None;
         }
 
@@ -665,6 +738,7 @@ pub fn apply_activity_transition(
             machine.pending_outcome_turn_id = None;
             machine.pending_outcome_anonymous = false;
             machine.errors.clear(SessionErrorDomain::Turn);
+            machine.turn_error_turn_id = None;
             machine.acknowledged_error = None;
         }
 
@@ -678,9 +752,10 @@ pub fn apply_activity_transition(
                 if machine.is_strictly_older_turn(&turn_id) || machine.turn_in_flight() {
                     return false;
                 }
-                machine.record_non_success_outcome(&turn_id, outcome.clone());
-                if inferred_outcome != outcome {
-                    machine.finish_turn(turn_id, outcome);
+                let resolved = machine.resolve_failed_outcome(&turn_id, outcome, false);
+                machine.record_non_success_outcome(&turn_id, resolved.clone());
+                if inferred_outcome != resolved {
+                    machine.finish_turn(turn_id, resolved);
                     return true;
                 }
                 return false;
@@ -704,6 +779,9 @@ pub fn apply_activity_transition(
                 return false;
             }
 
+            let had_anonymous = machine.has_anonymous_activity();
+            let outcome = machine.resolve_failed_outcome(&turn_id, outcome, had_anonymous);
+
             machine.register_turn(&turn_id);
             machine.finalized_turns.insert(turn_id.clone());
             if machine.active_turn_id.as_deref() == Some(turn_id.as_str()) {
@@ -725,7 +803,7 @@ pub fn apply_activity_transition(
         }
 
         ActivityTransition::TurnError { turn_id, message } => {
-            match turn_id.filter(|id| !id.is_empty()) {
+            let resolved_turn_id = match turn_id.filter(|id| !id.is_empty()) {
                 Some(id) => {
                     if machine.finalized_turns.contains(&id)
                         || machine.is_strictly_older_turn(&id)
@@ -742,14 +820,20 @@ pub fn apply_activity_transition(
                     if !matches_active_or_pending {
                         return false;
                     }
+                    Some(id)
                 }
                 None => {
                     if !machine.turn_in_flight() {
                         return false;
                     }
+                    machine
+                        .active_turn_id
+                        .clone()
+                        .or_else(|| machine.pending_outcome_turn_id.clone())
                 }
-            }
+            };
             machine.errors.set(SessionErrorDomain::Turn, Some(message));
+            machine.turn_error_turn_id = resolved_turn_id;
             machine.reconcile_acknowledgement();
         }
 
@@ -764,6 +848,16 @@ pub fn apply_activity_transition(
         }
 
         ActivityTransition::SetDomainError { domain, message } => {
+            if domain == SessionErrorDomain::Turn {
+                machine.turn_error_turn_id = if message.is_some() {
+                    machine
+                        .active_turn_id
+                        .clone()
+                        .or_else(|| machine.pending_outcome_turn_id.clone())
+                } else {
+                    None
+                };
+            }
             machine.errors.set(domain, message);
             machine.reconcile_acknowledgement();
         }
@@ -1486,5 +1580,55 @@ mod tests {
         );
         assert!(m.unread_error());
         assert!(!m.unread_completion());
+    }
+
+    #[test]
+    fn generic_turn_outcome_preserves_same_turn_error_and_does_not_leak_to_next_turn() {
+        let mut m = SessionActivityMachine::new();
+
+        m.apply(ActivityTransition::TurnStarted { turn_id: "t1".into() });
+        m.apply(ActivityTransition::TurnError {
+            turn_id: Some("t1".into()),
+            message: "IterationCapReached: pre_model_turn hook 'guard' blocked".into(),
+        });
+        assert!(m.turn_in_flight());
+        assert_eq!(
+            m.error_domains().turn.as_deref(),
+            Some("IterationCapReached: pre_model_turn hook 'guard' blocked")
+        );
+
+        // Generic errored outcome for the same turn preserves the specific TurnError.
+        m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t1".into(),
+            outcome: classify_turn_outcome("errored", None),
+        });
+        assert!(!m.turn_in_flight());
+        assert_eq!(
+            m.error_domains().turn.as_deref(),
+            Some("IterationCapReached: pre_model_turn hook 'guard' blocked")
+        );
+        assert_eq!(
+            m.non_success_turn_outcome("t1"),
+            Some(&TurnOutcomeClass::Failed {
+                message: "IterationCapReached: pre_model_turn hook 'guard' blocked".into(),
+            })
+        );
+
+        // A later turn failing without a prior TurnError must NOT inherit t1's error,
+        // even if TurnOutcome arrives directly without TurnStarted.
+        m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t2".into(),
+            outcome: classify_turn_outcome("errored", None),
+        });
+        assert_eq!(m.error_domains().turn.as_deref(), Some("Turn errored"));
+
+        // Starting a fresh turn clears the previous turn error and falls back cleanly on failure.
+        m.apply(ActivityTransition::TurnStarted { turn_id: "t3".into() });
+        assert_eq!(m.error_domains().turn, None);
+        m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t3".into(),
+            outcome: classify_turn_outcome("errored", None),
+        });
+        assert_eq!(m.error_domains().turn.as_deref(), Some("Turn errored"));
     }
 }

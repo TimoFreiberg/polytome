@@ -53,6 +53,18 @@ export function isHistoryLossNotice(item: LifecycleMarker): boolean {
   return false;
 }
 
+/**
+ * Blocking or errored hook notices emitted by pt-client's reducer with
+ * `marker_type: "system_notice"` that must stay visible in the main transcript.
+ */
+export function isHookWarningNotice(item: LifecycleMarker): boolean {
+  if (item.notice_kind != null) {
+    return item.notice_kind === "hook_warning";
+  }
+  const rec = asPlainRecord(item.detail);
+  return rec?.kind === "hook_warning";
+}
+
 function isKnownRoutineSessionLifecycle(item: LifecycleMarker): boolean {
   if (item.notice_kind != null && item.notice_kind !== "session_lifecycle") {
     return false;
@@ -120,7 +132,7 @@ export function isRoutineSystemNotice(item: TranscriptItem): boolean {
   ) {
     return false;
   }
-  if (isHistoryLossNotice(item)) return false;
+  if (isHistoryLossNotice(item) || isHookWarningNotice(item)) return false;
   if (item.notice_kind === "unknown_lifecycle") return false;
   return (
     isKnownRoutineSessionLifecycle(item) || isKnownRoutineSystemReminder(item)
@@ -129,7 +141,7 @@ export function isRoutineSystemNotice(item: TranscriptItem): boolean {
 
 /**
  * Unrecognized lifecycle kinds or malformed `system_notice` markers that are
- * neither routine harness notices nor known history-loss warnings.
+ * neither routine harness notices nor known warning notices.
  */
 export function isUnexpectedSystemNotice(
   item: TranscriptItem,
@@ -138,6 +150,7 @@ export function isUnexpectedSystemNotice(
     item.kind === "lifecycle_marker" &&
     item.marker_type === "system_notice" &&
     !isHistoryLossNotice(item) &&
+    !isHookWarningNotice(item) &&
     !isRoutineSystemNotice(item)
   );
 }

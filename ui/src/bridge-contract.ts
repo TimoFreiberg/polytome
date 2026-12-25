@@ -343,6 +343,7 @@ export type SystemNoticeKind =
   | "system_reminder"
   | "session_lifecycle"
   | "history_warning"
+  | "hook_warning"
   | "unknown_lifecycle";
 
 export type CompactionStatus = {

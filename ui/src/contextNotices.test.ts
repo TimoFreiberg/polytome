@@ -4,6 +4,7 @@ import {
   formatUnexpectedSystemNoticeLabel,
   groupInjectedContextNotices,
   isHistoryLossNotice,
+  isHookWarningNotice,
   isRoutineSystemNotice,
   isUnexpectedSystemNotice,
   type LifecycleMarker,
@@ -257,6 +258,29 @@ describe("groupInjectedContextNotices", () => {
         ids: ["m-between", "m-after"],
       },
     ]);
+  });
+
+  it("keeps hook_warning notices visible in the main transcript without misclassifying them as malformed", () => {
+    const hookWarning = makeMarker(
+      "hook-warning-1234",
+      "system_notice",
+      "Hook 'guard' blocked (pre_model_turn): missing approval (×3)",
+      {
+        notice_kind: "hook_warning",
+        detail: {
+          kind: "hook_warning",
+          hook_name: "guard",
+          event_type: "pre_model_turn",
+          outcome: "blocked",
+          count: 3,
+        },
+      },
+    );
+    expect(isHookWarningNotice(hookWarning)).toBe(true);
+    expect(isHistoryLossNotice(hookWarning)).toBe(false);
+    expect(isRoutineSystemNotice(hookWarning)).toBe(false);
+    expect(isUnexpectedSystemNotice(hookWarning)).toBe(false);
+    expect(groupInjectedContextNotices([hookWarning])).toEqual([]);
   });
 
   it("returns empty array when no routine system notices exist", () => {
