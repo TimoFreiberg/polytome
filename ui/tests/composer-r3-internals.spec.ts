@@ -237,7 +237,7 @@ async function setupR3Mock(
   return { composer, rpcCalls, sentPrompts, fileSearchQueries, pendingSearches };
 }
 
-test("Return on empty composer submits queued prompt immediately and shows ⏎ hint", async ({
+test("Return on empty composer submits queued prompt immediately and Steer switches between pill and compact", async ({
   page,
 }) => {
   const { composer, rpcCalls } = await setupR3Mock(page, {
@@ -248,19 +248,23 @@ test("Return on empty composer submits queued prompt immediately and shows ⏎ h
     ],
   });
 
-  const submitNowBtn = page.locator(".queued-tray .queued-submit-now");
-  await expect(submitNowBtn).toBeVisible();
-  await expect(submitNowBtn).toBeEnabled();
-  await expect(submitNowBtn.locator(".queued-send-kbd")).toHaveText("⏎");
+  await expect(page.locator(".queued-tray [data-submit-queued]")).toHaveCount(0);
+  const steerPill = page.locator("[data-composer-steer]:not([data-composer-steer-compact])");
+  const steerCompact = page.locator("[data-composer-steer-compact]");
+  await expect(steerPill).toBeVisible();
+  await expect(steerPill).toBeEnabled();
+  await expect(steerPill).toHaveText("Steer");
 
-  // Typing text hides the ⏎ hint.
+  // Typing text switches Steer pill to compact Steer beside Queue/Send.
   await composer.click();
   await page.keyboard.type("draft");
-  await expect(submitNowBtn.locator(".queued-send-kbd")).toHaveCount(0);
+  await expect(steerPill).toHaveCount(0);
+  await expect(steerCompact).toBeVisible();
 
-  // Clearing text brings back ⏎.
+  // Clearing text brings back the Steer pill.
   await composer.fill("");
-  await expect(submitNowBtn.locator(".queued-send-kbd")).toHaveText("⏎");
+  await expect(steerPill).toBeVisible();
+  await expect(steerCompact).toHaveCount(0);
 
   // Key repeat Enter does NOT cancel the running turn.
   await composer.dispatchEvent("keydown", {

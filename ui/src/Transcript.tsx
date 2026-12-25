@@ -2065,7 +2065,7 @@ function TurnEditsCard(p: {
           </Show>
           <span class="turn-edits-summary">
             Edited {p.files().length}{" "}
-            {p.files().length === 1 ? "file" : "files"} (via tools)
+            {p.files().length === 1 ? "file" : "files"}
           </span>
           <Show when={totals().hasCounts}>
             <span class="diff-counts mono" data-turn-edits-counts>

@@ -510,12 +510,63 @@ test("queued_inputs render as a single unified block in .queued-tray above .comp
   await expect(badges).toHaveCount(1);
   await expect(badges.first()).toHaveText("3 images");
 
-  // Unified Submit now, Edit, and Cancel actions are enabled even when >1 entry exists.
-  const submitBtn = tray.locator("[data-submit-queued]");
-  await expect(submitBtn).toBeEnabled();
-  await expect(submitBtn).toContainText("Submit now");
+  // Queued tray shows Edit and Cancel only (no separate Submit now button).
+  await expect(tray.locator("[data-submit-queued]")).toHaveCount(0);
+  await expect(tray).not.toContainText("Submit now");
   await expect(tray.locator("[data-recall-queued]")).toBeEnabled();
+  await expect(tray.locator("[data-recall-queued]")).toContainText("Edit");
   await expect(tray.locator("[data-withdraw-queued]")).toBeEnabled();
+  await expect(tray.locator("[data-withdraw-queued]")).toContainText("Cancel");
+});
+
+test("running turn transforms Stop into Steer pill when queued and empty, and compact Steer beside Send when typing", async ({
+  page,
+}) => {
+  const { heldRpcs } = await setupStopHarness(page, {
+    initialTurnState: "in_progress",
+    queue: [{ id: "q1", preview: "Steer target", queue_revision: 1 }],
+    holdTypes: ["cancel_turn"],
+  });
+
+  const tray = page.locator("[data-queued-tray]");
+  const steerPill = page.locator("[data-composer-steer]:not([data-composer-steer-compact])");
+  const steerCompact = page.locator("[data-composer-steer-compact]");
+  const stopBtn = page.locator("[data-composer-stop]");
+  const sendBtn = page.locator("[data-composer-send]");
+
+  // Empty draft + queued prompt -> Steer pill replaces Stop and Send; tray has Edit/Cancel only.
+  await expect(tray.locator("[data-submit-queued]")).toHaveCount(0);
+  await expect(stopBtn).toHaveCount(0);
+  await expect(sendBtn).toHaveCount(0);
+  await expect(steerCompact).toHaveCount(0);
+  await expect(steerPill).toBeVisible();
+  await expect(steerPill).toHaveText("Steer");
+  await expect(steerPill).toBeEnabled();
+
+  // Typing a draft while queued -> compact circular Steer icon sits beside Send/Queue.
+  await setComposerText(page, "Also check reduced-motion");
+  await expect(steerPill).toHaveCount(0);
+  await expect(stopBtn).toHaveCount(0);
+  await expect(steerCompact).toBeVisible();
+  await expect(steerCompact).toBeEnabled();
+  await expect(steerCompact).toHaveAttribute("aria-label", "Steer");
+  await expect(sendBtn).toBeVisible();
+  await expect(sendBtn).toHaveAttribute("aria-label", "Queue");
+
+  // Clearing draft returns to the Steer pill, and clicking it interrupts the running turn.
+  await setComposerText(page, "");
+  await expect(steerPill).toBeVisible();
+  await expect(steerCompact).toHaveCount(0);
+  await steerPill.click();
+  await expect(steerPill).toBeDisabled();
+  await expect.poll(() => heldRpcs.length).toBe(1);
+  expect(heldRpcs[0].req).toMatchObject({
+    type: "cancel_turn",
+    generation: 7,
+    prompt_id: "prompt-42",
+  });
+  heldRpcs[0].resolve({ applied: true });
+  await expect(steerPill).toBeEnabled();
 });
 
 test("clicking Stop cancels the running turn, disables while in-flight, surfaces errors, and allows retry", async ({
@@ -698,7 +749,7 @@ test("edit restores a foreign queued prompt and stashes the draft", async ({
   await expect(page.getByTitle("Remove image")).toBeVisible();
 });
 
-test("Submit now interrupts the running turn directly for multi-entry queues without touching composer draft", async ({
+test("Steer interrupts the running turn directly for multi-entry queues without touching composer draft", async ({
   page,
 }) => {
   const { heldRpcs, callsOf } = await setupStopHarness(page, {
@@ -709,7 +760,7 @@ test("Submit now interrupts the running turn directly for multi-entry queues wit
     holdTypes: ["cancel_turn"],
   });
   await setComposerText(page, "Keep this");
-  await page.locator("[data-submit-queued]").click();
+  await page.locator("[data-composer-steer-compact]").click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect.poll(() => heldRpcs.length).toBe(1);
   expect(heldRpcs[0].req).toMatchObject({
@@ -723,14 +774,14 @@ test("Submit now interrupts the running turn directly for multi-entry queues wit
   await expect(page.locator("[data-composer]")).toHaveText("Keep this");
 });
 
-test("failed Submit now surfaces error and keeps queued prompt intact", async ({
+test("failed Steer surfaces error and keeps queued prompt intact", async ({
   page,
 }) => {
   const { callsOf } = await setupStopHarness(page, {
     queue: [queued],
     failNext: { cancel_turn: "Turn changed" },
   });
-  await page.locator("[data-submit-queued]").click();
+  await page.locator("[data-composer-steer]").click();
   await expect(page.locator(".compose .notice")).toContainText("Turn changed");
   await expect(page.locator("[data-queued-tray]")).toBeVisible();
   expect(callsOf("dequeue_newest_prompt")).toHaveLength(0);
@@ -877,8 +928,8 @@ test("Enter during a delayed cancellation is blocked from appending an existing 
   const sendBtn = page.locator("[data-composer-send]");
   await expect(sendBtn).toBeEnabled();
 
-  // Trigger Submit now -> cancel_turn is held in flight (cancelling() === true).
-  await page.locator("[data-submit-queued]").click();
+  // Trigger Steer -> cancel_turn is held in flight (cancelling() === true).
+  await page.locator("[data-composer-steer-compact]").click();
   await expect.poll(() => heldRpcs.length).toBe(1);
   expect(heldRpcs[0].req).toMatchObject({ type: "cancel_turn" });
 

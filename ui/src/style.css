@@ -3143,6 +3143,57 @@ article img {
   height: 10px;
   fill: currentColor;
 }
+.compose .row button.compose-steer {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 12px 0 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+  font-size: clamp(11px, calc(12.5px * var(--pt-font-scale, 1)), 15px);
+  font-weight: 600;
+  flex-shrink: 0;
+  transition: opacity 120ms ease, background-color 120ms ease, border-color 120ms ease;
+}
+.compose .row button.compose-steer:hover:enabled {
+  background: color-mix(in srgb, var(--accent) 26%, transparent);
+}
+.compose .row button.compose-steer:disabled,
+.compose .row button.compose-steer-compact:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.compose button.compose-steer svg.lucide {
+  width: 14px;
+  height: 14px;
+  stroke-width: 2;
+}
+.compose .row button.compose-steer-compact {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--accent) 50%, transparent);
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  color: var(--accent);
+  flex-shrink: 0;
+  transition: opacity 120ms ease, background-color 120ms ease, border-color 120ms ease;
+}
+.compose .row button.compose-steer-compact:hover:enabled {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+}
+.compose button.compose-steer-compact svg.lucide {
+  width: 14px;
+  height: 14px;
+  stroke-width: 2;
+}
 .chip {
   display: inline-flex;
   max-width: 100%;
@@ -8839,20 +8890,6 @@ summary.overview-row { display: list-item; cursor: pointer; color: var(--mut); }
 }
 .queued-tray button:hover:not(:disabled) {
   color: var(--fg);
-}
-.queued-tray button.queued-submit-now {
-  color: var(--fg);
-  font-weight: 500;
-}
-.queued-send-kbd {
-  font-family: var(--mono);
-  font-size: 0.85em;
-  line-height: 1;
-  padding: 1px 4px;
-  border-radius: 4px;
-  border: 1px solid var(--line);
-  background: var(--bg);
-  color: var(--mut);
 }
 
 /* Shared compact pane header for Job, Plan, and Todos panes */

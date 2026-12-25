@@ -279,10 +279,11 @@ test("blocks Enter, Send button, and queue shortcut while image is preparing and
   const composer = page.locator("[data-composer]");
   await expect(composer).toBeVisible();
 
-  // With an empty draft and active turn, full Stop replaces Send and queue shortcut hint is shown.
-  await expect(page.locator("[data-composer-stop]")).toBeVisible();
+  // With an empty draft, active turn, and queued prompt, Steer pill replaces Stop and Send.
+  await expect(page.locator("[data-composer-steer]:not([data-composer-steer-compact])")).toBeVisible();
+  await expect(page.locator("[data-composer-stop]")).toHaveCount(0);
   await expect(page.locator("[data-composer-send]")).toHaveCount(0);
-  await expect(page.locator(".queued-send-kbd")).toBeVisible();
+  await expect(page.locator("[data-submit-queued]")).toHaveCount(0);
 
   // Start preparing an image attachment (held in flight).
   await page.locator('input[type="file"]').setInputFiles({
@@ -299,8 +300,8 @@ test("blocks Enter, Send button, and queue shortcut while image is preparing and
   await expect(sendBtn).toBeDisabled();
   await expect(sendBtn).toHaveAttribute("data-preparing-images", "true");
   await expect(sendBtn).toHaveAttribute("aria-label", "Preparing image…");
-  await expect(page.locator("[data-composer-stop-compact]")).toBeVisible();
-  await expect(page.locator(".queued-send-kbd")).toHaveCount(0);
+  await expect(page.locator("[data-composer-steer-compact]")).toBeVisible();
+  await expect(page.locator("[data-composer-steer-compact]")).toBeDisabled();
 
   // Empty-draft queue shortcut (Enter) must NOT trigger send-now confirmation while image is preparing.
   await composer.click();

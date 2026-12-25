@@ -122,7 +122,9 @@ test("F4: turn edits card, shell exclusion, E3 file routing, filtered working-co
 
     const turn1Card = page.locator("[data-turn-edits-card]").first();
     await expect(turn1Card).toBeVisible({ timeout: 15_000 });
-    await expect(turn1Card).toContainText("Edited 1 file (via tools)");
+    await expect(turn1Card).toContainText("Edited 1 file");
+    await expect(turn1Card).not.toContainText("(via tools)");
+    await expect(turn1Card).not.toContainText("read-only");
     await expect(turn1Card).not.toContainText("Shell edits excluded");
     await turn1Card.locator("[data-turn-edits-toggle]").click();
     await expect(turn1Card.locator("[data-turn-edit-file]")).toHaveCount(1);
@@ -147,7 +149,9 @@ test("F4: turn edits card, shell exclusion, E3 file routing, filtered working-co
     });
     const card = page.locator("[data-turn-edits-card]").nth(1);
     await expect(card).toBeVisible();
-    await expect(card).toContainText("Edited 3 files (via tools)");
+    await expect(card).toContainText("Edited 3 files");
+    await expect(card).not.toContainText("(via tools)");
+    await expect(card).not.toContainText("read-only");
     await expect(card).not.toContainText("Shell edits excluded");
     await expect(card.locator("[data-turn-edits-counts]")).toContainText("+3");
     await expect(card.locator("[data-turn-edits-counts]")).toContainText("2");
@@ -251,9 +255,11 @@ test("F4: turn edits card, shell exclusion, E3 file routing, filtered working-co
     await page.getByRole("button", { name: /^F4 Turn Edits/ }).click();
     const reopenedCards = page.locator("[data-turn-edits-card]");
     await expect(reopenedCards).toHaveCount(2, { timeout: 15_000 });
-    await expect(reopenedCards.nth(0)).toContainText("Edited 1 file (via tools)");
+    await expect(reopenedCards.nth(0)).toContainText("Edited 1 file");
+    await expect(reopenedCards.nth(0)).not.toContainText("(via tools)");
     await expect(reopenedCards.nth(0)).not.toContainText("Shell edits excluded");
-    await expect(reopenedCards.nth(1)).toContainText("Edited 3 files (via tools)");
+    await expect(reopenedCards.nth(1)).toContainText("Edited 3 files");
+    await expect(reopenedCards.nth(1)).not.toContainText("(via tools)");
     await expect(reopenedCards.nth(1)).not.toContainText("Shell edits excluded");
     await reopenedCards.nth(1).locator("[data-turn-edits-toggle]").click();
     await expect(
@@ -453,7 +459,9 @@ test("F4 regressions: repeated same-path edits, bounded DiffPreview omission, st
     //    and stale rewound prompt_id at turn_index 0 is NOT attached.
     const card = page.locator("[data-turn-edits-card]").first();
     await expect(card).toBeVisible({ timeout: 15_000 });
-    await expect(card).toContainText("Edited 1 file (via tools)");
+    await expect(card).toContainText("Edited 1 file");
+    await expect(card).not.toContainText("(via tools)");
+    await expect(card).not.toContainText("read-only");
     await expect(card).not.toContainText("Shell edits excluded");
     await expect(card.locator("[data-turn-edits-counts]")).toContainText("+2");
     await expect(card.locator("[data-turn-edits-counts]")).toContainText("2");

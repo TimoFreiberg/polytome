@@ -12,6 +12,7 @@ import {
   ArrowUp,
   Bot,
   ChevronDown,
+  CornerUpRight,
   Cpu,
   File,
   FileCode,
@@ -4473,25 +4474,6 @@ export function Composer(p: {
               </Show>
             </div>
             <div class="queued-tray-actions">
-              <Show when={cancellableTurn()}>
-                {(target) => (
-                  <button
-                    type="button"
-                    class="queued-submit-now"
-                    data-submit-queued
-                    disabled={queueBusy() || isSubmissionBlocked()}
-                    title="Stop the current turn and submit the queued prompt now"
-                    onClick={() => void submitQueuedNow(target())}
-                  >
-                    <span>Submit now</span>
-                    <Show when={!hasDraftOrPendingImages()}>
-                      <kbd class="queued-send-kbd" aria-hidden="true">
-                        ⏎
-                      </kbd>
-                    </Show>
-                  </button>
-                )}
-              </Show>
               <button
                 type="button"
                 data-recall-queued
@@ -5685,18 +5667,38 @@ export function Composer(p: {
             fallback={
               <>
                 <Show when={cancellableTurn()}>
-                  <button
-                    type="button"
-                    class="compose-stop-compact"
-                    data-composer-stop
-                    data-composer-stop-compact
-                    disabled={cancelling() || recallingQueue()}
-                    title="Stop (Esc)"
-                    aria-label="Stop"
-                    onClick={() => void cancelActiveTurn()}
-                  >
-                    <Square />
-                  </button>
+                  {(target) => (
+                    <Show
+                      when={p.view.queued_inputs.length > 0}
+                      fallback={
+                        <button
+                          type="button"
+                          class="compose-stop-compact"
+                          data-composer-stop
+                          data-composer-stop-compact
+                          disabled={cancelling() || recallingQueue()}
+                          title="Stop (Esc)"
+                          aria-label="Stop"
+                          onClick={() => void cancelActiveTurn()}
+                        >
+                          <Square />
+                        </button>
+                      }
+                    >
+                      <button
+                        type="button"
+                        class="compose-steer-compact"
+                        data-composer-steer
+                        data-composer-steer-compact
+                        disabled={queueBusy() || isSubmissionBlocked()}
+                        title="Steer — interrupt turn and send queued prompt (Esc)"
+                        aria-label="Steer"
+                        onClick={() => void submitQueuedNow(target())}
+                      >
+                        <CornerUpRight aria-hidden="true" />
+                      </button>
+                    </Show>
+                  )}
                 </Show>
                 <button
                   type="button"
@@ -5718,17 +5720,37 @@ export function Composer(p: {
               </>
             }
           >
-            <button
-              type="button"
-              class="primary compose-send compose-stop"
-              data-composer-stop
-              disabled={cancelling() || recallingQueue()}
-              title="Stop (Esc)"
-              aria-label="Stop"
-              onClick={() => void cancelActiveTurn()}
+            <Show
+              when={p.view.queued_inputs.length > 0 && cancellableTurn()}
+              fallback={
+                <button
+                  type="button"
+                  class="primary compose-send compose-stop"
+                  data-composer-stop
+                  disabled={cancelling() || recallingQueue()}
+                  title="Stop (Esc)"
+                  aria-label="Stop"
+                  onClick={() => void cancelActiveTurn()}
+                >
+                  <Square />
+                </button>
+              }
             >
-              <Square />
-            </button>
+              {(target) => (
+                <button
+                  type="button"
+                  class="compose-steer"
+                  data-composer-steer
+                  disabled={queueBusy() || isSubmissionBlocked()}
+                  title="Steer — interrupt turn and send queued prompt (Esc / ⏎)"
+                  aria-label="Steer"
+                  onClick={() => void submitQueuedNow(target())}
+                >
+                  <CornerUpRight aria-hidden="true" />
+                  <span>Steer</span>
+                </button>
+              )}
+            </Show>
           </Show>
         }
       />

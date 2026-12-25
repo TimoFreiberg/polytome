@@ -167,7 +167,7 @@ async function setupAuditMock(
   return { emit: (ev: Record<string, unknown>) => emit(ev), fsReadImageCalls };
 }
 
-test("semantic activity summaries, formatted ToolRow with RetainedDiffPreviewView, duration_ms, promoted_job_handle, TurnEditsCard (via tools), and TodoBar token", async ({
+test("semantic activity summaries, formatted ToolRow with RetainedDiffPreviewView, duration_ms, promoted_job_handle, TurnEditsCard, and TodoBar token", async ({
   page,
 }) => {
   const now = Date.now();
@@ -336,9 +336,11 @@ test("semantic activity summaries, formatted ToolRow with RetainedDiffPreviewVie
   await jobBtn.click();
   await expect(page.locator('[data-tab-id="job:job-bg-42"]')).toBeVisible();
 
-  // 2. TurnEditsCard restores "(via tools)" qualifier.
+  // 2. TurnEditsCard shows concise "Edited 1 file" without "(via tools)" or "read-only".
   const card = page.locator("[data-turn-edits-card]").first();
-  await expect(card).toContainText("Edited 1 file (via tools)");
+  await expect(card).toContainText("Edited 1 file");
+  await expect(card).not.toContainText("(via tools)");
+  await expect(card).not.toContainText("read-only");
 
   // 3. Shimmer pauses when document.hidden becomes true.
   await page.evaluate(() => {
