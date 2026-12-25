@@ -217,6 +217,7 @@ html[data-variant="dark"] body {
   background: var(--sel);
 }
 .shell [data-composer]::selection {
+  color: var(--fg);
   background: var(--prompt-sel);
 }
 button,
@@ -3027,7 +3028,14 @@ article img {
   color: var(--fg);
   font-size: calc(12.5px * var(--pt-font-scale, 1));
 }
+.composer-source {
+  position: relative;
+  min-width: 0;
+}
+.composer-highlight,
 .compose [data-composer] {
+  font-family: var(--mono);
+  font-variant-ligatures: none;
   padding: 0 5px;
   min-height: 48px;
   max-height: 40dvh;
@@ -3039,6 +3047,33 @@ article img {
   color: var(--fg);
   font-size: calc(15px * var(--pt-font-scale, 1));
 }
+.composer-highlight {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  user-select: none;
+  overflow: hidden;
+}
+.composer-highlight:not([hidden]) + [data-composer] {
+  position: relative;
+  color: transparent;
+  caret-color: var(--fg);
+}
+.composer-highlight .source-chip {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 5px;
+}
+.composer-highlight .source-expanded { display: block; margin: 4px 0; }
+.composer-highlight .source-block { display: block; margin: 6px 0; }
+.composer-ref {
+  color: var(--pt-ref-accent);
+  background: color-mix(in srgb, var(--pt-ref-accent) 10%, var(--bg));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pt-ref-accent) 26%, var(--line));
+  border-radius: 5px;
+  box-decoration-break: clone;
+}
+.composer-source:has(.chip) .composer-highlight,
 .compose [data-composer]:has(.chip) {
   padding-bottom: 28px;
 }
@@ -5771,6 +5806,12 @@ input.jj-rev-input,
   border-color: transparent;
   box-shadow: none;
 }
+.workbench-main.floating .composer-source {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 48px;
+}
 .workbench-main.floating .compose [data-composer] {
   flex: 1 1 auto;
   min-height: 48px;
@@ -7743,21 +7784,26 @@ mark.diff-find-hit.diff-find-hit-current {
 }
 
 /* Styled Markdown Source Mode (Slice D4) */
-.cm-editor .cm-md-h1 { font-size: 1.45em; font-weight: 700; line-height: 1.35; color: var(--accent); }
-.cm-editor .cm-md-h2 { font-size: 1.28em; font-weight: 700; line-height: 1.38; color: var(--accent); }
-.cm-editor .cm-md-h3 { font-size: 1.14em; font-weight: 600; line-height: 1.42; color: var(--accent); }
-.cm-editor .cm-md-h4 { font-size: 1.05em; font-weight: 600; color: var(--accent); }
-.cm-editor .cm-md-h5 { font-size: 1em; font-weight: 600; color: var(--fg); }
-.cm-editor .cm-md-h6 { font-size: 0.95em; font-weight: 600; color: var(--mut); }
-.cm-editor .cm-md-strong { font-weight: 700; color: var(--fg); }
-.cm-editor .cm-md-em { font-style: italic; }
-.cm-editor .cm-md-strike { text-decoration: line-through; color: var(--mut); }
-.cm-editor .cm-md-inline-code { color: var(--code-inline); background-color: color-mix(in srgb, var(--box) 85%, transparent); border-radius: 3px; padding: 0 2px; }
-.cm-editor .cm-md-code-block { background-color: color-mix(in srgb, var(--box) 72%, var(--bg)); }
-.cm-editor .cm-md-quote { color: var(--mut); border-left: 3px solid color-mix(in srgb, var(--accent) 50%, var(--line)); padding-left: 10px; background-color: color-mix(in srgb, var(--rail) 65%, transparent); }
-.cm-editor .cm-md-link { color: var(--link); }
-.cm-editor .cm-md-url { color: var(--mut); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--link) 45%, transparent); }
-.cm-editor .cm-md-mark, .cm-editor .cm-md-mark * { color: var(--dim); font-weight: 400; font-style: normal; text-decoration: none; opacity: 0.78; }
+:is(.cm-editor, .composer-highlight) .cm-md-h1 { font-size: 1.45em; font-weight: 700; line-height: 1.35; color: var(--accent); }
+:is(.cm-editor, .composer-highlight) .cm-md-h2 { font-size: 1.28em; font-weight: 700; line-height: 1.38; color: var(--accent); }
+:is(.cm-editor, .composer-highlight) .cm-md-h3 { font-size: 1.14em; font-weight: 600; line-height: 1.42; color: var(--accent); }
+:is(.cm-editor, .composer-highlight) .cm-md-h4 { font-size: 1.05em; font-weight: 600; color: var(--accent); }
+:is(.cm-editor, .composer-highlight) .cm-md-h5 { font-size: 1em; font-weight: 600; color: var(--fg); }
+:is(.cm-editor, .composer-highlight) .cm-md-h6 { font-size: 0.95em; font-weight: 600; color: var(--mut); }
+:is(.cm-editor, .composer-highlight) .cm-md-strong { font-weight: 700; color: var(--fg); }
+:is(.cm-editor, .composer-highlight) .cm-md-em { font-style: italic; }
+:is(.cm-editor, .composer-highlight) .cm-md-strike { text-decoration: line-through; color: var(--mut); }
+:is(.cm-editor, .composer-highlight) .cm-md-inline-code { color: var(--code-inline); background-color: color-mix(in srgb, var(--box) 85%, transparent); border-radius: 3px; padding: 0 2px; }
+:is(.cm-editor, .composer-highlight) .cm-md-code-block { background-color: color-mix(in srgb, var(--box) 72%, var(--bg)); }
+:is(.cm-editor, .composer-highlight) .cm-md-quote { color: var(--mut); border-left: 3px solid color-mix(in srgb, var(--accent) 50%, var(--line)); padding-left: 10px; background-color: color-mix(in srgb, var(--rail) 65%, transparent); }
+:is(.cm-editor, .composer-highlight) .cm-md-link { color: var(--link); }
+:is(.cm-editor, .composer-highlight) .cm-md-url { color: var(--mut); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--link) 45%, transparent); }
+:is(.cm-editor, .composer-highlight) .cm-md-mark, :is(.cm-editor, .composer-highlight) .cm-md-mark * { color: var(--dim); font-weight: 400; font-style: normal; text-decoration: none; opacity: 0.78; }
+/* Keep glyph advances and line boxes identical to the native editing surface. */
+.composer-source .composer-highlight [class^="cm-md-h"] { font-size: inherit; line-height: inherit; }
+.composer-source .composer-highlight .cm-md-inline-code { padding: 0; }
+.composer-source .composer-highlight .cm-md-quote { border: 0; padding: 0; box-shadow: inset 2px 0 var(--accent); }
+
 
 /* DiffViewer: side-by-side layout & context expansion (F2) */
 .diff-mode-toggle {

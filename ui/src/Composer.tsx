@@ -415,6 +415,7 @@ export function Composer(p: {
     writeDraftStore = (sessionKey: string, value: unknown | null) =>
       p.client.putStore("prompt_drafts", sessionKey, value);
   let el!: HTMLDivElement,
+    highlight!: HTMLDivElement,
     composeEl!: HTMLDivElement,
     suggestionsEl: HTMLDivElement | undefined,
     file!: HTMLInputElement,
@@ -2158,6 +2159,14 @@ export function Composer(p: {
     reconcileDomWithStoreRefs(storeRefs, true);
   });
   onMount(() => {
+    let stopHighlight: (() => void) | undefined;
+    void import("./composerHighlight")
+      .then(({ mountComposerHighlight }) => {
+        if (disposed) return;
+        stopHighlight = mountComposerHighlight(el, highlight, composing());
+      })
+      .catch((error) => console.warn("Composer highlighting unavailable", error));
+    onCleanup(() => stopHighlight?.());
     const restoreMounted = (
       next: DraftPayload,
       opts?: { notice?: string; preserveDom?: boolean },
@@ -5272,6 +5281,8 @@ export function Composer(p: {
           </div>
         </div>
       </Show>
+      <div class="composer-source">
+      <div ref={highlight} class="composer-highlight" aria-hidden="true" hidden inert />
       <div
         data-composer
         data-composer-has-draft={hasDraftOrPendingImages() ? "true" : undefined}
@@ -5634,6 +5645,7 @@ export function Composer(p: {
           }
         }}
       />
+      </div>
       <SessionFooter
         view={p.view}
         call={p.footerCall}

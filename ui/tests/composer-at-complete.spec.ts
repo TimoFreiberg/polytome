@@ -858,8 +858,21 @@ type DeferredIgnoredSearch = RecordedFileSearch & {
 
 async function setupIgnoredMock(
   page: Page,
-  opts?: { deferFileSearch?: boolean },
+  opts?: { deferFileSearch?: boolean; remote?: boolean },
 ) {
+  const summary = makeSessionSummary();
+  const snapshot = makeSnapshot();
+  if (opts?.remote) {
+    Object.assign(summary, {
+      host_id: "ssh:devbox",
+      remote_host_label: "devbox",
+      session_key: "ssh:devbox:at-1",
+      project_path: "/srv/remote-app",
+      project_name: "remote-app",
+    });
+    snapshot.session_key = summary.session_key;
+    snapshot.header.cwd = snapshot.header.project_cwd = summary.project_path;
+  }
   const fileSearches: RecordedFileSearch[] = [];
   const pendingSearches: DeferredIgnoredSearch[] = [];
   const sentPrompts: Array<{ text: string }> = [];
@@ -890,7 +903,7 @@ async function setupIgnoredMock(
               connection_state: "connected",
             },
           ],
-          sessions: [makeSessionSummary()],
+          sessions: [summary],
           archived_recent: [],
           themes: [],
           slash_commands: [
@@ -921,7 +934,7 @@ async function setupIgnoredMock(
       }
 
       if (req.type === "subscribe_session") {
-        reply(makeSnapshot());
+        reply(snapshot);
         return;
       }
 
@@ -1146,20 +1159,14 @@ test("§1: rapid toggling cancels stale requests without race", async ({
 test("§1: remote draft disables include-ignored toggle and never searches local disk", async ({
   page,
 }) => {
-  const { composer, fileSearches } = await setupIgnoredMock(page);
+  const { composer, fileSearches } = await setupIgnoredMock(page, { remote: true });
   const listbox = page.locator(".suggestions");
   const rows = listbox.locator(".suggestion-row");
   const toggle = page.locator("[data-include-ignored-toggle]");
 
-  // Open a draft and switch destination to remote ssh:devbox project.
+  // Drafts inherit the catalog only from sessions on the same host and path.
   await composer.click();
   await page.keyboard.press("Meta+KeyN");
-  await page.keyboard.press("Meta+KeyP");
-  const pickerInput = page.getByLabel("Search projects or enter path");
-  await expect(pickerInput).toBeVisible();
-  await pickerInput.fill("remote-app");
-  await expect(page.locator(".modal .project-result")).toHaveCount(1);
-  await page.keyboard.press("Enter");
   await expect(page.locator("[data-composer-project]")).toHaveText(
     "remote-app · devbox",
   );
@@ -1328,4 +1335,111 @@ test("§1: typing @.env directly with zero tracked matches exposes toggle & Shif
   // Escape dismisses the empty picker cleanly.
   await page.keyboard.press("Escape");
   await expect(popover).toHaveCount(0);
+});
+
+test("source highlighting keeps syntax, native editing and the sent prompt intact", async ({
+  page,
+}) => {
+  const { composer, sentPrompts } = await setupIgnoredMock(page);
+  const layer = page.locator(".composer-highlight");
+  const source =
+    "# Heading\n**bold** *italic* `code` ~~strike~~\n@skill:pr-review @model:astra-copilot @src/main.rs";
+  await composer.click();
+  await page.keyboard.insertText(source);
+  await expect(layer).toBeVisible();
+  await expect(layer.locator(".composer-ref")).toHaveText([
+    "@skill:pr-review",
+    "@model:astra-copilot",
+    "@src/main.rs",
+  ]);
+  for (const ref of await layer.locator(".composer-ref").all()) {
+    await expect(ref).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  }
+  await expect(
+    layer.locator(".cm-md-h1").filter({ hasText: "Heading" }),
+  ).toHaveCSS("font-weight", "700");
+  await expect(
+    layer.locator(".cm-md-strong").filter({ hasText: "bold" }),
+  ).toHaveCSS("font-weight", "700");
+  await expect(
+    layer.locator(".cm-md-em").filter({ hasText: "italic" }),
+  ).toHaveCSS("font-style", "italic");
+  await expect(
+    layer.locator(".cm-md-inline-code").filter({ hasText: "code" }),
+  ).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(
+    layer.locator(".cm-md-strike").filter({ hasText: "strike" }),
+  ).toHaveCSS("text-decoration-line", "line-through");
+  await expect(layer.locator(".cm-md-mark")).toHaveText([
+    "#",
+    "**",
+    "**",
+    "*",
+    "*",
+    "`",
+    "`",
+    "~~",
+    "~~",
+  ]);
+  await expect(layer).toHaveText(source, { useInnerText: true });
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("Backspace");
+  await expect(layer.locator(".composer-ref").last()).toHaveText("@src/main.s");
+  await page.keyboard.type("r");
+  await expect(layer.locator(".composer-ref").last()).toHaveText(
+    "@src/main.rs",
+  );
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => sentPrompts).toEqual([{ text: source }]);
+});
+
+test("source decorations leave composition and native undo intact", async ({
+  page,
+}) => {
+  const { composer } = await setupIgnoredMock(page);
+  const layer = page.locator(".composer-highlight");
+  await composer.click();
+  await page.keyboard.type("**one**");
+  await expect(layer).toBeVisible();
+  await composer.dispatchEvent("compositionstart");
+  await expect(layer).toBeHidden();
+  await expect(composer).toHaveText("**one**");
+  await composer.dispatchEvent("compositionend");
+  await expect(layer).toBeVisible();
+  await page.keyboard.press("ControlOrMeta+z");
+  // Browsers group typed punctuation into different undo units.
+  await expect(composer).not.toHaveText("**one**");
+  await page.keyboard.press("ControlOrMeta+Shift+z");
+  await expect(layer).toHaveText("**one**");
+});
+
+test("wrapped source stays aligned with the editable selection after scrolling", async ({
+  page,
+}) => {
+  const { composer } = await setupIgnoredMock(page);
+  const layer = page.locator(".composer-highlight");
+  const source = "**bold** *em* ~~strike~~ ".repeat(80) + "@src/main.rs";
+  await composer.click();
+  await page.keyboard.insertText(source);
+  await composer.evaluate((el) => (el.scrollTop = el.scrollHeight));
+  await expect(layer.locator(".composer-ref")).toBeInViewport();
+  await expect
+    .poll(() =>
+      composer.evaluate((el) => {
+        const node = el.lastChild!;
+        const range = document.createRange();
+        range.setStart(node, node.textContent!.length - "@src/main.rs".length);
+        range.setEnd(node, node.textContent!.length);
+        const text = range.getBoundingClientRect();
+        const ref = el
+          .previousElementSibling!.querySelector(".composer-ref")!
+          .getBoundingClientRect();
+        return Math.max(Math.abs(text.x - ref.x), Math.abs(text.y - ref.y));
+      }),
+    )
+    .toBeLessThan(2);
+  await page.keyboard.press("ControlOrMeta+a");
+  expect(await page.evaluate(() => getSelection()?.toString())).toBe(source);
 });
