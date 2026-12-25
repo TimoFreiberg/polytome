@@ -5,6 +5,7 @@ import {
   createSignal,
   createMemo,
   createEffect,
+  createUniqueId,
   onCleanup,
   onMount,
   type JSX,
@@ -2310,21 +2311,79 @@ function TurnView(p: {
   const failedOrCancelled = () =>
     state() === "failed" || state() === "cancelled";
 
-  const [ask, setAsk] = createSignal(false),
+  const REWIND_ARM_DELAY_MS = 500;
+  const rewindPopoverId = `pt-rewind-popover-${createUniqueId()}`;
+  const [rewindState, setRewindState] = createSignal<"idle" | "arming" | "armed">("idle"),
     [error, fail] = createSignal(""),
     [nowMs, setNowMs] = createSignal(Date.now()),
     [promptExpanded, setPromptExpanded] = createSignal(false);
-  let cancelRewindBtn: HTMLButtonElement | undefined;
+  let rewindAnchorEl: HTMLDivElement | undefined;
   let rewindTriggerBtn: HTMLButtonElement | undefined;
+  let rewindArmTimer: number | undefined;
 
-  function dismissRewindConfirm() {
-    setAsk(false);
-    queueMicrotask(() => rewindTriggerBtn?.focus({ preventScroll: true }));
+  const rewindOpen = () => rewindState() !== "idle";
+
+  function clearRewindArmTimer() {
+    if (rewindArmTimer !== undefined) {
+      clearTimeout(rewindArmTimer);
+      rewindArmTimer = undefined;
+    }
   }
 
+  function disarmRewind(restoreFocus = false) {
+    clearRewindArmTimer();
+    setRewindState("idle");
+    if (restoreFocus) {
+      queueMicrotask(() => rewindTriggerBtn?.focus({ preventScroll: true }));
+    }
+  }
+
+  function startRewindArming() {
+    fail("");
+    clearRewindArmTimer();
+    rewindTriggerBtn?.focus({ preventScroll: true });
+    setRewindState("arming");
+    rewindArmTimer = window.setTimeout(() => {
+      rewindArmTimer = undefined;
+      if (rewindState() !== "arming") return;
+      setRewindState("armed");
+    }, REWIND_ARM_DELAY_MS);
+  }
+
+  async function confirmRewind() {
+    const targetId = p.t().rewind_target_id;
+    if (!targetId || !p.rewind) return;
+    disarmRewind(false);
+    fail("");
+    try {
+      await p.rewind(targetId);
+    } catch (e) {
+      fail(formatError(e));
+    }
+  }
+
+  onCleanup(clearRewindArmTimer);
+
   createEffect(() => {
-    if (!ask()) return;
-    queueMicrotask(() => cancelRewindBtn?.focus({ preventScroll: true }));
+    void p.sessionKey;
+    void p.t().rewind_target_id;
+    clearRewindArmTimer();
+    setRewindState("idle");
+  });
+
+  createEffect(() => {
+    if (!rewindOpen()) return;
+    const onDocClick = (e: MouseEvent) => {
+      const target = e.target;
+      if (
+        rewindAnchorEl &&
+        target instanceof Node &&
+        rewindAnchorEl.contains(target)
+      ) {
+        return;
+      }
+      disarmRewind(false);
+    };
     const onEsc = (e: KeyboardEvent) => {
       if (
         e.defaultPrevented ||
@@ -2343,10 +2402,14 @@ function TurnView(p: {
       }
       e.preventDefault();
       e.stopPropagation();
-      dismissRewindConfirm();
+      disarmRewind(true);
     };
+    document.addEventListener("click", onDocClick);
     window.addEventListener("keydown", onEsc, true);
-    onCleanup(() => window.removeEventListener("keydown", onEsc, true));
+    onCleanup(() => {
+      document.removeEventListener("click", onDocClick);
+      window.removeEventListener("keydown", onEsc, true);
+    });
   });
 
   createEffect(() => {
@@ -2599,19 +2662,77 @@ function TurnView(p: {
                   getText={() => q().text}
                 />
                 <Show when={p.rewind && p.t().rewind_target_id}>
-                  <button
-                    ref={rewindTriggerBtn}
-                    type="button"
-                    class="msg-action rewind"
-                    title="Rewind to this prompt"
-                    aria-label="Rewind to this prompt"
-                    onClick={() => {
-                      fail("");
-                      setAsk(true);
-                    }}
+                  <div
+                    ref={rewindAnchorEl}
+                    class="rewind-anchor"
+                    data-rewind-confirm={rewindOpen() ? "true" : undefined}
+                    data-ui-control
                   >
-                    <RotateCcw />
-                  </button>
+                    <div
+                      id={rewindPopoverId}
+                      class="rewind-popover"
+                      role="status"
+                      aria-live="polite"
+                      aria-hidden={rewindOpen() ? undefined : "true"}
+                      data-open={rewindOpen() ? "true" : "false"}
+                      data-armed={rewindState() === "armed" ? "true" : "false"}
+                    >
+                      <div class="rewind-popover-title">
+                        Rewind conversation here and remove later session state?
+                      </div>
+                      <div class="rewind-popover-hint">
+                        {rewindState() === "armed"
+                          ? "Click again to rewind · Esc to cancel"
+                          : "Arming…"}
+                      </div>
+                    </div>
+                    <button
+                      ref={rewindTriggerBtn}
+                      type="button"
+                      class="msg-action rewind rewind-btn"
+                      data-state={rewindState()}
+                      aria-disabled={
+                        rewindState() === "arming" ? "true" : undefined
+                      }
+                      aria-describedby={
+                        rewindOpen() ? rewindPopoverId : undefined
+                      }
+                      title={
+                        rewindState() === "arming"
+                          ? "Wait a moment to confirm rewind"
+                          : rewindState() === "armed"
+                            ? "Click again to rewind"
+                            : "Rewind to this prompt"
+                      }
+                      aria-label={
+                        rewindState() === "arming"
+                          ? "Arming rewind confirmation"
+                          : rewindState() === "armed"
+                            ? "Confirm rewind to this prompt"
+                            : "Rewind to this prompt"
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const st = rewindState();
+                        if (st === "idle") {
+                          startRewindArming();
+                        } else if (st === "arming") {
+                          rewindTriggerBtn?.focus({ preventScroll: true });
+                        } else if (st === "armed") {
+                          void confirmRewind();
+                        }
+                      }}
+                    >
+                      <svg
+                        class="rewind-ring"
+                        viewBox="0 0 28 28"
+                        aria-hidden="true"
+                      >
+                        <rect x="2" y="2" width="24" height="24" rx="7" ry="7" />
+                      </svg>
+                      <RotateCcw class="rewind-icon" aria-hidden="true" />
+                    </button>
+                  </div>
                 </Show>
                 <Show when={promptTimestamp()}>
                   {(ts) => (
@@ -2628,52 +2749,6 @@ function TurnView(p: {
             </div>
           );
         }}
-      </Show>
-      <Show when={ask()}>
-        <div
-          class="rewind-confirm"
-          role="alertdialog"
-          aria-label="Confirm rewind"
-          data-rewind-confirm
-          data-ui-control
-          onKeyDown={(e) => {
-            if (e.defaultPrevented || isImeEvent(e)) return;
-            if (e.key === "Tab") cycleTab(e, e.currentTarget);
-            if (e.key === "Escape") {
-              e.preventDefault();
-              e.stopPropagation();
-              dismissRewindConfirm();
-            }
-          }}
-        >
-          <span class="rewind-confirm-copy">
-            Rewind conversation to here? Files on disk stay untouched.
-          </span>
-          <div class="rewind-confirm-actions">
-            <button
-              ref={cancelRewindBtn}
-              type="button"
-              onClick={dismissRewindConfirm}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              class="danger"
-              onClick={async () => {
-                setAsk(false);
-                fail("");
-                try {
-                  await p.rewind!(p.t().rewind_target_id!);
-                } catch (e) {
-                  fail(formatError(e));
-                }
-              }}
-            >
-              Rewind
-            </button>
-          </div>
-        </div>
       </Show>
       <Show when={error()}>
         <div class="rewind-error error" role="alert" data-rewind-error>
@@ -4252,14 +4327,14 @@ export function Transcript(p: {
         if (hasOpenModal() || !findOpen()) return false;
         const myPane = el.closest("[data-pane]");
         if (!myPane || myPane.hasAttribute("hidden")) return false;
-        if (myPane.querySelector("[data-rewind-confirm], .rewind-confirm")) {
+        if (myPane.querySelector("[data-rewind-confirm]")) {
           return false;
         }
         const shouldYieldEscape = (node: EventTarget | null) => {
           if (!(node instanceof Element)) return false;
           if (
             node.closest(
-              ".cm-editor, [data-overview-popover], .suggestions-popover, [data-prompt-history-search], .prompt-history-search, [data-history-search], .history-search, .foot-pop, .context-menu, [data-rewind-confirm], .rewind-confirm",
+              ".cm-editor, [data-overview-popover], .suggestions-popover, [data-prompt-history-search], .prompt-history-search, [data-history-search], .history-search, .foot-pop, .context-menu, [data-rewind-confirm]",
             )
           ) {
             return true;

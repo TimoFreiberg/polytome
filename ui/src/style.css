@@ -1137,6 +1137,7 @@ small svg.lucide {
 }
 .operator-meta {
   justify-content: flex-end;
+  min-height: 26px;
 }
 .answer-meta {
   margin-top: 2px;
@@ -1206,28 +1207,196 @@ small svg.lucide {
   height: 14px;
   flex-shrink: 0;
 }
-.rewind-confirm {
-  display: flex;
+.rewind-anchor {
+  position: relative;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px;
-  margin: 6px 0 10px;
-  padding: 10px 14px;
-  border: 1px solid color-mix(in srgb, var(--error) 35%, var(--divider));
-  border-radius: var(--panel-radius);
-  background: color-mix(in srgb, var(--error) 6%, var(--surface));
-  font-size: calc(13px * var(--pt-font-scale, 1));
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex: 0 0 26px;
 }
-.rewind-confirm-copy {
-  flex: 1 1 220px;
+.rewind-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  gap: 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--mut);
+  cursor: pointer;
+  flex: 0 0 26px;
+  transition:
+    opacity 120ms ease,
+    color 140ms ease,
+    background-color 140ms ease,
+    border-color 140ms ease,
+    box-shadow 180ms ease;
+}
+.rewind-btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 75%, transparent);
+  outline-offset: 1px;
+}
+.rewind-btn svg.rewind-icon {
+  width: 14px;
+  height: 14px;
+  display: block;
+  pointer-events: none;
+}
+.rewind-ring {
+  position: absolute;
+  inset: -1px;
+  width: 28px;
+  height: 28px;
+  pointer-events: none;
+  opacity: 0;
+  transform: rotate(-90deg);
+  transition: opacity 120ms ease;
+}
+.rewind-ring rect {
+  fill: none;
+  stroke: var(--error);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-dasharray: 84;
+  stroke-dashoffset: 84;
+}
+.rewind-btn[data-state="arming"] {
+  opacity: 1;
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 14%, transparent);
+  border-color: color-mix(in srgb, var(--error) 35%, transparent);
+  cursor: default;
+}
+.rewind-btn[data-state="arming"]:hover {
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 14%, transparent);
+}
+.rewind-btn[data-state="arming"] .rewind-ring {
+  opacity: 1;
+}
+.rewind-btn[data-state="arming"] .rewind-ring rect {
+  animation: rewind-ring-fill 500ms linear forwards;
+}
+.rewind-btn[data-state="arming"] .rewind-icon {
+  animation: rewind-wind-up 500ms cubic-bezier(0.22, 1.18, 0.36, 1) forwards;
+}
+.rewind-btn[data-state="armed"] {
+  opacity: 1;
+  color: #fff;
+  background: var(--error);
+  border-color: var(--error);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--error) 22%, transparent);
+  cursor: pointer;
+}
+.rewind-btn[data-state="armed"]:hover {
+  color: #fff;
+  background: color-mix(in srgb, var(--error) 88%, #000);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--error) 28%, transparent);
+}
+.rewind-btn[data-state="armed"] .rewind-icon {
+  animation: rewind-lock-in 180ms cubic-bezier(0.2, 1.3, 0.4, 1) forwards;
+}
+@keyframes rewind-wind-up {
+  0% {
+    transform: rotate(0deg) scale(1);
+  }
+  25% {
+    transform: rotate(-70deg) scale(0.92);
+  }
+  82% {
+    transform: rotate(-382deg) scale(1.06);
+  }
+  100% {
+    transform: rotate(-360deg) scale(1);
+  }
+}
+@keyframes rewind-lock-in {
+  0% {
+    transform: scale(1.12);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+@keyframes rewind-ring-fill {
+  from {
+    stroke-dashoffset: 84;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+.rewind-popover {
+  position: absolute;
+  right: calc(100% + 9px);
+  top: 50%;
+  transform: translateY(-50%) translateX(6px);
+  opacity: 0;
+  pointer-events: none;
+  width: max-content;
+  max-width: min(310px, calc(100vw - 110px));
+  padding: 7px 11px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--error) 8%, var(--popup));
+  border: 1px solid color-mix(in srgb, var(--error) 34%, var(--divider));
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.24);
   color: var(--fg);
+  font-size: calc(12px * var(--pt-font-scale, 1));
+  line-height: 1.38;
+  text-align: left;
+  z-index: 30;
+  transition:
+    opacity 150ms ease,
+    transform 180ms cubic-bezier(0.2, 0.9, 0.3, 1);
 }
-.rewind-confirm-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-left: auto;
+.rewind-popover[data-open="true"] {
+  opacity: 1;
+  transform: translateY(-50%) translateX(0);
+  pointer-events: auto;
+}
+.rewind-popover::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: -5px;
+  width: 8px;
+  height: 8px;
+  background: color-mix(in srgb, var(--error) 8%, var(--popup));
+  border-top: 1px solid color-mix(in srgb, var(--error) 34%, var(--divider));
+  border-right: 1px solid color-mix(in srgb, var(--error) 34%, var(--divider));
+  transform: translateY(-50%) rotate(45deg);
+}
+.rewind-popover-title {
+  color: var(--fg);
+  font-weight: 500;
+}
+.rewind-popover-hint {
+  margin-top: 2px;
+  font-size: calc(11px * var(--pt-font-scale, 1));
+  color: var(--mut);
+}
+.rewind-popover[data-armed="true"] .rewind-popover-hint {
+  color: color-mix(in srgb, var(--error) 82%, var(--fg));
+}
+@media (prefers-reduced-motion: reduce) {
+  .rewind-btn[data-state="arming"] .rewind-icon,
+  .rewind-btn[data-state="armed"] .rewind-icon,
+  .rewind-btn[data-state="arming"] .rewind-ring rect {
+    animation: none !important;
+  }
+  .rewind-btn[data-state="arming"] .rewind-ring {
+    opacity: 0 !important;
+  }
+  .rewind-popover {
+    transform: translateY(-50%) !important;
+    transition: opacity 120ms ease !important;
+  }
 }
 .rewind-error {
   margin: 6px 0 10px;

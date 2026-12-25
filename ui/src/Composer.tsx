@@ -2579,7 +2579,7 @@ export function Composer(p: {
       if (
         e.target instanceof HTMLElement &&
         e.target.closest(
-          '.settings, input, textarea, select, [data-right-sidebar], aside.sidebar, [contenteditable="true"]:not([data-composer]), .diff-comment-form, .rewind-confirm, [data-reload-status-popover]',
+          '.settings, input, textarea, select, [data-right-sidebar], aside.sidebar, [contenteditable="true"]:not([data-composer]), .diff-comment-form, [data-rewind-confirm], .rewind-popover, [data-reload-status-popover]',
         )
       )
         return;

@@ -344,17 +344,10 @@ test("R37-4: Escape with both transcript find and rewind confirmation open close
   await expect(findBar).toBeVisible();
   await rewindBtn.click();
   await expect(rewindConfirm).toBeVisible();
+  await expect(rewindBtn).toHaveAttribute("data-state", "arming");
+  await expect(rewindBtn).toBeFocused();
 
-  const buttons = rewindConfirm.getByRole("button");
-  await expect(buttons.first()).toBeFocused();
-  for (const key of ["Tab", "Shift+Tab"]) {
-    await p.keyboard.press(key);
-    await expect(buttons.last()).toBeFocused();
-    await p.keyboard.press(key);
-    await expect(buttons.first()).toBeFocused();
-  }
-
-  // Ctrl+Tab and Ctrl+Shift+Tab must not be intercepted by rewindConfirm's cycleTab
+  // Ctrl+Tab and Ctrl+Shift+Tab must not be intercepted while rewind confirmation is open
   // so workspace tab-cycling shortcuts still propagate cleanly.
   await p.evaluate(() => {
     const events: Array<{ ctrlKey: boolean; shiftKey: boolean; defaultPrevented: boolean }> = [];
@@ -374,9 +367,9 @@ test("R37-4: Escape with both transcript find and rewind confirmation open close
     };
   });
   await p.keyboard.press("Control+Tab");
-  await expect(buttons.first()).toBeFocused();
+  await expect(rewindBtn).toBeFocused();
   await p.keyboard.press("Control+Shift+Tab");
-  await expect(buttons.first()).toBeFocused();
+  await expect(rewindBtn).toBeFocused();
   const ctrlTabEvents = await p.evaluate(() => {
     const w = window as unknown as Record<string, unknown>;
     (w.__cleanupCtrlTab as () => void)?.();

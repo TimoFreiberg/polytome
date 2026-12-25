@@ -310,10 +310,10 @@ test("Z4: optional per-turn agent edits filter in DiffViewer with retained previ
     await pickTurnOption(/Turn 2: Apply scripted file-tool edits/);
     await expect(filterBanner).toContainText("Turn 2");
 
-    await secondTurn
-      .locator('button[aria-label="Rewind to this prompt"]')
-      .click();
-    await secondTurn.getByRole("button", { name: "Rewind", exact: true }).click();
+    const rewindBtn = secondTurn.locator("button.msg-action.rewind");
+    await rewindBtn.click();
+    await expect(rewindBtn).toHaveAttribute("data-state", "armed");
+    await rewindBtn.click();
     await expect(page.locator("article[data-turn]")).toHaveCount(1, {
       timeout: 15_000,
     });

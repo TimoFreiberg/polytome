@@ -637,7 +637,7 @@ export function Interview(p: Props) {
     const targetEl = e.target instanceof Element ? e.target : null;
     if (
       targetEl?.closest(
-        "aside.sidebar, .context-menu, .diff-comment-form, .rewind-confirm, [data-find-bar]",
+        "aside.sidebar, .context-menu, .diff-comment-form, [data-rewind-confirm], .rewind-popover, [data-find-bar]",
       )
     ) {
       return;

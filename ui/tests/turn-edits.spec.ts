@@ -273,8 +273,10 @@ test("F4: turn edits card, shell exclusion, E3 file routing, filtered working-co
 
     // Rewind to Turn 2's prompt -> Turn 2 and its edit card are truncated cleanly; Turn 1 stays.
     const secondTurn = page.locator("article[data-turn]").nth(1);
-    await secondTurn.locator('button[aria-label="Rewind to this prompt"]').click();
-    await secondTurn.getByRole("button", { name: "Rewind", exact: true }).click();
+    const rewindBtn = secondTurn.locator("button.msg-action.rewind");
+    await rewindBtn.click();
+    await expect(rewindBtn).toHaveAttribute("data-state", "armed");
+    await rewindBtn.click();
     await expect(page.locator("article[data-turn]")).toHaveCount(1, {
       timeout: 15_000,
     });

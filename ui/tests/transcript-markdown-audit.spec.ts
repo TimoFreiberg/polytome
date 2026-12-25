@@ -1103,28 +1103,66 @@ test("Round-3 transcript ergonomics: prevPrompt/nextPrompt shortcuts, Markdown t
   await page.mouse.move(10, 10);
   await expect(copyAnswerBtn).toHaveCSS("opacity", "1");
 
-  // 5. .rewind-confirm card: role="alertdialog", exact copy, focuses Cancel, Esc dismisses, and rewind error framing.
+  // 5. Inline two-click rewind button: zero layout shift, 500ms anti-double-click guard,
+  //    outside-click & Escape dismissal, visibility without hover, and rewind error framing.
   const rewindBtn = turn2.locator("button.msg-action.rewind");
+  const rewindPopover = turn2.locator(".rewind-popover");
+  await turn2.locator(".operator-wrap").hover();
+  const idleBox = await rewindBtn.boundingBox();
+  expect(idleBox).not.toBeNull();
+
+  // First click enters arming state (500ms anti-double-click guard).
+  await rewindBtn.click();
+  await expect(rewindBtn).toHaveAttribute("data-state", "arming");
+  await expect(rewindBtn).toHaveAttribute("aria-disabled", "true");
+  await expect(rewindPopover).toHaveAttribute("data-open", "true");
+  await expect(rewindPopover).toHaveAttribute("data-armed", "false");
+  await expect(rewindPopover).toContainText(
+    "Rewind conversation here and remove later session state?",
+  );
+  await expect(rewindPopover).toContainText("Arming…");
+
+  // Button stays visible (opacity 1) even when pointer leaves .operator-wrap, with zero layout shift.
+  await page.mouse.move(10, 10);
+  await expect(rewindBtn).toHaveCSS("opacity", "1");
+  const armingBox = await rewindBtn.boundingBox();
+  expect(armingBox).toEqual(idleBox);
+
+  // Accidental double-click during arming is ignored and does not trigger rewind.
+  await rewindBtn.click({ force: true });
+  await expect(rewindBtn).toHaveAttribute("data-state", "arming");
+  await expect(turn2.locator("[data-rewind-error]")).toHaveCount(0);
+
+  // After 500ms cooldown, button transitions to armed state in the exact same position.
+  await expect(rewindBtn).toHaveAttribute("data-state", "armed");
+  await expect(rewindBtn).not.toHaveAttribute("aria-disabled", "true");
+  await expect(rewindPopover).toHaveAttribute("data-armed", "true");
+  await expect(rewindPopover).toContainText(
+    "Click again to rewind · Esc to cancel",
+  );
+  await expect(rewindBtn).toHaveCSS("opacity", "1");
+  const armedBox = await rewindBtn.boundingBox();
+  expect(armedBox).toEqual(idleBox);
+
+  // Clicking outside .rewind-anchor disarms back to idle.
+  await turn2.locator(".operator").click();
+  await expect(rewindBtn).toHaveAttribute("data-state", "idle");
+  await expect(rewindPopover).toHaveAttribute("data-open", "false");
+  await expect(turn2.locator("[data-rewind-confirm]")).toHaveCount(0);
+
+  // Escape dismisses back to idle and returns focus to the rewind button.
   await turn2.locator(".operator-wrap").hover();
   await rewindBtn.click();
-
-  const rewindConfirm = turn2.locator(".rewind-confirm");
-  await expect(rewindConfirm).toBeVisible();
-  await expect(rewindConfirm).toHaveAttribute("role", "alertdialog");
-  await expect(rewindConfirm).toContainText(
-    "Rewind conversation to here? Files on disk stay untouched.",
-  );
-  const cancelBtn = rewindConfirm.getByRole("button", { name: "Cancel" });
-  await expect(cancelBtn).toBeFocused();
-
-  // Escape dismisses .rewind-confirm.
+  await expect(turn2.locator("[data-rewind-confirm]")).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(rewindConfirm).toHaveCount(0);
+  await expect(rewindBtn).toHaveAttribute("data-state", "idle");
+  await expect(turn2.locator("[data-rewind-confirm]")).toHaveCount(0);
+  await expect(rewindBtn).toBeFocused();
 
-  // Confirming rewind triggers framed rewind error card.
+  // Confirming on second click once armed triggers framed rewind error card.
   await rewindBtn.click();
-  await expect(rewindConfirm).toBeVisible();
-  await rewindConfirm.getByRole("button", { name: "Rewind" }).click();
+  await expect(rewindBtn).toHaveAttribute("data-state", "armed");
+  await rewindBtn.click();
   const rewindError = turn2.locator("[data-rewind-error]");
   await expect(rewindError).toBeVisible();
   await expect(rewindError).toContainText("Cannot rewind active checkpoint");

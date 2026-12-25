@@ -876,7 +876,7 @@ test("Escape inside right sidebar, left sidebar, CodeMirror contenteditable, dif
     { attr: "data-right-sidebar", cls: "", ce: false },
     { attr: "", cls: "cm-content", ce: true },
     { attr: "", cls: "diff-comment-form", ce: false },
-    { attr: "", cls: "rewind-confirm", ce: false },
+    { attr: "data-rewind-confirm", cls: "", ce: false },
     { attr: "data-reload-status-popover", cls: "", ce: false },
   ];
 

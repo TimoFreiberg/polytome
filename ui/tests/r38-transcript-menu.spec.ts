@@ -248,11 +248,13 @@ test("R38-2: Escape with both rewind confirmation and foreground ContextMenu ope
   const filterTrigger = p.locator("[data-sidebar-filter-trigger]");
   const contextMenu = p.locator(".context-menu");
 
-  // Open rewind confirmation first, then open a foreground ContextMenu.
+  // Open rewind confirmation first, then open a foreground ContextMenu via keyboard
+  // (since an outside pointer click dismisses the inline rewind confirmation).
   await rewindBtn.click();
   await expect(rewindConfirm).toBeVisible();
 
-  await filterTrigger.click();
+  await filterTrigger.focus();
+  await p.keyboard.press("ArrowDown");
   await expect(contextMenu).toBeVisible();
   await expect(rewindConfirm).toBeVisible();
 
