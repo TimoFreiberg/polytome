@@ -4369,6 +4369,30 @@ fn strip_reap_message<'a>(
     Some(current)
 }
 
+fn underlying_activity_error(
+    inner: &Inner,
+    session_key: &str,
+    runtime: &SessionRuntime,
+) -> Option<String> {
+    let reap_diag = if runtime.ssh_alias.is_none() {
+        let current_sig = daemon_signature(runtime);
+        let current_token = inner
+            .managed_local_instance(session_key)
+            .filter(|inst| managed_instance_matches_runtime(inst, runtime))
+            .map(|inst| inst.instance_token);
+        inner
+            .matching_reap_diagnostic_entry(session_key, &current_sig, current_token)
+            .and_then(|entry| entry.formatted_message())
+    } else {
+        None
+    };
+    strip_reap_message(
+        runtime.summary.activity.discreet_error.as_deref(),
+        reap_diag.as_deref(),
+    )
+    .map(str::to_string)
+}
+
 fn compose_discreet_error(base: Option<&str>, reap_msg: Option<&str>) -> Option<String> {
     match (
         base.filter(|s| !s.is_empty()),
@@ -8348,7 +8372,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                         rt.summary.activity.unread_error = false;
                         changed = true;
                     }
-                    rt.acknowledged_error = rt.summary.activity.discreet_error.clone();
+                    rt.acknowledged_error = underlying_activity_error(&inner, &session_key, rt);
                     Some(rt.acknowledged_error.clone())
                 } else {
                     None
@@ -9758,7 +9782,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                         rt.summary.activity.unread_error = false;
                         changed = true;
                     }
-                    rt.acknowledged_error = rt.summary.activity.discreet_error.clone();
+                    rt.acknowledged_error = underlying_activity_error(&inner, &session_key, rt);
                     Some(rt.acknowledged_error.clone())
                 } else {
                     None
@@ -24795,6 +24819,177 @@ mod tests {
                 && !discreet_after_clean.contains("idle auto-reap skipped"),
             "clean verification must remove probe diagnostic: {discreet_after_clean}"
         );
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn auto_reap_clear_notifications_during_subscribe_startup_keeps_error_read() {
+        let (tmp, core, handle, session_key) = setup_reap_test_core(
+            "0reapack01",
+            Duration::from_millis(40),
+            Duration::from_secs(60),
+        )
+        .await;
+        let core = Arc::new(core);
+
+        // Seed an unread turn failure via a background fleet refresh so the background
+        // activity tracker holds the unread error.
+        handle
+            .controller()
+            .run_scripted_turn(pt_sim::ScriptedTurn::new().with_outcome("failed"));
+        refresh_local_fleet(&core.inner, true)
+            .await
+            .expect("refresh after failed turn");
+
+        // Trigger a failed pre-reap probe so the session summary composes the reaper
+        // warning alongside the unread turn failure.
+        let mut extra = BTreeMap::new();
+        extra.insert("future_lease_mode".to_string(), json!("exclusive"));
+        handle.controller().set_tui_attachment_extra_fields(extra);
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+
+        // Verify precondition: unread error is set and discreet_error is composed.
+        {
+            let boot = core.rpc(json!({ "type": "get_bootstrap" })).await;
+            assert_eq!(boot["ok"], json!(true));
+            let session = boot["data"]["sessions"]
+                .as_array()
+                .expect("sessions array")
+                .iter()
+                .find(|s| s["session_key"] == json!(session_key))
+                .expect("session present");
+            assert_eq!(session["activity"]["unread_error"], json!(true));
+            let discreet = session["activity"]["discreet_error"]
+                .as_str()
+                .expect("composed discreet_error before subscribe");
+            assert!(discreet.contains("Turn failed"), "missing turn error: {discreet}");
+            assert!(
+                discreet.contains("future_lease_mode"),
+                "missing probe diagnostic: {discreet}"
+            );
+        }
+
+        // Pause subscribe startup right after baseline so we can clear notifications
+        // before startup reconciliation runs.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<u64>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(AsyncMutex::new(Some(release_rx)));
+
+        *core
+            .inner
+            .test_subscribe_after_baseline
+            .lock()
+            .expect("hook lock") = Some(Arc::new(move |_key: &str, gen: u64| {
+            let entered_tx = Arc::clone(&entered_tx);
+            let release_rx = Arc::clone(&release_rx);
+            Box::pin(async move {
+                if let Some(tx) = entered_tx.lock().expect("entered lock").take() {
+                    let _ = tx.send(gen);
+                }
+                if let Some(rx) = release_rx.lock().await.take() {
+                    let _ = rx.await;
+                }
+            })
+        }));
+
+        let core_for_sub = Arc::clone(&core);
+        let session_key_for_sub = session_key.clone();
+        let sub_task = tokio::spawn(async move {
+            core_for_sub
+                .rpc(json!({
+                    "type": "subscribe_session",
+                    "session_key": session_key_for_sub,
+                    "client_epoch": 1,
+                    "generation": 1,
+                }))
+                .await
+        });
+
+        let started_gen = tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("timed out waiting for subscribe startup hook")
+            .expect("hook sender dropped");
+        assert!(started_gen >= 1);
+
+        // Clear notifications while startup is paused after baseline.
+        let clear_res = core
+            .rpc(json!({
+                "type": "clear_session_notifications",
+                "session_key": session_key,
+            }))
+            .await;
+        assert_eq!(clear_res["ok"], json!(true), "clear notifications failed: {clear_res}");
+
+        // acknowledged_error must store only the underlying turn error, not the reaper warning.
+        {
+            let fleet = core.inner.fleet.lock().await;
+            let rt = fleet.sessions.get(&session_key).expect("session");
+            let ack = rt
+                .acknowledged_error
+                .as_deref()
+                .expect("acknowledged_error recorded on clear");
+            assert!(ack.contains("Turn failed"), "unexpected ack error: {ack}");
+            assert!(
+                !ack.contains("future_lease_mode") && !ack.contains("idle auto-reap skipped"),
+                "acknowledged_error must exclude reaper diagnostic: {ack}"
+            );
+        }
+
+        // Resume subscription startup and verify the error stays read while the composed
+        // reaper warning remains visible once in discreet_error.
+        let _ = release_tx.send(());
+        let sub_res = tokio::time::timeout(Duration::from_secs(5), sub_task)
+            .await
+            .expect("timed out waiting for subscribe task")
+            .expect("subscribe task join");
+        assert_eq!(sub_res["ok"], json!(true), "subscribe failed: {sub_res}");
+
+        let boot_after = core.rpc(json!({ "type": "get_bootstrap" })).await;
+        assert_eq!(boot_after["ok"], json!(true));
+        let session_after = boot_after["data"]["sessions"]
+            .as_array()
+            .expect("sessions array")
+            .iter()
+            .find(|s| s["session_key"] == json!(session_key))
+            .expect("session present");
+        assert_eq!(
+            session_after["activity"]["unread_error"],
+            json!(false),
+            "acknowledged error must remain read after subscribe startup completes"
+        );
+        let discreet_after = session_after["activity"]["discreet_error"]
+            .as_str()
+            .expect("composed discreet_error must remain visible");
+        assert_eq!(
+            discreet_after.matches("Turn failed").count(),
+            1,
+            "turn error must appear once: {discreet_after}"
+        );
+        assert_eq!(
+            discreet_after.matches("future_lease_mode").count(),
+            1,
+            "probe diagnostic must appear once: {discreet_after}"
+        );
+        assert_eq!(
+            discreet_after.matches("idle auto-reap skipped").count(),
+            1,
+            "reaper prefix must appear once: {discreet_after}"
+        );
+
+        let unsub = core
+            .rpc(json!({
+                "type": "unsubscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(unsub["ok"], json!(true), "unsubscribe failed: {unsub}");
 
         drop(core);
         handle.shutdown().await;
