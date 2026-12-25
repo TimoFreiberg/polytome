@@ -157,7 +157,7 @@ export function MobileApp(p: { client: Live }) {
     if (!fp) return null;
     const text = draftPartsText(fp.payload.parts);
     if (!text.trim()) return null;
-    return { text, error: fp.error };
+    return { text, error: fp.error, uncertain: !!fp.uncertain };
   };
   const restoreFailedPrompt = (id: string) => {
     const target = resolveSessionId(id);

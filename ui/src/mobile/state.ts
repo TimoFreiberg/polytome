@@ -756,6 +756,8 @@ export function setSendError(
 ): SendErrors {
   const msg = message.trim();
   if (!msg) return clearSendError(errors, id, attemptId);
+  const existing = errors[id];
+  if (existing && existing.attemptId > attemptId) return errors;
   return { ...errors, [id]: { message: msg, attemptId } };
 }
 

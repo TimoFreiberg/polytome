@@ -944,6 +944,110 @@ test("late first-send success does not clear a newer follow-up send error", asyn
   await expect(err).toHaveCount(0);
 });
 
+test("late first-send failure does not overwrite a newer follow-up send error", async ({ page }) => {
+  let rejectFirstSend!: () => void;
+
+  await openApp(page, undefined, async (req, reply) => {
+    if (req.type === "send_prompt" && req.text === "Slow failing first prompt") {
+      await new Promise<void>((r) => {
+        rejectFirstSend = r;
+      });
+      reply.err("Older first prompt rejected");
+      return true;
+    }
+    if (req.type === "send_prompt" && req.text === "Newer failing follow-up") {
+      reply.err("Newer follow-up rejected");
+      return true;
+    }
+    return false;
+  });
+
+  await page.locator("[data-new-session]").click();
+  await page.locator('[data-pick-host="local"]').click();
+  await active(page).locator("[data-mobile-composer]").fill("Slow failing first prompt");
+  await active(page).locator("[data-send]").click();
+
+  // Wait for draft promotion while first send (attempt 1) is still pending.
+  await expect(active(page).locator("[data-new-draft]")).toHaveCount(0);
+
+  // Send follow-up (attempt 2) which fails immediately.
+  const composer = active(page).locator("[data-mobile-composer]");
+  await composer.fill("Newer failing follow-up");
+  await active(page).locator("[data-send]").click();
+  const err = active(page).locator("[data-composer-error]");
+  await expect(err).toBeVisible();
+  await expect(err).toContainText("Newer follow-up rejected");
+
+  // Now older attempt 1 fails; it must NOT overwrite attempt 2's error,
+  // while still saving attempt 1 in the recovery card.
+  rejectFirstSend();
+  const card = active(page).locator("[data-failed-prompt]");
+  await expect(card).toBeVisible();
+  await expect(card.locator("[data-failed-prompt-text]")).toHaveText("Slow failing first prompt");
+  await expect(err).toBeVisible();
+  await expect(err).toContainText("Newer follow-up rejected");
+});
+
+test("uncertain first-send delivery with follow-up uses neutral label and keeps check-before-retrying guidance after banner dismissal", async ({
+  page,
+}) => {
+  let finishFirstSend!: () => void;
+
+  await openApp(page, undefined, async (req, reply) => {
+    if (req.type === "send_prompt" && req.text === "Uncertain first prompt") {
+      await new Promise<void>((r) => {
+        finishFirstSend = r;
+      });
+      // Mismatched acknowledgement: delivery is uncertain (host may have accepted it).
+      reply.ok({ client_draft_id: "mismatched-id", disposition: "accepted" });
+      return true;
+    }
+    return false;
+  });
+
+  await page.locator("[data-new-session]").click();
+  await page.locator('[data-pick-host="local"]').click();
+  await active(page).locator("[data-mobile-composer]").fill("Uncertain first prompt");
+  await active(page).locator("[data-send]").click();
+
+  // Wait for draft promotion while first send is still pending, then type a follow-up.
+  await expect(active(page).locator("[data-new-draft]")).toHaveCount(0);
+  const composer = active(page).locator("[data-mobile-composer]");
+  await composer.fill("Follow-up before unconfirmed ack");
+
+  // First send completes with unconfirmed ack.
+  finishFirstSend();
+  const err = active(page).locator("[data-composer-error]");
+  const card = active(page).locator("[data-failed-prompt]");
+  await expect(err).toBeVisible();
+  await expect(card).toBeVisible();
+  await expect(card.locator("[data-failed-prompt-title]")).toHaveText("Saved first prompt");
+  await expect(card).not.toContainText("Unsent first prompt");
+  await expect(card.locator("[data-failed-prompt-note]")).toContainText(
+    "Check the session before retrying",
+  );
+  await expect(card.locator("[data-failed-prompt-text]")).toHaveText("Uncertain first prompt");
+
+  // Dismissing the transient error banner retains the neutral title and guidance on the card.
+  await active(page).locator("[data-dismiss-send-error]").click();
+  await expect(err).toHaveCount(0);
+  await expect(card).toBeVisible();
+  await expect(card.locator("[data-failed-prompt-title]")).toHaveText("Saved first prompt");
+  await expect(card).not.toContainText("Unsent first prompt");
+  await expect(card.locator("[data-failed-prompt-note]")).toContainText(
+    "Check the session before retrying",
+  );
+
+  // Sending the follow-up also retains the neutral card and guidance.
+  await active(page).locator("[data-send]").click();
+  await expect(composer).toHaveValue("");
+  await expect(card).toBeVisible();
+  await expect(card.locator("[data-failed-prompt-title]")).toHaveText("Saved first prompt");
+  await expect(card.locator("[data-failed-prompt-note]")).toContainText(
+    "Check the session before retrying",
+  );
+});
+
 // ─── Thread ─────────────────────────────────────────────────────────────────
 
 test("thread shows host once, bubbles, edited card, inline artifact and Overview tabs", async ({ page }) => {

@@ -308,8 +308,32 @@ describe("mobile draft recovery preservation", () => {
       "First prompt was not sent: error",
     );
     expect(getPromptDraft(key)?.failed_prompt?.payload.parts).toEqual(["Another failed prompt"]);
+    expect(getPromptDraft(key)?.failed_prompt?.uncertain).toBeUndefined();
     expect(dismissFailedPromptDraft(key)).toBe(true);
     expect(getPromptDraft(key)?.parts).toEqual(["Original first prompt"]);
+    expect(getPromptDraft(key)?.failed_prompt).toBeNull();
+  });
+
+  it("preserves uncertain delivery flag on failed_prompt across follow-up edits", () => {
+    const key = "local:s-recovery-uncertain";
+    updatePromptDraftText(key, "Follow-up draft");
+    recordRejectedFirstPrompt(
+      key,
+      { parts: ["Uncertain first prompt"], images: [] },
+      "First prompt delivery was not confirmed. Check the session before retrying.",
+      undefined,
+      null,
+      null,
+      true,
+    );
+
+    expect(getPromptDraft(key)?.failed_prompt?.uncertain).toBe(true);
+
+    updatePromptDraftText(key, "Follow-up draft edited");
+    expect(getPromptDraft(key)?.failed_prompt?.uncertain).toBe(true);
+    expect(getPromptDraft(key)?.failed_prompt?.payload.parts).toEqual(["Uncertain first prompt"]);
+
+    expect(dismissFailedPromptDraft(key)).toBe(true);
     expect(getPromptDraft(key)?.failed_prompt).toBeNull();
   });
 });

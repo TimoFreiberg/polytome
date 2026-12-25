@@ -420,6 +420,16 @@ describe("send errors", () => {
     expect(clearSendError(raced, "local:s1", 1)).toBe(raced);
     expect(raced["local:s1"]?.message).toBe("Follow-up failed");
 
+    // A late first-send failure (attempt 1) must NOT overwrite a newer follow-up error (attempt 2).
+    expect(setSendError(raced, "local:s1", "Older first send failed", 1)).toBe(raced);
+    expect(raced["local:s1"]).toEqual({ message: "Follow-up failed", attemptId: 2 });
+
+    // A same-attempt or newer attempt write updates the stored error.
+    const sameAttempt = setSendError(raced, "local:s1", "Updated follow-up error", 2);
+    expect(sameAttempt["local:s1"]).toEqual({ message: "Updated follow-up error", attemptId: 2 });
+    const newerAttempt = setSendError(sameAttempt, "local:s1", "Third attempt failed", 3);
+    expect(newerAttempt["local:s1"]).toEqual({ message: "Third attempt failed", attemptId: 3 });
+
     // A subsequent successful send (attempt >= 2) clears the error.
     expect(clearSendError(raced, "local:s1", 3)).toEqual({});
 

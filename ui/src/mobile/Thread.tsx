@@ -809,7 +809,9 @@ function Composer(p: { id: string }) {
         {(fp) => (
           <div class="failed-prompt-card" role="status" data-failed-prompt>
             <div class="failed-prompt-head">
-              <span class="failed-prompt-title">Unsent first prompt</span>
+              <span class="failed-prompt-title" data-failed-prompt-title>
+                {fp().uncertain ? "Saved first prompt" : "Unsent first prompt"}
+              </span>
               <div class="failed-prompt-actions">
                 <button
                   type="button"
@@ -838,6 +840,11 @@ function Composer(p: { id: string }) {
                 </button>
               </div>
             </div>
+            <Show when={fp().uncertain}>
+              <div class="failed-prompt-note" data-failed-prompt-note>
+                Delivery not confirmed. Check the session before retrying.
+              </div>
+            </Show>
             <div class="failed-prompt-text" data-failed-prompt-text>
               {fp().text}
             </div>

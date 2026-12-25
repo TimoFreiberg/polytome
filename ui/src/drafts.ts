@@ -27,6 +27,7 @@ export type DraftBasePayload = { parts: DraftPart[]; images: DraftImage[] };
 export type RejectedFirstPrompt = {
   payload: DraftBasePayload;
   error: string;
+  uncertain?: boolean;
 };
 export type DraftPayload = DraftBasePayload & {
   recall_stash?: DraftBasePayload | null;
@@ -174,6 +175,17 @@ export function combineDraftPayloads(
   return { parts, images };
 }
 
+export function cloneRejectedFirstPrompt(
+  value: RejectedFirstPrompt | null | undefined,
+): RejectedFirstPrompt | null {
+  if (!value) return null;
+  return {
+    payload: cloneDraftBasePayload(value.payload),
+    error: value.error,
+    ...(value.uncertain ? { uncertain: true } : {}),
+  };
+}
+
 export function cloneDraftPayload(
   value: DraftPayload | null | undefined,
 ): DraftPayload | null {
@@ -183,12 +195,7 @@ export function cloneDraftPayload(
     recall_stash: value.recall_stash
       ? cloneDraftBasePayload(value.recall_stash)
       : null,
-    failed_prompt: value.failed_prompt
-      ? {
-          payload: cloneDraftBasePayload(value.failed_prompt.payload),
-          error: value.failed_prompt.error,
-        }
-      : null,
+    failed_prompt: cloneRejectedFirstPrompt(value.failed_prompt),
   };
 }
 
@@ -230,6 +237,7 @@ function normalizeDraftPayload(raw: unknown): DraftPayload | null {
           typeof obj.failed_prompt.error === "string"
             ? obj.failed_prompt.error
             : "Previous prompt failed",
+        ...(obj.failed_prompt.uncertain === true ? { uncertain: true } : {}),
       };
     }
   }
@@ -291,11 +299,13 @@ function appendIntoFailedPrompt(
   merged: DraftPayload,
   extra: DraftBasePayload,
   error?: string,
+  uncertain?: boolean,
 ): void {
   if (!merged.failed_prompt) {
     merged.failed_prompt = {
       payload: cloneDraftBasePayload(extra),
       error: error || "Recovered previous draft",
+      ...(uncertain ? { uncertain: true } : {}),
     };
     return;
   }
@@ -310,6 +320,7 @@ function appendIntoFailedPrompt(
   merged.failed_prompt = {
     payload: combined,
     error: merged.failed_prompt.error || error || "Recovered previous draft",
+    ...(merged.failed_prompt.uncertain || uncertain ? { uncertain: true } : {}),
   };
 }
 
@@ -340,6 +351,7 @@ function mergeRecoveryPayloadIntoDraft(
   target: DraftPayload,
   candidate: DraftBasePayload,
   error?: string,
+  uncertain?: boolean,
 ): void {
   if (!isBaseDraftPayloadNonEmpty(candidate)) return;
   if (draftAlreadyContainsBase(target, candidate)) return;
@@ -348,13 +360,14 @@ function mergeRecoveryPayloadIntoDraft(
     target.recall_stash = cloned;
     return;
   }
-  appendIntoFailedPrompt(target, cloned, error);
+  appendIntoFailedPrompt(target, cloned, error, uncertain);
 }
 
 function mergePayloadIntoDraft(
   merged: DraftPayload,
   candidate: DraftBasePayload,
   error?: string,
+  uncertain?: boolean,
 ): void {
   if (!isBaseDraftPayloadNonEmpty(candidate)) return;
   if (draftAlreadyContainsBase(merged, candidate)) return;
@@ -364,7 +377,7 @@ function mergePayloadIntoDraft(
     merged.images = cloned.images;
     return;
   }
-  mergeRecoveryPayloadIntoDraft(merged, candidate, error);
+  mergeRecoveryPayloadIntoDraft(merged, candidate, error, uncertain);
 }
 
 function mergeDraftPayloads(
@@ -394,12 +407,14 @@ function mergeDraftPayloads(
       merged.failed_prompt = {
         payload: cloneDraftBasePayload(secondary.failed_prompt.payload),
         error: secondary.failed_prompt.error || "Recovered previous draft",
+        ...(secondary.failed_prompt.uncertain ? { uncertain: true } : {}),
       };
     } else {
       mergePayloadIntoDraft(
         merged,
         secondary.failed_prompt.payload,
         secondary.failed_prompt.error,
+        secondary.failed_prompt.uncertain,
       );
     }
   }
@@ -1579,12 +1594,7 @@ export function updatePromptDraftText(
     recall_stash: existing?.recall_stash
       ? cloneDraftBasePayload(existing.recall_stash)
       : null,
-    failed_prompt: existing?.failed_prompt
-      ? {
-          payload: cloneDraftBasePayload(existing.failed_prompt.payload),
-          error: existing.failed_prompt.error,
-        }
-      : null,
+    failed_prompt: cloneRejectedFirstPrompt(existing?.failed_prompt),
   };
   return recordDraftEdit(sessionKey, next, writeStore, opts);
 }
@@ -1713,6 +1723,7 @@ export function recordRejectedFirstPrompt(
   writeStore?: DraftStoreWriter,
   preservedRecallStash?: DraftBasePayload | null,
   preservedFailedPrompt?: RejectedFirstPrompt | null,
+  uncertain?: boolean,
 ): void {
   const existing = readCurrentDraft(sessionKey);
   const hasExisting =
@@ -1726,10 +1737,7 @@ export function recordRejectedFirstPrompt(
   const fallbackFailed: RejectedFirstPrompt | null =
     preservedFailedPrompt &&
     isBaseDraftPayloadNonEmpty(preservedFailedPrompt.payload)
-      ? {
-          payload: cloneDraftBasePayload(preservedFailedPrompt.payload),
-          error: preservedFailedPrompt.error,
-        }
+      ? cloneRejectedFirstPrompt(preservedFailedPrompt)
       : null;
 
   if (!hasExisting) {
@@ -1752,10 +1760,7 @@ export function recordRejectedFirstPrompt(
   const existingFailed: RejectedFirstPrompt | null =
     existing?.failed_prompt &&
     isBaseDraftPayloadNonEmpty(existing.failed_prompt.payload)
-      ? {
-          payload: cloneDraftBasePayload(existing.failed_prompt.payload),
-          error: existing.failed_prompt.error,
-        }
+      ? cloneRejectedFirstPrompt(existing.failed_prompt)
       : null;
   const next: DraftPayload = {
     parts: existing?.parts ? cloneDraftBasePayload(existing).parts : [],
@@ -1764,6 +1769,7 @@ export function recordRejectedFirstPrompt(
     failed_prompt: {
       payload: clonedFallback,
       error: errorMsg,
+      ...(uncertain ? { uncertain: true } : {}),
     },
   };
   if (
@@ -1778,6 +1784,7 @@ export function recordRejectedFirstPrompt(
       next,
       existingFailed.payload,
       existingFailed.error,
+      existingFailed.uncertain,
     );
   }
   if (
@@ -1789,6 +1796,7 @@ export function recordRejectedFirstPrompt(
       next,
       fallbackFailed.payload,
       fallbackFailed.error,
+      fallbackFailed.uncertain,
     );
   }
   recordDraftEdit(sessionKey, next, writeStore, { immediate: true });
@@ -1826,12 +1834,7 @@ export function beginPromptRecall(
   const nextStash =
     existingStash ?? (hasCurrent ? cloneDraftBasePayload(current) : null);
   const createdStash = !existingStash && hasCurrent;
-  const failedPrompt = current.failed_prompt
-    ? {
-        payload: cloneDraftBasePayload(current.failed_prompt.payload),
-        error: current.failed_prompt.error,
-      }
-    : null;
+  const failedPrompt = cloneRejectedFirstPrompt(current.failed_prompt);
   return {
     accepted: true,
     createdStash,
@@ -1848,12 +1851,7 @@ export function finishPromptRecallPastNewest(
   current: DraftPayload,
   createdStashThisWalk: boolean,
 ): DraftPayload {
-  const failedPrompt = current.failed_prompt
-    ? {
-        payload: cloneDraftBasePayload(current.failed_prompt.payload),
-        error: current.failed_prompt.error,
-      }
-    : null;
+  const failedPrompt = cloneRejectedFirstPrompt(current.failed_prompt);
   if (createdStashThisWalk && current.recall_stash) {
     return {
       ...cloneDraftBasePayload(current.recall_stash),
@@ -1879,12 +1877,7 @@ export function swapStashedRecallDraft(
   const nextStash = isBaseDraftPayloadNonEmpty(current)
     ? cloneDraftBasePayload(current)
     : null;
-  const failedPrompt = current.failed_prompt
-    ? {
-        payload: cloneDraftBasePayload(current.failed_prompt.payload),
-        error: current.failed_prompt.error,
-      }
-    : null;
+  const failedPrompt = cloneRejectedFirstPrompt(current.failed_prompt);
   return {
     ...target,
     recall_stash: nextStash,
@@ -1947,10 +1940,7 @@ export function restoreRecoveredPrompt(
     recall_stash: nextStash,
     ...(existing?.failed_prompt
       ? {
-          failed_prompt: {
-            payload: cloneDraftBasePayload(existing.failed_prompt.payload),
-            error: existing.failed_prompt.error,
-          },
+          failed_prompt: cloneRejectedFirstPrompt(existing.failed_prompt),
         }
       : {}),
   };
@@ -2024,10 +2014,7 @@ export function reconcileLaunchedRecallStash(
       : null;
   const clonedFailed: RejectedFirstPrompt | null =
     failedPrompt && isBaseDraftPayloadNonEmpty(failedPrompt.payload)
-      ? {
-          payload: cloneDraftBasePayload(failedPrompt.payload),
-          error: failedPrompt.error,
-        }
+      ? cloneRejectedFirstPrompt(failedPrompt)
       : null;
   if (!clonedStash && !clonedFailed) return;
 
@@ -2073,6 +2060,7 @@ export function reconcileLaunchedRecallStash(
         next,
         clonedFailed.payload,
         clonedFailed.error,
+        clonedFailed.uncertain,
       );
     }
   }
@@ -2119,12 +2107,7 @@ export function reconcileAcceptedDraft(
   }
   state.pendingMirrorFlush = undefined;
   const current = readCurrentDraft(sessionKey);
-  const preservedFailed = current?.failed_prompt
-    ? {
-        payload: cloneDraftBasePayload(current.failed_prompt.payload),
-        error: current.failed_prompt.error,
-      }
-    : null;
+  const preservedFailed = cloneRejectedFirstPrompt(current?.failed_prompt);
   if (current?.recall_stash && isBaseDraftPayloadNonEmpty(current.recall_stash)) {
     const promoted: DraftPayload = {
       ...cloneDraftBasePayload(current.recall_stash),

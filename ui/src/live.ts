@@ -79,6 +79,7 @@ import {
   clearAllDraftWriteFailures,
   cloneDraftBasePayload,
   cloneDraftPayload,
+  cloneRejectedFirstPrompt,
   deletePromptDraft,
   enqueueDraftStoreWrite,
   flushPendingDraftWrites,
@@ -3429,12 +3430,7 @@ export async function live(): Promise<Live> {
       const preservedFailedPrompt =
         storedFirstDraft?.failed_prompt &&
         isBaseDraftPayloadNonEmpty(storedFirstDraft.failed_prompt.payload)
-          ? {
-              payload: cloneDraftBasePayload(
-                storedFirstDraft.failed_prompt.payload,
-              ),
-              error: storedFirstDraft.failed_prompt.error,
-            }
+          ? cloneRejectedFirstPrompt(storedFirstDraft.failed_prompt)
           : null;
       const intactFirstPayload: DraftBasePayload = isBaseDraftPayloadNonEmpty(
         storedFirstDraft,
@@ -3525,6 +3521,7 @@ export async function live(): Promise<Live> {
         client_draft_id: string;
         disposition: "accepted" | "queued";
       };
+      let unconfirmedAck = false;
       try {
         const res = await callWithPromptTime({
           type: "send_prompt",
@@ -3537,12 +3534,16 @@ export async function live(): Promise<Live> {
           res.client_draft_id !== payload.client_draft_id ||
           !["accepted", "queued"].includes(res.disposition)
         ) {
+          unconfirmedAck = true;
           throw Error("Unconfirmed prompt. Check the session before retrying.");
         }
         ack = res;
       } catch (e) {
-        // Genuine submission failure: preserve intact first payload (directly if empty, or alongside newer draft if user already started typing).
-        const msg = "First prompt was not sent: " + formatError(e);
+        const uncertain = unconfirmedAck || isTransportDisconnectError(e);
+        // Preserve intact first payload (directly if empty, or alongside newer draft if user already started typing).
+        const msg = uncertain
+          ? "First prompt delivery was not confirmed. Check the session before retrying."
+          : "First prompt was not sent: " + formatError(e);
         recordRejectedFirstPrompt(
           realKey,
           intactFirstPayload,
@@ -3550,6 +3551,7 @@ export async function live(): Promise<Live> {
           writeDraftStore,
           preservedRecallStash,
           preservedFailedPrompt,
+          uncertain,
         );
         const rejectedSeq = getLatestDraftWriteSeq("prompt_drafts", realKey);
         await finalizeDraftMigrationSource(

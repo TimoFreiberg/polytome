@@ -31,7 +31,7 @@ export interface MobileCtx {
   draft: (id: string) => string;
   setDraft: (id: string, text: string) => void;
   syncDraftFromStore: (id: string) => void;
-  failedPrompt: (id: string) => { text: string; error: string } | null;
+  failedPrompt: (id: string) => { text: string; error: string; uncertain: boolean } | null;
   restoreFailedPrompt: (id: string) => void;
   dismissFailedPrompt: (id: string) => void;
   nextSendAttempt: () => number;
