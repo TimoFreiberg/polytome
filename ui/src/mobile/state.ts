@@ -206,6 +206,7 @@ export function openThread(id: string): Screen[] {
 }
 
 export function replaceThreadId(stack: Screen[], from: string, to: string): Screen[] {
+  if (from === to || !stack.some((s) => s.kind !== "sessions" && s.id === from)) return stack;
   return stack.map((s) => (s.kind !== "sessions" && s.id === from ? { ...s, id: to } : s));
 }
 
@@ -727,4 +728,30 @@ export function draftPartsText(parts: unknown[] | undefined): string {
       return str(r.text) || str(r.label) || str(r.display) || str(r.path);
     })
     .join("");
+}
+
+// ─── Send errors ────────────────────────────────────────────────────────────
+
+export type SendErrors = Readonly<Record<string, string>>;
+
+export function setSendError(errors: SendErrors, id: string, message: string): SendErrors {
+  const msg = message.trim();
+  if (!msg) return clearSendError(errors, id);
+  return { ...errors, [id]: msg };
+}
+
+export function clearSendError(errors: SendErrors, id: string): SendErrors {
+  if (!(id in errors)) return errors;
+  const next = { ...errors };
+  delete next[id];
+  return next;
+}
+
+export function transferSendError(errors: SendErrors, fromId: string, toId: string): SendErrors {
+  if (fromId === toId || !(fromId in errors)) return errors;
+  const next = { ...errors };
+  const msg = next[fromId];
+  delete next[fromId];
+  if (!(toId in next)) next[toId] = msg;
+  return next;
 }

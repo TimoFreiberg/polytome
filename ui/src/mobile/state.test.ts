@@ -6,6 +6,7 @@ import {
   archiveConfirmStep,
   archiveRiskText,
   buildAnswersResponse,
+  clearSendError,
   draftAnswersText,
   editedFiles,
   editedLabel,
@@ -32,10 +33,12 @@ import {
   runningAction,
   selectOption,
   serializeUi,
+  setSendError,
   shortAgo,
   splitContext,
   swipeReduce,
   todoSummary,
+  transferSendError,
   turnRuleLabel,
   type RowInfo,
   type Screen,
@@ -176,9 +179,12 @@ describe("navigation stack", () => {
     ).toBe(2);
   });
 
-  it("rewrites draft ids after promotion", () => {
+  it("rewrites draft ids after promotion only when still on the stack", () => {
     const s = replaceThreadId(openThread("new:1"), "new:1", "local:abc");
     expect(s[1]).toEqual({ kind: "thread", id: "local:abc" });
+
+    const other = openThread("local:other");
+    expect(replaceThreadId(other, "new:1", "local:abc")).toBe(other);
   });
 
   it("round-trips persisted UI and tolerates garbage", () => {
@@ -370,5 +376,24 @@ describe("interviews", () => {
     expect(requestRace("r1", [], new Set())).toBe("already_answered");
     // A replacement request has a new id and never inherits the old one.
     expect(requestRace("r1", [{ ...pending[0], id: "r2" }], new Set())).toBe("already_answered");
+  });
+});
+
+describe("send errors", () => {
+  it("persists, transfers on draft promotion, and clears errors by session id", () => {
+    let errors = setSendError({}, "new:1", "Not confirmed. Check the session before retrying.");
+    expect(errors["new:1"]).toBe("Not confirmed. Check the session before retrying.");
+
+    errors = transferSendError(errors, "new:1", "local:s1");
+    expect(errors["new:1"]).toBeUndefined();
+    expect(errors["local:s1"]).toBe("Not confirmed. Check the session before retrying.");
+
+    // Preserves a newer error already recorded on the target id.
+    const both = { "new:2": "old", "local:s2": "newer" };
+    expect(transferSendError(both, "new:2", "local:s2")).toEqual({ "local:s2": "newer" });
+
+    errors = clearSendError(errors, "local:s1");
+    expect(errors).toEqual({});
+    expect(clearSendError(errors, "missing")).toBe(errors);
   });
 });

@@ -6,6 +6,7 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  on,
   onCleanup,
   onMount,
   untrack,
@@ -18,6 +19,7 @@ import { Ctx, type HistoryEntry, type MobileCtx } from "./ctx";
 import {
   ROOT,
   UI_STORAGE_KEY,
+  clearSendError as clearSendErrorState,
   draftPartsText,
   openThread,
   parseUi,
@@ -28,9 +30,12 @@ import {
   rowState,
   screenKey,
   serializeUi,
+  setSendError as setSendErrorState,
+  transferSendError,
   type Filter,
   type RowInfo,
   type Screen,
+  type SendErrors,
   type SheetState,
 } from "./state";
 import { attachBackSwipe } from "./gestures";
@@ -70,12 +75,35 @@ export function MobileApp(p: { client: Live }) {
   const [submitted, setSubmitted] = createSignal<ReadonlySet<string>>(new Set());
   const [submitting, setSubmitting] = createSignal<ReadonlySet<string>>(new Set());
   const [history, setHistory] = createStore<Record<string, HistoryEntry[]>>({});
-  const [drafts, setDrafts] = createStore<Record<string, string>>({});
+  const [drafts, setDrafts] = createStore<Record<string, string | undefined>>({});
+  const [sendErrors, setSendErrors] = createSignal<SendErrors>({});
+  const promotedIds = new Map<string, string>();
+  const resolveSessionId = (id: string) => promotedIds.get(id) ?? id;
   const [justResolved, setJustResolved] = createSignal<string | null>(null);
   const [expanded, setExpanded] = createSignal<ReadonlySet<string>>(new Set());
   const [swipeDx, setSwipeDx] = createSignal<number | null>(null);
   const wrappedCode = new Set<string>();
   let appEl!: HTMLDivElement;
+  let returnFocusEl: HTMLElement | null = null;
+
+  createEffect(
+    on(
+      () => sheet() !== null,
+      (isOpen, wasOpen) => {
+        if (!isOpen && wasOpen) {
+          const target = returnFocusEl;
+          returnFocusEl = null;
+          if (target && target.isConnected) {
+            queueMicrotask(() => {
+              if (!sheet() && target.isConnected && !target.closest("[inert]")) {
+                target.focus({ preventScroll: true });
+              }
+            });
+          }
+        }
+      },
+    ),
+  );
 
   const offline = () => connectionState().status !== "connected";
   const writeDraftStore = (key: string, value: unknown | null) =>
@@ -93,7 +121,8 @@ export function MobileApp(p: { client: Live }) {
   }
 
   const draft = (id: string) => {
-    if (id in drafts) return drafts[id];
+    const local = drafts[id];
+    if (local !== undefined) return local;
     return draftPartsText(getPromptDraft(id)?.parts);
   };
   const setDraft = (id: string, text: string) => {
@@ -103,6 +132,15 @@ export function MobileApp(p: { client: Live }) {
       { parts: text ? [text] : [], images: [] },
       writeDraftStore,
     );
+  };
+  const syncDraftFromStore = (id: string) => {
+    const target = resolveSessionId(id);
+    const stored = getPromptDraft(target);
+    if (!stored) return;
+    const text = draftPartsText(stored.parts);
+    if (text && !drafts[target]?.trim()) {
+      setDrafts(target, text);
+    }
   };
 
   const rows = createMemo<RowInfo[]>(() =>
@@ -161,18 +199,32 @@ export function MobileApp(p: { client: Live }) {
   });
 
   client.onDraftPromoted?.((draftId, realId) => {
+    promotedIds.set(draftId, realId);
     setStack((s) => replaceThreadId(s, draftId, realId));
+    setSendErrors((cur) => transferSendError(cur, draftId, realId));
+    if (drafts[draftId] !== undefined) setDrafts(draftId, undefined);
   });
 
   // Drop screens for sessions that disappear (archived elsewhere).
+  // Defer to a microtask so synchronous draft promotion (which removes the
+  // draft row immediately before firing onDraftPromoted) can rewrite the
+  // stack in place first.
   createEffect(() => {
-    const ids = new Set(client.sessions().map((s) => s.id));
-    const s = untrack(stack);
-    const cut = s.findIndex((x) => x.kind !== "sessions" && !ids.has(x.id));
-    if (cut > 0) {
-      setStack(s.slice(0, cut));
-      setSheet(null);
-    }
+    client.sessions();
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      const ids = new Set(untrack(() => client.sessions()).map((s) => s.id));
+      const s = untrack(stack);
+      const cut = s.findIndex((x) => x.kind !== "sessions" && !ids.has(x.id));
+      if (cut > 0) {
+        setStack(s.slice(0, cut));
+        setSheet(null);
+      }
+    });
+    onCleanup(() => {
+      cancelled = true;
+    });
   });
 
   const ctx: MobileCtx = {
@@ -198,7 +250,13 @@ export function MobileApp(p: { client: Live }) {
       setStack(openThread(id));
     },
     sheet,
-    openSheet: (s) => setSheet(s),
+    openSheet: (s) => {
+      if (!sheet()) {
+        const active = document.activeElement;
+        returnFocusEl = active instanceof HTMLElement ? active : null;
+      }
+      setSheet(s);
+    },
     closeSheet: () => setSheet(null),
     toast,
     rows,
@@ -206,6 +264,12 @@ export function MobileApp(p: { client: Live }) {
     summary: (id) => client.summary(id),
     draft,
     setDraft,
+    syncDraftFromStore,
+    sendError: (id) => sendErrors()[resolveSessionId(id)] ?? "",
+    setSendError: (id, msg) =>
+      setSendErrors((cur) => setSendErrorState(cur, resolveSessionId(id), msg)),
+    clearSendError: (id) =>
+      setSendErrors((cur) => clearSendErrorState(cur, resolveSessionId(id))),
     scrollMemory: (key) => scroll[key],
     rememberScroll: (key, top) => {
       delete scroll[key];
@@ -321,7 +385,11 @@ export function MobileApp(p: { client: Live }) {
         <div class="phone-toast" classList={{ show: toastShown() }} role="status" data-toast>
           {toastMsg()}
         </div>
-        <div class="app-viewport">
+        <div
+          class="app-viewport"
+          aria-hidden={sheet() ? "true" : undefined}
+          inert={sheet() ? true : undefined}
+        >
           <For each={keys()}>{(k) => <ScreenHost k={k} />}</For>
         </div>
         <SheetHost />

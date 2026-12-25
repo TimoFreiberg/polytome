@@ -382,7 +382,16 @@ function baseState() {
 
 const ARTIFACT_PORT = 5571;
 
-async function installBridge(page: Page, mutate?: (s: ReturnType<typeof baseState>) => void): Promise<Bridge> {
+type RequestHook = (
+  req: Json,
+  reply: { ok: (data: unknown) => void; err: (message: string, code?: string) => void },
+) => boolean | Promise<boolean>;
+
+async function installBridge(
+  page: Page,
+  mutate?: (s: ReturnType<typeof baseState>) => void,
+  onRequest?: RequestHook,
+): Promise<Bridge> {
   const state = baseState();
   mutate?.(state);
   const requests: Json[] = [];
@@ -391,6 +400,8 @@ async function installBridge(page: Page, mutate?: (s: ReturnType<typeof baseStat
 
   const send = (ws: WebSocketRoute, id: number, data: unknown) =>
     ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+  const sendErr = (ws: WebSocketRoute, id: number, message: string, code = "internal") =>
+    ws.send(JSON.stringify({ id, res: { ok: false, error: { code, message } } }));
   const broadcast = (event: Json) => {
     for (const ws of sockets) ws.send(JSON.stringify({ event }));
   };
@@ -409,7 +420,7 @@ async function installBridge(page: Page, mutate?: (s: ReturnType<typeof baseStat
     }
     sockets.add(ws);
     ws.onClose(() => sockets.delete(ws));
-    ws.onMessage((raw) => {
+    ws.onMessage(async (raw) => {
       const msg = JSON.parse(String(raw));
       if (typeof msg.ping === "number") {
         ws.send(JSON.stringify({ pong: msg.ping }));
@@ -418,6 +429,13 @@ async function installBridge(page: Page, mutate?: (s: ReturnType<typeof baseStat
       const { id, req } = msg;
       if (!req) return;
       requests.push(req);
+      if (onRequest) {
+        const handled = await onRequest(req, {
+          ok: (data) => send(ws, id, data),
+          err: (message, code) => sendErr(ws, id, message, code),
+        });
+        if (handled) return;
+      }
       switch (req.type) {
         case "get_bootstrap":
           return send(ws, id, {
@@ -602,8 +620,12 @@ ch.port1.postMessage({ kind: "pt_sandbox_resize", frame_nonce: "nonce-1", height
   };
 }
 
-async function openApp(page: Page, mutate?: (s: ReturnType<typeof baseState>) => void) {
-  const bridge = await installBridge(page, mutate);
+async function openApp(
+  page: Page,
+  mutate?: (s: ReturnType<typeof baseState>) => void,
+  onRequest?: RequestHook,
+) {
+  const bridge = await installBridge(page, mutate, onRequest);
   await page.goto("/mobile.html");
   await expect(page.locator("[data-mobile-app]")).toBeVisible();
   return bridge;
@@ -640,6 +662,8 @@ test("PWA entry exposes manifest, iOS meta tags and icons", async ({ page, reque
     "black-translucent",
   );
   await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute("content", "#181818");
+  await expect(page.locator('link[rel="manifest"]')).toHaveAttribute("href", "/manifest.webmanifest");
+  await expect(page.locator('link[rel="manifest"]')).toHaveAttribute("crossorigin", "use-credentials");
   await expect(page.locator('link[rel="apple-touch-icon"]')).toHaveAttribute("href", "/apple-touch-icon.png");
   const manifest = await (await request.get("/manifest.webmanifest")).json();
   expect(manifest.start_url).toBe("/mobile");
@@ -731,6 +755,91 @@ test("＋ New opens the project picker and a draft that keeps text when retarget
   );
   await expect.poll(() => bridge.requests.find((r) => r.type === "send_prompt")?.text).toBe("Check p99 latency spikes");
   await expect(active(page).locator("[data-user-bubble]").last()).toHaveText("Check p99 latency spikes");
+});
+
+test("pending first draft send preserves follow-up text and does not yank navigation back", async ({ page }) => {
+  let releaseSend!: () => void;
+  let releaseCreate!: () => void;
+  let createCalls = 0;
+
+  await openApp(page, undefined, async (req) => {
+    if (req.type === "send_prompt" && req.text === "First prompt") {
+      await new Promise<void>((r) => {
+        releaseSend = r;
+      });
+    }
+    if (req.type === "create_session" && ++createCalls === 2) {
+      await new Promise<void>((r) => {
+        releaseCreate = r;
+      });
+    }
+    return false;
+  });
+
+  // Case 1: Type a follow-up while send_prompt is awaiting acknowledgement.
+  await page.locator("[data-new-session]").click();
+  await page.locator('[data-pick-host="local"]').click();
+  await active(page).locator("[data-mobile-composer]").fill("First prompt");
+  await active(page).locator("[data-send]").click();
+  // Wait for draft promotion so we are on the real session thread while send_prompt is still pending.
+  await expect(active(page).locator("[data-new-draft]")).toHaveCount(0);
+  await active(page).locator("[data-mobile-composer]").fill("Follow-up typed while pending");
+  releaseSend();
+  await expect(active(page).locator("[data-user-bubble]").last()).toHaveText("First prompt");
+  await expect(active(page).locator("[data-mobile-composer]")).toHaveValue("Follow-up typed while pending");
+
+  // Case 2: Switch to another thread while create_session is pending; must not yank back.
+  await active(page).locator("[data-back]").click();
+  await page.locator("[data-new-session]").click();
+  await page.locator('[data-pick-host="ssh:laptop"]').click();
+  await active(page).locator("[data-mobile-composer]").fill("Second draft prompt");
+  await active(page).locator("[data-send]").click();
+  await expect.poll(() => typeof releaseCreate).toBe("function");
+  await active(page).locator("[data-back]").click();
+  await openThread(page, IDLE);
+  await expect(active(page).locator("[data-thread-title]")).toHaveText("Polytoken Default dark ramp tokens");
+  releaseCreate();
+  await page.waitForTimeout(200);
+  await expect(active(page).locator("[data-thread-title]")).toHaveText("Polytoken Default dark ramp tokens");
+});
+
+test("first-send failure after draft promotion displays error in promoted thread and can be dismissed or cleared", async ({
+  page,
+}) => {
+  let failNextSend = true;
+  await openApp(page, undefined, (req, reply) => {
+    if (req.type === "send_prompt" && failNextSend) {
+      failNextSend = false;
+      reply.ok({ client_draft_id: "mismatched-id", disposition: "accepted" });
+      return true;
+    }
+    return false;
+  });
+
+  await page.locator("[data-new-session]").click();
+  await page.locator('[data-pick-host="local"]').click();
+  await active(page).locator("[data-mobile-composer]").fill("Uncertain first prompt");
+  await active(page).locator("[data-send]").click();
+
+  // Draft promoted to real session, and error is visible on the promoted thread.
+  await expect(active(page).locator("[data-new-draft]")).toHaveCount(0);
+  const err = active(page).locator("[data-composer-error]");
+  await expect(err).toBeVisible();
+  await expect(err).toContainText("Check the session before retrying");
+  // Restored prompt text is available in the promoted composer.
+  await expect(active(page).locator("[data-mobile-composer]")).toHaveValue("Uncertain first prompt");
+
+  // Explicit dismiss clears the error.
+  await active(page).locator("[data-dismiss-send-error]").click();
+  await expect(err).toHaveCount(0);
+
+  // Trigger a second failure, then verify next successful send clears it.
+  failNextSend = true;
+  await active(page).locator("[data-send]").click();
+  await expect(err).toBeVisible();
+  await active(page).locator("[data-send]").click();
+  await expect(err).toHaveCount(0);
+  await expect(active(page).locator("[data-user-bubble]").last()).toHaveText("Uncertain first prompt");
 });
 
 // ─── Thread ─────────────────────────────────────────────────────────────────
@@ -1127,4 +1236,43 @@ test("swipe right from the artifact viewer and interview goes back", async ({ pa
   await expect(page.locator('[data-screen="interview"].active')).toBeVisible();
   await drag(page, { x: 30, y: 300 }, 260);
   await expect(page.locator('[data-screen="thread"].active')).toBeVisible();
+});
+
+test("sheets set background inert, trap focus, close on Escape, and restore focus", async ({ page }) => {
+  await openApp(page);
+  await openThread(page, RUN);
+  const viewport = page.locator(".app-viewport");
+  const trigger = active(page).locator("[data-controls-btn]");
+
+  await trigger.focus();
+  await page.keyboard.press("Enter");
+
+  const sheet = page.locator('[data-sheet="controls"] .sheet');
+  await expect(sheet).toBeVisible();
+  await expect(sheet).toHaveAttribute("aria-modal", "true");
+  await expect(viewport).toHaveAttribute("aria-hidden", "true");
+  await expect(viewport).toHaveJSProperty("inert", true);
+
+  // Focus moved inside the sheet.
+  await expect
+    .poll(() => sheet.evaluate((el) => el.contains(document.activeElement)))
+    .toBe(true);
+
+  // Tab and Shift+Tab keep focus strictly inside the sheet.
+  for (let i = 0; i < 6; i++) {
+    await page.keyboard.press("Tab");
+    const inside = await sheet.evaluate((el) => el.contains(document.activeElement));
+    expect(inside).toBe(true);
+  }
+  await page.keyboard.press("Shift+Tab");
+  expect(await sheet.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+
+  // Escape dismisses the sheet, clears inert, and restores focus to the trigger.
+  await page.keyboard.press("Escape");
+  await expect(page.locator('[data-sheet="controls"]')).toHaveCount(0);
+  await expect(viewport).not.toHaveAttribute("aria-hidden", "true");
+  await expect(viewport).toHaveJSProperty("inert", false);
+  await expect
+    .poll(() => trigger.evaluate((el) => document.activeElement === el))
+    .toBe(true);
 });

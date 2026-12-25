@@ -30,6 +30,10 @@ export interface MobileCtx {
   summary: (id: string) => SessionSummary | undefined;
   draft: (id: string) => string;
   setDraft: (id: string, text: string) => void;
+  syncDraftFromStore: (id: string) => void;
+  sendError: (sessionId: string) => string;
+  setSendError: (sessionId: string, message: string) => void;
+  clearSendError: (sessionId: string) => void;
   scrollMemory: (key: string) => number | undefined;
   rememberScroll: (key: string, top: number) => void;
   submitted: () => ReadonlySet<string>;

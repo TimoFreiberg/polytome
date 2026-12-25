@@ -723,11 +723,11 @@ function RunningStrip(p: { id: string }) {
 function Composer(p: { id: string }) {
   const m = useM();
   const [sending, setSending] = createSignal(false);
-  const [error, setError] = createSignal("");
   let ta!: HTMLTextAreaElement;
   const view = () => m.client.view(p.id);
   const running = () => !!activeTurn(view()?.transcript);
   const text = () => m.draft(p.id);
+  const error = () => m.sendError(p.id);
   const canSend = () => !!text().trim() && !m.offline() && !sending();
 
   function grow() {
@@ -741,15 +741,14 @@ function Composer(p: { id: string }) {
     const body = text().trim();
     if (!body || m.offline() || sending()) return;
     setSending(true);
-    setError("");
     const client_draft_id = crypto.randomUUID();
     try {
       if (p.id.startsWith("new:")) {
-        // The daemon starts on first send; the draft keeps its typed text
-        // until the host confirms the launch.
+        // The daemon starts on first send; live.ts reconciles draft revisions
+        // and App.tsx replaces the draft id only where it is still on the stack.
         const res = await m.client.launchDraft(p.id, { text: body, images: [], client_draft_id });
-        m.setDraft(res.session_key, "");
-        m.navigate([{ kind: "sessions" }, { kind: "thread", id: res.session_key }]);
+        m.clearSendError(res.session_key);
+        if (res.disposition === "queued") m.toast("Queued");
         return;
       }
       const ack = await m.client.call({
@@ -760,15 +759,18 @@ function Composer(p: { id: string }) {
       });
       if (ack.client_draft_id !== client_draft_id || !["accepted", "queued"].includes(ack.disposition))
         throw new Error("Unconfirmed prompt. Check the session before retrying.");
+      m.clearSendError(p.id);
       if (m.draft(p.id).trim() === body) m.setDraft(p.id, "");
       if (ack.disposition === "queued") m.toast("Queued");
     } catch (e) {
       // Never replay automatically: the host may have accepted it.
-      setError(
+      m.setSendError(
+        p.id,
         isTransportDisconnectError(e)
           ? "Not confirmed. Check the session before retrying."
           : formatError(e),
       );
+      if (p.id.startsWith("new:")) m.syncDraftFromStore(p.id);
     } finally {
       setSending(false);
     }
@@ -783,7 +785,16 @@ function Composer(p: { id: string }) {
       </Show>
       <Show when={error()}>
         <div class="composer-error" role="alert" data-composer-error>
-          {error()}
+          <span class="composer-error-text">{error()}</span>
+          <button
+            type="button"
+            class="composer-error-dismiss"
+            aria-label="Dismiss error"
+            data-dismiss-send-error
+            onClick={() => m.clearSendError(p.id)}
+          >
+            ✕
+          </button>
         </div>
       </Show>
       <div class="composer-box">
@@ -808,7 +819,6 @@ function Composer(p: { id: string }) {
           autocapitalize="sentences"
           onInput={(e) => {
             m.setDraft(p.id, e.currentTarget.value);
-            setError("");
             grow();
           }}
         />

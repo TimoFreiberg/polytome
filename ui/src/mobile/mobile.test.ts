@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   attachBackSwipe,
@@ -10,6 +12,7 @@ import {
 } from "./gestures";
 import { computeViewport } from "./viewport";
 import { isEmbeddablePath, parseEmbed, renderMarkdown } from "./markdown";
+import { focusableElements, trapSheetKeydown } from "./focus";
 
 afterEach(() => {
   document.body.innerHTML = "";
@@ -177,5 +180,66 @@ describe("markdown", () => {
     const html = (renderMarkdown("| a | b |\n| - | - |\n| 1 | 2 |")[0] as { html: string }).html;
     expect(html).toContain('class="md-table"');
     expect(html).toContain("data-hscroll");
+  });
+});
+
+describe("mobile.html manifest link", () => {
+  it("requests manifest.webmanifest with credentials", () => {
+    const html = readFileSync(resolve(import.meta.dirname, "../../mobile.html"), "utf8");
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const link = doc.querySelector('link[rel="manifest"]');
+    expect(link?.getAttribute("href")).toBe("/manifest.webmanifest");
+    expect(link?.getAttribute("crossorigin")).toBe("use-credentials");
+  });
+});
+
+describe("sheet focus trap and keyboard dismissal", () => {
+  it("lists focusable elements while ignoring disabled and hidden controls", () => {
+    const sheet = document.createElement("div");
+    sheet.innerHTML =
+      '<button id="a">A</button><button id="dis" disabled>D</button><button id="hid" hidden>H</button><input id="b" /><button id="c">C</button>';
+    document.body.append(sheet);
+    expect(focusableElements(sheet).map((el) => el.id)).toEqual(["a", "b", "c"]);
+  });
+
+  it("traps Tab and Shift+Tab inside the sheet and closes on Escape", () => {
+    const sheet = document.createElement("div");
+    sheet.tabIndex = -1;
+    sheet.innerHTML = '<button id="first">Close</button><button id="mid">Mid</button><button id="last">Done</button>';
+    document.body.append(sheet);
+    const first = sheet.querySelector<HTMLButtonElement>("#first")!;
+    const mid = sheet.querySelector<HTMLButtonElement>("#mid")!;
+    const last = sheet.querySelector<HTMLButtonElement>("#last")!;
+
+    let closed = 0;
+    const dispatchKey = (key: string, shiftKey = false) => {
+      const e = new KeyboardEvent("keydown", { key, shiftKey, cancelable: true });
+      trapSheetKeydown(e, sheet, () => closed++);
+      return e;
+    };
+
+    // Focus outside the sheet is pulled into it.
+    document.body.focus();
+    expect(dispatchKey("Tab").defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(first);
+
+    dispatchKey("Tab");
+    expect(document.activeElement).toBe(mid);
+
+    dispatchKey("Tab");
+    expect(document.activeElement).toBe(last);
+
+    // Wraps forward from last to first.
+    dispatchKey("Tab");
+    expect(document.activeElement).toBe(first);
+
+    // Wraps backward from first to last.
+    dispatchKey("Tab", true);
+    expect(document.activeElement).toBe(last);
+
+    // Escape closes the sheet.
+    const esc = dispatchKey("Escape");
+    expect(esc.defaultPrevented).toBe(true);
+    expect(closed).toBe(1);
   });
 });

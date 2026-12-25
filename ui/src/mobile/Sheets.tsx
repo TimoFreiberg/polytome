@@ -6,6 +6,7 @@ import {
   createMemo,
   createResource,
   createSignal,
+  onCleanup,
   onMount,
   type JSX,
 } from "solid-js";
@@ -13,6 +14,7 @@ import type { PendingInterrogative, ProjectCandidateEntry } from "../bridge-cont
 import { connectionState } from "../transport";
 import { formatError } from "../formatError";
 import { useM } from "./ctx";
+import { focusableElements, trapSheetKeydown } from "./focus";
 import {
   PERMISSION_MODES,
   archiveRiskText,
@@ -89,7 +91,17 @@ function Sheet(p: {
 }) {
   const m = useM();
   const [open, setOpen] = createSignal(false);
-  onMount(() => requestAnimationFrame(() => setOpen(true)));
+  let sheetEl!: HTMLDivElement;
+  onMount(() => {
+    requestAnimationFrame(() => setOpen(true));
+    if (!sheetEl.contains(document.activeElement)) {
+      const first = focusableElements(sheetEl)[0] ?? sheetEl;
+      first.focus({ preventScroll: true });
+    }
+    const onKeyDown = (e: KeyboardEvent) => trapSheetKeydown(e, sheetEl, () => m.closeSheet());
+    document.addEventListener("keydown", onKeyDown);
+    onCleanup(() => document.removeEventListener("keydown", onKeyDown));
+  });
   return (
     <div
       class="sheet-backdrop"
@@ -99,7 +111,15 @@ function Sheet(p: {
         if (e.target === e.currentTarget) m.closeSheet();
       }}
     >
-      <div class="sheet" classList={{ full: p.full }} role="dialog" aria-label={p.title}>
+      <div
+        ref={sheetEl}
+        class="sheet"
+        classList={{ full: p.full }}
+        role="dialog"
+        aria-modal="true"
+        aria-label={p.title}
+        tabIndex={-1}
+      >
         <div class="sheet-handle" />
         <div class="sheet-head">
           <div class="sheet-title" data-sheet-title>
