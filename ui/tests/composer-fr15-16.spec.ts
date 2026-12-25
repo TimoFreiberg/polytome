@@ -840,6 +840,103 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     expect(setModelCall?.reasoning_effort).toBe("max");
   });
 
+  test("pointer movement across another row before an effort step keeps focus and Enter synchronized", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const { rpcCalls } = await setupComposerMock(page);
+    await page.goto("/?pt_token=test");
+
+    const modelBtn = page.locator('[data-popup-trigger="model"]');
+    await modelBtn.click();
+    const modelPop = page.locator('[data-session-popup="model"]');
+    await expect(modelPop).toBeVisible();
+
+    // ArrowDown focuses openai/gpt-5.4 (idx 1) before any effort preview is active.
+    await page.keyboard.press("ArrowDown");
+    const gptRow = modelPop.locator('[data-model-locator="openai/gpt-5.4"]');
+    await expect(gptRow).toHaveClass(/kbd-active/);
+    await expect(gptRow.locator(".model-row-main")).toBeFocused();
+
+    // Moving the pointer onto google/gemini-flash (idx 2) updates both active target and button focus.
+    const geminiRow = modelPop.locator(
+      '[data-model-locator="google/gemini-flash"]',
+    );
+    const geminiBox = (await geminiRow.boundingBox())!;
+    await page.mouse.move(
+      geminiBox.x + 20,
+      geminiBox.y + geminiBox.height / 2,
+    );
+    await page.mouse.move(
+      geminiBox.x + geminiBox.width / 2,
+      geminiBox.y + geminiBox.height / 2,
+      { steps: 6 },
+    );
+
+    await expect(geminiRow).toHaveClass(/kbd-active/);
+    await expect(geminiRow.locator(".model-row-main")).toBeFocused();
+    await expect(gptRow).not.toHaveClass(/kbd-active/);
+
+    // Enter commits the focused row consistently.
+    await page.keyboard.press("Enter");
+    await expect(modelPop).toHaveCount(0);
+    const setModelCall = rpcCalls.filter((c) => c.type === "set_model").at(-1);
+    expect(setModelCall?.model).toBe("google/gemini-flash");
+  });
+
+  test("Space and clicking the previewed model row both commit the previewed reasoning effort", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const { rpcCalls } = await setupComposerMock(page);
+    await page.goto("/?pt_token=test");
+
+    const modelBtn = page.locator('[data-popup-trigger="model"]');
+    const modelPop = page.locator('[data-session-popup="model"]');
+
+    // 1. ArrowDown to openai/gpt-5.4 (default "high"), ArrowRight to preview "max", then press Space.
+    await modelBtn.click();
+    await expect(modelPop).toBeVisible();
+    await page.keyboard.press("ArrowDown");
+    const gptRow = modelPop.locator('[data-model-locator="openai/gpt-5.4"]');
+    await expect(gptRow.locator(".model-row-main")).toBeFocused();
+    await page.keyboard.press("ArrowRight");
+    await expect(
+      gptRow.locator('[data-effort-option="max"]'),
+    ).toHaveAttribute("aria-checked", "true");
+
+    await page.keyboard.press("Space");
+    await expect(modelPop).toHaveCount(0);
+    const spaceCall = rpcCalls.filter((c) => c.type === "set_model").at(-1);
+    expect(spaceCall?.model).toBe("openai/gpt-5.4");
+    expect(spaceCall?.reasoning_effort).toBe("max");
+
+    // 2. Reopen, ArrowUp to anthropic/claude-4 (default "medium"), ArrowLeft to preview "low", then click the row button.
+    await modelBtn.click();
+    await expect(modelPop).toBeVisible();
+    await page.keyboard.press("ArrowUp");
+    const claudeRow = modelPop.locator(
+      '[data-model-locator="anthropic/claude-4"]',
+    );
+    await expect(claudeRow.locator(".model-row-main")).toBeFocused();
+    await page.keyboard.press("ArrowLeft");
+    await expect(
+      claudeRow.locator('[data-effort-option="low"]'),
+    ).toHaveAttribute("aria-checked", "true");
+
+    await claudeRow.locator(".model-row-main").click();
+    await expect(modelPop).toHaveCount(0);
+    const clickCall = rpcCalls.filter((c) => c.type === "set_model").at(-1);
+    expect(clickCall?.model).toBe("anthropic/claude-4");
+    expect(clickCall?.reasoning_effort).toBe("low");
+  });
+
   test("effort strip renders inline on the same row as the targeted model, cache-pill is non-interactive, and MCP rows show status dots", async ({
     page,
   }) => {

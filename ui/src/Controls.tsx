@@ -756,18 +756,12 @@ export function SessionFooter(p: {
             document.activeElement.click();
             return;
           }
-          const target = list[activeModelIdx()];
+          const rowIdx = activeModelIdx();
+          const target = list[rowIdx];
           if (!target || off()) return;
           e.preventDefault();
           e.stopPropagation();
-          const effIdx = activeEffortIdx();
-          const steppedEffort =
-            effIdx !== null ? target.reasoning_efforts?.[effIdx] : undefined;
-          if (steppedEffort) {
-            selectModelEffort(target, steppedEffort);
-          } else {
-            selectModel(target);
-          }
+          activateModelRow(target, rowIdx);
           return;
         }
         if (e.key === "Tab") {
@@ -888,6 +882,36 @@ export function SessionFooter(p: {
       },
       true,
     );
+  };
+  const activateModelRow = (m: CatalogModelEntry, rowIdx: number) => {
+    if (off()) return;
+    const effIdx = activeModelIdx() === rowIdx ? activeEffortIdx() : null;
+    const steppedEffort =
+      effIdx !== null ? m.reasoning_efforts?.[effIdx] : undefined;
+    if (steppedEffort) {
+      selectModelEffort(m, steppedEffort);
+    } else {
+      selectModel(m);
+    }
+  };
+  let syncingHoverFocus = false;
+  const syncHoverFocus = (rowEl: HTMLElement) => {
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLButtonElement &&
+      modelPopEl?.contains(active) &&
+      active.classList.contains("model-row-main")
+    ) {
+      const rowBtn = rowEl.querySelector<HTMLButtonElement>(".model-row-main");
+      if (rowBtn && rowBtn !== active) {
+        syncingHoverFocus = true;
+        try {
+          rowBtn.focus({ preventScroll: true });
+        } finally {
+          syncingHoverFocus = false;
+        }
+      }
+    }
   };
   const filteredModels = createMemo(() => {
     const q = modelQuery().trim().toLowerCase();
@@ -1190,7 +1214,11 @@ export function SessionFooter(p: {
                       }}
                       onMouseMove={(e) => {
                         if (activeEffortIdx() !== null) return;
-                        modelHover.onMove(e, activateRow);
+                        const rowEl = e.currentTarget;
+                        modelHover.onMove(e, () => {
+                          activateRow();
+                          syncHoverFocus(rowEl);
+                        });
                       }}
                     >
                       <button
@@ -1198,10 +1226,10 @@ export function SessionFooter(p: {
                         class="model-row-main fill truncate"
                         disabled={off()}
                         onFocus={() => {
-                          modelHover.reset();
+                          if (!syncingHoverFocus) modelHover.reset();
                           activateRow();
                         }}
-                        onClick={() => selectModel(m)}
+                        onClick={() => activateModelRow(m, idx())}
                       >
                         <Show when={isActive()}>
                           <Check class="model-row-check" />

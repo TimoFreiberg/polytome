@@ -550,13 +550,22 @@ test.describe("Top-bar ••• session actions dropdown & non-Polytome harness
     await page.keyboard.press("Space");
     await expect(tooltip).toHaveCount(0);
 
-    // Clicking the pill opens the explanation and keeps it visible until outside click or second click.
+    // Clicking the pill opens the explanation and keeps it visible over empty space
+    // and when moving across another titled toolbar control until outside click or second click.
     await pillButton.click();
     await expect(tooltip).toBeVisible();
     await expect(tooltip).toContainText(/Started outside Polytome \(tui\)/i);
     await page.mouse.move(10, 10);
     await page.waitForTimeout(250);
     await expect(tooltip).toBeVisible();
+
+    const otherToolbarControl = page.locator("[data-toggle-drawer]");
+    await expect(otherToolbarControl).toBeVisible();
+    await expect(otherToolbarControl).toHaveAttribute("title", /.+/);
+    await otherToolbarControl.hover();
+    await page.waitForTimeout(350);
+    await expect(tooltip).toBeVisible();
+    await expect(tooltip).toContainText(/Started outside Polytome \(tui\)/i);
 
     // Outside click dismisses it cleanly.
     await page.locator(".wb-bar-title").click();

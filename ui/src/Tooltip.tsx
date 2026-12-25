@@ -602,6 +602,10 @@ export function TooltipHost(props: {
       clearCloseTimer();
       return;
     }
+    if (pinnedTarget && activeTarget === pinnedTarget) {
+      clearCloseTimer();
+      return;
+    }
     clearCloseTimer();
     scheduleFor(candidate);
   }
