@@ -398,4 +398,67 @@ test.describe("FR #12, #13, #14, #26: Selection comment popup & composer scroll"
     await page.keyboard.press("Escape");
     await expect(pin).toHaveCount(0);
   });
+
+  test("pressing c opens the floating selection comment editor cleanly, surfaces C in tooltip, and ignores editable inputs and Mod+C", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await setupMock(page);
+    await page.goto("/");
+
+    // 1. Highlight text to show the floating Comment button and check its tooltip surfaces the C shortcut.
+    await selectParagraphText(page, 0);
+    const pin = page.locator(".pin");
+    await expect(pin).toBeVisible();
+    const commentBtn = pin.getByRole("button", { name: "Comment" });
+    await expect(commentBtn).toBeVisible();
+    await expect(commentBtn).toHaveAttribute("title", "Comment (C)");
+
+    await commentBtn.hover();
+    const tooltip = page.locator("[data-pt-tooltip]");
+    await expect(tooltip).toBeVisible({ timeout: 1000 });
+    await expect(tooltip.locator(".pt-tooltip-label")).toHaveText("Comment");
+    await expect(tooltip.locator("kbd.pt-tooltip-kbd")).toHaveText("C");
+
+    // 2. Pressing Mod+C (Meta+c on macOS, Control+c elsewhere) does NOT open the comment editor.
+    const modKey = process.platform === "darwin" ? "Meta" : "Control";
+    await page.keyboard.press(`${modKey}+c`);
+    await expect(pin).toBeVisible();
+    await expect(pin).not.toHaveClass(/pin-editing/);
+    await expect(pin.getByLabel("Reference comment")).toHaveCount(0);
+
+    // Also verify the other modifier (Control+c on macOS, Meta+c elsewhere) does not open it.
+    const otherMod = process.platform === "darwin" ? "Control" : "Meta";
+    await page.keyboard.press(`${otherMod}+c`);
+    await expect(pin).toBeVisible();
+    await expect(pin).not.toHaveClass(/pin-editing/);
+
+    // 3. Pressing bare c opens the comment editor focused with an empty draft (no stray "c").
+    await page.keyboard.press("c");
+    await expect(pin).toHaveClass(/pin-editing/);
+    const textarea = pin.getByLabel("Reference comment");
+    await expect(textarea).toBeVisible();
+    await expect(textarea).toBeFocused();
+    await expect(textarea).toHaveValue("");
+
+    // 4. Typing "c" inside the comment textarea inserts "c" normally.
+    await page.keyboard.type("check");
+    await expect(textarea).toHaveValue("check");
+    await page.keyboard.press("Escape");
+    await expect(pin).toHaveCount(0);
+
+    // 5. Pressing "c" while focused in the composer types "c" normally and does NOT open a comment editor.
+    await selectParagraphText(page, 0);
+    await expect(pin).toBeVisible();
+    const composer = page.locator("[data-composer]");
+    // Focus composer programmatically without clearing the DOM selection / floating pin,
+    // to verify the editable guard specifically blocks `c` even if `.pin` is visible.
+    await composer.evaluate((el) => (el as HTMLElement).focus());
+    await expect(composer).toBeFocused();
+    await page.keyboard.type("cat");
+    await expect(composer).toContainText("cat");
+    await expect(pin.getByLabel("Reference comment")).toHaveCount(0);
+  });
 });

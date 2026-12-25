@@ -2,6 +2,7 @@ import { createSignal, onMount, onCleanup, Show } from "solid-js";
 import { Portal } from "solid-js/web";
 import { Check } from "lucide-solid";
 import { hasOpenModal } from "./Modal";
+import { shortcutTitle } from "./Tooltip";
 import {
   executeCommand,
   isEditableEditingKey,
@@ -343,7 +344,7 @@ export function Point(p: { client: Live; sessionKey: string }) {
     });
     if (editing) requestAnimationFrame(() => ta?.focus({ preventScroll: true }));
   }
-  function openEditor(e: MouseEvent) {
+  function openEditor(e?: MouseEvent) {
     const h = hit();
     if (!h || h.editing) return;
     if (h.r.pane && h.r.pane !== "chat") {
@@ -359,9 +360,9 @@ export function Point(p: { client: Live; sessionKey: string }) {
     let targetLeft = h.x;
     let targetTop = h.y;
     if (btnRect) {
-      const hasPointer = e.detail > 0;
-      const cx = hasPointer ? e.clientX : btnRect.left + btnRect.width / 2;
-      const cy = hasPointer ? e.clientY : btnRect.top + btnRect.height / 2;
+      const hasPointer = Boolean(e && e.detail > 0);
+      const cx = hasPointer ? e!.clientX : btnRect.left + btnRect.width / 2;
+      const cy = hasPointer ? e!.clientY : btnRect.top + btnRect.height / 2;
       targetLeft = Math.max(8, Math.min(cx - half, innerWidth - btnSize - 8));
       targetTop = Math.max(8, Math.min(cy - half, innerHeight - btnSize - 8));
     }
@@ -602,6 +603,16 @@ export function Point(p: { client: Live; sessionKey: string }) {
       event: e,
     };
   }
+  function isTerminalOrModalTarget(node: EventTarget | null): boolean {
+    return (
+      node instanceof Element &&
+      Boolean(
+        node.closest(
+          '.xterm, [data-terminal-pane], .terminal-pane, [role="dialog"], [role="alertdialog"], .modal, .palette, [data-command-palette]',
+        ),
+      )
+    );
+  }
   function key(e: KeyboardEvent) {
     if (isRecordingShortcut() || hasOpenModal() || isImeEvent(e)) return;
     const a = keyAction(e);
@@ -620,6 +631,27 @@ export function Point(p: { client: Live; sessionKey: string }) {
       return;
     }
     if (isEditableEditingKey(e)) return;
+    const currentHit = hit();
+    if (
+      currentHit &&
+      !currentHit.editing &&
+      !e.defaultPrevented &&
+      !e.repeat &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      e.key.toLowerCase() === "c" &&
+      !isEditableTarget(e.target) &&
+      !isEditableTarget(document.activeElement) &&
+      !isTerminalOrModalTarget(e.target) &&
+      !isTerminalOrModalTarget(document.activeElement) &&
+      !document.querySelector(".modal")
+    ) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      openEditor();
+      return;
+    }
     if (a === "annotate" || isDedicatedPointHotkey) {
       if (executeCommand("annotate", commandContext(e))) {
         e.preventDefault();
@@ -765,7 +797,9 @@ export function Point(p: { client: Live; sessionKey: string }) {
                 type="button"
                 class={h().editing ? "primary pin-submit" : "pin-comment"}
                 aria-label={h().editing ? "Add to draft" : "Comment"}
-                title={h().editing ? "Add to draft" : "Comment"}
+                title={
+                  h().editing ? "Add to draft" : shortcutTitle("Comment", "C")
+                }
                 onPointerDown={(e) => e.preventDefault()}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={(e) => {
