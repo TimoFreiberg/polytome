@@ -1110,7 +1110,14 @@ pub(crate) fn visit_log_jsonl(
         };
 
         // Unwrap Polytoken v0.10.4 `public_payload` envelope (or direct `PublicHistoryItemV1`).
+        let mut outer_committed_at: Option<String> = None;
         let item_val = if let Some(payload) = obj.get("public_payload") {
+            outer_committed_at = obj
+                .get("committed_at")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             for key in collect_unknown_object_keys(obj, KNOWN_LOG_ENVELOPE_KEYS) {
                 warnings.push(format!(
                     "session {session_id}: log.jsonl line {line_no}: unknown log envelope field \"{key}\""
@@ -1183,7 +1190,7 @@ pub(crate) fn visit_log_jsonl(
             ));
         };
 
-        let item: PublicHistoryItemV1 = serde_json::from_value(item_val).map_err(|err| {
+        let mut item: PublicHistoryItemV1 = serde_json::from_value(item_val).map_err(|err| {
             format!("session {session_id}: invalid PublicHistoryItemV1 on line {line_no}: {err}")
         })?;
 
@@ -1212,6 +1219,9 @@ pub(crate) fn visit_log_jsonl(
             }
         }
 
+        if item.emitted_at.is_none() {
+            item.emitted_at = outer_committed_at;
+        }
         visit(item);
     }
     Ok(warnings)
@@ -2769,5 +2779,79 @@ mod tests {
         assert!(after.hits.iter().all(|h| h.title == "Renamed Title"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn visit_log_jsonl_populates_missing_emitted_at_from_outer_committed_at() {
+        let missing_emitted = json!({
+            "index": 1,
+            "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+            "committed_at": "2026-12-20T12:00:05Z",
+            "attribution": {
+                "provenance": "captured",
+                "secret_coverage": "current_inventory"
+            },
+            "public_payload": {
+                "state": "present",
+                "item": {
+                    "raw_index": 1,
+                    "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+                    "attribution": {
+                        "provenance": "captured",
+                        "secret_coverage": "current_inventory"
+                    },
+                    "prompt_id": "p1",
+                    "emitted_at": null,
+                    "body": {
+                        "type": "assistant_message",
+                        "blocks": [{ "type": "text", "text": { "text": "done", "truncated": false } }]
+                    }
+                }
+            }
+        });
+        let explicit_emitted = json!({
+            "index": 2,
+            "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+            "committed_at": "2026-12-20T12:00:10Z",
+            "attribution": {
+                "provenance": "captured",
+                "secret_coverage": "current_inventory"
+            },
+            "public_payload": {
+                "state": "present",
+                "item": {
+                    "raw_index": 2,
+                    "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+                    "attribution": {
+                        "provenance": "captured",
+                        "secret_coverage": "current_inventory"
+                    },
+                    "prompt_id": "p2",
+                    "emitted_at": "2026-12-20T12:00:09Z",
+                    "body": {
+                        "type": "assistant_message",
+                        "blocks": [{ "type": "text", "text": { "text": "done 2", "truncated": false } }]
+                    }
+                }
+            }
+        });
+        let raw = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&missing_emitted).unwrap(),
+            serde_json::to_string(&explicit_emitted).unwrap()
+        );
+        let mut emitted = Vec::new();
+        let warnings = visit_log_jsonl("sess-0106", &raw, |item| {
+            emitted.push((item.raw_index, item.emitted_at));
+        })
+        .expect("visit_log_jsonl");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(
+            emitted,
+            vec![
+                (1, Some("2026-12-20T12:00:05Z".to_string())),
+                (2, Some("2026-12-20T12:00:09Z".to_string())),
+            ]
+        );
     }
 }

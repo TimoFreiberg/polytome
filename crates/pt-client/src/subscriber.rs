@@ -1,6 +1,7 @@
 //! Session baseline loading, dual-stream subscription and automatic resynchronization.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,7 +18,8 @@ use crate::activity::SessionActivityMachine;
 use crate::client::{fetch_history_tail, DaemonClient, Fetched};
 use crate::error::ClientError;
 use crate::reducer::{
-    parse_diff_preview_value, BaselineHistoryTruncation, BaselineInput, LoadOlderHistoryError,
+    extract_log_jsonl_timestamps, needs_log_timestamp_fallback, parse_diff_preview_value,
+    BaselineHistoryTruncation, BaselineInput, HistoryTimestampFallbacks, LoadOlderHistoryError,
     ProjectedToolResultMeta, SessionMetadata, SessionReducer, DEFAULT_MAX_RETAINED_TURNS,
     DEFAULT_OLDER_HISTORY_PAGE_TURNS, DEFAULT_SNAPSHOT_WINDOW_TURNS,
 };
@@ -63,6 +65,7 @@ pub struct SessionSubscriber {
     delta_fetch_dirty: Arc<AtomicBool>,
     max_baseline_history_pages: usize,
     baseline_history_page_size: u64,
+    local_log_path: Option<PathBuf>,
 }
 
 impl SessionSubscriber {
@@ -76,7 +79,13 @@ impl SessionSubscriber {
             delta_fetch_dirty: Arc::new(AtomicBool::new(false)),
             max_baseline_history_pages: DEFAULT_MAX_BASELINE_HISTORY_PAGES,
             baseline_history_page_size: DEFAULT_BASELINE_HISTORY_PAGE_SIZE,
+            local_log_path: None,
         }
+    }
+
+    pub fn with_local_log_path(mut self, path: Option<PathBuf>) -> Self {
+        self.local_log_path = path;
+        self
     }
 
     pub fn with_baseline_history_limits(mut self, max_pages: usize, page_size: u64) -> Self {
@@ -497,6 +506,20 @@ impl SessionSubscriber {
         }
         let history_truncation = None;
 
+        let timestamp_fallbacks = match self.local_log_path.clone() {
+            Some(path) if needs_log_timestamp_fallback(&history_items) => {
+                tokio::task::spawn_blocking(move || {
+                    std::fs::read_to_string(&path)
+                        .ok()
+                        .map(|raw| extract_log_jsonl_timestamps(&raw))
+                        .unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default()
+            }
+            _ => HistoryTimestampFallbacks::default(),
+        };
+
         let (projected_tool_meta, projected_history_cursor) =
             self.fetch_projected_tool_meta_from(0).await;
 
@@ -517,6 +540,7 @@ impl SessionSubscriber {
             autodrain_seq_before,
         };
         let mut reducer = self.lock_reducer();
+        reducer.set_timestamp_fallbacks(timestamp_fallbacks);
         let events = reducer.replace_baseline(input, reason);
         reducer.set_projected_history_cursor(projected_history_cursor);
         Ok(events)
@@ -664,6 +688,7 @@ pub struct SessionSubscriberConfig {
     pub max_retained_turns: usize,
     pub outbound_event_capacity: usize,
     pub turn_delta_coalesce_interval: Duration,
+    pub local_log_path: Option<PathBuf>,
 }
 
 impl Default for SessionSubscriberConfig {
@@ -681,6 +706,7 @@ impl Default for SessionSubscriberConfig {
             max_retained_turns: DEFAULT_MAX_RETAINED_TURNS,
             outbound_event_capacity: DEFAULT_OUTBOUND_EVENT_CAPACITY,
             turn_delta_coalesce_interval: DEFAULT_TURN_DELTA_COALESCE_INTERVAL,
+            local_log_path: None,
         }
     }
 }
@@ -980,7 +1006,8 @@ pub async fn start_subscription(
             )
             .with_snapshot_window_turns(config.snapshot_window_turns)
             .with_older_history_page_turns(config.older_history_page_turns)
-            .with_max_retained_turns(config.max_retained_turns),
+            .with_max_retained_turns(config.max_retained_turns)
+            .with_local_log_path(config.local_log_path),
     );
     subscriber.set_cache_ttl_ms(config.cache_ttl_ms);
     if !config.initial_evidence.is_empty() {

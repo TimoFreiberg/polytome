@@ -5143,3 +5143,194 @@ async fn absolute_file_links_resolve_read_preview_and_enforce_write_containment(
     .clone();
     assert_eq!(remote_read["code"], "unsupported_remote");
 }
+
+#[tokio::test]
+async fn local_live_session_enriches_missing_history_timestamps_from_log_jsonl() {
+    let dir = TempDir::new("ts-fallback-0106");
+    let state_dir = dir.path().join("state");
+    let data_dir = dir.path().join("data");
+    let sessions_v1 = data_dir.join("sessions-v1");
+    let project_dir = dir.path().join("project");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&sessions_v1).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let handle = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simts0106")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Polytoken 0.10.6 Timestamp Fallback"),
+    )
+    .await
+    .expect("start simulator");
+
+    // Simulate Polytoken 0.10.6 /history: emitted_at is None on assistant_message
+    // and turn_outcome_v1 is non_public (absent from /history).
+    let history: Vec<pt_wire::PublicHistoryItemV1> = vec![
+        serde_json::from_value(json!({
+            "raw_index": 0,
+            "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+            "attribution": { "provenance": "captured", "secret_coverage": "current_inventory" },
+            "prompt_id": "p-ts-1",
+            "emitted_at": null,
+            "body": { "type": "user_message", "content": { "text": "Hello", "truncated": false } }
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "raw_index": 1,
+            "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+            "attribution": { "provenance": "captured", "secret_coverage": "current_inventory" },
+            "prompt_id": "p-ts-1",
+            "emitted_at": null,
+            "body": {
+                "type": "assistant_message",
+                "blocks": [{ "type": "text", "text": { "text": "World", "truncated": false } }]
+            }
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "raw_index": 3,
+            "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+            "attribution": { "provenance": "captured", "secret_coverage": "current_inventory" },
+            "prompt_id": "p-ts-2",
+            "emitted_at": null,
+            "body": { "type": "user_message", "content": { "text": "Follow-up", "truncated": false } }
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "raw_index": 4,
+            "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+            "attribution": { "provenance": "captured", "secret_coverage": "current_inventory" },
+            "prompt_id": "p-ts-2",
+            "emitted_at": null,
+            "body": {
+                "type": "assistant_message",
+                "blocks": [{ "type": "text", "text": { "text": "Follow-up reply", "truncated": false } }]
+            }
+        }))
+        .unwrap(),
+    ];
+    handle.controller().set_history(history);
+
+    let session_dir = handle
+        .write_session_files(&sessions_v1)
+        .expect("write session files");
+    std::fs::write(session_dir.join("format.json"), r#"{"format_version":1}"#).unwrap();
+
+    let log_jsonl = [
+        json!({
+            "index": 0,
+            "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+            "committed_at": "2026-12-20T15:00:00Z",
+            "prompt_id": "p-ts-1",
+            "public_payload": {
+                "state": "present",
+                "item": {
+                    "raw_index": 0,
+                    "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+                    "prompt_id": "p-ts-1",
+                    "emitted_at": null,
+                    "body": { "type": "user_message", "content": { "text": "Hello", "truncated": false } }
+                }
+            }
+        })
+        .to_string(),
+        json!({
+            "index": 1,
+            "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+            "committed_at": "2026-12-20T15:00:04Z",
+            "prompt_id": "p-ts-1",
+            "public_payload": {
+                "state": "present",
+                "item": {
+                    "raw_index": 1,
+                    "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+                    "prompt_id": "p-ts-1",
+                    "emitted_at": null,
+                    "body": {
+                        "type": "assistant_message",
+                        "blocks": [{ "type": "text", "text": { "text": "World", "truncated": false } }]
+                    }
+                }
+            }
+        })
+        .to_string(),
+        json!({
+            "index": 2,
+            "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+            "committed_at": "2026-12-20T15:00:05Z",
+            "prompt_id": "p-ts-1",
+            "message": {
+                "type": "turn_outcome_v1",
+                "prompt_id": "p-ts-1",
+                "outcome": "completed",
+                "ended_at": "2026-12-20T15:00:06Z"
+            },
+            "public_payload": { "state": "non_public", "reason": "internal_lifecycle" }
+        })
+        .to_string(),
+        json!({
+            "index": 3,
+            "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+            "committed_at": "2026-12-20T15:01:00Z",
+            "prompt_id": "p-ts-2",
+            "public_payload": {
+                "state": "present",
+                "item": {
+                    "raw_index": 3,
+                    "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+                    "prompt_id": "p-ts-2",
+                    "emitted_at": null,
+                    "body": { "type": "user_message", "content": { "text": "Follow-up", "truncated": false } }
+                }
+            }
+        })
+        .to_string(),
+        json!({
+            "index": 4,
+            "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+            "committed_at": "2026-12-20T15:01:09Z",
+            "prompt_id": "p-ts-2",
+            "public_payload": {
+                "state": "present",
+                "item": {
+                    "raw_index": 4,
+                    "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+                    "prompt_id": "p-ts-2",
+                    "emitted_at": null,
+                    "body": {
+                        "type": "assistant_message",
+                        "blocks": [{ "type": "text", "text": { "text": "Follow-up reply", "truncated": false } }]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    std::fs::write(session_dir.join("log.jsonl"), format!("{log_jsonl}\n")).unwrap();
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("create core");
+    let _boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await);
+
+    let sub = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": "local:0simts0106"
+            }))
+            .await,
+    )
+    .clone();
+    let transcript = sub["transcript"].as_array().expect("transcript array");
+    assert_eq!(transcript.len(), 2);
+
+    let expected_t1 = pt_client::parse_rfc3339_ms("2026-12-20T15:00:06Z").unwrap();
+    let expected_t2 = pt_client::parse_rfc3339_ms("2026-12-20T15:01:09Z").unwrap();
+    assert_eq!(transcript[0]["turn_id"], json!("p-ts-1"));
+    assert_eq!(transcript[0]["ended_at_ms"], json!(expected_t1));
+    assert_eq!(transcript[1]["turn_id"], json!("p-ts-2"));
+    assert_eq!(transcript[1]["ended_at_ms"], json!(expected_t2));
+}

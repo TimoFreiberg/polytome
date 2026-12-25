@@ -1130,6 +1130,9 @@ small svg.lucide {
   opacity: 0;
   transition: opacity 0.12s ease;
 }
+.answer-meta .msg-action {
+  opacity: 0.6;
+}
 .msg-action svg.lucide {
   width: 13.5px;
   height: 13.5px;

@@ -84,6 +84,160 @@ impl SessionMetadata {
     }
 }
 
+/// Fallback timestamps extracted from a local `sessions-v1/<id>/log.jsonl` file.
+///
+/// In Polytoken `0.10.6+`, `public_payload.item.emitted_at` is `None` on
+/// `assistant_message` records and `turn_outcome_v1` is `non_public`, while the
+/// outer log envelope carries `committed_at` and `message` carries `ended_at`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistoryTimestampFallbacks {
+    /// Outer `committed_at` (epoch ms) keyed by `(raw_index, lineage)`.
+    pub item_committed_at_ms: HashMap<(u64, String), i64>,
+    /// `turn_outcome_v1` `ended_at` (or outer `committed_at`) in epoch ms, keyed by `prompt_id`.
+    pub turn_ended_at_ms: HashMap<String, i64>,
+}
+
+/// Returns `true` if `history_items` contains any turn or message missing
+/// timestamps that a local `log.jsonl` can enrich.
+pub fn needs_log_timestamp_fallback(items: &[PublicHistoryItemV1]) -> bool {
+    if items.is_empty() {
+        return false;
+    }
+    let mut turns_with_messages: HashSet<&str> = HashSet::new();
+    let mut turns_with_outcomes: HashSet<&str> = HashSet::new();
+    for item in items {
+        match &item.body {
+            PublicHistoryBodyV1::UserMessage(_) | PublicHistoryBodyV1::AssistantMessage(_) => {
+                if item.emitted_at.is_none() {
+                    return true;
+                }
+                if let Some(pid) = item.prompt_id.as_deref() {
+                    turns_with_messages.insert(pid);
+                }
+            }
+            PublicHistoryBodyV1::TurnOutcomeV1(body) => {
+                turns_with_outcomes.insert(body.prompt_id.as_str());
+            }
+            _ => {}
+        }
+    }
+    turns_with_messages
+        .iter()
+        .any(|pid| !turns_with_outcomes.contains(pid))
+}
+
+/// Extract fallback timestamps from a local Polytoken `log.jsonl` file.
+///
+/// Best-effort: skips blank or partially-written lines (e.g. while a live daemon
+/// is concurrently appending) without failing.
+pub fn extract_log_jsonl_timestamps(raw: &str) -> HistoryTimestampFallbacks {
+    let mut out = HistoryTimestampFallbacks::default();
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let committed_at_ms = obj
+            .get("committed_at")
+            .and_then(serde_json::Value::as_str)
+            .and_then(parse_rfc3339_ms);
+        let outer_index = obj.get("index").and_then(serde_json::Value::as_u64);
+        let outer_lineage = obj
+            .get("lineage")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let outer_prompt_id = obj
+            .get("prompt_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(payload_obj) = obj
+            .get("public_payload")
+            .and_then(serde_json::Value::as_object)
+        {
+            if payload_obj.get("state").and_then(serde_json::Value::as_str) == Some("present") {
+                if let Some(item_obj) = payload_obj
+                    .get("item")
+                    .and_then(serde_json::Value::as_object)
+                {
+                    let raw_index = item_obj
+                        .get("raw_index")
+                        .and_then(serde_json::Value::as_u64)
+                        .or(outer_index);
+                    let lineage = item_obj
+                        .get("lineage")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(outer_lineage);
+                    let item_emitted_ms = item_obj
+                        .get("emitted_at")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(parse_rfc3339_ms)
+                        .or(committed_at_ms);
+                    if let (Some(idx), Some(ms)) = (raw_index, item_emitted_ms) {
+                        out.item_committed_at_ms
+                            .insert((idx, lineage.to_string()), ms);
+                    }
+                    if let Some(body) = item_obj
+                        .get("body")
+                        .and_then(serde_json::Value::as_object)
+                    {
+                        if body.get("type").and_then(serde_json::Value::as_str)
+                            == Some("turn_outcome_v1")
+                        {
+                            let prompt_id = body
+                                .get("prompt_id")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .or(outer_prompt_id);
+                            let ended_ms = body
+                                .get("ended_at")
+                                .and_then(serde_json::Value::as_str)
+                                .and_then(parse_rfc3339_ms)
+                                .or(item_emitted_ms);
+                            if let (Some(pid), Some(ms)) = (prompt_id, ended_ms) {
+                                out.turn_ended_at_ms.insert(pid.to_string(), ms);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let (Some(idx), Some(ms)) = (outer_index, committed_at_ms) {
+            out.item_committed_at_ms
+                .insert((idx, outer_lineage.to_string()), ms);
+        }
+
+        // Capture `turn_outcome_v1` from the private `message` payload (marked `non_public`
+        // in Polytoken 0.10.6+).
+        if let Some(msg_obj) = obj.get("message").and_then(serde_json::Value::as_object) {
+            if msg_obj.get("type").and_then(serde_json::Value::as_str) == Some("turn_outcome_v1") {
+                let prompt_id = msg_obj
+                    .get("prompt_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(outer_prompt_id);
+                let ended_ms = msg_obj
+                    .get("ended_at")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(parse_rfc3339_ms)
+                    .or(committed_at_ms);
+                if let (Some(pid), Some(ms)) = (prompt_id, ended_ms) {
+                    out.turn_ended_at_ms.insert(pid.to_string(), ms);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Per-tool-result metadata extracted from internal projected history (`GET /history`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectedToolResultMeta {
@@ -1269,6 +1423,7 @@ pub struct SessionReducer {
     pending_evidence_calls: HashMap<(Option<String>, String), PendingEvidenceCall>,
     projected_tool_meta: HashMap<(u64, String), ProjectedToolResultMeta>,
     projected_history_cursor: u64,
+    timestamp_fallbacks: HistoryTimestampFallbacks,
     tracked_cwd: String,
     cwd_stack: Vec<String>,
     subagent_cwds: HashMap<String, Vec<String>>,
@@ -2404,6 +2559,7 @@ impl SessionReducer {
             pending_evidence_calls: HashMap::new(),
             projected_tool_meta: HashMap::new(),
             projected_history_cursor: 0,
+            timestamp_fallbacks: HistoryTimestampFallbacks::default(),
             tracked_cwd: initial_cwd,
             cwd_stack,
             subagent_cwds: HashMap::new(),
@@ -3932,6 +4088,13 @@ impl SessionReducer {
             let inferred = self.activity_machine.finalize_idle_turn();
             if let (Some(turn_id), Some(outcome)) = (pending, inferred) {
                 if let Some(turn) = self.turns.get_mut(&turn_id) {
+                    if turn.ended_at_ms.is_none() {
+                        if let Some(fallback_ended_ms) =
+                            self.timestamp_fallbacks.turn_ended_at_ms.get(&turn_id).copied()
+                        {
+                            turn.ended_at_ms = Some(fallback_ended_ms);
+                        }
+                    }
                     let elapsed_end = turn
                         .ended_at_ms
                         .or(turn.last_assistant_emitted_ms)
@@ -3983,6 +4146,7 @@ impl SessionReducer {
         }
 
         let _ = self.finalize_inactive_turns(protected_turn_id);
+        self.timestamp_fallbacks = HistoryTimestampFallbacks::default();
 
         let surviving_turns = self.surviving_turns();
         let fresh_evidence = std::mem::take(&mut self.evidence);
@@ -4071,6 +4235,10 @@ impl SessionReducer {
         ordered
     }
 
+    pub fn set_timestamp_fallbacks(&mut self, fallbacks: HistoryTimestampFallbacks) {
+        self.timestamp_fallbacks = fallbacks;
+    }
+
     pub fn finalize_inactive_turns(&mut self, active_turn_id: Option<&str>) -> Vec<String> {
         let machine_active = self.activity_machine.active_turn_id().map(str::to_string);
         let machine_pending = self
@@ -4093,6 +4261,13 @@ impl SessionReducer {
                 continue;
             }
             if let Some(turn) = self.turns.get_mut(turn_id) {
+                if turn.ended_at_ms.is_none() {
+                    if let Some(fallback_ended_ms) =
+                        self.timestamp_fallbacks.turn_ended_at_ms.get(turn_id).copied()
+                    {
+                        turn.ended_at_ms = Some(fallback_ended_ms);
+                    }
+                }
                 let finalized_turn = if let Some(preserved) =
                     self.preserved_non_success_outcomes.get(turn_id).cloned()
                 {
@@ -4436,7 +4611,16 @@ impl SessionReducer {
         self.history_item_fingerprints
             .insert(item.raw_index, history_item_fingerprint(item));
         self.history_item_count = self.history_seen.len();
-        let emitted_ms = item.emitted_at.as_deref().and_then(parse_rfc3339_ms);
+        let emitted_ms = item
+            .emitted_at
+            .as_deref()
+            .and_then(parse_rfc3339_ms)
+            .or_else(|| {
+                self.timestamp_fallbacks
+                    .item_committed_at_ms
+                    .get(&(item.raw_index, item.lineage.clone()))
+                    .copied()
+            });
         match &item.body {
             PublicHistoryBodyV1::UserMessage(body) => {
                 let turn_id = item
@@ -11240,5 +11424,192 @@ mod tests {
         let default_reducer = SessionReducer::new(SessionMetadata::local("default-test", "/tmp/proj"));
         assert_eq!(default_reducer.header().harness_type, None);
         assert_eq!(default_reducer.summary().harness_type, None);
+    }
+
+    #[test]
+    fn log_jsonl_timestamp_fallbacks_populate_ended_at_ms_for_polytoken_0106() {
+        let log_lines = [
+            serde_json::json!({
+                "index": 0,
+                "lineage": "main",
+                "committed_at": "2026-12-20T12:00:00Z",
+                "prompt_id": "t1",
+                "public_payload": {
+                    "state": "present",
+                    "item": {
+                        "raw_index": 0,
+                        "lineage": "main",
+                        "attribution": { "provenance": "captured", "secret_coverage": "current_inventory" },
+                        "prompt_id": "t1",
+                        "emitted_at": null,
+                        "body": { "type": "user_message", "content": { "text": "hi", "truncated": false } }
+                    }
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "index": 1,
+                "lineage": "main",
+                "committed_at": "2026-12-20T12:00:05Z",
+                "prompt_id": "t1",
+                "public_payload": {
+                    "state": "present",
+                    "item": {
+                        "raw_index": 1,
+                        "lineage": "main",
+                        "attribution": { "provenance": "captured", "secret_coverage": "current_inventory" },
+                        "prompt_id": "t1",
+                        "emitted_at": null,
+                        "body": { "type": "assistant_message", "blocks": [{ "type": "text", "text": { "text": "hello", "truncated": false } }] }
+                    }
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "index": 2,
+                "lineage": "main",
+                "committed_at": "2026-12-20T12:00:06Z",
+                "prompt_id": "t1",
+                "message": {
+                    "type": "turn_outcome_v1",
+                    "prompt_id": "t1",
+                    "outcome": "completed",
+                    "ended_at": "2026-12-20T12:00:07Z"
+                },
+                "public_payload": {
+                    "state": "non_public",
+                    "reason": "internal_lifecycle"
+                }
+            })
+            .to_string(),
+            // Turn 2: no turn_outcome_v1 record at all; must fall back to assistant_message committed_at.
+            serde_json::json!({
+                "index": 3,
+                "lineage": "main",
+                "committed_at": "2026-12-20T12:01:00Z",
+                "prompt_id": "t2",
+                "public_payload": {
+                    "state": "present",
+                    "item": {
+                        "raw_index": 3,
+                        "lineage": "main",
+                        "attribution": { "provenance": "captured", "secret_coverage": "current_inventory" },
+                        "prompt_id": "t2",
+                        "emitted_at": null,
+                        "body": { "type": "user_message", "content": { "text": "second", "truncated": false } }
+                    }
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "index": 4,
+                "lineage": "main",
+                "committed_at": "2026-12-20T12:01:12Z",
+                "prompt_id": "t2",
+                "public_payload": {
+                    "state": "present",
+                    "item": {
+                        "raw_index": 4,
+                        "lineage": "main",
+                        "attribution": { "provenance": "captured", "secret_coverage": "current_inventory" },
+                        "prompt_id": "t2",
+                        "emitted_at": null,
+                        "body": { "type": "assistant_message", "blocks": [{ "type": "text", "text": { "text": "second reply", "truncated": false } }] }
+                    }
+                }
+            })
+            .to_string(),
+            // Partial trailing line (simulating concurrent daemon write) must be skipped cleanly.
+            "{\"index\": 5, \"committed_at\": \"2026-12-20T12:02".to_string(),
+        ]
+        .join("\n");
+
+        let fallbacks = extract_log_jsonl_timestamps(&log_lines);
+        assert_eq!(
+            fallbacks.item_committed_at_ms.get(&(1, "main".to_string())),
+            parse_rfc3339_ms("2026-12-20T12:00:05Z").as_ref()
+        );
+        assert_eq!(
+            fallbacks.turn_ended_at_ms.get("t1"),
+            parse_rfc3339_ms("2026-12-20T12:00:07Z").as_ref()
+        );
+        assert_eq!(
+            fallbacks.item_committed_at_ms.get(&(4, "main".to_string())),
+            parse_rfc3339_ms("2026-12-20T12:01:12Z").as_ref()
+        );
+
+        let history_items: Vec<PublicHistoryItemV1> = vec![
+            serde_json::from_value(serde_json::json!({
+                "raw_index": 0,
+                "lineage": "main",
+                "attribution": { "provenance": "captured", "secret_coverage": "current_inventory" },
+                "prompt_id": "t1",
+                "emitted_at": null,
+                "body": { "type": "user_message", "content": { "text": "hi", "truncated": false } }
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "raw_index": 1,
+                "lineage": "main",
+                "attribution": { "provenance": "captured", "secret_coverage": "current_inventory" },
+                "prompt_id": "t1",
+                "emitted_at": null,
+                "body": { "type": "assistant_message", "blocks": [{ "type": "text", "text": { "text": "hello", "truncated": false } }] }
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "raw_index": 3,
+                "lineage": "main",
+                "attribution": { "provenance": "captured", "secret_coverage": "current_inventory" },
+                "prompt_id": "t2",
+                "emitted_at": null,
+                "body": { "type": "user_message", "content": { "text": "second", "truncated": false } }
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "raw_index": 4,
+                "lineage": "main",
+                "attribution": { "provenance": "captured", "secret_coverage": "current_inventory" },
+                "prompt_id": "t2",
+                "emitted_at": null,
+                "body": { "type": "assistant_message", "blocks": [{ "type": "text", "text": { "text": "second reply", "truncated": false } }] }
+            }))
+            .unwrap(),
+        ];
+        assert!(needs_log_timestamp_fallback(&history_items));
+
+        let expected_fps: BTreeMap<u64, u64> = history_items
+            .iter()
+            .map(|item| (item.raw_index, history_item_fingerprint(item)))
+            .collect();
+
+        let mut reducer = SessionReducer::new(SessionMetadata::local("ts-0106", "/tmp/proj"));
+        reducer.set_timestamp_fallbacks(fallbacks);
+        let mut baseline = make_idle_baseline(0, serde_json::Value::Null);
+        baseline.sync.value.history.total_items = history_items.len() as u64;
+        baseline.history_items = history_items;
+        reducer.replace_baseline(baseline, SnapshotReplaceReason::Initial);
+
+        // Fingerprints must match raw /history items so background tracker handoff never false-rewinds.
+        assert_eq!(reducer.history_item_fingerprints(), expected_fps);
+
+        let snap = reducer.snapshot();
+        let turns: Vec<&TranscriptTurn> = snap
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::Turn(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(turns.len(), 2);
+        // Turn 1 uses non_public turn_outcome_v1 ended_at (12:00:07Z).
+        assert_eq!(turns[0].turn_id, "t1");
+        assert_eq!(turns[0].ended_at_ms, parse_rfc3339_ms("2026-12-20T12:00:07Z"));
+        assert_eq!(turns[0].started_at_ms, parse_rfc3339_ms("2026-12-20T12:00:00Z"));
+        // Turn 2 falls back to final assistant_message committed_at (12:01:12Z).
+        assert_eq!(turns[1].turn_id, "t2");
+        assert_eq!(turns[1].ended_at_ms, parse_rfc3339_ms("2026-12-20T12:01:12Z"));
+        assert_eq!(turns[1].started_at_ms, parse_rfc3339_ms("2026-12-20T12:01:00Z"));
     }
 }

@@ -7421,10 +7421,33 @@ async fn start_live_subscription_claimed(
         .as_ref()
         .map(|activity| activity.outcome_revision());
     let initial_evidence = inner.store.session_evidence(session_key);
+    let local_log_path = if runtime.summary.host_id == "local" {
+        runtime
+            .session_dir
+            .as_ref()
+            .map(|dir| dir.join("log.jsonl"))
+            .or_else(|| {
+                let sid = &runtime.summary.session_id;
+                (!sid.is_empty()
+                    && !sid.contains('/')
+                    && !sid.contains('\\')
+                    && !sid.contains(".."))
+                .then(|| {
+                    inner
+                        .polytoken_data_dir
+                        .join("sessions-v1")
+                        .join(sid)
+                        .join("log.jsonl")
+                })
+            })
+    } else {
+        None
+    };
     let config = SessionSubscriberConfig {
         initial_evidence,
         initial_reload_status: inner.get_reload_status(session_key),
         initial_activity,
+        local_log_path,
         ..SessionSubscriberConfig::default()
     };
     let mut subscription = start_subscription(client, metadata, config)

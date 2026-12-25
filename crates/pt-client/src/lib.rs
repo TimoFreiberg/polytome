@@ -26,11 +26,12 @@ pub use evidence::{
     truncate_evidence_for_turns, ProjectContainment,
 };
 pub use reducer::{
-    archive_risk_from_activity, classify_tool_evidence_kind, history_item_fingerprint,
-    normalize_abs_path, now_ms, parse_diff_preview_value, parse_rfc3339_ms, parse_uuid_v7_ms,
-    project_subagent_history, project_subagent_page, scan_scratch_artifacts,
-    BaselineHistoryTruncation, BaselineInput, LoadOlderHistoryError, ProjectedToolResultMeta,
-    SessionMetadata, SessionReducer, SubagentHistoryProjector, DEFAULT_MAX_RETAINED_TURNS,
+    archive_risk_from_activity, classify_tool_evidence_kind, extract_log_jsonl_timestamps,
+    history_item_fingerprint, needs_log_timestamp_fallback, normalize_abs_path, now_ms,
+    parse_diff_preview_value, parse_rfc3339_ms, parse_uuid_v7_ms, project_subagent_history,
+    project_subagent_page, scan_scratch_artifacts, BaselineHistoryTruncation, BaselineInput,
+    HistoryTimestampFallbacks, LoadOlderHistoryError, ProjectedToolResultMeta, SessionMetadata,
+    SessionReducer, SubagentHistoryProjector, DEFAULT_MAX_RETAINED_TURNS,
     DEFAULT_OLDER_HISTORY_PAGE_TURNS, DEFAULT_SNAPSHOT_WINDOW_TURNS,
 };
 pub use reload::{
