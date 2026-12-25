@@ -3132,7 +3132,9 @@ fn merge_runtime(existing: &mut SessionRuntime, discovered: SessionRuntime) {
             existing.summary.latest_fyi = existing.summary.latest_fyi.clone().or(latest_fyi);
         }
         (false, false) => {
+            let unread_completion = existing.summary.activity.unread_completion;
             *existing = discovered;
+            existing.summary.activity.unread_completion = unread_completion;
         }
         (true, false) => {
             let title = existing.summary.title.clone();
@@ -3140,6 +3142,7 @@ fn merge_runtime(existing: &mut SessionRuntime, discovered: SessionRuntime) {
             let started_at = existing.summary.started_at.clone();
             let last_active_at_ms = existing.summary.last_active_at_ms;
             let latest_fyi = existing.summary.latest_fyi.clone();
+            let unread_completion = existing.summary.activity.unread_completion;
             *existing = discovered;
             if !title.is_empty() {
                 existing.summary.title = title;
@@ -3149,6 +3152,7 @@ fn merge_runtime(existing: &mut SessionRuntime, discovered: SessionRuntime) {
             existing.summary.last_active_at_ms =
                 max_optional_u64(existing.summary.last_active_at_ms, last_active_at_ms);
             existing.summary.latest_fyi = existing.summary.latest_fyi.clone().or(latest_fyi);
+            existing.summary.activity.unread_completion = unread_completion;
         }
         (false, true) => {
             *existing = discovered;
@@ -7252,7 +7256,9 @@ async fn start_live_subscription_claimed(
             .filter(|tracker| tracker.initialized)
             .map(|tracker| tracker.activity.clone())
     };
-    let had_initial_activity = initial_activity.is_some();
+    let initial_was_unread = initial_activity
+        .as_ref()
+        .is_some_and(|activity| activity.unread_completion());
     let initial_evidence = inner.store.session_evidence(session_key);
     let config = SessionSubscriberConfig {
         initial_evidence,
@@ -7306,14 +7312,15 @@ async fn start_live_subscription_claimed(
         }
         Err(_) => None,
     };
-    // When no initialized background tracker was transferred, preserve prior unread/ack flags.
-    // Even when a tracker was transferred, honor any concurrent error acknowledgement.
+    // Preserve unread_completion when no unread tracker was transferred (including a
+    // concurrent SetSessionUnread(true) while startup was in flight), and honor any
+    // concurrent error acknowledgement.
     {
         let fleet = inner.fleet.lock().await;
         if let Some(rt) = fleet.sessions.get(session_key) {
             let baseline = subscription.summary();
             if !baseline.activity.turn_in_flight {
-                if !had_initial_activity
+                if !initial_was_unread
                     && rt.summary.activity.unread_completion
                     && !baseline.activity.unread_completion
                 {
@@ -8388,6 +8395,8 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     }
                 }
                 fleet.bg_trackers.insert(session_key.clone(), seed);
+                let gen = fleet.next_poll_gen();
+                fleet.applied_poll_gens.insert(session_key.clone(), gen);
             }
             encode(UnsubscribeSessionResponse { unsubscribed: true })
         }
@@ -8403,27 +8412,35 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                         format!("unknown session: {session_key}"),
                     ));
                 };
+                let is_live = rt.summary.lifecycle == SessionLifecycleState::Live;
                 let mut changed = false;
                 if rt.summary.activity.unread_completion != unread {
                     rt.summary.activity.unread_completion = unread;
                     changed = true;
                 }
-                let ack_err = if !unread {
+                if !unread {
                     if rt.summary.activity.unread_error {
                         rt.summary.activity.unread_error = false;
                         changed = true;
                     }
                     rt.acknowledged_error = underlying_activity_error(&inner, &session_key, rt);
-                    Some(rt.acknowledged_error.clone())
-                } else {
-                    None
-                };
-                if let Some(tracker) = fleet.bg_trackers.get_mut(&session_key) {
+                }
+                if is_live {
+                    fleet
+                        .bg_trackers
+                        .entry(session_key.clone())
+                        .or_default()
+                        .activity
+                        .apply(ActivityTransition::SetUnread { unread });
+                } else if let Some(tracker) = fleet.bg_trackers.get_mut(&session_key) {
                     tracker
                         .activity
                         .apply(ActivityTransition::SetUnread { unread });
-                    let _ = ack_err;
                 }
+                // Advance applied_poll_gens so any in-flight background poll that cloned a
+                // pre-mutation tracker cannot overwrite this explicit unread change.
+                let gen = fleet.next_poll_gen();
+                fleet.applied_poll_gens.insert(session_key.clone(), gen);
                 if let Ok(subscriptions) = inner.subscriptions.lock() {
                     if let Some(sub) = subscriptions.active_subscriber(&session_key) {
                         sub.set_unread(unread);
@@ -9818,22 +9835,26 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             let changed = {
                 let mut fleet = inner.fleet.lock().await;
                 let mut changed = false;
-                let ack_err = if let Some(rt) = fleet.sessions.get_mut(&session_key) {
+                let has_session = if let Some(rt) = fleet.sessions.get_mut(&session_key) {
                     if rt.summary.activity.unread_error {
                         rt.summary.activity.unread_error = false;
                         changed = true;
                     }
                     rt.acknowledged_error = underlying_activity_error(&inner, &session_key, rt);
-                    Some(rt.acknowledged_error.clone())
+                    true
                 } else {
-                    None
+                    false
                 };
-                if ack_err.is_some() {
+                if has_session {
                     if let Some(tracker) = fleet.bg_trackers.get_mut(&session_key) {
                         tracker
                             .activity
                             .apply(ActivityTransition::ClearNotifications);
                     }
+                    // Advance applied_poll_gens so an in-flight background poll with a stale
+                    // unacknowledged error cannot resurrect unread_error.
+                    let gen = fleet.next_poll_gen();
+                    fleet.applied_poll_gens.insert(session_key.clone(), gen);
                 }
                 if let Ok(subscriptions) = inner.subscriptions.lock() {
                     if let Some(sub) = subscriptions.active_subscriber(&session_key) {
@@ -25047,6 +25068,247 @@ mod tests {
 
         drop(core);
         handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn set_session_unread_without_prior_bg_tracker_survives_background_polls() {
+        let (tmp, core, handle, session_key) = setup_reap_test_core_with_opts(
+            "0unread01",
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+            false,
+            false,
+        )
+        .await;
+
+        // Ensure no bg_tracker exists yet before marking unread.
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            fleet.bg_trackers.remove(&session_key);
+        }
+
+        let res = core
+            .rpc(json!({
+                "type": "set_session_unread",
+                "session_key": session_key,
+                "unread": true,
+            }))
+            .await;
+        assert_eq!(res["ok"], json!(true), "set_session_unread failed: {res}");
+
+        // First poll seeds the baseline; second poll runs incrementally. Both must preserve unread.
+        refresh_local_fleet(&core.inner, false)
+            .await
+            .expect("first refresh_local_fleet");
+        {
+            let fleet = core.inner.fleet.lock().await;
+            let rt = fleet.sessions.get(&session_key).expect("session runtime");
+            assert!(
+                rt.summary.activity.unread_completion,
+                "unread_completion must survive initial background poll after SetSessionUnread"
+            );
+            assert!(
+                fleet
+                    .bg_trackers
+                    .get(&session_key)
+                    .is_some_and(|t| t.activity.unread_completion()),
+                "bg_tracker must retain unread_completion after initial poll"
+            );
+        }
+
+        refresh_local_fleet(&core.inner, false)
+            .await
+            .expect("second refresh_local_fleet");
+        {
+            let fleet = core.inner.fleet.lock().await;
+            let rt = fleet.sessions.get(&session_key).expect("session runtime");
+            assert!(
+                rt.summary.activity.unread_completion,
+                "unread_completion must survive subsequent background polls"
+            );
+        }
+
+        // Explicitly marking read clears it and stays cleared across polls.
+        let clear_res = core
+            .rpc(json!({
+                "type": "set_session_unread",
+                "session_key": session_key,
+                "unread": false,
+            }))
+            .await;
+        assert_eq!(clear_res["ok"], json!(true));
+        refresh_local_fleet(&core.inner, false)
+            .await
+            .expect("third refresh_local_fleet");
+        {
+            let fleet = core.inner.fleet.lock().await;
+            let rt = fleet.sessions.get(&session_key).expect("session runtime");
+            assert!(!rt.summary.activity.unread_completion);
+        }
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn set_session_unread_not_clobbered_by_stale_inflight_background_poll() {
+        let (tmp, core, handle, session_key) = setup_reap_test_core_with_opts(
+            "0unread02",
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+            false,
+            false,
+        )
+        .await;
+
+        // Capture a poll target BEFORE SetSessionUnread runs (simulating an in-flight poll
+        // that cloned the pre-mutation tracker with unread_completion = false).
+        let (scan_gen, eligible, tracked_local_ids) = {
+            let mut fleet = core.inner.fleet.lock().await;
+            let (scan_gen, eligible) = fleet.begin_local_scan();
+            let tracked: HashSet<String> = fleet
+                .sessions
+                .keys()
+                .filter_map(|k| k.strip_prefix("local:").map(str::to_string))
+                .collect();
+            (scan_gen, eligible, tracked)
+        };
+        let report = core
+            .inner
+            .local
+            .discover_active_and_tracked_report(&tracked_local_ids)
+            .await
+            .expect("discover local");
+        let unreadable: HashSet<String> = report
+            .unreadable_session_ids
+            .into_iter()
+            .map(|id| format!("local:{id}"))
+            .collect();
+        let discovered: Vec<SessionRuntime> = report
+            .sessions
+            .into_iter()
+            .map(runtime_from_local)
+            .collect();
+        let commit = commit_scope_and_collect_polls(
+            &core.inner,
+            DiscoveryScope::Local {
+                scan_gen,
+                eligible_at_scan_start: eligible,
+                complete: report.complete,
+                unreadable_keys: unreadable,
+            },
+            discovered,
+            None,
+        )
+        .await;
+        assert!(
+            commit
+                .poll_targets
+                .iter()
+                .any(|t| t.runtime.summary.session_key == session_key),
+            "expected poll target for session"
+        );
+
+        // User marks the session unread while the earlier poll is still in flight.
+        let res = core
+            .rpc(json!({
+                "type": "set_session_unread",
+                "session_key": session_key,
+                "unread": true,
+            }))
+            .await;
+        assert_eq!(res["ok"], json!(true), "set_session_unread failed: {res}");
+
+        // Now the stale in-flight poll completes and attempts to apply its outcome.
+        let applied = run_polls_and_apply(&core.inner, commit.poll_targets).await;
+        assert!(
+            !applied,
+            "stale in-flight poll must not mutate session summary after SetSessionUnread"
+        );
+
+        {
+            let fleet = core.inner.fleet.lock().await;
+            let rt = fleet.sessions.get(&session_key).expect("session runtime");
+            assert!(
+                rt.summary.activity.unread_completion,
+                "stale in-flight poll must not clobber unread_completion"
+            );
+            assert!(
+                fleet
+                    .bg_trackers
+                    .get(&session_key)
+                    .is_some_and(|t| t.activity.unread_completion()),
+                "stale in-flight poll must not clobber bg_tracker"
+            );
+        }
+
+        // A subsequent fresh poll with a newer poll_gen also preserves unread_completion.
+        refresh_local_fleet(&core.inner, false)
+            .await
+            .expect("refresh after stale poll");
+        {
+            let fleet = core.inner.fleet.lock().await;
+            let rt = fleet.sessions.get(&session_key).expect("session runtime");
+            assert!(
+                rt.summary.activity.unread_completion,
+                "fresh poll after SetSessionUnread must preserve unread_completion"
+            );
+        }
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn stopped_session_discovery_refresh_preserves_set_session_unread() {
+        let (tmp, core, handle, session_key) = setup_reap_test_core_with_opts(
+            "0unread03",
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+            false,
+            false,
+        )
+        .await;
+
+        // Shut down the daemon and refresh so the session transitions to Stopped.
+        handle.shutdown().await;
+        refresh_local_fleet(&core.inner, false)
+            .await
+            .expect("refresh after shutdown");
+        {
+            let fleet = core.inner.fleet.lock().await;
+            let rt = fleet.sessions.get(&session_key).expect("stopped session");
+            assert_eq!(rt.summary.lifecycle, SessionLifecycleState::Stopped);
+        }
+
+        // Mark the stopped session unread.
+        let res = core
+            .rpc(json!({
+                "type": "set_session_unread",
+                "session_key": session_key,
+                "unread": true,
+            }))
+            .await;
+        assert_eq!(res["ok"], json!(true), "set_session_unread failed: {res}");
+
+        // Subsequent discovery refreshes of the stopped session must preserve unread_completion.
+        refresh_local_fleet(&core.inner, false)
+            .await
+            .expect("discovery refresh on stopped session");
+        {
+            let fleet = core.inner.fleet.lock().await;
+            let rt = fleet.sessions.get(&session_key).expect("stopped session");
+            assert_eq!(rt.summary.lifecycle, SessionLifecycleState::Stopped);
+            assert!(
+                rt.summary.activity.unread_completion,
+                "discovery refresh on stopped session must preserve unread_completion"
+            );
+        }
+
+        drop(core);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

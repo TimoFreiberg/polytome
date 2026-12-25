@@ -1494,3 +1494,180 @@ test("boot skeleton, session skeleton, upgraded 0-session fallback, and single h
   await expect(emptyFallback.locator("[data-empty-open-project]")).toBeVisible();
   await expect(emptyFallback.locator("[data-empty-archived-sessions]")).toBeVisible();
 });
+
+test("marking active and inactive sessions as unread persists across focus and sessions_updated polls", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+
+  let emitEvent = (_event: unknown) => {};
+  const setUnreadCalls: Array<{ session_key: string; unread: boolean }> = [];
+  const sessions = [
+    {
+      session_key: "local:s1",
+      session_id: "s1",
+      host_id: "local",
+      title: "Alpha session",
+      project_name: "polytome",
+      project_path: "/tmp/polytome",
+      activity: { unread_completion: false, unread_error: false },
+      archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+      warm_cache: { state: "unknown_or_cold" },
+      lifecycle: "live",
+    },
+    {
+      session_key: "local:s2",
+      session_id: "s2",
+      host_id: "local",
+      title: "Beta session",
+      project_name: "polytome",
+      project_path: "/tmp/polytome",
+      activity: { unread_completion: false, unread_error: false },
+      archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+      warm_cache: { state: "unknown_or_cold" },
+      lifecycle: "live",
+    },
+  ];
+  const hosts = [
+    {
+      host_id: "local",
+      label: "Local",
+      is_local: true,
+      connection_state: "connected",
+    },
+  ];
+
+  const snapshotFor = (sessionKey: string, title: string) => ({
+    session_key: sessionKey,
+    header: {
+      title,
+      active_model: "Model",
+      permission_monitor: "ask",
+      active_facet: "execute",
+      cwd: "/tmp/polytome",
+      project_cwd: "/tmp/polytome",
+    },
+    catalog: { models: [], facets: [], mcp_servers: [] },
+    transcript: [],
+    interrogatives: [],
+    attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+    queued_inputs: [],
+    fyi_updates: [],
+  });
+
+  const emitSessionsSnapshot = () => {
+    emitEvent({
+      type: "sessions_updated",
+      sessions: structuredClone(sessions),
+      archived_recent: [],
+    });
+  };
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emitEvent = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      if (req.type === "get_bootstrap") {
+        ws.send(
+          JSON.stringify({
+            id,
+            res: {
+              ok: true,
+              data: {
+                sessions: structuredClone(sessions),
+                archived_recent: [],
+                slash_commands: [],
+                hosts,
+              },
+            },
+          }),
+        );
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        const target = sessions.find((s) => s.session_key === req.session_key);
+        ws.send(
+          JSON.stringify({
+            id,
+            res: {
+              ok: true,
+              data: snapshotFor(req.session_key, target?.title ?? "Session"),
+            },
+          }),
+        );
+        return;
+      }
+      if (req.type === "set_session_unread") {
+        setUnreadCalls.push({
+          session_key: req.session_key,
+          unread: Boolean(req.unread),
+        });
+        const target = sessions.find((s) => s.session_key === req.session_key);
+        if (target) {
+          target.activity.unread_completion = Boolean(req.unread);
+        }
+        ws.send(
+          JSON.stringify({
+            id,
+            res: { ok: true, data: { applied: true, unread: Boolean(req.unread) } },
+          }),
+        );
+        emitSessionsSnapshot();
+        return;
+      }
+      if (req.type === "clear_session_notifications") {
+        ws.send(JSON.stringify({ id, res: { ok: true, data: { cleared: true } } }));
+        return;
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data: { applied: true } } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+
+  const row1 = p.locator('[data-session-id="local:s1"]');
+  const row2 = p.locator('[data-session-id="local:s2"]');
+  await expect(row1).toHaveClass(/chosen/);
+  await expect(row2).toBeVisible();
+
+  // 1. Mark the currently active session as unread via context menu.
+  await row1.click({ button: "right" });
+  const ctxToggle = p.locator("[data-ctx-toggle-unread]");
+  await expect(ctxToggle).toContainText("Mark as unread");
+  await ctxToggle.click();
+  await expect(ctxToggle).toHaveCount(0);
+  await expect(row1.locator(".state i")).toBeVisible();
+
+  // Focus changes and subsequent background sessions_updated polls must NOT clear it.
+  await p.evaluate(() => {
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+  });
+  emitSessionsSnapshot();
+  emitSessionsSnapshot();
+  await expect(row1.locator(".state i")).toBeVisible();
+  expect(setUnreadCalls).toEqual([{ session_key: "local:s1", unread: true }]);
+
+  // 2. Mark the inactive session as unread and verify both persist across polls.
+  await row2.click({ button: "right" });
+  await expect(p.locator("[data-ctx-toggle-unread]")).toContainText("Mark as unread");
+  await p.locator("[data-ctx-toggle-unread]").click();
+  await expect(row2.locator(".state i")).toBeVisible();
+  emitSessionsSnapshot();
+  await expect(row1.locator(".state i")).toBeVisible();
+  await expect(row2.locator(".state i")).toBeVisible();
+
+  // 3. Switching to s2 auto-reads s2 while leaving s1 unread.
+  await row2.locator("button.fill").click();
+  await expect(row2).toHaveClass(/chosen/);
+  await expect(row2.locator(".state i")).toHaveCount(0);
+  await expect(row1.locator(".state i")).toBeVisible();
+
+  // 4. Switching back to s1 now auto-reads s1 (manualUnreadIds cleared when switching away).
+  await row1.locator("button.fill").click();
+  await expect(row1).toHaveClass(/chosen/);
+  await expect(row1.locator(".state i")).toHaveCount(0);
+});
