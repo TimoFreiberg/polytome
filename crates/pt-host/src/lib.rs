@@ -12,6 +12,7 @@ pub mod helper_manifest;
 pub mod prompt_history;
 pub mod protocol;
 pub mod pty;
+pub mod remote_fs;
 pub mod stream_hub;
 pub mod watcher;
 
@@ -39,5 +40,6 @@ pub use protocol::{
     STREAM_WINDOW_LOW_WATER,
 };
 pub use pty::{ArchivedPtyTerminals, PtyError, PtyManager};
+pub use remote_fs::RemoteHostFs;
 pub use stream_hub::{PushStats, StreamHub, StreamSubscription, DEFAULT_STREAM_CAPACITY};
 pub use watcher::{FsWatcherManager, WatcherError};

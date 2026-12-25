@@ -17,4 +17,5 @@ tokio = { workspace = true, features = ["io-std"] }
 
 [dev-dependencies]
 libc = "0.2"
+pt-bridge = { path = "../pt-bridge" }
 uuid.workspace = true

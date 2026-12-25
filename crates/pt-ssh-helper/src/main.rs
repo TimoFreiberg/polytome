@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pt_fleet::{home_dir, resolve_polytoken_config_root};
+use pt_fleet::{home_dir, resolve_polytoken_config_root, HostFs, LocalHostFs};
 use pt_host::{
     read_frame, write_ready_marker, ControlRequest, ControlResponse, Frame, FrameKind, FrameWriter,
     FsWatcherManager, HelperWireError, ProtocolError, PtyManager, StreamHub, BULK_CHUNK_BYTES,
@@ -573,6 +573,80 @@ async fn dispatch_request(
                     }
                 }
             }
+        }
+        ControlRequest::FsList { root, rel_path } => {
+            let resp = LocalHostFs
+                .list(std::path::Path::new(&root), &rel_path)
+                .await?;
+            Ok(ControlResponse::FsList(resp))
+        }
+        ControlRequest::FsStat { root, rel_path } => {
+            let entry = LocalHostFs
+                .stat(std::path::Path::new(&root), &rel_path)
+                .await?;
+            Ok(ControlResponse::FsStat(entry))
+        }
+        ControlRequest::FsReadText {
+            root,
+            rel_path,
+            max_bytes,
+        } => {
+            let resp = LocalHostFs
+                .read_text(std::path::Path::new(&root), &rel_path, max_bytes)
+                .await?;
+            Ok(ControlResponse::FsReadText(resp))
+        }
+        ControlRequest::FsReadImage {
+            root,
+            rel_path,
+            max_bytes,
+        } => {
+            let resp = LocalHostFs
+                .read_image(std::path::Path::new(&root), &rel_path, max_bytes)
+                .await?;
+            Ok(ControlResponse::FsReadImage(resp))
+        }
+        ControlRequest::FsWriteTextCas {
+            root,
+            rel_path,
+            content,
+            expected_sha256,
+        } => {
+            let resp = LocalHostFs
+                .write_text_cas(
+                    std::path::Path::new(&root),
+                    &rel_path,
+                    &content,
+                    expected_sha256.as_deref(),
+                )
+                .await?;
+            Ok(ControlResponse::FsWriteTextCas(resp))
+        }
+        ControlRequest::FsCatalog { root, max_entries } => {
+            let resp = LocalHostFs
+                .catalog(std::path::Path::new(&root), max_entries)
+                .await?;
+            Ok(ControlResponse::FsCatalog(resp))
+        }
+        ControlRequest::ResolveTranscriptPaths {
+            project_root,
+            candidates,
+            evidence,
+            turn_index,
+            prompt_id,
+            literal,
+        } => {
+            let resp = pt_host::file_links::resolve_transcript_paths(
+                "local",
+                std::path::Path::new(&project_root),
+                &evidence,
+                turn_index,
+                prompt_id.as_deref(),
+                &candidates,
+                literal,
+            )
+            .await?;
+            Ok(ControlResponse::ResolveTranscriptPaths(resp))
         }
         ControlRequest::PtySpawn {
             session_key,

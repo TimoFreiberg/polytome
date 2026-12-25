@@ -42,10 +42,10 @@ use pt_client::{
     SessionSubscriberConfig, SubscriptionControlHandle, ZeroizingToken,
 };
 use pt_fleet::{
-    expand_tilde_local, get_vcs_diff_in_workspace, get_vcs_status_in_workspace, host_fs_for_host,
+    expand_tilde_local, get_vcs_diff_in_workspace, get_vcs_status_in_workspace,
     inspect_local_daemon_presence, vcs_file_lines_in_workspace, job_is_active, plural,
     query_live_archive_risk, resolve_polytoken_config_root, terminate_and_verify_daemon,
-    ArchiveDecision, DiscoveredSession, FleetError, HostDaemonPresence, HostFsError,
+    ArchiveDecision, DiscoveredSession, FleetError, HostDaemonPresence, HostFsError, LocalHostFs,
     LocalHostProvider, LocalTunnel, SessionRecord, SshDiscoveredSession, SshHostProvider,
     SshRunner, SystemSshRunner,
 };
@@ -67,6 +67,7 @@ use pt_host::prompt_history::{ensure_local_host, PromptHistoryStore};
 use pt_host::pty::{PtyError, PtyManager};
 use pt_host::stream_hub::StreamHub;
 use pt_host::watcher::{FsWatcherManager, WatcherError};
+use pt_host::{HelperClient, RemoteHostFs};
 
 use crate::config_watch::{
     AutoReloadCoordinator, ConfigWatcherStatus, EpochVerifyResult, ManagedDaemonInstance,
@@ -74,6 +75,7 @@ use crate::config_watch::{
 };
 
 use crate::evidence::merge_reopened_evidence;
+use crate::helper_manager::HelperManager;
 use crate::sandbox::{self, FilePayload, SandboxState, TicketState, TicketTarget};
 use crate::search::ConversationSearchIndex;
 use crate::store::{materialize_bundled_skills, AsyncClientStore, ReadStore, SidebarMembershipStore};
@@ -520,6 +522,7 @@ impl Core {
             .config_reload_queued_timeout_override
             .unwrap_or(DEFAULT_QUEUED_RELOAD_TIMEOUT);
         let (ssh_prefs_tx, ssh_prefs_rx) = tokio::sync::mpsc::unbounded_channel();
+        let helpers = Arc::new(HelperManager::new(ssh_runner.clone()));
         let inner = Arc::new(Inner {
             app_mode: options.app_mode,
             state_dir,
@@ -529,6 +532,7 @@ impl Core {
             helper_dir: options.helper_dir,
             local,
             ssh_runner,
+            helpers,
             store,
             membership: StdMutex::new(membership),
             store_recovery_warnings,
@@ -1269,6 +1273,7 @@ pub(crate) struct Inner {
     helper_dir: Option<PathBuf>,
     local: LocalHostProvider,
     ssh_runner: Arc<dyn SshRunner>,
+    helpers: Arc<HelperManager>,
     store: AsyncClientStore,
     membership: StdMutex<SidebarMembershipStore>,
     store_recovery_warnings: Vec<StoreRecoveryWarning>,
@@ -2937,12 +2942,52 @@ async fn resolve_fs_host_and_root(
     Ok((host, root))
 }
 
+async fn ssh_config_opt(inner: &Arc<Inner>, alias: &str) -> Option<SshHostConfig> {
+    inner
+        .fleet
+        .lock()
+        .await
+        .ssh_hosts
+        .iter()
+        .find(|host| host.alias == alias)
+        .cloned()
+}
+
+async fn helper_client_for_host(
+    inner: &Arc<Inner>,
+    host_id: &str,
+) -> Result<HelperClient, HostFsError> {
+    let config = match host_id.strip_prefix("ssh:") {
+        Some(alias) => ssh_config_opt(inner, alias).await,
+        None => None,
+    };
+    inner
+        .helpers
+        .get_or_connect(host_id, config.as_ref())
+        .await
+        .map_err(|err| err.into_host_fs_error())
+}
+
+async fn host_fs_for_host(
+    inner: &Arc<Inner>,
+    host_id: &str,
+) -> Result<Box<dyn pt_fleet::HostFs>, HostFsError> {
+    if host_id == "local" {
+        return Ok(Box::new(LocalHostFs));
+    }
+    let client = helper_client_for_host(inner, host_id).await?;
+    Ok(Box::new(RemoteHostFs::new(host_id, client)))
+}
+
 async fn resolve_fs_target(
     inner: &Arc<Inner>,
     target: &FsTarget,
 ) -> Result<(Box<dyn pt_fleet::HostFs>, PathBuf), RpcError> {
     let (host, root) = resolve_fs_host_and_root(inner, target).await?;
-    Ok((host_fs_for_host(&host), root))
+    let fs = host_fs_for_host(inner, &host)
+        .await
+        .map_err(host_fs_error_to_rpc)?;
+    Ok((fs, root))
 }
 
 fn session_scratch_root(runtime: &SessionRuntime, data_dir: &Path) -> Option<PathBuf> {
@@ -9709,7 +9754,9 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .map_err(host_fs_error_to_rpc)?;
                 return encode(resp);
             }
-            let fs = host_fs_for_host(&host);
+            let fs = host_fs_for_host(inner, &host)
+                .await
+                .map_err(host_fs_error_to_rpc)?;
             let resp = fs
                 .read_text(&root, &rel_path, max_bytes.map(|v| v as usize))
                 .await
@@ -9727,7 +9774,9 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 let canon = resolve_local_abs_file(&rel_path, &inner.state_dir)?;
                 let canon_root = std::fs::canonicalize(&root).ok();
                 let scratch_root = resolve_fs_scratch_root(inner, &target).await;
-                let fs = host_fs_for_host(&host);
+                let fs = host_fs_for_host(inner, &host)
+                    .await
+                    .map_err(host_fs_error_to_rpc)?;
                 let write_scope = canon_root
                     .as_ref()
                     .and_then(|r| {
@@ -9768,7 +9817,9 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 resp.rel_path = canon.to_string_lossy().into_owned();
                 return encode(resp);
             }
-            let fs = host_fs_for_host(&host);
+            let fs = host_fs_for_host(inner, &host)
+                .await
+                .map_err(host_fs_error_to_rpc)?;
             let resp = fs
                 .write_text_cas(&root, &rel_path, &content, expected_sha256.as_deref())
                 .await
@@ -9793,7 +9844,9 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .map_err(host_fs_error_to_rpc)?;
                 return encode(resp);
             }
-            let fs = host_fs_for_host(&host);
+            let fs = host_fs_for_host(inner, &host)
+                .await
+                .map_err(host_fs_error_to_rpc)?;
             let resp = fs
                 .read_image(&root, &rel_path, max_bytes.map(|v| v as usize))
                 .await
@@ -9964,17 +10017,34 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             } else {
                 Vec::new()
             };
-            let resp = pt_host::file_links::resolve_transcript_paths(
-                &host,
-                &root,
-                &evidence,
-                turn_index,
-                prompt_id.as_deref(),
-                &candidates,
-                literal,
-            )
-            .await
-            .map_err(host_fs_error_to_rpc)?;
+            let resp = if host == "local" {
+                pt_host::file_links::resolve_transcript_paths(
+                    &host,
+                    &root,
+                    &evidence,
+                    turn_index,
+                    prompt_id.as_deref(),
+                    &candidates,
+                    literal,
+                )
+                .await
+                .map_err(host_fs_error_to_rpc)?
+            } else {
+                let client = helper_client_for_host(inner, &host)
+                    .await
+                    .map_err(host_fs_error_to_rpc)?;
+                RemoteHostFs::new(&host, client)
+                    .resolve_transcript_paths(
+                        &root,
+                        &evidence,
+                        turn_index,
+                        prompt_id.as_deref(),
+                        &candidates,
+                        literal,
+                    )
+                    .await
+                    .map_err(host_fs_error_to_rpc)?
+            };
             encode(resp)
         }
         BridgeRequest::SearchConversations {
@@ -12134,9 +12204,37 @@ async fn search_project_files(
     }
 
     if host_id != "local" {
-        return Ok(SearchSessionFilesResponse {
-            entries: Vec::new(),
+        let Ok(fs) = host_fs_for_host(inner, host_id).await else {
+            return Ok(SearchSessionFilesResponse {
+                entries: Vec::new(),
+            });
+        };
+        let root = PathBuf::from(&canon_path);
+        let Ok(catalog) = fs.catalog(&root, Some(2500)).await else {
+            return Ok(SearchSessionFilesResponse {
+                entries: Vec::new(),
+            });
+        };
+        let needle = query.trim().to_ascii_lowercase();
+        let mut entries: Vec<SessionSearchEntry> = catalog
+            .entries
+            .into_iter()
+            .filter(|entry| needle.is_empty() || matches_query(&needle, &[&entry.rel_path]))
+            .map(|entry| SessionSearchEntry {
+                path: entry.rel_path,
+                kind: SessionSearchEntryKind::File,
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            let a_exact = a.path.to_ascii_lowercase().contains(&needle);
+            let b_exact = b.path.to_ascii_lowercase().contains(&needle);
+            b_exact
+                .cmp(&a_exact)
+                .then_with(|| a.path.len().cmp(&b.path.len()))
+                .then_with(|| a.path.cmp(&b.path))
         });
+        entries.truncate(max_results);
+        return Ok(SearchSessionFilesResponse { entries });
     }
 
     let root = PathBuf::from(&canon_path);
@@ -26335,6 +26433,380 @@ mod tests {
         assert_eq!(ev2["type"], json!("store_persistence_warning"));
         assert_eq!(ev2["affected_data"], json!("session_read_state"));
         assert!(ev2["message"].as_str().is_some_and(|m| !m.is_empty()));
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn remote_helper_routes_fs_catalog_cas_transcript_links_and_archived_sessions_while_keeping_os_local_unsupported()
+    {
+        use pt_fleet::{HostFs, SshExecStream, SshOutput, TunnelStream};
+        use pt_host::{
+            read_frame, write_frame, write_ready_marker, ControlRequest, ControlResponse, Frame,
+            FrameKind, HelperWireError, HELPER_PROTOCOL_VERSION, MAX_FRAME_BYTES,
+        };
+        use tokio::io::AsyncWriteExt;
+
+        struct InProcessHelperSshRunner;
+
+        impl SshRunner for InProcessHelperSshRunner {
+            fn run_command<'a>(
+                &'a self,
+                _alias: &'a str,
+                _script: &'a str,
+            ) -> pt_fleet::BoxFuture<'a, Result<SshOutput, FleetError>> {
+                Box::pin(async {
+                    Ok(SshOutput {
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        status: Some(0),
+                    })
+                })
+            }
+
+            fn open_tunnel<'a>(
+                &'a self,
+                alias: &'a str,
+                _remote_port: u16,
+            ) -> pt_fleet::BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+                let alias = alias.to_string();
+                Box::pin(async move { Err(FleetError::Ssh(format!("no tunnel in test ({alias})"))) })
+            }
+
+            fn spawn_exec_stream<'a>(
+                &'a self,
+                alias: &'a str,
+                _script: &'a str,
+            ) -> pt_fleet::BoxFuture<'a, Result<SshExecStream, FleetError>> {
+                let alias = alias.to_string();
+                Box::pin(async move {
+                    if alias != "devbox" {
+                        return Err(FleetError::Ssh(format!(
+                            "duplex exec stream not supported by this ssh runner ({alias})"
+                        )));
+                    }
+                    let (client_read, mut server_write) = tokio::io::duplex(256 * 1024);
+                    let (mut server_read, client_write) = tokio::io::duplex(256 * 1024);
+
+                    tokio::spawn(async move {
+                        if write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        while let Ok(Some(frame)) =
+                            read_frame(&mut server_read, MAX_FRAME_BYTES).await
+                        {
+                            if frame.kind != FrameKind::ControlRequest {
+                                continue;
+                            }
+                            let req: ControlRequest = match serde_json::from_slice(&frame.payload) {
+                                Ok(r) => r,
+                                Err(_) => break,
+                            };
+                            let result: Result<ControlResponse, HelperWireError> = match req {
+                                ControlRequest::Hello {
+                                    client_protocol_version,
+                                    config_path_override,
+                                } => Ok(ControlResponse::Hello {
+                                    protocol_version: client_protocol_version,
+                                    pid: std::process::id(),
+                                    os: std::env::consts::OS.to_string(),
+                                    arch: std::env::consts::ARCH.to_string(),
+                                    home_dir: Some("/remote/home".to_string()),
+                                    config_root: config_path_override
+                                        .or_else(|| Some("/remote/home/.config/polytoken".into())),
+                                }),
+                                ControlRequest::FsList { root, rel_path } => LocalHostFs
+                                    .list(Path::new(&root), &rel_path)
+                                    .await
+                                    .map(ControlResponse::FsList)
+                                    .map_err(HelperWireError::from),
+                                ControlRequest::FsStat { root, rel_path } => LocalHostFs
+                                    .stat(Path::new(&root), &rel_path)
+                                    .await
+                                    .map(ControlResponse::FsStat)
+                                    .map_err(HelperWireError::from),
+                                ControlRequest::FsReadText {
+                                    root,
+                                    rel_path,
+                                    max_bytes,
+                                } => LocalHostFs
+                                    .read_text(Path::new(&root), &rel_path, max_bytes)
+                                    .await
+                                    .map(ControlResponse::FsReadText)
+                                    .map_err(HelperWireError::from),
+                                ControlRequest::FsWriteTextCas {
+                                    root,
+                                    rel_path,
+                                    content,
+                                    expected_sha256,
+                                } => LocalHostFs
+                                    .write_text_cas(
+                                        Path::new(&root),
+                                        &rel_path,
+                                        &content,
+                                        expected_sha256.as_deref(),
+                                    )
+                                    .await
+                                    .map(ControlResponse::FsWriteTextCas)
+                                    .map_err(HelperWireError::from),
+                                ControlRequest::FsCatalog { root, max_entries } => LocalHostFs
+                                    .catalog(Path::new(&root), max_entries)
+                                    .await
+                                    .map(ControlResponse::FsCatalog)
+                                    .map_err(HelperWireError::from),
+                                ControlRequest::ResolveTranscriptPaths {
+                                    project_root,
+                                    candidates,
+                                    evidence,
+                                    turn_index,
+                                    prompt_id,
+                                    literal,
+                                } => pt_host::file_links::resolve_transcript_paths(
+                                    "local",
+                                    Path::new(&project_root),
+                                    &evidence,
+                                    turn_index,
+                                    prompt_id.as_deref(),
+                                    &candidates,
+                                    literal,
+                                )
+                                .await
+                                .map(ControlResponse::ResolveTranscriptPaths)
+                                .map_err(HelperWireError::from),
+                                _ => Err(HelperWireError::Unsupported {
+                                    message: "unsupported in test".to_string(),
+                                }),
+                            };
+                            let reply = match result {
+                                Ok(resp) => {
+                                    Frame::json(FrameKind::ControlResponse, frame.id, &resp)
+                                        .unwrap()
+                                }
+                                Err(err) => {
+                                    Frame::json(FrameKind::ControlError, frame.id, &err).unwrap()
+                                }
+                            };
+                            if write_frame(&mut server_write, &reply, MAX_FRAME_BYTES)
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            if server_write.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+
+                    Ok(SshExecStream::from_parts(
+                        Box::new(client_read),
+                        Box::new(client_write),
+                    ))
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-h5-remote-fs-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let remote_repo = tmp.join("remote-repo");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(remote_repo.join("src")).unwrap();
+        std::fs::create_dir_all(remote_repo.join(".workspaces/ws1")).unwrap();
+        std::fs::write(remote_repo.join("README.md"), "hello remote\n").unwrap();
+        std::fs::write(remote_repo.join("src/app.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(remote_repo.join(".workspaces/ws1/notes.md"), "ws notes\n").unwrap();
+
+        let core = Core::with_ssh_runner(
+            CoreOptions {
+                state_dir_override: Some(state_dir),
+                polytoken_data_dir_override: Some(data_dir),
+                ..CoreOptions::default()
+            },
+            Arc::new(InProcessHelperSshRunner),
+        )
+        .await
+        .expect("core");
+
+        // Register SSH host "devbox" in fleet state.
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            fleet.ssh_hosts.push(SshHostConfig {
+                alias: "devbox".to_string(),
+                data_path: None,
+                polytoken_bin: None,
+            });
+        }
+
+        let repo_str = remote_repo.to_string_lossy().into_owned();
+
+        // 1. fs_list & fs_read over ssh:devbox
+        let listed = core
+            .rpc(json!({
+                "type": "fs_list",
+                "host_id": "ssh:devbox",
+                "project_root": &repo_str,
+                "rel_path": ""
+            }))
+            .await;
+        assert_eq!(listed["ok"], json!(true), "fs_list failed: {listed}");
+        assert!(listed["data"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "README.md"));
+
+        let read = core
+            .rpc(json!({
+                "type": "fs_read",
+                "host_id": "ssh:devbox",
+                "project_root": &repo_str,
+                "rel_path": "README.md"
+            }))
+            .await;
+        assert_eq!(read["ok"], json!(true), "fs_read failed: {read}");
+        assert_eq!(read["data"]["content"], json!("hello remote\n"));
+        let sha1 = read["data"]["sha256"].as_str().unwrap().to_string();
+
+        // 2. fs_write CAS success and CAS conflict preserving current_hash
+        let saved = core
+            .rpc(json!({
+                "type": "fs_write",
+                "host_id": "ssh:devbox",
+                "project_root": &repo_str,
+                "rel_path": "README.md",
+                "content": "updated remote\n",
+                "expected_sha256": &sha1
+            }))
+            .await;
+        assert_eq!(saved["ok"], json!(true), "fs_write failed: {saved}");
+        let sha2 = saved["data"]["sha256"].as_str().unwrap().to_string();
+        assert_ne!(sha1, sha2);
+
+        let conflict = core
+            .rpc(json!({
+                "type": "fs_write",
+                "host_id": "ssh:devbox",
+                "project_root": &repo_str,
+                "rel_path": "README.md",
+                "content": "stale overwrite\n",
+                "expected_sha256": &sha1
+            }))
+            .await;
+        assert_eq!(conflict["ok"], json!(false));
+        assert_eq!(conflict["error"]["code"], json!("file_conflict"));
+        assert_eq!(conflict["error"]["raw"]["current_hash"], json!(sha2));
+
+        // 3. search_project_files for remote draft uses remote catalog; unconfigured host returns empty
+        let search = core
+            .rpc(json!({
+                "type": "search_project_files",
+                "host_id": "ssh:devbox",
+                "project_path": &repo_str,
+                "query": "app",
+                "limit": 10
+            }))
+            .await;
+        assert_eq!(search["ok"], json!(true), "search failed: {search}");
+        assert!(search["data"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"] == "src/app.rs"));
+
+        let no_helper_search = core
+            .rpc(json!({
+                "type": "search_project_files",
+                "host_id": "ssh:unconfigured",
+                "project_path": &repo_str,
+                "query": "app",
+                "limit": 10
+            }))
+            .await;
+        assert_eq!(no_helper_search["ok"], json!(true));
+        assert!(no_helper_search["data"]["entries"].as_array().unwrap().is_empty());
+
+        // 4. resolve_transcript_paths routes through helper for remote host
+        let links = core
+            .rpc(json!({
+                "type": "resolve_transcript_paths",
+                "host_id": "ssh:devbox",
+                "project_root": &repo_str,
+                "candidates": ["src/app.rs:1", "notes.md"]
+            }))
+            .await;
+        assert_eq!(links["ok"], json!(true), "resolve_transcript_paths failed: {links}");
+        assert_eq!(links["data"]["matches"][0]["best"]["rel_path"], json!("src/app.rs"));
+        assert_eq!(links["data"]["matches"][0]["best"]["line"], json!(1));
+        assert_eq!(
+            links["data"]["matches"][1]["best"]["rel_path"],
+            json!(".workspaces/ws1/notes.md")
+        );
+
+        // 5. Archived remote session (ssh_alias: None) still routes by host_id!
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            let archived_entry = ArchivedSessionEntry {
+                undo_token: "undo-arch01".to_string(),
+                session_key: "ssh:devbox:arch01".to_string(),
+                session_id: "arch01".to_string(),
+                host_id: "ssh:devbox".to_string(),
+                project_path: repo_str.clone(),
+                project_name: "remote-repo".to_string(),
+                title: "Archived Remote".to_string(),
+                archived_at_ms: 1_700_000_000_000,
+                stop_outcome: pt_bridge::ArchiveStopOutcome::Stopped,
+                stop_detail: None,
+            };
+            let rt = runtime_from_archived(&archived_entry);
+            assert!(rt.ssh_alias.is_none(), "archived runtime has ssh_alias: None");
+            fleet
+                .sessions
+                .insert("ssh:devbox:arch01".to_string(), rt);
+        }
+        let archived_read = core
+            .rpc(json!({
+                "type": "fs_read",
+                "session_key": "ssh:devbox:arch01",
+                "rel_path": "src/app.rs"
+            }))
+            .await;
+        assert_eq!(
+            archived_read["ok"],
+            json!(true),
+            "archived remote session fs_read failed: {archived_read}"
+        );
+        assert_eq!(archived_read["data"]["content"], json!("fn main() {}\n"));
+
+        // 6. OS-local actions remain unsupported_remote even when helper is connected.
+        let editor_err = core
+            .rpc(json!({
+                "type": "open_in_editor",
+                "host_id": "ssh:devbox",
+                "root": &repo_str,
+                "rel_path": "README.md"
+            }))
+            .await;
+        assert_eq!(editor_err["ok"], json!(false));
+        assert_eq!(editor_err["error"]["code"], json!("unsupported_remote"));
+
+        let term_err = core
+            .rpc(json!({
+                "type": "open_in_terminal",
+                "host_id": "ssh:devbox",
+                "root": &repo_str
+            }))
+            .await;
+        assert_eq!(term_err["ok"], json!(false));
+        assert_eq!(term_err["error"]["code"], json!("unsupported_remote"));
 
         drop(core);
         let _ = std::fs::remove_dir_all(&tmp);

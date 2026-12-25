@@ -3208,6 +3208,7 @@ name = "pt-ssh-helper"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "pt-bridge",
  "pt-fleet",
  "pt-host",
  "serde_json",

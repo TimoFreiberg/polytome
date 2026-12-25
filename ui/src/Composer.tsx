@@ -3792,7 +3792,7 @@ export function Composer(p: {
     const sessionKey = p.view.session_key;
     if (!p.client.isDraft(sessionKey)) return true;
     const pm = projectMeta();
-    return Boolean(pm.path) && pm.hostId === "local";
+    return Boolean(pm.path);
   };
   let secretNoticeTimer: ReturnType<typeof setTimeout> | undefined;
   function dismissSecretNotice() {

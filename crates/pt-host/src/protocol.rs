@@ -47,9 +47,10 @@ pub const FRAME_HEADER_LEN: usize = 13;
 /// Target chunk size for bulk binary transfers (64 KiB).
 pub const BULK_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Hard cap on a single binary frame payload (1 MiB).
-/// Oversized frames are rejected before allocating payload memory.
-pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// Hard cap on a single binary frame payload (16 MiB).
+/// Accommodates max text reads/writes (2 MiB), base64 image reads (10 MiB raw → ~13.3 MiB),
+/// and 20k-entry file catalogs while still rejecting oversized/corrupted frames before allocation.
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum concurrent in-flight control requests per helper connection.
 pub const MAX_IN_FLIGHT_REQUESTS: usize = 256;
@@ -625,9 +626,13 @@ pub enum ControlRequest {
         project_root: String,
         candidates: Vec<String>,
         #[serde(default)]
-        turn_cwd: Option<String>,
-        #[serde(default)]
         evidence: Vec<EvidenceEntry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_index: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
+        #[serde(default)]
+        literal: bool,
     },
 
     // --- File Watching (H6) ---

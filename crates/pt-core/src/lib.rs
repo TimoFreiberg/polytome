@@ -4,6 +4,7 @@
 pub mod config_watch;
 pub(crate) mod core;
 pub mod evidence;
+pub(crate) mod helper_manager;
 pub mod sandbox;
 pub mod search;
 pub mod store;
