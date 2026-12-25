@@ -1118,7 +1118,7 @@ test("Round-3 transcript ergonomics: prevPrompt/nextPrompt shortcuts, Markdown t
   await expect(rewindPopover).toHaveAttribute("data-open", "true");
   await expect(rewindPopover).toHaveAttribute("data-armed", "false");
   await expect(rewindPopover).toContainText(
-    "Rewind conversation here and remove later session state?",
+    "Remove this turn and all later turns? Files on disk stay unchanged.",
   );
   await expect(rewindPopover).toContainText("Arming…");
 

@@ -161,7 +161,7 @@ test("inline two-click rewind button: zero layout shift, 500ms anti-double-click
   await expect(rewindPopover).toHaveAttribute("data-open", "true");
   await expect(rewindPopover).toHaveAttribute("data-armed", "false");
   await expect(rewindPopover).toContainText(
-    "Rewind conversation here and remove later session state?",
+    "Remove this turn and all later turns? Files on disk stay unchanged.",
   );
   await expect(rewindPopover).toContainText("Arming…");
 
@@ -270,6 +270,89 @@ test("inline two-click rewind button surfaces .rewind-error on failure and honor
   const rewindError = turn.locator("[data-rewind-error]");
   await expect(rewindError).toBeVisible();
   await expect(rewindError).toContainText("Cannot rewind active checkpoint");
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("holding Enter on focused rewind button does not auto-confirm after 500ms; releasing and pressing again confirms", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const { rewindCalls } = await setupRewindMock(page);
+  await page.setViewportSize({ width: 1280, height: 840 });
+  await page.goto("/?pt_token=test");
+
+  const turn = page.locator('article[data-turn="t-1"]');
+  const rewindBtn = turn.locator("button.msg-action.rewind.rewind-btn");
+  await expect(turn).toBeVisible();
+
+  await rewindBtn.focus();
+  await expect(rewindBtn).toBeFocused();
+
+  // Initial Enter press (held down) starts arming.
+  await page.keyboard.down("Enter");
+  await expect(rewindBtn).toHaveAttribute("data-state", "arming");
+  await expect(rewindBtn).toHaveAttribute("data-state", "armed");
+
+  // Repeated Enter keydown (repeat: true) after 500ms must be prevented and must NOT confirm rewind.
+  await page.keyboard.down("Enter");
+  const repeatPrevented = await rewindBtn.evaluate((btn) => {
+    const ev = new KeyboardEvent("keydown", {
+      key: "Enter",
+      repeat: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    btn.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  });
+  expect(repeatPrevented).toBe(true);
+  await expect(rewindBtn).toHaveAttribute("data-state", "armed");
+  expect(rewindCalls).toHaveLength(0);
+
+  // Releasing Enter and pressing Enter again confirms rewind.
+  await page.keyboard.up("Enter");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => rewindCalls.length).toBe(1);
+  expect(rewindCalls[0]?.target_id).toBe("rw-1");
+  await expect(rewindBtn).toHaveAttribute("data-state", "idle");
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("Tabbing away from armed rewind button disarms it cleanly without stealing focus", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const { rewindCalls } = await setupRewindMock(page);
+  await page.setViewportSize({ width: 1280, height: 840 });
+  await page.goto("/?pt_token=test");
+
+  const turn = page.locator('article[data-turn="t-1"]');
+  const rewindBtn = turn.locator("button.msg-action.rewind.rewind-btn");
+  const rewindPopover = turn.locator(".rewind-popover");
+  await expect(turn).toBeVisible();
+
+  await rewindBtn.focus();
+  await page.keyboard.press("Enter");
+  await expect(rewindBtn).toHaveAttribute("data-state", "armed");
+  await expect(rewindBtn).toBeFocused();
+
+  // Tab away from .rewind-anchor -> disarms cleanly without stealing focus back.
+  await page.keyboard.press("Tab");
+  await expect(rewindBtn).toHaveAttribute("data-state", "idle");
+  await expect(rewindPopover).toHaveAttribute("data-open", "false");
+  await expect(turn.locator("[data-rewind-confirm]")).toHaveCount(0);
+  await expect(rewindBtn).not.toBeFocused();
+
+  // Pressing Escape after tabbing away must not steal focus back to the rewind button.
+  await page.keyboard.press("Escape");
+  await expect(rewindBtn).not.toBeFocused();
+  expect(rewindCalls).toHaveLength(0);
 
   expect(pageErrors).toEqual([]);
 });

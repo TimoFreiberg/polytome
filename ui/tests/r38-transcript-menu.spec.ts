@@ -231,7 +231,7 @@ test("R38-1b: reassigning find in keymap_overrides disables Cmd+F and opens Tran
   expect(pageErrors).toEqual([]);
 });
 
-test("R38-2: Escape with both rewind confirmation and foreground ContextMenu open closes only the ContextMenu", async ({
+test("R38-2: moving focus from rewind confirmation to open a foreground ContextMenu disarms rewind and Escape closes the ContextMenu without stealing focus", async ({
   page: p,
 }) => {
   const pageErrors: string[] = [];
@@ -248,24 +248,24 @@ test("R38-2: Escape with both rewind confirmation and foreground ContextMenu ope
   const filterTrigger = p.locator("[data-sidebar-filter-trigger]");
   const contextMenu = p.locator(".context-menu");
 
-  // Open rewind confirmation first, then open a foreground ContextMenu via keyboard
-  // (since an outside pointer click dismisses the inline rewind confirmation).
+  // Open rewind confirmation first, then move focus to the sidebar filter trigger.
+  // Leaving .rewind-anchor disarms the inline rewind confirmation without stealing focus.
   await rewindBtn.click();
   await expect(rewindConfirm).toBeVisible();
 
   await filterTrigger.focus();
+  await expect(rewindConfirm).toHaveCount(0);
+  await expect(filterTrigger).toBeFocused();
+
+  // Opening the foreground ContextMenu and pressing Escape closes the menu
+  // and keeps focus on its invoker rather than returning focus to the rewind button.
   await p.keyboard.press("ArrowDown");
   await expect(contextMenu).toBeVisible();
-  await expect(rewindConfirm).toBeVisible();
 
-  // First Escape closes ONLY the foreground ContextMenu; rewind confirmation stays open.
   await p.keyboard.press("Escape");
   await expect(contextMenu).toHaveCount(0);
-  await expect(rewindConfirm).toBeVisible();
-
-  // Second Escape closes the rewind confirmation.
-  await p.keyboard.press("Escape");
   await expect(rewindConfirm).toHaveCount(0);
+  await expect(filterTrigger).toBeFocused();
 
   expect(pageErrors).toEqual([]);
 });

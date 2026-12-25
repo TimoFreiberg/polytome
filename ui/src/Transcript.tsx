@@ -2320,6 +2320,10 @@ function TurnView(p: {
   let rewindAnchorEl: HTMLDivElement | undefined;
   let rewindTriggerBtn: HTMLButtonElement | undefined;
   let rewindArmTimer: number | undefined;
+  let awaitingRewindKeyRelease = false;
+
+  const isRewindActivationKey = (key: string) =>
+    key === "Enter" || key === " " || key === "Spacebar";
 
   const rewindOpen = () => rewindState() !== "idle";
 
@@ -2332,6 +2336,7 @@ function TurnView(p: {
 
   function disarmRewind(restoreFocus = false) {
     clearRewindArmTimer();
+    awaitingRewindKeyRelease = false;
     setRewindState("idle");
     if (restoreFocus) {
       queueMicrotask(() => rewindTriggerBtn?.focus({ preventScroll: true }));
@@ -2368,6 +2373,7 @@ function TurnView(p: {
     void p.sessionKey;
     void p.t().rewind_target_id;
     clearRewindArmTimer();
+    awaitingRewindKeyRelease = false;
     setRewindState("idle");
   });
 
@@ -2400,9 +2406,13 @@ function TurnView(p: {
       ) {
         return;
       }
+      const focusInsideAnchor =
+        rewindAnchorEl != null &&
+        document.activeElement instanceof Node &&
+        rewindAnchorEl.contains(document.activeElement);
       e.preventDefault();
       e.stopPropagation();
-      disarmRewind(true);
+      disarmRewind(focusInsideAnchor);
     };
     document.addEventListener("click", onDocClick);
     window.addEventListener("keydown", onEsc, true);
@@ -2667,6 +2677,19 @@ function TurnView(p: {
                     class="rewind-anchor"
                     data-rewind-confirm={rewindOpen() ? "true" : undefined}
                     data-ui-control
+                    onFocusOut={(e) => {
+                      const next = e.relatedTarget;
+                      if (
+                        next instanceof Node &&
+                        rewindAnchorEl?.contains(next)
+                      ) {
+                        return;
+                      }
+                      awaitingRewindKeyRelease = false;
+                      if (rewindOpen()) {
+                        disarmRewind(false);
+                      }
+                    }}
                   >
                     <div
                       id={rewindPopoverId}
@@ -2678,7 +2701,8 @@ function TurnView(p: {
                       data-armed={rewindState() === "armed" ? "true" : "false"}
                     >
                       <div class="rewind-popover-title">
-                        Rewind conversation here and remove later session state?
+                        Remove this turn and all later turns? Files on disk stay
+                        unchanged.
                       </div>
                       <div class="rewind-popover-hint">
                         {rewindState() === "armed"
@@ -2711,6 +2735,29 @@ function TurnView(p: {
                             ? "Confirm rewind to this prompt"
                             : "Rewind to this prompt"
                       }
+                      onMouseDown={(e) => {
+                        if (rewindOpen()) e.preventDefault();
+                      }}
+                      onKeyDown={(e) => {
+                        if (isImeEvent(e) || !isRewindActivationKey(e.key)) {
+                          return;
+                        }
+                        if (e.repeat || awaitingRewindKeyRelease) {
+                          e.preventDefault();
+                          return;
+                        }
+                        if (rewindState() !== "armed") {
+                          awaitingRewindKeyRelease = true;
+                        }
+                      }}
+                      onKeyUp={(e) => {
+                        if (isRewindActivationKey(e.key)) {
+                          awaitingRewindKeyRelease = false;
+                        }
+                      }}
+                      onBlur={() => {
+                        awaitingRewindKeyRelease = false;
+                      }}
                       onClick={(e) => {
                         e.stopPropagation();
                         const st = rewindState();
@@ -2719,6 +2766,7 @@ function TurnView(p: {
                         } else if (st === "arming") {
                           rewindTriggerBtn?.focus({ preventScroll: true });
                         } else if (st === "armed") {
+                          if (e.detail === 0 && awaitingRewindKeyRelease) return;
                           void confirmRewind();
                         }
                       }}
