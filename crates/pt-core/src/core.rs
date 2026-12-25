@@ -442,6 +442,7 @@ impl Drop for Core {
         }
         self.inner.pty.close_all();
         self.inner.watcher.stop_all();
+        self.inner.helpers.shutdown_all();
         self.inner.release_sleep_inhibitor();
     }
 }
@@ -523,7 +524,7 @@ impl Core {
             .config_reload_queued_timeout_override
             .unwrap_or(DEFAULT_QUEUED_RELOAD_TIMEOUT);
         let (ssh_prefs_tx, ssh_prefs_rx) = tokio::sync::mpsc::unbounded_channel();
-        let helpers = Arc::new(HelperManager::new(ssh_runner.clone()));
+        let helpers = Arc::new(HelperManager::new(ssh_runner.clone(), streams.clone()));
         let inner = Arc::new(Inner {
             app_mode: options.app_mode,
             state_dir,
@@ -10018,27 +10019,60 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
         }
         BridgeRequest::FsWatchStart { target, paths } => {
             let (host, root) = resolve_fs_host_and_root(inner, &target).await?;
-            let watcher = Arc::clone(&inner.watcher);
-            let resp = tokio::task::spawn_blocking(move || watcher.start(&host, &root, &paths))
-                .await
-                .map_err(|err| rpc_error("io_error", format!("fs watch start failed: {err}")))?
-                .map_err(watcher_error_to_rpc)?;
+            let resp = if host == "local" {
+                let watcher = Arc::clone(&inner.watcher);
+                tokio::task::spawn_blocking(move || watcher.start(&host, &root, &paths))
+                    .await
+                    .map_err(|err| rpc_error("io_error", format!("fs watch start failed: {err}")))?
+                    .map_err(watcher_error_to_rpc)?
+            } else {
+                let config = match host.strip_prefix("ssh:") {
+                    Some(alias) => ssh_config_opt(inner, alias).await,
+                    None => None,
+                };
+                let root_str = root.to_string_lossy().into_owned();
+                inner
+                    .helpers
+                    .watch_start(&host, config.as_ref(), &root_str, &paths)
+                    .await
+                    .map_err(watcher_error_to_rpc)?
+            };
             encode(resp)
         }
         BridgeRequest::FsWatchUpdate { watch_id, paths } => {
-            let watcher = Arc::clone(&inner.watcher);
-            tokio::task::spawn_blocking(move || watcher.update(&watch_id, &paths))
-                .await
-                .map_err(|err| rpc_error("io_error", format!("fs watch update failed: {err}")))?
-                .map_err(watcher_error_to_rpc)?;
+            if let Some(host) = inner.helpers.remote_watch_host(&watch_id) {
+                let config = match host.strip_prefix("ssh:") {
+                    Some(alias) => ssh_config_opt(inner, alias).await,
+                    None => None,
+                };
+                inner
+                    .helpers
+                    .watch_update(&watch_id, config.as_ref(), &paths)
+                    .await
+                    .map_err(watcher_error_to_rpc)?;
+            } else {
+                let watcher = Arc::clone(&inner.watcher);
+                tokio::task::spawn_blocking(move || watcher.update(&watch_id, &paths))
+                    .await
+                    .map_err(|err| rpc_error("io_error", format!("fs watch update failed: {err}")))?
+                    .map_err(watcher_error_to_rpc)?;
+            }
             encode(AckResponse::default())
         }
         BridgeRequest::FsWatchStop { watch_id } => {
-            let watcher = Arc::clone(&inner.watcher);
-            tokio::task::spawn_blocking(move || watcher.stop(&watch_id))
-                .await
-                .map_err(|err| rpc_error("io_error", format!("fs watch stop failed: {err}")))?
-                .map_err(watcher_error_to_rpc)?;
+            if inner.helpers.remote_watch_host(&watch_id).is_some() {
+                inner
+                    .helpers
+                    .watch_stop(&watch_id)
+                    .await
+                    .map_err(watcher_error_to_rpc)?;
+            } else {
+                let watcher = Arc::clone(&inner.watcher);
+                tokio::task::spawn_blocking(move || watcher.stop(&watch_id))
+                    .await
+                    .map_err(|err| rpc_error("io_error", format!("fs watch stop failed: {err}")))?
+                    .map_err(watcher_error_to_rpc)?;
+            }
             encode(AckResponse::default())
         }
         BridgeRequest::TerminalCreate {

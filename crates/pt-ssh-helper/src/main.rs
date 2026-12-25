@@ -11,12 +11,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use pt_bridge::{FsWatchEvent, StreamFrame};
 use pt_fleet::{home_dir, resolve_polytoken_config_root, HostFs, LocalHostFs};
 use pt_host::{
     read_frame, write_ready_marker, ControlRequest, ControlResponse, Frame, FrameKind, FrameWriter,
-    FsWatcherManager, HelperWireError, OutboundStreamSender, ProtocolError, PtyManager, StreamHub,
-    BULK_CHUNK_BYTES, DEFAULT_STREAM_WINDOW_BYTES, HELPER_PROTOCOL_VERSION, MAX_FRAME_BYTES,
-    MAX_IN_FLIGHT_REQUESTS, STREAM_WINDOW_LOW_WATER,
+    FsWatcherManager, HelperEvent, HelperWireError, OutboundStreamSender, ProtocolError,
+    PtyManager, StreamHub, StreamSubscription, BULK_CHUNK_BYTES, DEFAULT_STREAM_WINDOW_BYTES,
+    HELPER_PROTOCOL_VERSION, MAX_FRAME_BYTES, MAX_IN_FLIGHT_REQUESTS, STREAM_WINDOW_LOW_WATER,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::BufReader;
@@ -81,9 +82,57 @@ impl Drop for PtyCleanupGuard {
     }
 }
 
+/// Ownership guard for a newly started FS watch until delivery to the client is committed
+/// under the `in_flight` lock. Prevents leaking OS watches if `FsWatchStart` is cancelled.
+struct WatchCleanupGuard {
+    fs_watchers: Arc<FsWatcherManager>,
+    watch_id: Option<String>,
+}
+
+impl WatchCleanupGuard {
+    fn new(fs_watchers: Arc<FsWatcherManager>, watch_id: String) -> Self {
+        Self {
+            fs_watchers,
+            watch_id: Some(watch_id),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.watch_id = None;
+    }
+
+    fn stop_now(mut self) {
+        if let Some(watch_id) = self.watch_id.take() {
+            let _ = self.fs_watchers.stop(&watch_id);
+        }
+    }
+}
+
+impl Drop for WatchCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(watch_id) = self.watch_id.take() {
+            let fs_watchers = Arc::clone(&self.fs_watchers);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = fs_watchers.stop(&watch_id);
+                });
+            } else {
+                let _ = fs_watchers.stop(&watch_id);
+            }
+        }
+    }
+}
+
+struct PendingWatchForwarder {
+    watch_id: String,
+    sub: StreamSubscription,
+}
+
 struct RequestOutcome {
     response: ControlResponse,
     pty_cleanup: Option<PtyCleanupGuard>,
+    watch_cleanup: Option<WatchCleanupGuard>,
+    watch_forwarder: Option<PendingWatchForwarder>,
 }
 
 impl RequestOutcome {
@@ -91,11 +140,16 @@ impl RequestOutcome {
         Self {
             response,
             pty_cleanup: None,
+            watch_cleanup: None,
+            watch_forwarder: None,
         }
     }
 
     fn disarm_cleanup(&mut self) {
         if let Some(guard) = self.pty_cleanup.as_mut() {
+            guard.disarm();
+        }
+        if let Some(guard) = self.watch_cleanup.as_mut() {
             guard.disarm();
         }
     }
@@ -105,21 +159,25 @@ struct ServerState {
     writer: FrameWriter,
     in_flight: Mutex<HashMap<u64, InFlightTask>>,
     inbound_streams: Mutex<HashMap<u64, mpsc::Sender<InboundStreamEvent>>>,
+    streams: StreamHub,
     pty_manager: Arc<PtyManager>,
-    _fs_watchers: Arc<FsWatcherManager>,
+    fs_watchers: Arc<FsWatcherManager>,
+    watch_forwarders: Mutex<HashMap<String, JoinHandle<()>>>,
 }
 
 impl ServerState {
     fn new(writer: FrameWriter) -> Self {
         let streams = StreamHub::default();
         let pty_manager = Arc::new(PtyManager::new(streams.clone()));
-        let fs_watchers = Arc::new(FsWatcherManager::new(streams));
+        let fs_watchers = Arc::new(FsWatcherManager::new(streams.clone()));
         Self {
             writer,
             in_flight: Mutex::new(HashMap::new()),
             inbound_streams: Mutex::new(HashMap::new()),
+            streams,
             pty_manager,
-            _fs_watchers: fs_watchers,
+            fs_watchers,
+            watch_forwarders: Mutex::new(HashMap::new()),
         }
     }
 
@@ -151,6 +209,38 @@ impl ServerState {
         }
     }
 
+    fn spawn_watch_forwarder(self: &Arc<Self>, pending: PendingWatchForwarder) {
+        let state = Arc::clone(self);
+        let watch_id = pending.watch_id.clone();
+        let task_watch_id = watch_id.clone();
+        let handle = tokio::spawn(async move {
+            forward_watch_events(Arc::clone(&state), task_watch_id.clone(), pending.sub).await;
+            state
+                .watch_forwarders
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&task_watch_id);
+        });
+        let prev = self
+            .watch_forwarders
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(watch_id, handle);
+        if let Some(old) = prev {
+            old.abort();
+        }
+    }
+
+    fn stop_watch_forwarder(&self, watch_id: &str) {
+        if let Some(handle) = self
+            .watch_forwarders
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(watch_id)
+        {
+            handle.abort();
+        }
+    }
     fn shutdown(&self) {
         let tasks = {
             let mut guard = self
@@ -173,6 +263,18 @@ impl ServerState {
         for (_, tx) in streams {
             let _ = tx.try_send(InboundStreamEvent::Cancelled);
         }
+        let forwarders = {
+            let mut guard = self
+                .watch_forwarders
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for (_, handle) in forwarders {
+            handle.abort();
+        }
+        // Drop all active OS watches and join their debounce threads before exiting.
+        let _ = self.fs_watchers.stop_all();
         // Kill and reap all spawned PTYs before exiting.
         let _ = self.pty_manager.close_all();
         self.writer.mark_closed();
@@ -360,9 +462,15 @@ async fn handle_inbound_frame(state: &Arc<ServerState>, frame: Frame) {
                 };
                 if still_active {
                     match result {
-                        Ok(outcome) => {
+                        Ok(mut outcome) => {
+                            let watch_forwarder = outcome.watch_forwarder.take();
                             send_control_response(&state_clone.writer, req_id, &outcome.response)
                                 .await;
+                            // Spawn watch event forwarding strictly after ControlResponse::FsWatch
+                            // is queued on the high-priority writer so no watch events precede it.
+                            if let Some(pending) = watch_forwarder {
+                                state_clone.spawn_watch_forwarder(pending);
+                            }
                         }
                         Err(err) => send_control_error(&state_clone.writer, req_id, err).await,
                     }
@@ -690,6 +798,60 @@ async fn dispatch_request(
                 ControlResponse::ResolveTranscriptPaths(resp),
             ))
         }
+        ControlRequest::FsWatchStart { root, paths } => {
+            let fs_watchers = Arc::clone(&state.fs_watchers);
+            let streams = state.streams.clone();
+            let root_path = PathBuf::from(root);
+            let (resp, sub, watch_cleanup) = tokio::task::spawn_blocking(move || {
+                if cancel_flag.load(Ordering::Acquire) {
+                    return Err(HelperWireError::Cancelled {
+                        message: "FsWatchStart cancelled before creation".to_string(),
+                    });
+                }
+                let resp = fs_watchers.start("local", &root_path, &paths)?;
+                let sub = streams.subscribe(&resp.stream_name);
+                let cleanup =
+                    WatchCleanupGuard::new(Arc::clone(&fs_watchers), resp.watch_id.clone());
+                if cancel_flag.load(Ordering::Acquire) {
+                    cleanup.stop_now();
+                    return Err(HelperWireError::Cancelled {
+                        message: "FsWatchStart cancelled during creation".to_string(),
+                    });
+                }
+                Ok::<_, HelperWireError>((resp, sub, cleanup))
+            })
+            .await
+            .map_err(|err| HelperWireError::Internal {
+                message: err.to_string(),
+            })??;
+            let watch_id = resp.watch_id.clone();
+            Ok(RequestOutcome {
+                response: ControlResponse::FsWatch(resp),
+                pty_cleanup: None,
+                watch_cleanup: Some(watch_cleanup),
+                watch_forwarder: Some(PendingWatchForwarder { watch_id, sub }),
+            })
+        }
+        ControlRequest::FsWatchUpdate { watch_id, paths } => {
+            let fs_watchers = Arc::clone(&state.fs_watchers);
+            tokio::task::spawn_blocking(move || fs_watchers.update(&watch_id, &paths))
+                .await
+                .map_err(|err| HelperWireError::Internal {
+                    message: err.to_string(),
+                })??;
+            Ok(RequestOutcome::ok(ControlResponse::Ok))
+        }
+        ControlRequest::FsWatchStop { watch_id } => {
+            let fs_watchers = Arc::clone(&state.fs_watchers);
+            let stop_id = watch_id.clone();
+            tokio::task::spawn_blocking(move || fs_watchers.stop(&stop_id))
+                .await
+                .map_err(|err| HelperWireError::Internal {
+                    message: err.to_string(),
+                })??;
+            state.stop_watch_forwarder(&watch_id);
+            Ok(RequestOutcome::ok(ControlResponse::Ok))
+        }
         ControlRequest::PtySpawn {
             session_key,
             project_root,
@@ -726,6 +888,8 @@ async fn dispatch_request(
                     pid,
                 },
                 pty_cleanup: Some(pty_cleanup),
+                watch_cleanup: None,
+                watch_forwarder: None,
             })
         }
         ControlRequest::PtyClose { terminal_id } => {
@@ -749,6 +913,37 @@ async fn dispatch_request(
         other => Err(HelperWireError::Unsupported {
             message: format!("helper operation not implemented in this slice: {other:?}"),
         }),
+    }
+}
+
+async fn forward_watch_events(
+    state: Arc<ServerState>,
+    watch_id: String,
+    mut sub: StreamSubscription,
+) {
+    while let Some(frame) = sub.recv().await {
+        let event = match frame {
+            StreamFrame::Json { data, .. } => match serde_json::from_value::<FsWatchEvent>(data) {
+                Ok(payload) => HelperEvent::FsWatch {
+                    watch_id: watch_id.clone(),
+                    payload,
+                },
+                Err(_) => HelperEvent::FsWatchOverflowRescan {
+                    watch_id: watch_id.clone(),
+                },
+            },
+            StreamFrame::Overflow { .. } => HelperEvent::FsWatchOverflowRescan {
+                watch_id: watch_id.clone(),
+            },
+            StreamFrame::Bytes { .. } => continue,
+            StreamFrame::Closed { .. } => break,
+        };
+
+        if let Ok(wire_frame) = Frame::json(FrameKind::Event, 0, &event) {
+            if state.writer.send_high(wire_frame).await.is_err() {
+                break;
+            }
+        }
     }
 }
 

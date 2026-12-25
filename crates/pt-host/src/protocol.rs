@@ -507,6 +507,23 @@ impl HelperWireError {
             other => HostFsError::Io(std::io::Error::other(other.to_string())),
         }
     }
+
+    /// Convert back to [`WatcherError`], preserving typed watcher errors across the wire.
+    pub fn into_watcher_error(self) -> WatcherError {
+        match self {
+            Self::Unsupported { message } => WatcherError::UnsupportedRemote(message),
+            Self::PathOutsideRoot { message } => WatcherError::PathOutsideRoot(message),
+            Self::InvalidPath { message } => WatcherError::InvalidPath(message),
+            Self::NotFound { message } => WatcherError::NotFound(message),
+            Self::NotADirectory { message } => WatcherError::NotADirectory(message),
+            Self::WatchNotFound { message } => WatcherError::WatchNotFound(message),
+            Self::PermissionDenied { message } => {
+                WatcherError::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, message))
+            }
+            Self::Internal { message } => WatcherError::Notify(message),
+            other => WatcherError::Io(std::io::Error::other(other.to_string())),
+        }
+    }
 }
 
 impl From<WatcherError> for HelperWireError {

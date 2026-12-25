@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::protocol::{
@@ -123,6 +123,7 @@ struct ClientInner {
     inbound_streams: Mutex<HashMap<u64, InboundStreamEntry>>,
     events_tx: broadcast::Sender<HelperEvent>,
     errors_tx: broadcast::Sender<HelperConnectionError>,
+    closed_tx: watch::Sender<bool>,
     last_error: Mutex<Option<HelperConnectionError>>,
     next_request_id: AtomicU64,
     next_stream_id: AtomicU64,
@@ -169,6 +170,7 @@ impl ClientInner {
 
     fn fail_all_pending_with(&self, cause: Option<HelperConnectionError>) {
         self.closed.store(true, Ordering::Release);
+        let _ = self.closed_tx.send(true);
         self.writer.mark_closed();
         let pending = {
             let mut guard = self
@@ -395,6 +397,7 @@ impl HelperClient {
         let (frame_writer, writer_handle) = FrameWriter::spawn(writer, config.max_frame_bytes);
         let (events_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let (errors_tx, _) = broadcast::channel(ERROR_BROADCAST_CAPACITY);
+        let (closed_tx, _) = watch::channel(false);
 
         let inner = Arc::new(ClientInner {
             writer: frame_writer,
@@ -402,6 +405,7 @@ impl HelperClient {
             inbound_streams: Mutex::new(HashMap::new()),
             events_tx,
             errors_tx,
+            closed_tx,
             last_error: Mutex::new(None),
             next_request_id: AtomicU64::new(1),
             next_stream_id: AtomicU64::new(1),
@@ -457,6 +461,11 @@ impl HelperClient {
     /// Subscribe to asynchronous server-pushed [`HelperEvent`]s.
     pub fn subscribe_events(&self) -> broadcast::Receiver<HelperEvent> {
         self.inner().events_tx.subscribe()
+    }
+
+    /// Subscribe to transport closure notifications (`true` once the connection closes).
+    pub fn subscribe_closed(&self) -> watch::Receiver<bool> {
+        self.inner().closed_tx.subscribe()
     }
 
     /// Subscribe to observable connection-level protocol/decode errors.

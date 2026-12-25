@@ -5400,3 +5400,465 @@ async fn core_rpc_watch_lifecycle_and_ssh_unsupported_remote() {
     let _ = std::fs::remove_dir_all(&state_dir);
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[tokio::test]
+async fn core_rpc_remote_watch_events_overflow_and_reconnect_rescan() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    use pt_bridge::{FsWatchEvent, FsWatchEventKind, StreamFrame};
+    use pt_fleet::{
+        BoxFuture, FleetError, HostFs, LocalHostFs, SshExecStream, SshOutput, SshRunner,
+        TunnelStream,
+    };
+    use pt_host::{
+        read_frame, write_ready_marker, ControlRequest, ControlResponse, Frame, FrameKind,
+        FrameWriter, FsWatcherManager, HelperEvent, HelperWireError, StreamHub, StreamSubscription,
+        HELPER_PROTOCOL_VERSION, MAX_FRAME_BYTES,
+    };
+
+    enum MockControl {
+        InjectOverflowRescan(String),
+        ForceDisconnect,
+    }
+
+    struct MockHelperSshRunner {
+        spawn_count: Arc<AtomicUsize>,
+        control_tx: Arc<StdMutex<Option<tokio::sync::mpsc::UnboundedSender<MockControl>>>>,
+        last_remote_watch_id: Arc<StdMutex<Option<String>>>,
+    }
+
+    impl SshRunner for MockHelperSshRunner {
+        fn run_command<'a>(
+            &'a self,
+            _alias: &'a str,
+            _command: &'a str,
+        ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+            Box::pin(async {
+                Ok(SshOutput {
+                    status: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            })
+        }
+
+        fn open_tunnel<'a>(
+            &'a self,
+            _alias: &'a str,
+            _port: u16,
+        ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+            Box::pin(async { Err(FleetError::Ssh("not used in test".into())) })
+        }
+
+        fn spawn_exec_stream<'a>(
+            &'a self,
+            alias: &'a str,
+            _script: &'a str,
+        ) -> BoxFuture<'a, Result<SshExecStream, FleetError>> {
+            let alias = alias.to_string();
+            let spawn_count = Arc::clone(&self.spawn_count);
+            let control_tx_slot = Arc::clone(&self.control_tx);
+            let last_remote_watch_id = Arc::clone(&self.last_remote_watch_id);
+            Box::pin(async move {
+                if alias == "no-helper" {
+                    return Err(FleetError::Ssh(
+                        "duplex exec stream not supported in test".into(),
+                    ));
+                }
+
+                spawn_count.fetch_add(1, Ordering::SeqCst);
+                let (client_read, mut server_write) = tokio::io::duplex(256 * 1024);
+                let (mut server_read, client_write) = tokio::io::duplex(256 * 1024);
+                let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<MockControl>();
+                *control_tx_slot.lock().unwrap() = Some(ctrl_tx);
+
+                tokio::spawn(async move {
+                    if write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let (writer, writer_handle) = FrameWriter::spawn(server_write, MAX_FRAME_BYTES);
+                    let streams = StreamHub::new();
+                    let watchers = Arc::new(FsWatcherManager::with_debounce(
+                        streams.clone(),
+                        Duration::from_millis(60),
+                    ));
+                    let mut forwarders: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
+                    loop {
+                        tokio::select! {
+                            ctrl = ctrl_rx.recv() => {
+                                match ctrl {
+                                    Some(MockControl::InjectOverflowRescan(remote_wid)) => {
+                                        let ev = HelperEvent::FsWatchOverflowRescan { watch_id: remote_wid };
+                                        if let Ok(frame) = Frame::json(FrameKind::Event, 0, &ev) {
+                                            let _ = writer.send_high(frame).await;
+                                        }
+                                    }
+                                    Some(MockControl::ForceDisconnect) => {
+                                        break;
+                                    }
+                                    None => {}
+                                }
+                            }
+                            frame_res = read_frame(&mut server_read, MAX_FRAME_BYTES) => {
+                                let Ok(Some(frame)) = frame_res else {
+                                    break;
+                                };
+                                if frame.kind != FrameKind::ControlRequest {
+                                    continue;
+                                }
+                                let req: ControlRequest = match serde_json::from_slice(&frame.payload) {
+                                    Ok(r) => r,
+                                    Err(_) => break,
+                                };
+                                let mut pending_fwd = None;
+                                let result: Result<ControlResponse, HelperWireError> = match req {
+                                    ControlRequest::Hello { .. } => Ok(ControlResponse::Hello {
+                                        protocol_version: HELPER_PROTOCOL_VERSION,
+                                        pid: std::process::id(),
+                                        os: std::env::consts::OS.to_string(),
+                                        arch: std::env::consts::ARCH.to_string(),
+                                        home_dir: None,
+                                        config_root: None,
+                                    }),
+                                    ControlRequest::FsReadText { root, rel_path, max_bytes } => LocalHostFs
+                                        .read_text(Path::new(&root), &rel_path, max_bytes)
+                                        .await
+                                        .map(ControlResponse::FsReadText)
+                                        .map_err(HelperWireError::from),
+                                    ControlRequest::FsWriteTextCas {
+                                        root,
+                                        rel_path,
+                                        content,
+                                        expected_sha256,
+                                    } => LocalHostFs
+                                        .write_text_cas(
+                                            Path::new(&root),
+                                            &rel_path,
+                                            &content,
+                                            expected_sha256.as_deref(),
+                                        )
+                                        .await
+                                        .map(ControlResponse::FsWriteTextCas)
+                                        .map_err(HelperWireError::from),
+                                    ControlRequest::FsWatchStart { root, paths } => {
+                                        let w = Arc::clone(&watchers);
+                                        let s = streams.clone();
+                                        let r = PathBuf::from(root);
+                                        match tokio::task::spawn_blocking(move || {
+                                            let resp = w.start("local", &r, &paths)?;
+                                            let sub = s.subscribe(&resp.stream_name);
+                                            Ok::<_, pt_host::WatcherError>((resp, sub))
+                                        })
+                                        .await
+                                        .unwrap()
+                                        {
+                                            Ok((resp, sub)) => {
+                                                *last_remote_watch_id.lock().unwrap() =
+                                                    Some(resp.watch_id.clone());
+                                                pending_fwd = Some((resp.watch_id.clone(), sub));
+                                                Ok(ControlResponse::FsWatch(resp))
+                                            }
+                                            Err(err) => Err(HelperWireError::from(err)),
+                                        }
+                                    }
+                                    ControlRequest::FsWatchUpdate { watch_id, paths } => {
+                                        let w = Arc::clone(&watchers);
+                                        tokio::task::spawn_blocking(move || w.update(&watch_id, &paths))
+                                            .await
+                                            .unwrap()
+                                            .map(|()| ControlResponse::Ok)
+                                            .map_err(HelperWireError::from)
+                                    }
+                                    ControlRequest::FsWatchStop { watch_id } => {
+                                        let w = Arc::clone(&watchers);
+                                        tokio::task::spawn_blocking(move || w.stop(&watch_id))
+                                            .await
+                                            .unwrap()
+                                            .map(|()| ControlResponse::Ok)
+                                            .map_err(HelperWireError::from)
+                                    }
+                                    _ => Err(HelperWireError::Unsupported {
+                                        message: "unsupported in mock".to_string(),
+                                    }),
+                                };
+                                let reply = match result {
+                                    Ok(resp) => Frame::json(FrameKind::ControlResponse, frame.id, &resp).unwrap(),
+                                    Err(err) => Frame::json(FrameKind::ControlError, frame.id, &err).unwrap(),
+                                };
+                                if writer.send_high(reply).await.is_err() {
+                                    break;
+                                }
+                                if let Some((wid, mut sub)) = pending_fwd {
+                                    let w_clone = writer.clone();
+                                    forwarders.push(tokio::spawn(async move {
+                                        while let Some(sf) = sub.recv().await {
+                                            let ev = match sf {
+                                                StreamFrame::Json { data, .. } => {
+                                                    match serde_json::from_value::<FsWatchEvent>(data) {
+                                                        Ok(payload) => HelperEvent::FsWatch {
+                                                            watch_id: wid.clone(),
+                                                            payload,
+                                                        },
+                                                        Err(_) => HelperEvent::FsWatchOverflowRescan {
+                                                            watch_id: wid.clone(),
+                                                        },
+                                                    }
+                                                }
+                                                StreamFrame::Overflow { .. } => {
+                                                    HelperEvent::FsWatchOverflowRescan {
+                                                        watch_id: wid.clone(),
+                                                    }
+                                                }
+                                                StreamFrame::Closed { .. } => break,
+                                                StreamFrame::Bytes { .. } => continue,
+                                            };
+                                            if let Ok(f) = Frame::json(FrameKind::Event, 0, &ev) {
+                                                if w_clone.send_high(f).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }));
+                                }
+                            }
+                        }
+                    }
+
+                    for h in forwarders {
+                        h.abort();
+                    }
+                    let _ = watchers.stop_all();
+                    writer.mark_closed();
+                    drop(writer);
+                    writer_handle.abort();
+                });
+
+                Ok(SshExecStream::from_parts(
+                    Box::new(client_read),
+                    Box::new(client_write),
+                ))
+            })
+        }
+    }
+
+    async fn recv_watch_event(
+        sub: &mut StreamSubscription,
+        timeout: Duration,
+    ) -> Option<FsWatchEvent> {
+        match tokio::time::timeout(timeout, sub.recv()).await.ok()?? {
+            StreamFrame::Json { data, .. } => serde_json::from_value(data).ok(),
+            _ => None,
+        }
+    }
+
+    let tmp = TempDir::new("h6-remote-watch");
+    let state_dir = tmp.path().join("state");
+    let data_dir = tmp.path().join("data");
+    let repo = tmp.path().join("remote-repo");
+    let src = repo.join("src");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("open.rs"), "fn v1() {}\n").unwrap();
+
+    let spawn_count = Arc::new(AtomicUsize::new(0));
+    let control_tx = Arc::new(StdMutex::new(None));
+    let last_remote_watch_id = Arc::new(StdMutex::new(None));
+    let runner = Arc::new(MockHelperSshRunner {
+        spawn_count: Arc::clone(&spawn_count),
+        control_tx: Arc::clone(&control_tx),
+        last_remote_watch_id: Arc::clone(&last_remote_watch_id),
+    });
+
+    let core = Core::with_ssh_runner(core_options(&state_dir, &data_dir), runner)
+        .await
+        .expect("core");
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "configure_ssh_hosts",
+                "hosts": [
+                    { "alias": "devbox" },
+                    { "alias": "no-helper" }
+                ]
+            }))
+            .await,
+    );
+
+    let repo_str = repo.to_string_lossy().into_owned();
+
+    // 1. Host without helper degrades cleanly to unsupported_remote.
+    let missing_resp = core
+        .rpc(json!({
+            "type": "fs_watch_start",
+            "host_id": "ssh:no-helper",
+            "project_root": &repo_str,
+            "paths": ["src"]
+        }))
+        .await;
+    let missing_err = expect_err(&missing_resp);
+    assert_eq!(missing_err["code"], json!("unsupported_remote"));
+
+    // 2. Start remote watch on ssh:devbox for folder "src" and open file "src/open.rs".
+    let initial_read = core
+        .rpc(json!({
+            "type": "fs_read",
+            "host_id": "ssh:devbox",
+            "project_root": &repo_str,
+            "rel_path": "src/open.rs"
+        }))
+        .await;
+    let initial_sha = expect_ok(&initial_read)["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let start_resp = core
+        .rpc(json!({
+            "type": "fs_watch_start",
+            "host_id": "ssh:devbox",
+            "project_root": &repo_str,
+            "paths": ["src", "src/open.rs"]
+        }))
+        .await;
+    let start = expect_ok(&start_resp);
+    let watch_id = start["watch_id"].as_str().unwrap().to_string();
+    let stream_name = start["stream_name"].as_str().unwrap().to_string();
+    let mut sub = core.streams().subscribe(&stream_name);
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+    // Drain any retroactive macOS FSEvents from setup.
+    while recv_watch_event(&mut sub, Duration::from_millis(200))
+        .await
+        .is_some()
+    {}
+
+    // 3. External edit triggers live Changed event, clean fs_read reload, and CAS dirty conflict.
+    std::fs::write(src.join("open.rs"), "fn v2() {}\n").unwrap();
+    let ev = recv_watch_event(&mut sub, Duration::from_secs(3))
+        .await
+        .expect("expected modify event");
+    assert!(matches!(ev.kind, FsWatchEventKind::Changed | FsWatchEventKind::Created));
+    assert!(ev.paths.contains(&"src/open.rs".to_string()), "ev={ev:?}");
+
+    let reloaded_resp = core
+        .rpc(json!({
+            "type": "fs_read",
+            "host_id": "ssh:devbox",
+            "project_root": &repo_str,
+            "rel_path": "src/open.rs"
+        }))
+        .await;
+    let reloaded = expect_ok(&reloaded_resp);
+    assert_eq!(reloaded["content"], json!("fn v2() {}\n"));
+    let v2_sha = reloaded["sha256"].as_str().unwrap().to_string();
+
+    let conflict_resp = core
+        .rpc(json!({
+            "type": "fs_write",
+            "host_id": "ssh:devbox",
+            "project_root": &repo_str,
+            "rel_path": "src/open.rs",
+            "content": "fn dirty() {}\n",
+            "expected_sha256": &initial_sha
+        }))
+        .await;
+    let conflict = expect_err(&conflict_resp);
+    assert_eq!(conflict["code"], json!("file_conflict"));
+    assert_eq!(conflict["raw"]["current_hash"], json!(v2_sha));
+
+    // 4. Folder create & delete events arrive over core.streams().
+    std::fs::write(src.join("new.txt"), "hi\n").unwrap();
+    let created = recv_watch_event(&mut sub, Duration::from_secs(3))
+        .await
+        .expect("expected create event");
+    assert!(created.paths.contains(&"src/new.txt".to_string()), "created={created:?}");
+
+    std::fs::remove_file(src.join("new.txt")).unwrap();
+    let removed = recv_watch_event(&mut sub, Duration::from_secs(3))
+        .await
+        .expect("expected remove event");
+    assert_eq!(removed.kind, FsWatchEventKind::Removed);
+    assert!(removed.paths.contains(&"src/new.txt".to_string()), "removed={removed:?}");
+
+    // 5. Overflow rescan event from helper forwards as FsWatchEventKind::Rescan.
+    let remote_wid = last_remote_watch_id.lock().unwrap().clone().unwrap();
+    control_tx
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .send(MockControl::InjectOverflowRescan(remote_wid))
+        .unwrap();
+    let overflow = recv_watch_event(&mut sub, Duration::from_secs(3))
+        .await
+        .expect("expected overflow rescan event");
+    assert_eq!(overflow.kind, FsWatchEventKind::Rescan);
+
+    // 6. Disconnect triggers automatic reconnect, re-arms watch, and emits Rescan on the same stream.
+    control_tx
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .send(MockControl::ForceDisconnect)
+        .unwrap();
+    let reconnect_rescan = recv_watch_event(&mut sub, Duration::from_secs(5))
+        .await
+        .expect("expected rescan event after helper reconnect");
+    assert_eq!(reconnect_rescan.kind, FsWatchEventKind::Rescan);
+    assert!(
+        spawn_count.load(Ordering::SeqCst) >= 2,
+        "helper must have reconnected"
+    );
+
+    // Drain any retroactive FSEvents from re-armed watch.
+    while recv_watch_event(&mut sub, Duration::from_millis(200))
+        .await
+        .is_some()
+    {}
+
+    // Live events continue arriving on the SAME stream after reconnect!
+    std::fs::write(src.join("open.rs"), "fn v3_after_reconnect() {}\n").unwrap();
+    let after_reconnect = recv_watch_event(&mut sub, Duration::from_secs(3))
+        .await
+        .expect("expected modify event after reconnect");
+    assert!(matches!(
+        after_reconnect.kind,
+        FsWatchEventKind::Changed | FsWatchEventKind::Created
+    ));
+    assert!(
+        after_reconnect.paths.contains(&"src/open.rs".to_string()),
+        "after_reconnect={after_reconnect:?}"
+    );
+
+    // 7. fs_watch_update and fs_watch_stop work on the stable local watch_id.
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "fs_watch_update",
+                "watch_id": &watch_id,
+                "paths": ["src/open.rs"]
+            }))
+            .await,
+    );
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "fs_watch_stop",
+                "watch_id": &watch_id
+            }))
+            .await,
+    );
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .unwrap(),
+        Some(StreamFrame::Closed { .. })
+    ));
+}
