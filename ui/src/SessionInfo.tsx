@@ -14,6 +14,7 @@ import {
   Copy,
   Cpu,
   Info,
+  Layers,
   Plug,
   Puzzle,
   RefreshCw,
@@ -37,6 +38,11 @@ import {
 } from "./model";
 import { SwitchRow } from "./SwitchRow";
 import { formatError } from "./formatError";
+import {
+  groupInjectedContextNotices,
+  singleLine,
+} from "./contextNotices";
+import { NoticeDetail } from "./NoticeDetail";
 
 export { hasMcpServerError, mcpStatusTone } from "./model";
 
@@ -172,6 +178,10 @@ export function SessionInfo(p: {
   const [optKey, setOptKey] = createSignal("");
   const [optJson, setOptJson] = createSignal("null");
   const [skillFilter, setSkillFilter] = createSignal("");
+  const [injectedContextOpen, setInjectedContextOpen] = createSignal(false);
+  const [expandedNoticeIds, setExpandedNoticeIds] = createSignal<
+    ReadonlySet<string>
+  >(new Set());
   const [copiedField, setCopiedField] = createSignal<string | null>(null);
   const cwdValueId = `si-cwd-${createUniqueId()}`;
   const sessionKeyValueId = `si-session-key-${createUniqueId()}`;
@@ -219,6 +229,33 @@ export function SessionInfo(p: {
   const skills = createMemo(() => c().skills ?? []);
   const subagents = createMemo(() => c().subagents ?? []);
   const plugins = createMemo(() => c().plugins ?? []);
+  const injectedContextGroups = createMemo(() =>
+    isDraft() ? [] : groupInjectedContextNotices(p.view.transcript ?? []),
+  );
+  const injectedContextMap = createMemo(() => {
+    const map = new Map(injectedContextGroups().map((g) => [g.key, g]));
+    return map;
+  });
+  const sameStringArray = (a: readonly string[], b: readonly string[]) =>
+    a.length === b.length && a.every((v, i) => v === b[i]);
+  const injectedContextGroupKeys = createMemo(
+    () => injectedContextGroups().map((g) => g.key),
+    undefined,
+    { equals: sameStringArray },
+  );
+  const injectedContextCount = createMemo(() =>
+    injectedContextGroups().reduce((sum, g) => sum + g.notices.length, 0),
+  );
+  const setNoticeExpanded = (id: string, open: boolean) => {
+    setExpandedNoticeIds((prev) => {
+      const has = prev.has(id);
+      if (has === open) return prev;
+      const next = new Set(prev);
+      if (open) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  };
   const modelOptionsEntries = createMemo(() =>
     Object.entries(h().model_options ?? {}),
   );
@@ -389,6 +426,8 @@ export function SessionInfo(p: {
     if (currentKey !== prevSessionKey) {
       prevSessionKey = currentKey;
       setSkillFilter("");
+      setInjectedContextOpen(false);
+      setExpandedNoticeIds(new Set<string>());
     }
   });
 
@@ -1207,6 +1246,107 @@ export function SessionInfo(p: {
                   </Show>
                 </div>
               )}
+            </For>
+          </div>
+        </details>
+      </Show>
+
+      {/* Injected context (collapsed by default; omitted when empty or draft) */}
+      <Show when={!isDraft() && injectedContextCount() > 0}>
+        <details
+          class="si-section si-collapsible"
+          data-si-section="injected-context"
+          open={injectedContextOpen()}
+          onToggle={(e) => {
+            if (e.target === e.currentTarget) {
+              setInjectedContextOpen(e.currentTarget.open);
+            }
+          }}
+        >
+          <summary class="si-section-head si-collapsible-summary">
+            <ChevronRight class="si-chevron" aria-hidden="true" />
+            <Layers class="si-section-icon" aria-hidden="true" />
+            <span class="si-section-title fill">Injected context</span>
+            <span class="si-count" data-si-injected-context-count>
+              {injectedContextCount()}
+            </span>
+          </summary>
+          <div class="si-collapsible-body">
+            <For each={injectedContextGroupKeys()}>
+              {(groupKey) => {
+                const group = () => injectedContextMap().get(groupKey);
+                const noticeIds = createMemo(
+                  () => group()?.notices.map((n) => n.id) ?? [],
+                  undefined,
+                  { equals: sameStringArray },
+                );
+                return (
+                  <Show when={group()}>
+                    {(g) => (
+                      <div
+                        class="si-context-group"
+                        data-si-context-group={groupKey}
+                      >
+                        <Show when={g().label}>
+                          {(label) => (
+                            <div
+                              class="si-subhead muted truncate"
+                              title={label()}
+                            >
+                              {label()}
+                            </div>
+                          )}
+                        </Show>
+                        <For each={noticeIds()}>
+                          {(noticeId) => {
+                            const notice = () =>
+                              g().notices.find((n) => n.id === noticeId);
+                            return (
+                              <Show when={notice()}>
+                                {(n) => (
+                                  <details
+                                    class="si-nested-details si-context-item"
+                                    data-si-context-notice={noticeId}
+                                    open={expandedNoticeIds().has(noticeId)}
+                                    onToggle={(e) => {
+                                      if (e.target === e.currentTarget) {
+                                        setNoticeExpanded(
+                                          noticeId,
+                                          e.currentTarget.open,
+                                        );
+                                      }
+                                    }}
+                                  >
+                                    <summary
+                                      class="si-context-summary"
+                                      title={n().label}
+                                    >
+                                      <ChevronRight
+                                        class="si-chevron si-context-chevron"
+                                        aria-hidden="true"
+                                      />
+                                      <span class="truncate">
+                                        {singleLine(n().label)}
+                                      </span>
+                                    </summary>
+                                    <div class="si-context-body">
+                                      <NoticeDetail
+                                        detail={n().detail}
+                                        label={n().label}
+                                        preClass="si-code"
+                                      />
+                                    </div>
+                                  </details>
+                                )}
+                              </Show>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    )}
+                  </Show>
+                );
+              }}
             </For>
           </div>
         </details>

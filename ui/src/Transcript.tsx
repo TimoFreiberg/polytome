@@ -70,6 +70,8 @@ import {
 } from "./links";
 import { decorateFencedCodeBlocks, highlightCodeElement } from "./codeHighlight";
 import { mountMermaidBlock } from "./mermaidBlock";
+import { isRoutineSystemNotice } from "./contextNotices";
+import { NoticeDetail } from "./NoticeDetail";
 import { copyTextWithNotice, formatRelativeTime, writeClipboard } from "./model";
 import {
   canToggleTurnActivity,
@@ -2145,88 +2147,6 @@ function UserPromptAttachments(p: {
   );
 }
 
-function NoticeDetail(p: { detail: unknown; label: string }) {
-  if (p.detail && typeof p.detail === "object" && !Array.isArray(p.detail)) {
-    const rec = p.detail as Record<string, unknown>;
-    if (typeof rec.body === "string" && rec.body.trim().length > 0) {
-      const meta = [rec.reason, rec.slug]
-        .filter(
-          (v): v is string =>
-            typeof v === "string" && v.length > 0 && v !== p.label,
-        )
-        .join(" · ");
-      return (
-        <>
-          <Show when={meta}>
-            <small class="muted">{meta}</small>
-          </Show>
-          <pre>{rec.body}</pre>
-        </>
-      );
-    }
-    if (
-      typeof rec.text === "string" &&
-      rec.text.trim().length > 0 &&
-      rec.text !== p.label
-    ) {
-      return <pre>{rec.text}</pre>;
-    }
-  }
-  return (
-    <Show when={p.detail !== undefined && p.detail !== null}>
-      <Json value={p.detail} />
-    </Show>
-  );
-}
-
-function NoticeItem(p: { notice: () => Marker | undefined; findOpen: () => boolean }) {
-  let detailsEl: HTMLDetailsElement | undefined;
-  useTemporaryDetailsOpen(() => detailsEl, p.findOpen);
-  return (
-    <Show when={p.notice()}>
-      {(n) => (
-        <details ref={detailsEl} data-origin={n().label}>
-          <summary class="tool-summary" data-full-summary={n().label}>
-            <ChevronRight class="disclosure" />
-            <span class="summary-text truncate">{singleLine(n().label)}</span>
-          </summary>
-          <NoticeDetail detail={n().detail} label={n().label} />
-        </details>
-      )}
-    </Show>
-  );
-}
-
-function ContextGroup(p: {
-  notices: () => Marker[];
-  findOpenIds?: () => ReadonlySet<string>;
-}) {
-  let groupEl: HTMLDetailsElement | undefined;
-  const anyNoticeMatched = () =>
-    p.notices().some((n) => p.findOpenIds?.().has("notice:" + n.id));
-  useTemporaryDetailsOpen(() => groupEl, anyNoticeMatched);
-  const ids = createMemo(() => p.notices().map((n) => n.id));
-  return (
-    <details ref={groupEl} class="group" data-origin="Session context">
-      <summary class="tool-summary">
-        <ChevronRight class="disclosure" />
-        <span class="summary-text truncate">
-          Context · {p.notices().length}{" "}
-          {p.notices().length === 1 ? "item" : "items"}
-        </span>
-      </summary>
-      <For each={ids()}>
-        {(nid) => (
-          <NoticeItem
-            notice={() => p.notices().find((n) => n.id === nid)}
-            findOpen={() => !!p.findOpenIds?.().has("notice:" + nid)}
-          />
-        )}
-      </For>
-    </details>
-  );
-}
-
 function MetricBadge(p: { metric?: string | null; inProgress?: boolean }) {
   const diffCounts = () => {
     const m = p.metric?.match(/^\+(\d+)\s+[-−](\d+)$/);
@@ -2628,7 +2548,6 @@ function TurnView(p: {
     opener?: HTMLElement | null,
   ) => void;
   onExpandTable?: (payload: ExpandedTablePayload) => void;
-  notices: () => Marker[];
   editedFiles: () => TurnEditFile[];
   expanded: () => boolean;
   onToggleActivity: (next: TurnActivityToggleResult) => void;
@@ -2843,7 +2762,7 @@ function TurnView(p: {
   });
 
   const hasActivityContent = () =>
-    activityKeys().length > 0 || p.notices().length > 0 || failedOrCancelled();
+    activityKeys().length > 0 || failedOrCancelled();
 
   const activityVisibilityInput = (): TurnActivityVisibilityInput => ({
     state: state(),
@@ -3097,12 +3016,6 @@ function TurnView(p: {
       </button>
       <Show when={showActivity()}>
         <div class="activity">
-          <Show when={p.notices().length > 0}>
-            <ContextGroup
-              notices={p.notices}
-              findOpenIds={p.findOpenIds}
-            />
-          </Show>
           <For each={activityKeys()}>
             {(itemKey) =>
               itemKey.startsWith("prose:") ? (
@@ -3148,12 +3061,11 @@ function TurnView(p: {
             when={
               !failedOrCancelled() &&
               showActivity() &&
-              activityKeys().length === 0 &&
-              p.notices().length === 0
+              activityKeys().length === 0
             }
           >
             <small class="muted">
-              No intermediate tool calls or context updates in this turn.
+              No intermediate tool calls in this turn.
             </small>
           </Show>
         </div>
@@ -3233,8 +3145,7 @@ function TurnView(p: {
 }
 
 type DisplayEntry =
-  | { kind: "turn"; turn: Turn; turnIndex: number; notices: Marker[] }
-  | { kind: "context_only"; notices: Marker[] }
+  | { kind: "turn"; turn: Turn; turnIndex: number }
   | { kind: "marker"; marker: Marker }
   | {
       kind: "unknown";
@@ -3855,36 +3766,21 @@ export function Transcript(p: {
   const entryIndex = createMemo(() => {
     const keys: string[] = [];
     const map = new Map<string, DisplayEntry>();
-    const noticesByTurn = new Map<string, Marker[]>();
-    let pendingNotices: Marker[] = [];
-    let lastTurnId: string | undefined;
     let fallbackTurnIndex = 0;
 
     for (const item of p.items) {
       if (item.kind === "turn") {
         const turnIndex = item.turn_index ?? fallbackTurnIndex;
-        const list = noticesByTurn.get(item.turn_id) ?? [];
-        if (pendingNotices.length > 0) {
-          list.push(...pendingNotices);
-          pendingNotices = [];
-        }
-        noticesByTurn.set(item.turn_id, list);
         const k = "turn:" + item.turn_id;
         keys.push(k);
-        map.set(k, { kind: "turn", turn: item, turnIndex, notices: list });
+        map.set(k, { kind: "turn", turn: item, turnIndex });
         fallbackTurnIndex = turnIndex + 1;
-        lastTurnId = item.turn_id;
-      } else if (
-        item.kind === "lifecycle_marker" &&
-        item.marker_type === "system_notice"
-      ) {
-        const targetId = item.rewind_target_id;
-        if (targetId && noticesByTurn.has(targetId)) {
-          noticesByTurn.get(targetId)!.push(item);
-        } else {
-          pendingNotices.push(item);
-        }
       } else if (item.kind === "lifecycle_marker") {
+        if (isRoutineSystemNotice(item)) {
+          // Routine harness-injected system_notice markers are surfaced in
+          // Session Info rather than the main transcript.
+          continue;
+        }
         const k = "marker:" + item.id;
         keys.push(k);
         map.set(k, { kind: "marker", marker: item });
@@ -3895,21 +3791,6 @@ export function Transcript(p: {
       }
     }
 
-    if (pendingNotices.length > 0) {
-      if (lastTurnId && map.has("turn:" + lastTurnId)) {
-        const prev = map.get("turn:" + lastTurnId) as Extract<
-          DisplayEntry,
-          { kind: "turn" }
-        >;
-        prev.notices.push(...pendingNotices);
-      } else {
-        keys.unshift("context_only");
-        map.set("context_only", {
-          kind: "context_only",
-          notices: pendingNotices,
-        });
-      }
-    }
     return { keys, map };
   });
 
@@ -4135,12 +4016,6 @@ export function Transcript(p: {
         const t = entry.turn;
         if (has(t.user_prompt?.text)) promptTurns.add(t.turn_id);
         let inAct = t.pre_answer_prose.some(has);
-        for (const n of entry.notices) {
-          if (has(n.label) || has(n.detail)) {
-            inAct = true;
-            openIds.add("notice:" + n.id);
-          }
-        }
         for (const g of t.activity_groups) {
           if (has(g.label) || has(g.metric)) {
             inAct = true;
@@ -4173,10 +4048,6 @@ export function Transcript(p: {
           openIds.add("diagnostics:" + t.turn_id);
         }
         if (inAct) activityTurns.add(t.turn_id);
-      } else if (entry.kind === "context_only") {
-        for (const n of entry.notices) {
-          if (has(n.label) || has(n.detail)) openIds.add("notice:" + n.id);
-        }
       } else if (entry.kind === "marker") {
         if (has(entry.marker.label) || has(entry.marker.detail)) {
           openIds.add("marker:" + entry.marker.id);
@@ -5023,11 +4894,6 @@ export function Transcript(p: {
                             e() as Extract<DisplayEntry, { kind: "turn" }>
                           ).turn
                         }
-                        notices={() =>
-                          (
-                            e() as Extract<DisplayEntry, { kind: "turn" }>
-                          ).notices
-                        }
                         editedFiles={() =>
                           turnEditsByTurnId().get(
                             (
@@ -5178,18 +5044,6 @@ export function Transcript(p: {
                         revokeArtifactTicket={p.revokeArtifactTicket}
                         onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
                         rewind={p.rewind}
-                      />
-                    ) : e().kind === "context_only" ? (
-                      <ContextGroup
-                        notices={() =>
-                          (
-                            e() as Extract<
-                              DisplayEntry,
-                              { kind: "context_only" }
-                            >
-                          ).notices
-                        }
-                        findOpenIds={() => findReveals().openIds}
                       />
                     ) : e().kind === "marker" ? (
                       <MarkerEntry

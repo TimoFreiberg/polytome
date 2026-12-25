@@ -477,10 +477,10 @@ export interface TurnActivityVisibilityInput {
 }
 
 export function canToggleTurnActivity(
-  state: TurnCompletionState["state"],
+  _state: TurnCompletionState["state"],
   hasActivityContent: boolean,
 ): boolean {
-  return state !== "in_progress" || hasActivityContent;
+  return hasActivityContent;
 }
 
 export function isTurnActivityVisible(

@@ -331,9 +331,12 @@ test.describe("Slim Composer Footer + Session Info Tab (Z3)", () => {
     const infoPane = page.locator("[data-session-info-pane]");
     await expect(infoPane).toBeVisible();
 
-    // No manual header refresh button.
+    // No manual header refresh button, and Injected context is omitted when empty.
     await expect(infoPane.locator(".si-refresh-btn")).toHaveCount(0);
     await expect(infoPane.locator("[data-session-info-refresh]")).toHaveCount(0);
+    await expect(
+      infoPane.locator('[data-si-section="injected-context"]'),
+    ).toHaveCount(0);
 
     // Compact metadata summary grid at top with readable values next to compact copy buttons.
     const summary = infoPane.locator('[data-si-section="summary"]');

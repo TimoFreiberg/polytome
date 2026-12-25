@@ -362,6 +362,23 @@ describe("turn activity disclosure reconciliation", () => {
     expect(computeTurnActivityToggle(input)).toBeNull();
   });
 
+  it("disables toggle and ignores clicks for tool-free completed turns", () => {
+    const input = {
+      state: "completed_collapsed" as const,
+      hasActivityContent: false,
+      storedExpanded: true,
+      findRevealed: false,
+      findDismissed: false,
+      searchJumpRevealed: false,
+    };
+
+    expect(canToggleTurnActivity(input.state, input.hasActivityContent)).toBe(
+      false,
+    );
+    expect(isTurnActivityVisible(input)).toBe(false);
+    expect(computeTurnActivityToggle(input)).toBeNull();
+  });
+
   it("collapses a Find-forced expanded completed turn without persisting expansion", () => {
     const input = {
       state: "completed_collapsed" as const,

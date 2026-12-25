@@ -368,11 +368,43 @@ test("job stream switch, refresh, and annotation bind strictly to displayed stre
   expect(sent.text).not.toContain("stdout");
 });
 
-test("system_notice markers fold into turn summary with readable body and persist expansion across snapshot replace", async ({
+test("routine system_notice markers move out of transcript into Session Info while history-loss warnings stay visible", async ({
   page: p,
 }) => {
   let emit = (_event: unknown) => {};
+  const toolFreeTurn = {
+    kind: "turn",
+    turn_id: "t2",
+    user_prompt: { text: "Say hello" },
+    pre_answer_prose: [],
+    activity_groups: [],
+    final_answer_markdown: "Hello!",
+    completion: { state: "completed_collapsed", duration_ms: 1200 },
+  };
   const richTranscript = [
+    {
+      kind: "lifecycle_marker",
+      id: "history-evicted",
+      marker_type: "system_notice",
+      label: "Older history evicted (2 turns omitted to stay within memory limit of 20)",
+      detail: {
+        kind: "history_evicted",
+        evicted_turns: 2,
+        max_retained_turns: 20,
+      },
+    },
+    {
+      kind: "lifecycle_marker",
+      id: "history-truncated",
+      marker_type: "system_notice",
+      label: "History truncated after 100 of 140 items (page limit 5 reached)",
+      detail: {
+        kind: "history_truncated",
+        loaded_items: 100,
+        total_items: 140,
+        max_pages: 5,
+      },
+    },
     {
       kind: "lifecycle_marker",
       id: "m-created",
@@ -396,10 +428,12 @@ test("system_notice markers fold into turn summary with readable body and persis
       label: "File reference: bin/update",
       detail: { reason: "file_ref", body: "#!/usr/bin/env zsh\ncargo sweep" },
     },
+    toolFreeTurn,
     {
       kind: "lifecycle_marker",
       id: "m-resume-dir",
       marker_type: "system_notice",
+      rewind_target_id: "t2",
       label: "Resumed from a different directory",
       detail: {
         reason: "resumed_from_different_directory",
@@ -434,36 +468,81 @@ test("system_notice markers fold into turn summary with readable body and persis
   });
 
   await p.goto("/?pt_token=test");
-  // Non-system_notice marker ("Context compacted") remains top-level, while system_notice cards are hidden inside turn summary.
+  // Non-routine markers ("Context compacted") and real history-loss warnings remain top-level in transcript.
   await expect(p.getByText("Context compacted")).toBeVisible();
-  await expect(
-    p.getByText("Resumed from a different directory"),
-  ).toHaveCount(0);
-  await expect(p.getByText("File reference: bin/update")).toHaveCount(0);
+  await expect(p.getByText(/Older history evicted/)).toBeVisible();
+  await expect(p.getByText(/History truncated after 100 of 140/)).toBeVisible();
 
-  // Expanding turn summary reveals "Context · 4 items" collapsed by default.
-  await p.locator(".duration").click();
-  const contextSummary = p.locator("summary", { hasText: "Context · 4 items" });
-  await expect(contextSummary).toBeVisible();
-  await contextSummary.click();
-  const resumedSummary = p.locator("summary", {
-    hasText: "Resumed from a different directory",
-  });
-  await expect(resumedSummary).toBeVisible();
-  await resumedSummary.click();
+  // Routine system_notice markers do not appear in the transcript.
+  await expect(p.getByText("Resumed from a different directory")).toHaveCount(0);
+  await expect(p.getByText("File reference: bin/update")).toHaveCount(0);
+  await expect(p.getByText("Repository status")).toHaveCount(0);
+
+  // Expanding a turn with tool activity shows its tools, without any "Context ·" group.
+  const turn1 = p.locator('[data-turn="t1"]');
+  await turn1.locator("[data-turn-activity-toggle]").click();
+  await expect(turn1.getByText("Read 2 files")).toBeVisible();
+  await expect(turn1.locator("summary", { hasText: /^Context ·/ })).toHaveCount(0);
+
+  // A tool-free turn with only a harness notice has no expandable activity.
+  const turn2 = p.locator('[data-turn="t2"]');
+  const turn2Toggle = turn2.locator("[data-turn-activity-toggle]");
+  await expect(turn2Toggle).toBeDisabled();
+  await expect(turn2Toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(turn2.locator(".activity")).toHaveCount(0);
+
+  // Open Session Info to inspect routine harness-injected notices.
+  await p.locator("[data-session-title-actions]").click();
+  await p.locator("[data-ctx-session-info]").click();
+
+  const infoPane = p.locator("[data-session-info-pane]");
+  await expect(infoPane).toBeVisible();
+  const injectedSection = infoPane.locator('[data-si-section="injected-context"]');
+  await expect(injectedSection).toBeVisible();
+  // Collapsed by default with count badge matching only routine notices (4, excluding history-evicted/truncated).
+  await expect(injectedSection).not.toHaveAttribute("open", "");
   await expect(
-    p.locator("pre", { hasText: "Session project root: /Users/timo/dotfiles" }),
+    injectedSection.locator("[data-si-injected-context-count]"),
+  ).toHaveText("4");
+
+  // Expand Injected context section and verify grouping & readable bodies.
+  await injectedSection.locator("> summary").click();
+  await expect(injectedSection).toHaveAttribute("open", "");
+  await expect(
+    injectedSection.locator('[data-si-context-group="session-start"]'),
+  ).toContainText("Session start");
+  await expect(
+    injectedSection.locator('[data-si-context-group="turn:t1"]'),
+  ).toContainText("Turn 1:");
+  await expect(
+    injectedSection.locator('[data-si-context-group="turn:t2"]'),
+  ).toContainText("Turn 2: Say hello");
+
+  const resumedRow = injectedSection.locator(
+    '[data-si-context-notice="m-resume-dir"]',
+  );
+  await expect(resumedRow).toBeVisible();
+  await resumedRow.locator("> summary").click();
+  await expect(resumedRow).toHaveAttribute("open", "");
+  await expect(
+    resumedRow.locator("pre", {
+      hasText: "Session project root: /Users/timo/dotfiles",
+    }),
   ).toBeVisible();
 
-  // Snapshot replacement keeps the turn expanded.
+  // Snapshot replacement preserves expansion of both outer section and individual notice row.
   emit({
     type: "session_snapshot_replaced",
     session_key: "local:a",
     reason: "resync",
-    snapshot: richView,
+    snapshot: { ...richView, transcript: [...richTranscript] },
   });
+  await expect(injectedSection).toHaveAttribute("open", "");
+  await expect(resumedRow).toHaveAttribute("open", "");
   await expect(
-    p.locator("summary", { hasText: "Context · 4 items" }),
+    resumedRow.locator("pre", {
+      hasText: "Session project root: /Users/timo/dotfiles",
+    }),
   ).toBeVisible();
 });
 
