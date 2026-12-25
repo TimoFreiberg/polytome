@@ -158,6 +158,7 @@ pub const DEFAULT_IDLE_DAEMON_REAP_INTERVAL: Duration = Duration::from_secs(60);
 const DEFAULT_IDLE_DAEMON_REAP_VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const DEFAULT_IDLE_DAEMON_REAP_VERIFY_TIMEOUT: Duration = Duration::from_millis(600);
+const DEFAULT_IDLE_DAEMON_REAP_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Options controlling how [`Core`] locates state, data and the Polytoken binary.
 #[derive(Clone)]
@@ -177,6 +178,7 @@ pub struct CoreOptions {
     pub idle_daemon_auto_reap_enabled: bool,
     pub idle_daemon_reap_threshold_override: Option<Duration>,
     pub idle_daemon_reap_interval_override: Option<Duration>,
+    pub idle_daemon_reap_probe_timeout_override: Option<Duration>,
     pub on_desktop_notification: Option<DesktopNotificationHandler>,
     pub on_clear_session_notifications: Option<ClearSessionNotificationsHandler>,
     pub on_preview_notification_sound: Option<PreviewNotificationSoundHandler>,
@@ -226,6 +228,10 @@ impl std::fmt::Debug for CoreOptions {
                 &self.idle_daemon_reap_interval_override,
             )
             .field(
+                "idle_daemon_reap_probe_timeout_override",
+                &self.idle_daemon_reap_probe_timeout_override,
+            )
+            .field(
                 "on_desktop_notification",
                 &self.on_desktop_notification.is_some(),
             )
@@ -272,6 +278,7 @@ impl Default for CoreOptions {
             idle_daemon_auto_reap_enabled: false,
             idle_daemon_reap_threshold_override: None,
             idle_daemon_reap_interval_override: None,
+            idle_daemon_reap_probe_timeout_override: None,
             on_desktop_notification: None,
             on_clear_session_notifications: None,
             on_preview_notification_sound: None,
@@ -574,6 +581,9 @@ impl Core {
             idle_daemon_reap_interval: options
                 .idle_daemon_reap_interval_override
                 .unwrap_or(DEFAULT_IDLE_DAEMON_REAP_INTERVAL),
+            idle_daemon_reap_probe_timeout: options
+                .idle_daemon_reap_probe_timeout_override
+                .unwrap_or(DEFAULT_IDLE_DAEMON_REAP_PROBE_TIMEOUT),
             reap_activity: StdMutex::new(HashMap::new()),
             reap_diagnostics: StdMutex::new(HashMap::new()),
             reap_blocked_sessions: StdMutex::new(HashMap::new()),
@@ -693,7 +703,7 @@ impl Core {
             .reap_diagnostics
             .lock()
             .ok()
-            .and_then(|diags| diags.get(session_key).cloned())
+            .and_then(|diags| diags.get(session_key).map(|entry| entry.message.clone()))
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
@@ -1173,6 +1183,20 @@ struct SessionReapTimestamps {
     last_busy_at: std::time::Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReapDiagnosticKind {
+    Probe,
+    UnconfirmedShutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReapDiagnosticEntry {
+    message: String,
+    kind: ReapDiagnosticKind,
+    daemon_sig: Option<String>,
+    instance_token: u64,
+}
+
 fn is_activity_busy(activity: &SessionActivitySummary) -> bool {
     activity.turn_in_flight
         || activity.active_job_count > 0
@@ -1236,8 +1260,9 @@ pub(crate) struct Inner {
     idle_daemon_auto_reap_enabled: bool,
     idle_daemon_reap_threshold: Duration,
     idle_daemon_reap_interval: Duration,
+    idle_daemon_reap_probe_timeout: Duration,
     reap_activity: StdMutex<HashMap<String, SessionReapTimestamps>>,
-    reap_diagnostics: StdMutex<HashMap<String, String>>,
+    reap_diagnostics: StdMutex<HashMap<String, ReapDiagnosticEntry>>,
     reap_blocked_sessions: StdMutex<HashMap<String, usize>>,
     sandbox: SandboxState,
     external_url_opener: StdMutex<Option<PathBuf>>,
@@ -1347,15 +1372,41 @@ impl Inner {
         }
     }
 
-    fn record_reap_diagnostic(&self, session_key: &str, message: String) {
+    fn record_reap_diagnostic(&self, session_key: &str, entry: ReapDiagnosticEntry) -> bool {
         if let Ok(mut diags) = self.reap_diagnostics.lock() {
-            diags.insert(session_key.to_string(), message);
+            if entry.kind == ReapDiagnosticKind::Probe
+                && diags.get(session_key).is_some_and(|existing| {
+                    existing.kind == ReapDiagnosticKind::UnconfirmedShutdown
+                        && existing.daemon_sig == entry.daemon_sig
+                        && existing.instance_token == entry.instance_token
+                })
+            {
+                return false;
+            }
+            diags.insert(session_key.to_string(), entry);
+            return true;
         }
+        false
     }
 
     fn clear_reap_diagnostic(&self, session_key: &str) {
         if let Ok(mut diags) = self.reap_diagnostics.lock() {
             diags.remove(session_key);
+        }
+    }
+
+    fn clear_reap_diagnostic_if_mismatched(
+        &self,
+        session_key: &str,
+        daemon_sig: &Option<String>,
+        instance_token: u64,
+    ) {
+        if let Ok(mut diags) = self.reap_diagnostics.lock() {
+            if diags.get(session_key).is_some_and(|entry| {
+                entry.daemon_sig != *daemon_sig || entry.instance_token != instance_token
+            }) {
+                diags.remove(session_key);
+            }
         }
     }
 
@@ -4190,25 +4241,92 @@ fn format_reap_probe_error(endpoint: &str, err: &ClientError) -> String {
     }
 }
 
+fn reap_instance_matches_runtime(
+    inner: &Inner,
+    session_key: &str,
+    daemon_sig: &Option<String>,
+    instance_token: u64,
+    rt: &SessionRuntime,
+) -> bool {
+    daemon_signature(rt) == *daemon_sig
+        && inner.managed_local_instance(session_key).is_some_and(|inst| {
+            inst.instance_token == instance_token && managed_instance_matches_runtime(&inst, rt)
+        })
+}
+
 async fn surface_reap_diagnostic_on_session(
     inner: &Arc<Inner>,
     session_key: &str,
     daemon_sig: &Option<String>,
+    instance_token: u64,
+    kind: ReapDiagnosticKind,
     detail: &str,
     unconfirmed_shutdown_detail: Option<&str>,
 ) {
-    inner.record_reap_diagnostic(session_key, detail.to_string());
     let updated = {
         let mut fleet = inner.fleet.lock().await;
         if let Some(rt) = fleet.sessions.get_mut(session_key) {
-            if &daemon_signature(rt) == daemon_sig {
-                rt.summary.activity.discreet_error = Some(detail.to_string());
+            if reap_instance_matches_runtime(inner, session_key, daemon_sig, instance_token, rt) {
+                let recorded = inner.record_reap_diagnostic(
+                    session_key,
+                    ReapDiagnosticEntry {
+                        message: detail.to_string(),
+                        kind,
+                        daemon_sig: daemon_sig.clone(),
+                        instance_token,
+                    },
+                );
+                if recorded {
+                    rt.summary.activity.discreet_error = Some(detail.to_string());
+                }
                 if let Some(shutdown_detail) = unconfirmed_shutdown_detail {
                     rt.summary.archive_risk = ArchiveRiskSummary {
                         requires_double_confirm: true,
                         at_risk_items: vec![format!("shutdown unconfirmed ({shutdown_detail})")],
                     };
                 }
+                recorded || unconfirmed_shutdown_detail.is_some()
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if updated {
+        inner.emit_sessions_updated().await;
+    }
+}
+
+async fn clear_resolved_reap_probe_diagnostic(
+    inner: &Arc<Inner>,
+    session_key: &str,
+    daemon_sig: &Option<String>,
+    instance_token: u64,
+) {
+    let updated = {
+        let mut fleet = inner.fleet.lock().await;
+        let Some(rt) = fleet.sessions.get_mut(session_key) else {
+            return;
+        };
+        if !reap_instance_matches_runtime(inner, session_key, daemon_sig, instance_token, rt) {
+            return;
+        }
+        let removed_msg = inner.reap_diagnostics.lock().ok().and_then(|mut diags| {
+            let should_remove = diags.get(session_key).is_some_and(|entry| {
+                entry.kind == ReapDiagnosticKind::Probe
+                    && entry.daemon_sig == *daemon_sig
+                    && entry.instance_token == instance_token
+            });
+            if should_remove {
+                diags.remove(session_key).map(|entry| entry.message)
+            } else {
+                None
+            }
+        });
+        if let Some(removed_msg) = removed_msg {
+            if rt.summary.activity.discreet_error.as_deref() == Some(removed_msg.as_str()) {
+                rt.summary.activity.discreet_error = None;
                 true
             } else {
                 false
@@ -4311,31 +4429,48 @@ async fn sweep_idle_local_daemons(inner: &Arc<Inner>) -> usize {
         let _tunnel = connection.tunnel;
 
         // Pre-reap live verification: query /sync, /state, /jobs (strict), and /tui-attachment
-        // right before stopping. Inspect all four probes independently so unknown wire
-        // diagnostics from successful probes are never discarded when a sibling probe fails.
-        let Ok((sync_res, state_res, jobs_res, tui_res)) = tokio::time::timeout(
-            Duration::from_secs(3),
-            async {
-                tokio::join!(
-                    client.get_sync(),
-                    client.get_state(),
-                    client.get_jobs_fetched(),
-                    client.get_tui_attachment(),
-                )
-            },
-        )
-        .await
-        else {
-            continue;
-        };
+        // right before stopping. Apply a shared deadline individually to each probe so a slow
+        // sibling never discards completed wire diagnostics from fast siblings.
+        let deadline = tokio::time::Instant::now() + inner.idle_daemon_reap_probe_timeout;
+        let (sync_res, state_res, jobs_res, tui_res) = tokio::join!(
+            tokio::time::timeout_at(deadline, client.get_sync()),
+            tokio::time::timeout_at(deadline, client.get_state()),
+            tokio::time::timeout_at(deadline, client.get_jobs_fetched()),
+            tokio::time::timeout_at(deadline, client.get_tui_attachment()),
+        );
 
-        if let Ok(sync) = &sync_res {
+        if let Ok(Ok(sync)) = &sync_res {
             if !inner.bind_or_verify_managed_epoch(
                 &candidate.session_key,
                 candidate.managed.instance_token,
                 &sync.value.daemon_epoch,
             ) {
                 continue;
+            }
+
+            // Record busy immediately whenever a valid, epoch-matched /sync (or sibling
+            // /state or /jobs) observes queued prompts or active work, even if another probe
+            // failed, timed out, or carried unknown wire fields.
+            let observed_busy = sync
+                .value
+                .turn
+                .as_ref()
+                .is_some_and(|t| t.phase != "idle")
+                || !sync.value.interrogatives.is_empty()
+                || !sync.value.queue.items.is_empty()
+                || sync.value.jobs.iter().any(|job| job_is_active(&job.status))
+                || matches!(
+                    &state_res,
+                    Ok(Ok(state))
+                        if state.value.turn_in_flight
+                            || !state.value.pending_interrogatives.is_empty()
+                )
+                || matches!(
+                    &jobs_res,
+                    Ok(Ok(jobs)) if jobs.value.iter().any(|job| job_is_active(&job.status))
+                );
+            if observed_busy {
+                inner.record_session_busy(&candidate.session_key);
             }
         }
 
@@ -4345,34 +4480,53 @@ async fn sweep_idle_local_daemons(inner: &Arc<Inner>) -> usize {
         let mut probe_errors: Vec<String> = Vec::new();
         let mut collect_probe =
             |endpoint: &str,
-             diagnostics: Result<&[pt_wire::UnknownWireDiagnostic], &ClientError>| match diagnostics
-            {
-                Ok(diags) => {
+             probe: Result<
+                Result<&[pt_wire::UnknownWireDiagnostic], &ClientError>,
+                &tokio::time::error::Elapsed,
+            >| match probe {
+                Ok(Ok(diags)) => {
                     for diag in diags {
                         wire_diagnostics.push(format_unknown_wire_diagnostic(endpoint, diag));
                     }
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     if matches!(err, ClientError::Decode(_)) {
                         wire_diagnostics.push(format_reap_probe_error(endpoint, err));
                     } else {
                         probe_errors.push(format_reap_probe_error(endpoint, err));
                     }
                 }
+                Err(_) => {
+                    probe_errors.push(format!("{endpoint} (timeout)"));
+                }
             };
 
-        collect_probe("/sync", sync_res.as_ref().map(|f| f.diagnostics.as_slice()));
+        collect_probe(
+            "/sync",
+            sync_res
+                .as_ref()
+                .map(|res| res.as_ref().map(|f| f.diagnostics.as_slice())),
+        );
         collect_probe(
             "/state",
-            state_res.as_ref().map(|f| f.diagnostics.as_slice()),
+            state_res
+                .as_ref()
+                .map(|res| res.as_ref().map(|f| f.diagnostics.as_slice())),
         );
-        collect_probe("/jobs", jobs_res.as_ref().map(|f| f.diagnostics.as_slice()));
+        collect_probe(
+            "/jobs",
+            jobs_res
+                .as_ref()
+                .map(|res| res.as_ref().map(|f| f.diagnostics.as_slice())),
+        );
         collect_probe(
             "/tui-attachment",
-            tui_res.as_ref().map(|f| f.diagnostics.as_slice()),
+            tui_res
+                .as_ref()
+                .map(|res| res.as_ref().map(|f| f.diagnostics.as_slice())),
         );
 
-        if let Ok(tui_attachment) = &tui_res {
+        if let Ok(Ok(tui_attachment)) = &tui_res {
             if !tui_attachment.value.unknown_fields.is_empty() {
                 let reported_fields: HashSet<&str> = tui_attachment
                     .diagnostics
@@ -4406,6 +4560,8 @@ async fn sweep_idle_local_daemons(inner: &Arc<Inner>) -> usize {
                 inner,
                 &candidate.session_key,
                 &candidate.daemon_sig,
+                candidate.managed.instance_token,
+                ReapDiagnosticKind::Probe,
                 &detail,
                 None,
             )
@@ -4413,7 +4569,7 @@ async fn sweep_idle_local_daemons(inner: &Arc<Inner>) -> usize {
             continue;
         }
 
-        let (Ok(sync), Ok(state), Ok(jobs), Ok(tui_attachment)) =
+        let (Ok(Ok(sync)), Ok(Ok(state)), Ok(Ok(jobs)), Ok(Ok(tui_attachment))) =
             (sync_res, state_res, jobs_res, tui_res)
         else {
             if !probe_errors.is_empty() {
@@ -4425,6 +4581,8 @@ async fn sweep_idle_local_daemons(inner: &Arc<Inner>) -> usize {
                     inner,
                     &candidate.session_key,
                     &candidate.daemon_sig,
+                    candidate.managed.instance_token,
+                    ReapDiagnosticKind::Probe,
                     &detail,
                     None,
                 )
@@ -4475,12 +4633,24 @@ async fn sweep_idle_local_daemons(inner: &Arc<Inner>) -> usize {
                 inner,
                 &candidate.session_key,
                 &candidate.daemon_sig,
+                candidate.managed.instance_token,
+                ReapDiagnosticKind::Probe,
                 &detail,
                 None,
             )
             .await;
             continue;
         }
+
+        // All four pre-reap probes succeeded cleanly for this instance; retire any transient
+        // probe diagnostic even if the daemon stays alive due to activity or an attached TUI.
+        clear_resolved_reap_probe_diagnostic(
+            inner,
+            &candidate.session_key,
+            &candidate.daemon_sig,
+            candidate.managed.instance_token,
+        )
+        .await;
 
         if turn_in_flight || waiting_interrogative || has_active_job || has_queued_inputs {
             inner.record_session_busy(&candidate.session_key);
@@ -4617,45 +4787,89 @@ async fn sweep_idle_local_daemons(inner: &Arc<Inner>) -> usize {
                     _ => "unconfirmed",
                 };
                 let message = format!("idle auto-reap {label}: {detail}");
-                inner.record_session_busy(&candidate.session_key);
-                inner.record_reap_diagnostic(&candidate.session_key, message.clone());
-                {
+                let updated = {
                     let mut fleet = inner.fleet.lock().await;
-                    if let Some(rt) = fleet.sessions.get_mut(&candidate.session_key) {
-                        if daemon_signature(rt) == candidate.daemon_sig {
+                    let matched = if let Some(rt) = fleet.sessions.get_mut(&candidate.session_key) {
+                        if reap_instance_matches_runtime(
+                            inner,
+                            &candidate.session_key,
+                            &candidate.daemon_sig,
+                            candidate.managed.instance_token,
+                            rt,
+                        ) {
+                            inner.record_session_busy(&candidate.session_key);
+                            inner.record_reap_diagnostic(
+                                &candidate.session_key,
+                                ReapDiagnosticEntry {
+                                    message: message.clone(),
+                                    kind: ReapDiagnosticKind::UnconfirmedShutdown,
+                                    daemon_sig: candidate.daemon_sig.clone(),
+                                    instance_token: candidate.managed.instance_token,
+                                },
+                            );
                             rt.summary.activity.discreet_error = Some(message);
                             rt.summary.archive_risk = ArchiveRiskSummary {
                                 requires_double_confirm: true,
                                 at_risk_items: vec![format!("shutdown unconfirmed ({detail})")],
                             };
+                            true
+                        } else {
+                            false
                         }
-                    }
+                    } else {
+                        false
+                    };
                     fleet.reaping_sessions.remove(&candidate.session_key);
-                }
+                    matched
+                };
                 resolution_guard.resolve();
-                inner.emit_sessions_updated().await;
+                if updated {
+                    inner.emit_sessions_updated().await;
+                }
             }
             ArchiveDecision::RejectUnconfirmed { discreet_error, .. } => {
                 let detail = discreet_error
                     .unwrap_or_else(|| "daemon shutdown could not be confirmed".to_string());
                 let message = format!("idle auto-reap unconfirmed: {detail}");
-                inner.record_session_busy(&candidate.session_key);
-                inner.record_reap_diagnostic(&candidate.session_key, message.clone());
-                {
+                let updated = {
                     let mut fleet = inner.fleet.lock().await;
-                    if let Some(rt) = fleet.sessions.get_mut(&candidate.session_key) {
-                        if daemon_signature(rt) == candidate.daemon_sig {
+                    let matched = if let Some(rt) = fleet.sessions.get_mut(&candidate.session_key) {
+                        if reap_instance_matches_runtime(
+                            inner,
+                            &candidate.session_key,
+                            &candidate.daemon_sig,
+                            candidate.managed.instance_token,
+                            rt,
+                        ) {
+                            inner.record_session_busy(&candidate.session_key);
+                            inner.record_reap_diagnostic(
+                                &candidate.session_key,
+                                ReapDiagnosticEntry {
+                                    message: message.clone(),
+                                    kind: ReapDiagnosticKind::UnconfirmedShutdown,
+                                    daemon_sig: candidate.daemon_sig.clone(),
+                                    instance_token: candidate.managed.instance_token,
+                                },
+                            );
                             rt.summary.activity.discreet_error = Some(message);
                             rt.summary.archive_risk = ArchiveRiskSummary {
                                 requires_double_confirm: true,
                                 at_risk_items: vec![format!("shutdown unconfirmed ({detail})")],
                             };
+                            true
+                        } else {
+                            false
                         }
-                    }
+                    } else {
+                        false
+                    };
                     fleet.reaping_sessions.remove(&candidate.session_key);
-                }
+                    matched
+                };
                 resolution_guard.resolve();
-                inner.emit_sessions_updated().await;
+                if updated {
+                    inner.emit_sessions_updated().await;
+                }
             }
         }
     }
@@ -4936,17 +5150,26 @@ async fn commit_scope_and_collect_polls(
             if rt.ssh_alias.is_some() {
                 continue;
             }
-            let is_managed_live = rt.summary.lifecycle == SessionLifecycleState::Live
-                && inner
+            let managed_live = if rt.summary.lifecycle == SessionLifecycleState::Live {
+                inner
                     .managed_local_instance(key)
-                    .is_some_and(|inst| managed_instance_matches_runtime(&inst, rt));
-            if is_managed_live {
+                    .filter(|inst| managed_instance_matches_runtime(inst, rt))
+            } else {
+                None
+            };
+            if let Some(inst) = managed_live {
                 inner.ensure_live_reap_tracking(key, invalidated_keys.contains(key));
+                inner.clear_reap_diagnostic_if_mismatched(
+                    key,
+                    &daemon_signature(rt),
+                    inst.instance_token,
+                );
                 if is_activity_busy(&rt.summary.activity) {
                     inner.record_session_busy(key);
                 }
             } else {
                 inner.clear_reap_tracking(key);
+                inner.clear_reap_diagnostic(key);
             }
         }
     }
@@ -5094,11 +5317,24 @@ async fn run_polls_and_apply(
                     }
                 }
                 if rt.summary.activity.discreet_error.is_none() {
+                    let current_sig = daemon_signature(rt);
+                    let current_token = inner
+                        .managed_local_instance(&outcome.session_key)
+                        .filter(|inst| managed_instance_matches_runtime(inst, rt))
+                        .map(|inst| inst.instance_token);
                     if let Some(reap_diag) = inner
                         .reap_diagnostics
                         .lock()
                         .ok()
-                        .and_then(|diags| diags.get(&outcome.session_key).cloned())
+                        .and_then(|diags| {
+                            diags
+                                .get(&outcome.session_key)
+                                .filter(|entry| {
+                                    entry.daemon_sig == current_sig
+                                        && Some(entry.instance_token) == current_token
+                                })
+                                .map(|entry| entry.message.clone())
+                        })
                     {
                         rt.summary.activity.discreet_error = Some(reap_diag);
                     }
@@ -23412,5 +23648,462 @@ mod tests {
             handle.shutdown().await;
             let _ = std::fs::remove_dir_all(&tmp);
         }
+    }
+
+    #[tokio::test]
+    async fn auto_reap_retains_unknown_wire_diagnostic_when_sibling_probe_times_out() {
+        let session_id = "0reaptmo01";
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-auto-reap-{}-{}",
+            session_id,
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let handle = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id(session_id)
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Reap timeout diagnostic test"),
+        )
+        .await
+        .expect("start sim");
+        handle
+            .write_session_files(&sessions_v1)
+            .expect("write session files");
+
+        let core = Core::with_options(CoreOptions {
+            state_dir_override: Some(state_dir),
+            polytoken_data_dir_override: Some(data_dir),
+            idle_daemon_auto_reap_enabled: true,
+            idle_daemon_reap_threshold_override: Some(Duration::from_millis(40)),
+            idle_daemon_reap_interval_override: Some(Duration::from_secs(60)),
+            idle_daemon_reap_probe_timeout_override: Some(Duration::from_millis(120)),
+            ..CoreOptions::default()
+        })
+        .await
+        .expect("start core");
+
+        let discovered = core
+            .inner
+            .local
+            .discover_session_by_id(session_id)
+            .await
+            .expect("discover local session")
+            .expect("sim session should be discoverable");
+        core.inner.register_managed_local_daemon(&discovered, 0, None);
+        let session_key = format!("local:{session_id}");
+
+        let mut extra = BTreeMap::new();
+        extra.insert("future_sync_lock".to_string(), json!("held"));
+        handle.controller().set_sync_extra_fields(extra);
+        handle.controller().set_tui_attachment_delay_ms(500);
+
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+        assert!(
+            !handle.controller().terminated(),
+            "timed-out sibling probe and unknown /sync field must refuse shutdown"
+        );
+
+        let diag = core
+            .idle_reap_diagnostic(&session_key)
+            .expect("unknown /sync field must remain inspectable alongside timed-out sibling");
+        assert!(
+            diag.contains("/sync")
+                && diag.contains("unhandled_fields")
+                && diag.contains("future_sync_lock")
+                && diag.contains("/tui-attachment (timeout)"),
+            "expected /sync unknown field and /tui-attachment timeout in diagnostic, got: {diag}"
+        );
+
+        let boot = core.rpc(json!({ "type": "get_bootstrap" })).await;
+        assert_eq!(boot["ok"], json!(true));
+        let entry = boot["data"]["sessions"]
+            .as_array()
+            .expect("sessions array")
+            .iter()
+            .find(|s| s["session_key"] == json!(session_key))
+            .expect("session should remain in fleet");
+        let discreet_error = entry["activity"]["discreet_error"]
+            .as_str()
+            .expect("discreet_error should surface wire diagnostic and sibling timeout");
+        assert!(
+            discreet_error.contains("future_sync_lock")
+                && discreet_error.contains("/tui-attachment (timeout)"),
+            "discreet_error should expose both unknown field and sibling timeout: {discreet_error}"
+        );
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn auto_reap_resets_idle_timer_on_queued_inputs_even_when_sibling_probe_fails() {
+        let (tmp, core, handle, session_key) = setup_reap_test_core(
+            "0reapqfail1",
+            Duration::from_millis(150),
+            Duration::from_secs(60),
+        )
+        .await;
+
+        handle.controller().set_queued_inputs(vec![pt_wire::PublicQueuedInputV1 {
+            queue_item_id: "q-sibling-fail".to_string(),
+            content_preview: "queued while sibling fails".to_string(),
+            image_count: 0,
+            unknown_fields: BTreeMap::new(),
+        }]);
+        handle.controller().fail_next_tui_attachment_reads(1);
+
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let before_busy = core
+            .inner
+            .reap_activity
+            .lock()
+            .unwrap()
+            .get(&session_key)
+            .expect("reap timestamps tracked")
+            .last_busy_at;
+
+        assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+        assert!(!handle.controller().terminated());
+        let diag = core
+            .idle_reap_diagnostic(&session_key)
+            .expect("failed sibling probe should still record diagnostic");
+        assert!(
+            diag.contains("/tui-attachment"),
+            "expected /tui-attachment failure in diagnostic, got: {diag}"
+        );
+
+        let after_busy = core
+            .inner
+            .reap_activity
+            .lock()
+            .unwrap()
+            .get(&session_key)
+            .expect("reap timestamps tracked")
+            .last_busy_at;
+        assert!(
+            after_busy > before_busy,
+            "queued prompt observed on /sync must reset last_busy_at even when a sibling probe fails"
+        );
+
+        // Drain the queue and retry before the freshly reset idle threshold elapses:
+        // daemon must NOT be reaped early.
+        handle.controller().set_queued_inputs(Vec::new());
+        assert_eq!(
+            sweep_idle_local_daemons(&core.inner).await,
+            0,
+            "daemon must not be reaped before the reset idle window elapses"
+        );
+        assert!(!handle.controller().terminated());
+
+        // Once the idle threshold elapses cleanly, the daemon can be reaped.
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert_eq!(sweep_idle_local_daemons(&core.inner).await, 1);
+        assert!(handle.controller().terminated());
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn auto_reap_clears_transient_probe_error_on_clean_verification_without_clearing_unrelated_error() {
+        // Case 1: transient probe error clears on clean verification when TUI is attached.
+        {
+            let (tmp, core, handle, session_key) = setup_reap_test_core(
+                "0reapclr01",
+                Duration::from_millis(40),
+                Duration::from_secs(60),
+            )
+            .await;
+
+            handle.controller().fail_next_tui_attachment_reads(1);
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+            assert!(
+                core.idle_reap_diagnostic(&session_key)
+                    .is_some_and(|d| d.contains("/tui-attachment")),
+                "transient probe error should be cached"
+            );
+
+            handle
+                .controller()
+                .set_tui_attachment(Some(pt_wire::TuiAttachmentSnapshot {
+                    active_pid: 4242,
+                    active_process_start_token: Some(99),
+                    active_terminal_label: Some("ttys001".to_string()),
+                    expires_at: "2099-01-01T00:00:00Z".to_string(),
+                    last_seen_at: "2026-12-25T00:00:00Z".to_string(),
+                    unknown_fields: BTreeMap::new(),
+                }));
+
+            assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+            assert!(!handle.controller().terminated());
+            assert_eq!(
+                core.idle_reap_diagnostic(&session_key),
+                None,
+                "clean verification should clear resolved transient probe diagnostic"
+            );
+
+            let boot = core.rpc(json!({ "type": "get_bootstrap" })).await;
+            assert_eq!(boot["ok"], json!(true));
+            let entry = boot["data"]["sessions"]
+                .as_array()
+                .expect("sessions array")
+                .iter()
+                .find(|s| s["session_key"] == json!(session_key))
+                .expect("session present");
+            assert_eq!(
+                entry["activity"]["discreet_error"],
+                json!(null),
+                "matching transient discreet_error should be cleared after clean verification"
+            );
+
+            drop(core);
+            handle.shutdown().await;
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        // Case 2: clean verification with queued prompt clears cached probe diagnostic
+        // without clobbering an unrelated discreet_error.
+        {
+            let (tmp, core, handle, session_key) = setup_reap_test_core(
+                "0reapclr02",
+                Duration::from_millis(40),
+                Duration::from_secs(60),
+            )
+            .await;
+
+            handle.controller().fail_next_tui_attachment_reads(1);
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+            assert!(core.idle_reap_diagnostic(&session_key).is_some());
+
+            {
+                let mut fleet = core.inner.fleet.lock().await;
+                let rt = fleet.sessions.get_mut(&session_key).expect("session");
+                rt.summary.activity.discreet_error = Some("unrelated operator error".to_string());
+            }
+
+            handle.controller().set_queued_inputs(vec![pt_wire::PublicQueuedInputV1 {
+                queue_item_id: "q-clean".to_string(),
+                content_preview: "queued".to_string(),
+                image_count: 0,
+                unknown_fields: BTreeMap::new(),
+            }]);
+
+            assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+            assert!(!handle.controller().terminated());
+            assert_eq!(
+                core.idle_reap_diagnostic(&session_key),
+                None,
+                "clean verification should retire transient probe cache entry"
+            );
+            let fleet = core.inner.fleet.lock().await;
+            let rt = fleet.sessions.get(&session_key).expect("session");
+            assert_eq!(
+                rt.summary.activity.discreet_error.as_deref(),
+                Some("unrelated operator error"),
+                "clean verification must not clear an unrelated discreet_error"
+            );
+            drop(fleet);
+
+            drop(core);
+            handle.shutdown().await;
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_reap_stale_probe_after_daemon_replacement_does_not_seed_replacement_diagnostic() {
+        let session_id = "0reaprep01";
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-auto-reap-{}-{}",
+            session_id,
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let sessions_v1 = data_dir.join("sessions-v1");
+        let project_dir = tmp.join("project");
+        std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+
+        let handle1 = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id(session_id)
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Old daemon"),
+        )
+        .await
+        .expect("start sim 1");
+        handle1
+            .write_session_files(&sessions_v1)
+            .expect("write session files 1");
+
+        let core = Core::with_options(CoreOptions {
+            state_dir_override: Some(state_dir),
+            polytoken_data_dir_override: Some(data_dir),
+            idle_daemon_auto_reap_enabled: true,
+            idle_daemon_reap_threshold_override: Some(Duration::from_millis(40)),
+            idle_daemon_reap_interval_override: Some(Duration::from_secs(60)),
+            ..CoreOptions::default()
+        })
+        .await
+        .expect("start core");
+
+        let discovered1 = core
+            .inner
+            .local
+            .discover_session_by_id(session_id)
+            .await
+            .expect("discover local session 1")
+            .expect("sim session 1 should be discoverable");
+        core.inner.register_managed_local_daemon(&discovered1, 0, None);
+        let session_key = format!("local:{session_id}");
+
+        // Delay and fail /tui-attachment on the old daemon so the sweep is in-flight when
+        // the replacement daemon takes over.
+        handle1.controller().set_tui_attachment_delay_ms(300);
+        handle1.controller().fail_next_tui_attachment_reads(1);
+
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        let sweep_inner = Arc::clone(&core.inner);
+        let sweep_task = tokio::spawn(async move { sweep_idle_local_daemons(&sweep_inner).await });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Replace with a new daemon for the same session_id (new port / daemon_signature / token).
+        let handle2 = pt_sim::SimDaemon::start(
+            pt_sim::SimConfig::default()
+                .with_session_id(session_id)
+                .with_project_path(project_dir.to_string_lossy())
+                .with_title("Replacement daemon"),
+        )
+        .await
+        .expect("start sim 2");
+        handle2
+            .write_session_files(&sessions_v1)
+            .expect("write session files 2");
+        refresh_local_fleet(&core.inner, false)
+            .await
+            .expect("refresh replacement daemon");
+        let discovered2 = core
+            .inner
+            .local
+            .discover_session_by_id(session_id)
+            .await
+            .expect("discover local session 2")
+            .expect("sim session 2 should be discoverable");
+        core.inner.register_managed_local_daemon(&discovered2, 0, None);
+
+        // Wait for the stale probe against handle1 to complete.
+        assert_eq!(sweep_task.await.expect("sweep task"), 0);
+        assert_eq!(
+            core.idle_reap_diagnostic(&session_key),
+            None,
+            "stale probe from replaced daemon must not populate reap_diagnostics"
+        );
+
+        // Run another fleet refresh + poll cycle to ensure no cached diagnostic leaks onto
+        // the replacement daemon.
+        refresh_local_fleet(&core.inner, false)
+            .await
+            .expect("post-replacement refresh");
+        let boot = core.rpc(json!({ "type": "get_bootstrap" })).await;
+        assert_eq!(boot["ok"], json!(true));
+        let entry = boot["data"]["sessions"]
+            .as_array()
+            .expect("sessions array")
+            .iter()
+            .find(|s| s["session_key"] == json!(session_key))
+            .expect("replacement session present");
+        assert_eq!(
+            entry["activity"]["discreet_error"],
+            json!(null),
+            "replacement daemon must not inherit stale probe diagnostic: {entry}"
+        );
+
+        drop(core);
+        handle1.shutdown().await;
+        handle2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn auto_reap_preserves_unconfirmed_shutdown_warning_across_clean_verification() {
+        let (tmp, core, handle, session_key) = setup_reap_test_core(
+            "0reapkeepw1",
+            Duration::from_millis(40),
+            Duration::from_secs(60),
+        )
+        .await;
+
+        handle
+            .controller()
+            .set_terminate_behavior(pt_sim::SimTerminateBehavior::Ignore);
+
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+        assert!(
+            core.idle_reap_diagnostic(&session_key)
+                .is_some_and(|d| d.contains("idle auto-reap failed")),
+            "unconfirmed shutdown failure should be recorded"
+        );
+
+        // Attach a TUI so the next sweep runs a clean all-probe verification without retrying
+        // /terminate, then wait past the idle threshold.
+        handle
+            .controller()
+            .set_tui_attachment(Some(pt_wire::TuiAttachmentSnapshot {
+                active_pid: 4242,
+                active_process_start_token: Some(99),
+                active_terminal_label: Some("ttys002".to_string()),
+                expires_at: "2099-01-01T00:00:00Z".to_string(),
+                last_seen_at: "2026-12-25T00:00:00Z".to_string(),
+                unknown_fields: BTreeMap::new(),
+            }));
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+
+        assert!(
+            core.idle_reap_diagnostic(&session_key)
+                .is_some_and(|d| d.contains("idle auto-reap failed")),
+            "clean verification probe must not wipe unconfirmed shutdown warning"
+        );
+        let boot = core.rpc(json!({ "type": "get_bootstrap" })).await;
+        assert_eq!(boot["ok"], json!(true));
+        let entry = boot["data"]["sessions"]
+            .as_array()
+            .expect("sessions array")
+            .iter()
+            .find(|s| s["session_key"] == json!(session_key))
+            .expect("session present");
+        assert!(
+            entry["activity"]["discreet_error"]
+                .as_str()
+                .is_some_and(|e| e.contains("idle auto-reap failed")),
+            "discreet_error must retain unconfirmed shutdown warning: {entry}"
+        );
+        assert!(
+            entry["archive_risk"]["at_risk_items"]
+                .as_array()
+                .is_some_and(|items| items
+                    .iter()
+                    .any(|item| item.as_str().is_some_and(|s| s.contains("shutdown unconfirmed")))),
+            "archive_risk must retain shutdown unconfirmed warning: {entry}"
+        );
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

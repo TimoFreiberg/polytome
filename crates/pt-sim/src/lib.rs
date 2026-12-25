@@ -1036,6 +1036,7 @@ struct SimState {
     pending_queued_reload: Option<SimReloadOutcome>,
     sync_summary_delay_ms: u64,
     state_delay_ms: u64,
+    tui_attachment_delay_ms: u64,
     fail_permission_monitor_gets: usize,
     fail_autodrain_gets: usize,
     tui_attachment: Option<pt_wire::TuiAttachmentSnapshot>,
@@ -1511,6 +1512,11 @@ impl SimController {
     pub fn fail_next_tui_attachment_reads(&self, count: usize) {
         let mut st = self.shared.state();
         st.fail_tui_attachment_gets = count;
+    }
+
+    /// Delays `GET /tui-attachment` responses by `delay_ms` milliseconds.
+    pub fn set_tui_attachment_delay_ms(&self, delay_ms: u64) {
+        self.shared.state().tui_attachment_delay_ms = delay_ms;
     }
 
     /// Replaces the queued inputs reported by `GET /sync` without starting a turn.
@@ -2565,6 +2571,7 @@ impl SimDaemon {
             pending_queued_reload: None,
             sync_summary_delay_ms: 0,
             state_delay_ms: 0,
+            tui_attachment_delay_ms: 0,
             fail_permission_monitor_gets: 0,
             fail_autodrain_gets: 0,
             tui_attachment: None,
@@ -3342,6 +3349,10 @@ async fn get_state(State(shared): State<Arc<SimShared>>) -> Response {
 }
 
 async fn get_tui_attachment(State(shared): State<Arc<SimShared>>) -> Response {
+    let delay_ms = shared.state().tui_attachment_delay_ms;
+    if delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
     let mut st = shared.state();
     if st.fail_tui_attachment_gets > 0 {
         st.fail_tui_attachment_gets -= 1;
