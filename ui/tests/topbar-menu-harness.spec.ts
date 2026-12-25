@@ -13,6 +13,8 @@ type MockSessionSpec = {
   key: string;
   id: string;
   title: string;
+  hostId?: string;
+  remoteHostLabel?: string | null;
   harnessType?: string | null;
   mcpServers?: McpServer[];
 };
@@ -110,11 +112,27 @@ async function setupTopbarMock(page: Page, specs: MockSessionSpec[]) {
                 is_local: true,
                 connection_state: "connected",
               },
+              ...Array.from(
+                new Map(
+                  specs
+                    .filter((s) => s.hostId && s.hostId !== "local")
+                    .map((s) => [
+                      s.hostId!,
+                      {
+                        host_id: s.hostId!,
+                        label:
+                          s.remoteHostLabel ?? s.hostId!.replace(/^ssh:/, ""),
+                        is_local: false,
+                        connection_state: "connected",
+                      },
+                    ]),
+                ).values(),
+              ),
             ],
             sessions: specs.map((s) => ({
               session_key: s.key,
-              host_id: "local",
-              remote_host_label: null,
+              host_id: s.hostId ?? "local",
+              remote_host_label: s.remoteHostLabel ?? null,
               session_id: s.id,
               project_path: "/repo/polytome",
               project_name: "polytome",
@@ -381,5 +399,138 @@ test.describe("Top-bar ••• session actions dropdown & non-Polytome harness
     await expect(pill).toBeVisible();
     await expect(pill).toHaveAttribute("data-harness-type", "claude-code");
     await expect(pill).toHaveText("claude-code harness");
+  });
+
+  test("long custom harness pill truncates and collapses to icon-only in narrow headers without hiding session title or remote host", async ({
+    page,
+  }) => {
+    const longHarness = "super-long-enterprise-custom-cli-harness-runner-v2";
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await setupTopbarMock(page, [
+      {
+        key: "ssh:build-box:s1",
+        id: "s1",
+        title: "Investigate flaky WebSocket reconnects",
+        hostId: "ssh:build-box",
+        remoteHostLabel: "build-box",
+        harnessType: longHarness,
+      },
+    ]);
+
+    const title = page.locator(".wb-bar-title");
+    const titleText = title.locator(".truncate");
+    const hostIcon = title.locator(".wb-host");
+    const pill = page.locator("[data-harness-pill]");
+    const pillLabel = pill.locator(".wb-harness-pill-label");
+
+    // Wide viewport: pill is width-capped and truncates its label while title and host stay fully visible.
+    await expect(title).toBeVisible();
+    await expect(hostIcon).toBeVisible();
+    await expect(pill).toBeVisible();
+    await expect(pillLabel).toBeVisible();
+
+    const wideMetrics = await page.evaluate(() => {
+      const titleRect = document
+        .querySelector(".wb-bar-title .truncate")!
+        .getBoundingClientRect();
+      const hostRect = document
+        .querySelector(".wb-bar-title .wb-host")!
+        .getBoundingClientRect();
+      const pillRect = document
+        .querySelector("[data-harness-pill]")!
+        .getBoundingClientRect();
+      const labelEl = document.querySelector(".wb-harness-pill-label")!;
+      return {
+        titleWidth: titleRect.width,
+        hostWidth: hostRect.width,
+        pillWidth: pillRect.width,
+        labelTruncated: labelEl.scrollWidth > labelEl.clientWidth,
+      };
+    });
+    expect(wideMetrics.hostWidth).toBeGreaterThanOrEqual(12);
+    expect(wideMetrics.titleWidth).toBeGreaterThan(100);
+    expect(wideMetrics.pillWidth).toBeLessThanOrEqual(141);
+    expect(wideMetrics.labelTruncated).toBe(true);
+
+    // Narrow viewport: pill collapses to icon-only while title and remote host stay visible and readable.
+    await page.setViewportSize({ width: 420, height: 800 });
+    await expect(pillLabel).toBeHidden();
+    await expect(pill).toBeVisible();
+    await expect(hostIcon).toBeVisible();
+    await expect(titleText).toBeVisible();
+
+    const narrowMetrics = await page.evaluate(() => {
+      const headRect = document
+        .querySelector(".wb-bar-head")!
+        .getBoundingClientRect();
+      const titleRect = document
+        .querySelector(".wb-bar-title .truncate")!
+        .getBoundingClientRect();
+      const hostRect = document
+        .querySelector(".wb-bar-title .wb-host")!
+        .getBoundingClientRect();
+      const pillRect = document
+        .querySelector("[data-harness-pill]")!
+        .getBoundingClientRect();
+      return {
+        headWidth: headRect.width,
+        titleWidth: titleRect.width,
+        hostWidth: hostRect.width,
+        pillWidth: pillRect.width,
+      };
+    });
+    expect(narrowMetrics.headWidth).toBeLessThanOrEqual(280);
+    expect(narrowMetrics.hostWidth).toBeGreaterThanOrEqual(12);
+    expect(narrowMetrics.titleWidth).toBeGreaterThan(60);
+    expect(narrowMetrics.pillWidth).toBeLessThanOrEqual(36);
+
+    // Hovering the collapsed icon-only pill still reveals the full harness name and explanation.
+    await pill.hover();
+    const tooltip = page.locator("[data-pt-tooltip]");
+    await expect(tooltip).toBeVisible();
+    await expect(tooltip).toContainText(longHarness);
+    await expect(tooltip).toContainText(/Started outside Polytome/i);
+  });
+
+  test("harness pill is keyboard-focusable via Tab, exposes accessible name, and opens tooltip on focus-visible", async ({
+    page,
+    browserName,
+  }) => {
+    await setupTopbarMock(page, [
+      {
+        key: "local:tui",
+        id: "tui",
+        title: "TUI Session",
+        harnessType: "tui",
+      },
+    ]);
+
+    const pillButton = page.getByRole("button", {
+      name: /CLI harness\.\s*Started outside Polytome \(tui\)/i,
+    });
+    await expect(pillButton).toBeVisible();
+    await expect(pillButton).toHaveAttribute("data-harness-pill", "");
+
+    // Focus the preceding ••• actions button and Tab onto the harness pill.
+    // On macOS WebKit, Option+Tab (Alt+Tab) moves keyboard focus across buttons.
+    const titleActions = page.locator("[data-session-title-actions]");
+    await titleActions.focus();
+    await page.keyboard.press(browserName === "webkit" ? "Alt+Tab" : "Tab");
+
+    await expect(pillButton).toBeFocused();
+    const isFocusVisible = await pillButton.evaluate((el) =>
+      el.matches(":focus-visible"),
+    );
+    expect(isFocusVisible).toBe(true);
+
+    // Shared TooltipHost opens .pt-tooltip with the full harness explanation.
+    const tooltip = page.locator(".pt-tooltip[data-pt-tooltip]");
+    await expect(tooltip).toBeVisible();
+    await expect(tooltip).toContainText(/Started outside Polytome \(tui\)/i);
+    await expect(tooltip).toContainText(/<agent-embed>/i);
+
+    // Escape dismisses the tooltip.
+    await page.keyboard.press("Escape");
+    await expect(tooltip).toHaveCount(0);
   });
 });

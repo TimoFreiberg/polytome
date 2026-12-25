@@ -1534,16 +1534,18 @@ export function Workbench(p: {
             </Show>
             <Show when={formatNonPolytomeHarness(p.session.harnessType)}>
               {(harness) => (
-                <span
+                <button
+                  type="button"
                   class="wb-harness-pill"
                   data-harness-pill=""
                   data-harness-type={harness().raw}
+                  data-ui-control="true"
                   title={harness().tooltip}
                   aria-label={`${harness().label}. ${harness().tooltip}`}
                 >
                   <Terminal aria-hidden="true" />
-                  <span>{harness().label}</span>
-                </span>
+                  <span class="wb-harness-pill-label">{harness().label}</span>
+                </button>
               )}
             </Show>
           </div>
