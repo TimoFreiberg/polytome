@@ -1,0 +1,93 @@
+use axum::http::{header, HeaderMap};
+use sha2::{Digest, Sha256};
+use std::{
+    path::PathBuf,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+const COOKIE: &str = "__Host-pt-device";
+const PAIR_TTL: Duration = Duration::from_secs(600);
+
+fn secret() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+fn digest(value: &str) -> String {
+    Sha256::digest(value.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub struct Devices {
+    directory: PathBuf,
+    pairing: Mutex<Option<(String, Instant)>>,
+}
+
+impl Devices {
+    pub fn new(directory: PathBuf) -> std::io::Result<(Self, String)> {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.recursive(true).create(&directory)?;
+        let token = secret();
+        let pairing = Mutex::new(Some((digest(&token), Instant::now() + PAIR_TTL)));
+        Ok((Self { directory, pairing }, token))
+    }
+
+    pub fn valid(&self, token: &str, consume: bool) -> bool {
+        let mut pair = self.pairing.lock().unwrap();
+        if !pair
+            .as_ref()
+            .is_some_and(|(hash, deadline)| Instant::now() < *deadline && *hash == digest(token))
+        {
+            return false;
+        }
+        if consume {
+            *pair = None;
+        }
+        true
+    }
+
+    // Bind credentials to this deployment even if its allowlisted user changes.
+    fn path(&self, scope: &str, token: &str) -> PathBuf {
+        self.directory.join(digest(&format!("{scope}\0{token}")))
+    }
+
+    pub async fn issue(&self, scope: &str) -> std::io::Result<String> {
+        let token = secret();
+        tokio::fs::File::create_new(self.path(scope, &token)).await?;
+        Ok(format!(
+            "{COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=31536000"
+        ))
+    }
+
+    pub async fn accepts(&self, scope: &str, headers: &HeaderMap) -> bool {
+        let mut tokens = headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';'))
+            .filter_map(|v| v.trim().split_once('='))
+            .filter_map(|(name, token)| (name == COOKIE).then_some(token));
+        let Some(token) = tokens.next() else {
+            return false;
+        };
+        tokens.next().is_none()
+            && token.len() == 64
+            && tokio::fs::metadata(self.path(scope, token))
+                .await
+                .is_ok_and(|m| m.is_file())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn expired_pairing_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let (devices, token) = Devices::new(dir.path().into()).unwrap();
+    devices.pairing.lock().unwrap().as_mut().unwrap().1 = Instant::now();
+    assert!(!devices.valid(&token, true));
+}

@@ -20,6 +20,8 @@ vi.mock("@tauri-apps/api/event", () => ({
 import {
   RpcCallError,
   connect,
+  connectionState,
+  retryReconnect,
   disposeBridge,
   isConflictRpcError,
   isQuitCancelledError,
@@ -54,10 +56,15 @@ describe("RpcCallError and error classifiers", () => {
   });
 
   it("supports positional constructor with optional httpStatus and retryable", () => {
-    const err = new RpcCallError("timeout", "Request timed out", { ms: 60000 }, {
-      httpStatus: 504,
-      retryable: true,
-    });
+    const err = new RpcCallError(
+      "timeout",
+      "Request timed out",
+      { ms: 60000 },
+      {
+        httpStatus: 504,
+        retryable: true,
+      },
+    );
 
     expect(err.code).toBe("timeout");
     expect(err.rpcMessage).toBe("Request timed out");
@@ -231,7 +238,9 @@ describe("subscribeTauriStream setup failure handling", () => {
       frames.push(frame);
     });
 
-    await expect(sub.ready).rejects.toThrow("pt_stream_subscribe failed: IPC busy");
+    await expect(sub.ready).rejects.toThrow(
+      "pt_stream_subscribe failed: IPC busy",
+    );
     expect(frames).toEqual([]);
   });
 
@@ -281,5 +290,120 @@ describe("subscribeTauriStream setup failure handling", () => {
 
     await expect(sub.ready).resolves.toBeUndefined();
     expect(frames).toEqual([]);
+  });
+});
+
+describe("remote WebSocket resume", () => {
+  class Socket {
+    static OPEN = 1;
+    static CONNECTING = 0;
+    static CLOSED = 3;
+    readyState = 0;
+    send = vi.fn();
+    close = vi.fn(() => {
+      this.readyState = 2;
+    });
+    onopen?: () => void;
+    onclose?: () => void;
+    onmessage?: (e: { data: string }) => void;
+    constructor(readonly url: URL) {
+      sockets.push(this);
+    }
+    open() {
+      this.readyState = 1;
+      this.onopen?.();
+    }
+    receive(frame: unknown) {
+      this.onmessage?.({ data: JSON.stringify(frame) });
+    }
+  }
+  const sockets: Socket[] = [];
+  function start(href = "https://phone.example.ts.net:8443/mobile") {
+    vi.useFakeTimers();
+    vi.stubGlobal("location", new URL(href));
+    vi.stubGlobal("window", new EventTarget());
+    vi.stubGlobal(
+      "document",
+      Object.assign(new EventTarget(), { visibilityState: "visible" }),
+    );
+    vi.stubGlobal("WebSocket", Socket);
+    return connect(vi.fn(), vi.fn());
+  }
+  afterEach(() => {
+    disposeBridge();
+    sockets.length = 0;
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("uses same-host WSS and accepts only the matching foreground pong", async () => {
+    const ready = start();
+    const socket = sockets[0];
+    expect(socket.url.href).toBe("wss://phone.example.ts.net:8443/api/bridge");
+    socket.open();
+    await ready;
+    window.dispatchEvent(new Event("pageshow"));
+    window.dispatchEvent(new Event("online"));
+    expect(socket.send).toHaveBeenCalledTimes(1);
+    const { ping } = JSON.parse(socket.send.mock.calls[0][0]);
+    vi.advanceTimersByTime(200);
+    socket.receive({ pong: ping });
+    expect(connectionState()).toEqual({
+      status: "connected",
+      lastUpdatedAt: Date.now(),
+    });
+    vi.advanceTimersByTime(3000);
+    expect(socket.close).not.toHaveBeenCalled();
+    window.dispatchEvent(new Event("online"));
+    socket.receive({ pong: ping });
+    vi.advanceTimersByTime(2500);
+    expect(socket.close).toHaveBeenCalledOnce();
+  });
+
+  it("rejects uncertain sends and restores only streams after a half-open timeout", async () => {
+    const ready = start();
+    const socket = sockets[0];
+    socket.open();
+    const rpc = await ready;
+    const lastUpdatedAt = connectionState().lastUpdatedAt;
+    subscribeStream("session:test", vi.fn());
+    const send = rpc({
+      type: "send_prompt",
+      session_key: "test",
+      client_draft_id: "one",
+      text: "hello",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    vi.advanceTimersByTime(2499);
+    expect(sockets).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    await expect(send).rejects.toThrow("Check session before retrying");
+    expect(connectionState()).toEqual({
+      status: "reconnecting",
+      lastUpdatedAt,
+    });
+    await expect(rpc({ type: "get_bootstrap" })).rejects.toThrow(
+      "disconnected",
+    );
+    expect(sockets).toHaveLength(2);
+    retryReconnect();
+    expect(sockets[1].close).toHaveBeenCalledOnce();
+    sockets[2].open();
+    socket.onclose?.();
+    expect(connectionState().status).toBe("connected");
+    expect(sockets[2].send.mock.calls).toEqual([
+      [JSON.stringify({ stream_sub: { id: 1, stream: "session:test" } })],
+    ]);
+    rpc.dispose();
+    window.dispatchEvent(new Event("pageshow"));
+    retryReconnect();
+    expect(connectionState().status).toBe("disconnected");
+    expect(sockets).toHaveLength(3);
+  });
+
+  it("refuses plaintext remote endpoints", async () => {
+    await expect(start("http://phone.example.ts.net/")).rejects.toThrow(
+      "HTTPS",
+    );
   });
 });

@@ -16,8 +16,9 @@ pub mod watcher;
 
 pub use config_watch::ConfigWatcherStatus;
 pub use core::{
-    CheckForUpdateHandler, Core, CoreOptions, DesktopNotificationRequest, GetUpdateStateHandler,
-    InstallUpdateHandler, QuitFallbackChoice, QuitFallbackOutcome, QuitProbeStart,
+    default_state_dir, CheckForUpdateHandler, Core, CoreOptions, DesktopNotificationRequest,
+    GetUpdateStateHandler, InstallUpdateHandler, QuitFallbackChoice, QuitFallbackOutcome,
+    QuitProbeStart,
 };
 pub use pt_bridge::{
     AppMode, BridgeEvent, RpcError, StreamFrame, UpdateStateSnapshot, UpdateStatus,

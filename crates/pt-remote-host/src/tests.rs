@@ -1,0 +1,380 @@
+use super::*;
+use futures_util::{SinkExt, StreamExt};
+use reqwest::{Client, RequestBuilder};
+use serde_json::{json, Value};
+use std::fs;
+use tokio_tungstenite::{
+    tungstenite::{client::IntoClientRequest, Error, Message},
+    MaybeTlsStream, WebSocketStream,
+};
+
+const HOST: &str = "phone.test.ts.net";
+const ORIGIN: &str = "https://phone.test.ts.net";
+const ART: &str = "https://phone.test.ts.net:8443";
+const USER: &str = "alice@example.test";
+
+fn args(root: &Path) -> Args {
+    Args {
+        port: 0,
+        artifact_port: 0,
+        public_origin: ORIGIN.into(),
+        artifact_origin: ART.into(),
+        allow_tailscale_user: USER.into(),
+        state_dir: root.join("remote"),
+        dist: root.join("dist"),
+    }
+}
+
+#[test]
+fn rejects_insecure_or_ambiguous_origins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut args = args(tmp.path());
+    for bad in [
+        "http://phone.test.ts.net",
+        "https://foo/path",
+        "https://foo@bar",
+        "https://*.test.ts.net",
+        "https://foo?x",
+        "https://foo:443",
+        ART,
+    ] {
+        args.public_origin = bad.into();
+        assert!(Policy::new(&args).is_err(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn imports_only_ssh_preferences() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("remote");
+    let file = tmp.path().join("client-store.json");
+    let settings = json!({"preferences":{"ssh_hosts":[{"alias":"build"}],"font_size_px":23},
+        "prompt_drafts":{"private":"secret"}})
+    .to_string();
+    fs::write(&file, &settings).unwrap();
+    import_hosts(tmp.path(), &state).await.unwrap();
+    assert_eq!(fs::read_to_string(file).unwrap(), settings);
+    let imported = fs::read_to_string(state.join("client-store.json")).unwrap();
+    assert!(!imported.contains("secret"));
+    let v: Value = serde_json::from_str(&imported).unwrap();
+    assert_eq!(v["preferences"]["ssh_hosts"][0]["alias"], "build");
+    assert_ne!(v["preferences"]["font_size_px"], 23);
+}
+
+struct Server {
+    client: Client,
+    addr: String,
+    sandbox: String,
+    pair: String,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+impl Server {
+    async fn start(root: &Path) -> Self {
+        let args = args(root);
+        let (policy, token) = Policy::new(&args).unwrap();
+        fs::create_dir_all(&args.dist).unwrap();
+        fs::write(args.dist.join("index.html"), "desktop").unwrap();
+        let data = root.join("data");
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("example.html"), "<h1>Isolated</h1>").unwrap();
+        let session = data.join("sessions-v1/0wsdisc01");
+        fs::create_dir_all(&session).unwrap();
+        fs::write(session.join("session.json"),json!({
+            "version":2,"session_id":"0wsdisc01","project_path":project,
+            "created_at":"2026-01-01T00:00:00Z","last_activity_at":"2026-01-01T00:00:00Z",
+            "usage_tracking":true,"first_user_activity_at":null,"last_user_message_preview":"",
+            "initial_model_name":"test-model","initial_selection":{"from_model":null,"to_model":"test-model",
+                "reasoning_effort":"medium","assignments":{},"effective_options":{},"nondefault_explicit":{},
+                "quarantined":false,"created_seq":0},"initial_facet":{"name":"default"},
+            "harness_type":"simulator","inferred_title":"fixture","parent_session_id":{"kind":"standalone"}
+        }).to_string()).unwrap();
+        fs::write(
+            args.state_dir.join("sidebar-membership.json"),
+            json!({
+                "working_order":["local:0wsdisc01"],"working_set":["local:0wsdisc01"],"archived":{}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let core = Arc::new(
+            Core::with_options(CoreOptions {
+                state_dir_override: Some(args.state_dir),
+                polytoken_data_dir_override: Some(data),
+                polytoken_config_dir_override: Some(root.join("config")),
+                polytoken_bin_override: Some("/nonexistent/polytoken".into()),
+                sandbox_host: Some(policy.sandbox(0)),
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+        );
+        let sandbox = format!("http://127.0.0.1:{}", core.sandbox_port());
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let router = app(policy, core, &args.dist);
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        Self {
+            addr,
+            sandbox,
+            task,
+            pair: format!("/pair?token={token}"),
+            client: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+        }
+    }
+
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.client
+            .request(method, format!("http://{}{path}", self.addr))
+            .header("host", HOST)
+    }
+
+    async fn pair_device(&self) -> String {
+        let post = || {
+            self.request(Method::POST, &self.pair)
+                .header("origin", ORIGIN)
+                .header("tailscale-user-login", USER)
+        };
+        let response = post().send().await.unwrap();
+        assert_eq!(response.status(), 303);
+        let cookie = response.headers()["set-cookie"].to_str().unwrap();
+        for attr in [
+            "Secure",
+            "HttpOnly",
+            "SameSite=Strict",
+            "Max-Age=",
+            "Path=/",
+        ] {
+            assert!(cookie.contains(attr));
+        }
+        assert_eq!(post().send().await.unwrap().status(), 403);
+        cookie.split(';').next().unwrap().to_owned()
+    }
+
+    async fn ws(
+        &self,
+        host: &str,
+        origin: &str,
+        login: &str,
+        cookie: &str,
+    ) -> Result<Socket, Error> {
+        let mut req = format!("ws://{}/api/bridge", self.addr)
+            .into_client_request()
+            .unwrap();
+        for (k, v) in [
+            ("host", host),
+            ("origin", origin),
+            ("tailscale-user-login", login),
+            ("cookie", cookie),
+        ] {
+            if !v.is_empty() {
+                req.headers_mut().insert(k, v.parse().unwrap());
+            }
+        }
+        tokio_tungstenite::connect_async(req).await.map(|p| p.0)
+    }
+}
+
+#[tokio::test]
+async fn two_gates_on_http_and_upgrade_and_persistent_devices() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Server::start(tmp.path()).await;
+    for login in ["", "bob"] {
+        let mut req = s.request(Method::POST, &s.pair).header("origin", ORIGIN);
+        if !login.is_empty() {
+            req = req.header("tailscale-user-login", login);
+        }
+        assert_eq!(req.send().await.unwrap().status(), 403);
+    }
+    let form = s
+        .request(Method::GET, &s.pair)
+        .header("sec-fetch-mode", "navigate")
+        .header("tailscale-user-login", USER)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(form.status(), 200);
+    assert_eq!(form.headers()["referrer-policy"], "strict-origin");
+    for (url, origin) in [(s.pair.as_str(), "null"), ("/pair?token=wrong", ORIGIN)] {
+        assert_eq!(
+            s.request(Method::POST, url)
+                .header("origin", origin)
+                .header("tailscale-user-login", USER)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    let cookie = s.pair_device().await;
+    for (host, origin, user, device) in [
+        ("other", ORIGIN, USER, cookie.as_str()),
+        (HOST, "https://phone.test.ts.net.evil", USER, &cookie),
+        (HOST, "", USER, &cookie),
+        (HOST, "null", USER, &cookie),
+        (HOST, ORIGIN, "", &cookie),
+        (HOST, ORIGIN, "bob", &cookie),
+        (HOST, ORIGIN, USER, ""),
+        (HOST, ORIGIN, USER, "__Host-pt-device=invalid"),
+    ] {
+        let mut req = s
+            .client
+            .get(format!("http://{}/mobile", s.addr))
+            .header("host", host);
+        for (k, v) in [
+            ("origin", origin),
+            ("tailscale-user-login", user),
+            ("cookie", device),
+        ] {
+            if !v.is_empty() {
+                req = req.header(k, v);
+            }
+        }
+        assert_eq!(req.send().await.unwrap().status(), 403);
+        assert!(
+            matches!(s.ws(host,origin,user,device).await,Err(Error::Http(r)) if r.status()==403)
+        );
+    }
+    let get = |s: &Server| {
+        s.request(Method::GET, "/mobile")
+            .header("sec-fetch-mode", "navigate")
+            .header("tailscale-user-login", USER)
+            .header("cookie", &cookie)
+    };
+    let response = get(&s).send().await.unwrap();
+    let csp = response.headers()["content-security-policy"]
+        .to_str()
+        .unwrap();
+    assert!(csp.contains(&format!("frame-src {ART};")));
+    assert!(csp.contains(&format!("connect-src {ORIGIN} wss://{HOST};")));
+    assert_eq!(response.text().await.unwrap(), "desktop");
+    drop(s);
+    fs::write(tmp.path().join("dist/mobile.html"), "phone").unwrap();
+    let restarted = Server::start(tmp.path()).await;
+    assert_eq!(
+        get(&restarted).send().await.unwrap().text().await.unwrap(),
+        "phone"
+    );
+    let entry = fs::read_dir(tmp.path().join("remote/devices"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_ne!(entry.file_name(), cookie.split_once('=').unwrap().1);
+    fs::remove_file(entry.path()).unwrap();
+    assert_eq!(get(&restarted).send().await.unwrap().status(), 403);
+}
+
+async fn exchange(socket: &mut Socket, msg: Value) -> Value {
+    socket
+        .send(Message::Text(msg.to_string().into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let frame = socket.next().await.unwrap().unwrap();
+            let reply: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            if reply.get("event").is_none() {
+                return reply;
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn rpc_policy_and_isolated_artifact_capability() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Server::start(tmp.path()).await;
+    let cookie = s.pair_device().await;
+    let mut ws = s.ws(HOST, ORIGIN, USER, &cookie).await.unwrap();
+    assert_eq!(
+        exchange(&mut ws, json!({"ping":42})).await,
+        json!({"pong":42})
+    );
+    for kind in [
+        "terminal_create",
+        "terminal_write",
+        "terminal_close",
+        "terminal_list",
+        "terminal_attach",
+        "terminal_resize",
+        "run_local_shell",
+        "fs_write",
+        "configure_ssh_hosts",
+        "save_preferences",
+        "confirm_quit",
+        "ack_quit_probe",
+        "check_for_update",
+        "install_update",
+        "commit_update_install",
+        "open_external_url",
+        "open_artifact_ticket",
+        "future_rpc",
+    ] {
+        let reply = exchange(
+            &mut ws,
+            json!({"id":1,"req":{"type":kind,"target":{"kind":"plugin_surface"}}}),
+        )
+        .await;
+        assert_eq!(reply["res"]["error"]["code"], "remote_forbidden", "{kind}");
+    }
+    let bootstrap = exchange(&mut ws, json!({"id":2,"req":{"type":"get_bootstrap"}})).await;
+    assert_eq!(bootstrap["res"]["ok"], true);
+    let ticket = exchange(
+        &mut ws,
+        json!({"id":3,"req":{"type":"open_artifact_ticket",
+        "session_key":"local:0wsdisc01","target":{"kind":"file","path":"example.html"}}}),
+    )
+    .await;
+    assert_eq!(ticket["res"]["ok"], true, "{ticket}");
+    let url = ticket["res"]["data"]["sandbox_url"].as_str().unwrap();
+    let path = url.strip_prefix(ART).unwrap();
+    let artifact = |host: &str, origin: &str| {
+        s.client
+            .get(format!("{}{path}", s.sandbox))
+            .header("host", host)
+            .header("origin", origin)
+            .header("tailscale-user-login", USER)
+    };
+    assert_eq!(artifact(HOST, ART).send().await.unwrap().status(), 403);
+    assert_eq!(
+        artifact(authority(ART), ORIGIN)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let load = || artifact(authority(ART), ART).send();
+    let page = load().await.unwrap();
+    let csp = page
+        .headers()
+        .get_all("content-security-policy")
+        .iter()
+        .map(|h| h.to_str().unwrap())
+        .collect::<String>();
+    assert!(csp.contains("connect-src 'none'") && csp.contains("sandbox allow-scripts"));
+    assert!(page.text().await.unwrap().contains("<h1>Isolated</h1>"));
+    let revoke = exchange(
+        &mut ws,
+        json!({"id":4,"req":{"type":"revoke_artifact_ticket","sandbox_url":url}}),
+    )
+    .await;
+    assert_eq!(revoke["res"]["ok"], true);
+    assert_eq!(load().await.unwrap().status(), 404);
+}

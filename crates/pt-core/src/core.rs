@@ -164,6 +164,8 @@ const DEFAULT_IDLE_DAEMON_REAP_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Clone)]
 pub struct CoreOptions {
     pub app_mode: AppMode,
+    /// Optional loopback port and HTTP policy for a reverse-proxied sandbox.
+    pub sandbox_host: Option<sandbox::SandboxHost>,
     pub state_dir_override: Option<PathBuf>,
     pub polytoken_data_dir_override: Option<PathBuf>,
     pub polytoken_config_dir_override: Option<PathBuf>,
@@ -269,6 +271,7 @@ impl Default for CoreOptions {
     fn default() -> Self {
         Self {
             app_mode: AppMode::Desktop,
+            sandbox_host: None,
             state_dir_override: None,
             polytoken_data_dir_override: None,
             polytoken_config_dir_override: None,
@@ -476,7 +479,8 @@ impl Core {
         store_recovery_warnings.extend(membership.recovery_warnings().iter().cloned());
         let initial_order = membership.snapshot().working_order.clone();
         let ssh_hosts = store.ssh_hosts();
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = options.sandbox_host.as_ref().map_or(0, |host| host.port);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
         let sandbox_port = listener.local_addr()?.port();
         let (events, _) = broadcast::channel(4096);
         let streams = StreamHub::new();
@@ -657,6 +661,7 @@ impl Core {
         };
         let sandbox_task = tokio::spawn(sandbox::serve(
             listener,
+            options.sandbox_host,
             sandbox::SandboxContext {
                 tickets: inner.sandbox.tickets(),
                 core: Arc::downgrade(&inner),
@@ -2649,7 +2654,7 @@ struct SessionConnection {
     tunnel: Option<LocalTunnel>,
 }
 
-fn default_state_dir() -> PathBuf {
+pub fn default_state_dir() -> PathBuf {
     home_dir()
         .join("Library")
         .join("Application Support")

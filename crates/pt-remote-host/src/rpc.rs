@@ -1,0 +1,105 @@
+use pt_core::Core;
+use serde_json::{json, Value};
+
+fn allowed(req: &Value) -> bool {
+    match req["type"].as_str().unwrap_or_default() {
+        "get_bootstrap"
+        | "list_historical_sessions"
+        | "list_projects"
+        | "check_local_path"
+        | "search_project_files"
+        | "create_session"
+        | "resume_session"
+        | "archive_session"
+        | "undo_archive_session"
+        | "subscribe_session"
+        | "unsubscribe_session"
+        | "load_older_history"
+        | "send_prompt"
+        | "dequeue_newest_prompt"
+        | "cancel_turn"
+        | "background_current_tool"
+        | "respond_interrogative"
+        | "set_facet"
+        | "set_model"
+        | "set_model_option"
+        | "set_permission_monitor"
+        | "set_title"
+        | "toggle_star"
+        | "set_session_unread"
+        | "get_effective_tools"
+        | "set_autodrain"
+        | "get_job_detail"
+        | "get_job_output"
+        | "get_job_result"
+        | "get_subagent_history"
+        | "search_session_files"
+        | "read_vfs"
+        | "read_local_image"
+        | "read_attachment"
+        | "revoke_artifact_ticket"
+        | "list_vcs_workspaces"
+        | "get_vcs_status"
+        | "get_vcs_diff"
+        | "get_vcs_file_lines"
+        | "list_feedback_artifacts"
+        | "fs_list"
+        | "fs_read"
+        | "fs_read_image"
+        | "fs_catalog"
+        | "session_evidence"
+        | "resolve_transcript_paths"
+        | "search_conversations"
+        | "get_prompt_history" => true,
+        // Plugin surfaces can proxy arbitrary methods to daemon endpoints.
+        "open_artifact_ticket" => req["target"]["kind"] == "file",
+        _ => false,
+    }
+}
+
+pub async fn dispatch(core: &Core, req: Value, origin: &str) -> Value {
+    if !allowed(&req) {
+        return json!({"ok":false,"error":{"code":"remote_forbidden",
+            "message":"This operation is unavailable on the remote host.",
+            "raw":{"type":req.get("type")},"retryable":false}});
+    }
+    let ticket = req["type"] == "open_artifact_ticket";
+    let mut res = core.rpc(req).await;
+    if ticket && res["ok"] == true {
+        let local = format!("http://127.0.0.1:{}/sandbox/", core.sandbox_port());
+        let Some(path) = res["data"]["sandbox_url"]
+            .as_str()
+            .and_then(|u| u.strip_prefix(&local))
+        else {
+            return json!({"ok":false,"error":{"code":"invalid_ticket","message":"Unexpected sandbox URL"}});
+        };
+        res["data"]["sandbox_url"] = json!(format!("{origin}/sandbox/{path}"));
+    }
+    res
+}
+
+#[cfg(test)]
+#[test]
+fn phone_operations_are_forwarded() {
+    for kind in [
+        "get_bootstrap",
+        "subscribe_session",
+        "unsubscribe_session",
+        "load_older_history",
+        "send_prompt",
+        "dequeue_newest_prompt",
+        "cancel_turn",
+        "respond_interrogative",
+        "set_model",
+        "set_model_option",
+        "set_facet",
+        "set_permission_monitor",
+        "create_session",
+        "archive_session",
+        "get_vcs_diff",
+        "fs_read",
+        "get_job_output",
+    ] {
+        assert!(allowed(&json!({"type":kind})), "{kind}");
+    }
+}

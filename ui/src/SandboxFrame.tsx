@@ -163,6 +163,10 @@ export function SandboxFrame(p: {
           !t.frame_nonce ||
           u.origin === location.origin ||
           !(
+            (location.protocol === "https:" &&
+              u.protocol === "https:" &&
+              u.pathname.startsWith("/sandbox/") &&
+              !u.username && !u.password) ||
             (u.protocol === "http:" && u.hostname === "127.0.0.1") ||
             (u.protocol === "pt-sandbox:" && u.hostname === "localhost")
           )

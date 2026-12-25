@@ -3142,6 +3142,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "pt-remote-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "futures-util",
+ "pt-bridge",
+ "pt-core",
+ "pt-headless-host",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tower-http",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "pt-sim"
 version = "0.1.0"
 dependencies = [

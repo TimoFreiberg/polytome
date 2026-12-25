@@ -396,7 +396,17 @@ pub(crate) struct SandboxContext {
     pub core: Weak<Inner>,
 }
 
-pub(crate) async fn serve(listener: tokio::net::TcpListener, context: SandboxContext) {
+#[derive(Clone)]
+pub struct SandboxHost {
+    pub port: u16,
+    pub wrap: Arc<dyn Fn(Router) -> Router + Send + Sync>,
+}
+
+pub(crate) async fn serve(
+    listener: tokio::net::TcpListener,
+    host: Option<SandboxHost>,
+    context: SandboxContext,
+) {
     let app = Router::new()
         .route(
             PLAY_PATH,
@@ -409,6 +419,10 @@ pub(crate) async fn serve(listener: tokio::net::TcpListener, context: SandboxCon
         .route("/sandbox/{ticket}", any(handle_root))
         .route("/sandbox/{ticket}/{*subpath}", any(handle_subpath))
         .with_state(context);
+    let app = match host {
+        Some(host) => (host.wrap)(app),
+        None => app,
+    };
     let _ = axum::serve(listener, app).await;
 }
 
@@ -1277,7 +1291,7 @@ mod tests {
             tickets: state.tickets(),
             core: Weak::new(),
         };
-        let handle = tokio::spawn(serve(listener, ctx));
+        let handle = tokio::spawn(serve(listener, None, ctx));
         (format!("http://127.0.0.1:{port}"), state, handle)
     }
 

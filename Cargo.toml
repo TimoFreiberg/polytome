@@ -8,6 +8,7 @@ members = [
     "crates/pt-fleet",
     "crates/pt-core",
     "crates/pt-headless-host",
+    "crates/pt-remote-host",
     "crates/pt-tauri",
 ]
 
