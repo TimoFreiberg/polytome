@@ -318,7 +318,10 @@ describe("remote WebSocket resume", () => {
     }
   }
   const sockets: Socket[] = [];
-  function start(href = "https://phone.example.ts.net:8443/mobile") {
+  function start(
+    href = "https://phone.example.ts.net:8443/mobile",
+    failure = vi.fn(),
+  ) {
     vi.useFakeTimers();
     vi.stubGlobal("location", new URL(href));
     vi.stubGlobal("window", new EventTarget());
@@ -327,7 +330,7 @@ describe("remote WebSocket resume", () => {
       Object.assign(new EventTarget(), { visibilityState: "visible" }),
     );
     vi.stubGlobal("WebSocket", Socket);
-    return connect(vi.fn(), vi.fn());
+    return connect(vi.fn(), failure);
   }
   afterEach(() => {
     disposeBridge();
@@ -405,5 +408,102 @@ describe("remote WebSocket resume", () => {
     await expect(start("http://phone.example.ts.net/")).rejects.toThrow(
       "HTTPS",
     );
+  });
+
+  it("keeps an in-flight CONNECTING socket and backoff on rapid resume events", async () => {
+    const ready = start();
+    sockets[0].open();
+    await ready;
+
+    // Trigger automatic reconnect via onclose -> backoff attempt 0 (500..600ms) -> attempt 1
+    sockets[0].onclose?.();
+    vi.advanceTimersByTime(600);
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1].readyState).toBe(Socket.CONNECTING);
+
+    // Rapid resume events while still CONNECTING must not close/replace the socket or reset backoff.
+    window.dispatchEvent(new Event("online"));
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("pageshow"));
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1].close).not.toHaveBeenCalled();
+
+    // If the in-flight socket closes, backoff continues from attempt 1 (1000..1200ms), not reset to 0.
+    sockets[1].onclose?.();
+    vi.advanceTimersByTime(999);
+    expect(sockets).toHaveLength(2);
+    vi.advanceTimersByTime(201);
+    expect(sockets).toHaveLength(3);
+  });
+
+  it("replaces a stalled CONNECTING socket after connect deadline or on explicit retryReconnect", async () => {
+    const ready = start();
+    sockets[0].open();
+    await ready;
+
+    // Disconnect and start reconnect via online event.
+    sockets[0].onclose?.();
+    window.dispatchEvent(new Event("online"));
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1].readyState).toBe(Socket.CONNECTING);
+
+    // Immediately before deadline, resume events keep the in-flight handshake.
+    vi.advanceTimersByTime(9999);
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("pageshow"));
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1].close).not.toHaveBeenCalled();
+
+    // Once the connect deadline elapses, automatic resume replaces the stalled socket.
+    vi.advanceTimersByTime(1);
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(sockets[1].close).toHaveBeenCalledOnce();
+    expect(sockets).toHaveLength(3);
+    expect(sockets[2].readyState).toBe(Socket.CONNECTING);
+
+    // Explicit retryReconnect always replaces an in-flight CONNECTING socket immediately.
+    retryReconnect();
+    expect(sockets[2].close).toHaveBeenCalledOnce();
+    expect(sockets).toHaveLength(4);
+    sockets[3].open();
+    expect(connectionState().status).toBe("connected");
+  });
+
+  it("validates standalone numeric pong frames and routes malformed or mixed pong frames to failure", async () => {
+    const failure = vi.fn();
+    const ready = start("https://phone.example.ts.net:8443/mobile", failure);
+    const socket = sockets[0];
+    socket.open();
+    await ready;
+
+    window.dispatchEvent(new Event("online"));
+    const { ping } = JSON.parse(socket.send.mock.calls[0][0]);
+
+    // Valid standalone stale pong is ignored without error and does not acknowledge the probe.
+    socket.receive({ pong: ping + 999 });
+    expect(failure).not.toHaveBeenCalled();
+
+    // Malformed pong reports through the bridge error path and does not acknowledge the probe.
+    socket.receive({ pong: "oops" });
+    expect(failure).toHaveBeenCalledTimes(1);
+    expect(failure).toHaveBeenLastCalledWith("Unknown bridge message");
+
+    // Mixed-field pong with matching id also reports an error and does not acknowledge the probe.
+    socket.receive({ pong: ping, extra: true });
+    expect(failure).toHaveBeenCalledTimes(2);
+    expect(failure).toHaveBeenLastCalledWith("Unknown bridge message");
+
+    // Because none of the above acknowledged the probe, the probe timeout still fires.
+    vi.advanceTimersByTime(2500);
+    expect(socket.close).toHaveBeenCalledOnce();
+
+    // Reconnect and verify a matching standalone numeric pong acknowledges cleanly.
+    sockets[1].open();
+    window.dispatchEvent(new Event("online"));
+    const { ping: secondPing } = JSON.parse(sockets[1].send.mock.calls[0][0]);
+    sockets[1].receive({ pong: secondPing });
+    vi.advanceTimersByTime(3000);
+    expect(sockets[1].close).not.toHaveBeenCalled();
+    expect(failure).toHaveBeenCalledTimes(2);
   });
 });

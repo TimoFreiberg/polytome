@@ -186,15 +186,20 @@ async fn pair(
     method: Method,
     Query(pair): Query<Pair>,
 ) -> Response {
-    if !policy.devices.valid(&pair.token, method == Method::POST) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
     if method != Method::POST {
+        if !policy.devices.valid(&pair.token) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
         return Html(r#"<!doctype html><meta name="viewport" content="width=device-width"><title>Pair Polytome</title><form method="post"><button>Pair this device with Polytome</button></form>"#).into_response();
     }
-    match policy.devices.issue(&policy.scope).await {
+    match policy.devices.pair(&pair.token, &policy.scope).await {
         Ok(cookie) => ([(header::SET_COOKIE, cookie)], Redirect::to("/mobile")).into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(auth::PairError::Forbidden) => StatusCode::FORBIDDEN.into_response(),
+        Err(auth::PairError::Persist) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to persist paired device credentials; retry pairing.",
+        )
+            .into_response(),
     }
 }
 

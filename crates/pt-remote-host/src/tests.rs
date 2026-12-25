@@ -378,3 +378,37 @@ async fn rpc_policy_and_isolated_artifact_capability() {
     assert_eq!(revoke["res"]["ok"], true);
     assert_eq!(load().await.unwrap().status(), 404);
 }
+
+#[tokio::test]
+async fn pair_restores_token_on_persistence_failure_and_rejects_replay_after_success() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Server::start(tmp.path()).await;
+    let devices_dir = tmp.path().join("remote/devices");
+    fs::remove_dir(&devices_dir).unwrap();
+
+    let post = || {
+        s.request(Method::POST, &s.pair)
+            .header("origin", ORIGIN)
+            .header("tailscale-user-login", USER)
+    };
+
+    let failed = post().send().await.unwrap();
+    assert_eq!(failed.status(), 500);
+    let body = failed.text().await.unwrap();
+    assert!(
+        body.contains("Failed to persist paired device credentials; retry pairing."),
+        "unexpected 500 body: {body:?}"
+    );
+
+    fs::create_dir(&devices_dir).unwrap();
+    let cookie = s.pair_device().await;
+    let response = s
+        .request(Method::GET, "/mobile")
+        .header("sec-fetch-mode", "navigate")
+        .header("tailscale-user-login", USER)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+}

@@ -167,6 +167,19 @@ export function openExternalUrl(url: string) {
   window.open(url, "_blank", "noopener,noreferrer");
 }
 const TRANSPORT_DISCONNECT_TAG = Symbol("pt.transportDisconnect");
+const CONNECT_DEADLINE_MS = 10_000;
+
+function isStandalonePongFrame(frame: unknown): frame is { pong: number } {
+  if (typeof frame !== "object" || frame === null || Array.isArray(frame)) {
+    return false;
+  }
+  const keys = Object.keys(frame);
+  if (keys.length !== 1 || keys[0] !== "pong") {
+    return false;
+  }
+  const pong = (frame as Record<string, unknown>).pong;
+  return typeof pong === "number" && Number.isFinite(pong);
+}
 
 function makeTransportDisconnectError(message: string): Error {
   const err = new Error(message);
@@ -365,6 +378,7 @@ export async function connect(
     if (token) endpoint.searchParams.set("token", token);
   }
   let ws: WebSocket | null = null;
+  let connectDeadlineAt: number | null = null;
   let disposed = false;
   let rejectInitialConnect: ((err: Error) => void) | null = null;
   let next = 1;
@@ -474,17 +488,28 @@ export async function connect(
       }
       const sock = new WebSocket(endpoint);
       ws = sock;
+      connectDeadlineAt = Date.now() + CONNECT_DEADLINE_MS;
 
       sock.onmessage = (e) => {
         if (disposed || sock !== ws) return;
         try {
           const frame = JSON.parse(e.data);
-          if (frame.pong !== undefined) {
+          if (isStandalonePongFrame(frame)) {
             if (frame.pong !== probe?.id) return;
             clearProbe();
+            setConnectionState({ status: state, lastUpdatedAt: Date.now() });
+            return;
+          }
+          if (
+            typeof frame !== "object" ||
+            frame === null ||
+            Array.isArray(frame) ||
+            Object.prototype.hasOwnProperty.call(frame, "pong")
+          ) {
+            failure("Unknown bridge message");
+            return;
           }
           setConnectionState({ status: state, lastUpdatedAt: Date.now() });
-          if (frame.pong !== undefined) return;
           if (frame.stream_id !== undefined && frame.frame) {
             const entry = streamHandlers.get(frame.stream_id);
             if (entry) {
@@ -507,6 +532,7 @@ export async function connect(
 
       sock.onopen = () => {
         if (disposed || sock !== ws) return;
+        connectDeadlineAt = null;
         const wasReconnect = hasOpenedOnce;
         hasOpenedOnce = true;
         reconnectAttempt = 0;
@@ -613,6 +639,7 @@ export async function connect(
 
   function dropSocket() {
     clearProbe();
+    connectDeadlineAt = null;
     const stale = ws;
     // Safari can keep a half-open socket in CLOSING indefinitely. Detach
     // before close so late events cannot settle calls on the replacement.
@@ -640,6 +667,13 @@ export async function connect(
 
   function onResume() {
     if (disposed || !hasOpenedOnce || probe) return;
+    if (ws?.readyState === WebSocket.CONNECTING) {
+      if (connectDeadlineAt === null || Date.now() < connectDeadlineAt) {
+        return;
+      }
+      forceReconnect();
+      return;
+    }
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       forceReconnect();
       return;
@@ -680,6 +714,7 @@ export async function connect(
     }
     const activeSock = ws;
     ws = null;
+    connectDeadlineAt = null;
     if (activeSock) {
       activeSock.onopen = null;
       activeSock.onmessage = null;

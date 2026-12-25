@@ -21,6 +21,35 @@ fn digest(value: &str) -> String {
         .collect()
 }
 
+pub enum PairError {
+    Forbidden,
+    Persist,
+}
+
+struct PairingClaim<'a> {
+    devices: &'a Devices,
+    entry: Option<(String, Instant)>,
+}
+
+impl PairingClaim<'_> {
+    fn commit(mut self) {
+        self.entry = None;
+    }
+}
+
+impl Drop for PairingClaim<'_> {
+    fn drop(&mut self) {
+        if let Some((hash, deadline)) = self.entry.take() {
+            if Instant::now() < deadline {
+                let mut pair = self.devices.pairing.lock().unwrap();
+                if pair.is_none() {
+                    *pair = Some((hash, deadline));
+                }
+            }
+        }
+    }
+}
+
 pub struct Devices {
     directory: PathBuf,
     pairing: Mutex<Option<(String, Instant)>>,
@@ -37,18 +66,25 @@ impl Devices {
         Ok((Self { directory, pairing }, token))
     }
 
-    pub fn valid(&self, token: &str, consume: bool) -> bool {
+    pub fn valid(&self, token: &str) -> bool {
+        let pair = self.pairing.lock().unwrap();
+        pair.as_ref()
+            .is_some_and(|(hash, deadline)| Instant::now() < *deadline && *hash == digest(token))
+    }
+
+    fn claim(&self, token: &str) -> Option<PairingClaim<'_>> {
         let mut pair = self.pairing.lock().unwrap();
         if !pair
             .as_ref()
             .is_some_and(|(hash, deadline)| Instant::now() < *deadline && *hash == digest(token))
         {
-            return false;
+            return None;
         }
-        if consume {
-            *pair = None;
-        }
-        true
+        let entry = pair.take();
+        Some(PairingClaim {
+            devices: self,
+            entry,
+        })
     }
 
     // Bind credentials to this deployment even if its allowlisted user changes.
@@ -56,12 +92,19 @@ impl Devices {
         self.directory.join(digest(&format!("{scope}\0{token}")))
     }
 
-    pub async fn issue(&self, scope: &str) -> std::io::Result<String> {
+    async fn issue(&self, scope: &str) -> std::io::Result<String> {
         let token = secret();
         tokio::fs::File::create_new(self.path(scope, &token)).await?;
         Ok(format!(
             "{COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=31536000"
         ))
+    }
+
+    pub async fn pair(&self, token: &str, scope: &str) -> Result<String, PairError> {
+        let claim = self.claim(token).ok_or(PairError::Forbidden)?;
+        let cookie = self.issue(scope).await.map_err(|_| PairError::Persist)?;
+        claim.commit();
+        Ok(cookie)
     }
 
     pub async fn accepts(&self, scope: &str, headers: &HeaderMap) -> bool {
@@ -84,10 +127,32 @@ impl Devices {
 }
 
 #[cfg(test)]
-#[test]
-fn expired_pairing_is_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    let (devices, token) = Devices::new(dir.path().into()).unwrap();
-    devices.pairing.lock().unwrap().as_mut().unwrap().1 = Instant::now();
-    assert!(!devices.valid(&token, true));
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_pairing_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (devices, token) = Devices::new(dir.path().into()).unwrap();
+        devices.pairing.lock().unwrap().as_mut().unwrap().1 = Instant::now();
+        assert!(!devices.valid(&token));
+        assert!(devices.claim(&token).is_none());
+    }
+
+    #[test]
+    fn claim_blocks_concurrent_use_and_restores_only_if_unexpired() {
+        let dir = tempfile::tempdir().unwrap();
+        let (devices, token) = Devices::new(dir.path().into()).unwrap();
+
+        let claim = devices.claim(&token).unwrap();
+        assert!(!devices.valid(&token));
+        assert!(devices.claim(&token).is_none());
+        drop(claim);
+        assert!(devices.valid(&token));
+
+        let mut claim = devices.claim(&token).unwrap();
+        claim.entry.as_mut().unwrap().1 = Instant::now();
+        drop(claim);
+        assert!(!devices.valid(&token));
+    }
 }
