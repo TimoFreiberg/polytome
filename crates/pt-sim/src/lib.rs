@@ -1039,6 +1039,9 @@ struct SimState {
     fail_permission_monitor_gets: usize,
     fail_autodrain_gets: usize,
     tui_attachment: Option<pt_wire::TuiAttachmentSnapshot>,
+    tui_attachment_extra_fields: BTreeMap<String, Value>,
+    sync_extra_fields: BTreeMap<String, Value>,
+    sync_turn_phase_override: Option<String>,
     fail_tui_attachment_gets: usize,
     written_record_path: Option<PathBuf>,
     companion: Option<CompanionProcess>,
@@ -1484,6 +1487,24 @@ impl SimController {
     pub fn set_tui_attachment(&self, attachment: Option<pt_wire::TuiAttachmentSnapshot>) {
         let mut st = self.shared.state();
         st.tui_attachment = attachment;
+    }
+
+    /// Injects extra/unknown top-level fields into `GET /tui-attachment` responses.
+    pub fn set_tui_attachment_extra_fields(&self, fields: BTreeMap<String, Value>) {
+        let mut st = self.shared.state();
+        st.tui_attachment_extra_fields = fields;
+    }
+
+    /// Injects extra/unknown top-level fields into `GET /sync` responses.
+    pub fn set_sync_extra_fields(&self, fields: BTreeMap<String, Value>) {
+        let mut st = self.shared.state();
+        st.sync_extra_fields = fields;
+    }
+
+    /// Overrides the `turn.phase` reported by `GET /sync` without altering `/state`.
+    pub fn set_sync_turn_phase_override(&self, phase: Option<String>) {
+        let mut st = self.shared.state();
+        st.sync_turn_phase_override = phase;
     }
 
     /// Causes the next `count` `GET /tui-attachment` reads to fail with HTTP 503.
@@ -2540,6 +2561,9 @@ impl SimDaemon {
             fail_permission_monitor_gets: 0,
             fail_autodrain_gets: 0,
             tui_attachment: None,
+            tui_attachment_extra_fields: BTreeMap::new(),
+            sync_extra_fields: BTreeMap::new(),
+            sync_turn_phase_override: None,
             fail_tui_attachment_gets: 0,
             written_record_path: None,
             companion,
@@ -3161,7 +3185,21 @@ fn build_sync_snapshot(st: &SimState) -> SessionSyncSnapshotV1 {
             usage: st.context_usage.clone(),
             unknown_fields: BTreeMap::new(),
         },
-        turn: st.turn.clone(),
+        turn: match &st.sync_turn_phase_override {
+            Some(phase) => Some(PublicTurnStateV1 {
+                generation: st.turn.as_ref().map(|t| t.generation).unwrap_or(1),
+                phase: phase.clone(),
+                cancel_requested: false,
+                prompt_id: st
+                    .turn
+                    .as_ref()
+                    .and_then(|t| t.prompt_id.clone())
+                    .or_else(|| Some("sim-sync-turn".to_string())),
+                retry: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+            None => st.turn.clone(),
+        },
         active_blocks: st.active_blocks.clone(),
         interrogatives,
         jobs,
@@ -3180,7 +3218,7 @@ fn build_sync_snapshot(st: &SimState) -> SessionSyncSnapshotV1 {
             next_page: None,
             unknown_fields: BTreeMap::new(),
         },
-        unknown_fields: BTreeMap::new(),
+        unknown_fields: st.sync_extra_fields.clone(),
     }
 }
 
@@ -3308,7 +3346,7 @@ async fn get_tui_attachment(State(shared): State<Arc<SimShared>>) -> Response {
     }
     let response = pt_wire::TuiAttachmentSnapshotResponse {
         active: st.tui_attachment.clone(),
-        unknown_fields: BTreeMap::new(),
+        unknown_fields: st.tui_attachment_extra_fields.clone(),
     };
     json_response(StatusCode::OK, &response)
 }
