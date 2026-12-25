@@ -8826,6 +8826,46 @@ summary.overview-row { display: list-item; cursor: pointer; color: var(--mut); }
   width: 12px;
   height: 12px;
 }
+.compose-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 240px;
+  height: 28px;
+  padding: 0 6px 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: calc(12px * var(--pt-font-scale, 1));
+}
+.compose-file-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.compose-file-chip-size {
+  color: var(--mut);
+  flex-shrink: 0;
+  font-size: calc(11px * var(--pt-font-scale, 1));
+}
+.compose .row button.compose-file-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--mut);
+  cursor: pointer;
+}
+.compose .row button.compose-file-chip-remove:hover {
+  background: color-mix(in srgb, var(--fg) 10%, transparent);
+  color: var(--fg);
+}
 
 .prompt-images {
   display: flex;

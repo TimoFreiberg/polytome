@@ -836,9 +836,13 @@ impl HelperManager {
                         actual,
                     }
                 }
-                HelperClientError::Protocol(ProtocolError::UnexpectedEofBeforeReady { .. }) => {
+                HelperClientError::Protocol(ProtocolError::UnexpectedEofBeforeReady {
+                    banner_preview,
+                }) => {
                     let stderr_text = stderr.snapshot();
-                    if stderr_text.contains(HELPER_MISSING_MARKER) {
+                    if stderr_text.contains(HELPER_MISSING_MARKER)
+                        || banner_preview.contains(HELPER_MISSING_MARKER)
+                    {
                         HelperConnectError::NotInstalled(host_id.to_string())
                     } else {
                         HelperConnectError::Transport {

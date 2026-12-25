@@ -237,6 +237,23 @@ export interface ReadAttachmentResponse {
   data_base64: string;
 }
 
+export interface AttachmentUploadStartResponse {
+  upload_id: string;
+  chunk_bytes: number;
+  max_bytes: number;
+}
+
+export interface AttachmentUploadChunkResponse {
+  upload_id: string;
+  bytes_received: number;
+}
+
+export interface AttachmentUploadFinishResponse {
+  rel_path: string;
+  bytes_written: number;
+  sha256: string;
+}
+
 export interface FeedbackArtifactListResponse {
   catalog_version: string;
   artifacts: Array<{
@@ -433,6 +450,10 @@ export interface BridgeResponseMap {
   read_vfs: ReadVfsResponse;
   read_local_image: ReadLocalImageResponse;
   read_attachment: ReadAttachmentResponse;
+  attachment_upload_start: AttachmentUploadStartResponse;
+  attachment_upload_chunk: AttachmentUploadChunkResponse;
+  attachment_upload_finish: AttachmentUploadFinishResponse;
+  attachment_upload_abort: AckResponse;
   open_artifact_ticket: ArtifactSandboxTicket;
   revoke_artifact_ticket: AckResponse;
   list_vcs_workspaces: string[];

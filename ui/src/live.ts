@@ -18,6 +18,14 @@ import type {
 } from "./bridge-contract";
 import type { ArchiveSessionResponse } from "./responses";
 import { formatError } from "./formatError";
+import {
+  clearPendingFileAttachments,
+  insertAttachmentRefs,
+  migratePendingFileAttachments,
+  setPendingFileAttachments,
+  uploadPendingAttachments,
+  type PendingFileAttachment,
+} from "./fileAttachments";
 
 export function shouldApplyUpdateState(
   current: UpdateStateSnapshot | null,
@@ -222,6 +230,7 @@ export interface Live extends Client {
     payload: {
       text: string;
       images: DraftImage[];
+      files?: PendingFileAttachment[];
       client_draft_id: string;
     },
   ) => Promise<{
@@ -3584,6 +3593,14 @@ export async function live(): Promise<Live> {
       pendingMigrationSources.set(realKey, { ...sourceEntry, launching: false });
       const commentsPersisted = migrateSessionCommentDrafts(draftId, realKey);
       migrateSessionBuffers(draftId, realKey);
+      const migratedFiles = migratePendingFileAttachments(draftId, realKey);
+      const filesToUpload =
+        payload.files && payload.files.length > 0
+          ? payload.files
+          : migratedFiles;
+      if (filesToUpload.length > 0) {
+        setPendingFileAttachments(realKey, filesToUpload);
+      }
       setDrafts((prev) => prev.filter((d) => d.id !== draftId));
       disposeSessionTerminal(draftId, call);
       promotedCb?.(draftId, realKey);
@@ -3612,6 +3629,42 @@ export async function live(): Promise<Live> {
         throw Error(msg);
       }
 
+      let finalPromptText = payload.text;
+      if (filesToUpload.length > 0) {
+        try {
+          const uploadedRelPaths = await uploadPendingAttachments(
+            call,
+            realKey,
+            filesToUpload,
+          );
+          finalPromptText = insertAttachmentRefs(
+            payload.text,
+            uploadedRelPaths,
+          );
+        } catch (e) {
+          const msg = "Attachment upload failed: " + formatError(e);
+          recordRejectedFirstPrompt(
+            realKey,
+            intactFirstPayload,
+            msg,
+            writeDraftStore,
+            preservedRecallStash,
+            preservedFailedPrompt,
+            false,
+          );
+          const rejectedSeq = getLatestDraftWriteSeq("prompt_drafts", realKey);
+          await finalizeDraftMigrationSource(
+            draftId,
+            realKey,
+            sourceEntry,
+            commentsPersisted,
+            true,
+            rejectedSeq,
+          );
+          throw e;
+        }
+      }
+
       let ack: {
         client_draft_id: string;
         disposition: "accepted" | "queued";
@@ -3622,7 +3675,7 @@ export async function live(): Promise<Live> {
           type: "send_prompt",
           session_key: realKey,
           client_draft_id: payload.client_draft_id,
-          text: payload.text,
+          text: finalPromptText,
           images: payload.images,
         });
         if (
@@ -3633,6 +3686,7 @@ export async function live(): Promise<Live> {
           throw Error("Unconfirmed prompt. Check the session before retrying.");
         }
         ack = res;
+        clearPendingFileAttachments(realKey);
       } catch (e) {
         const uncertain = unconfirmedAck || isTransportDisconnectError(e);
         // Preserve intact first payload (directly if empty, or alongside newer draft if user already started typing).

@@ -413,3 +413,120 @@ async fn pair_restores_token_on_persistence_failure_and_rejects_replay_after_suc
         .unwrap();
     assert_eq!(response.status(), 200);
 }
+
+#[tokio::test]
+async fn chunked_25mb_attachment_upload_succeeds_over_websocket_cap() {
+    fn encode_b64(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Server::start(tmp.path()).await;
+    let cookie = s.pair_device().await;
+    let mut ws = s.ws(HOST, ORIGIN, USER, &cookie).await.unwrap();
+
+    const MAX_25MB: u64 = 25 * 1024 * 1024;
+    let start = exchange(
+        &mut ws,
+        json!({
+            "id": 100,
+            "req": {
+                "type": "attachment_upload_start",
+                "session_key": "local:0wsdisc01",
+                "filename": "big-archive.bin",
+                "expected_bytes": MAX_25MB
+            }
+        }),
+    )
+    .await;
+    assert_eq!(start["res"]["ok"], true, "start failed: {start}");
+    let upload_id = start["res"]["data"]["upload_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let chunk_bytes = start["res"]["data"]["chunk_bytes"].as_u64().unwrap() as usize;
+    assert!(chunk_bytes > 0 && chunk_bytes <= 1024 * 1024);
+
+    let chunk_b64 = encode_b64(&vec![0x33u8; chunk_bytes]);
+    let mut sent = 0u64;
+    let mut req_id = 101u64;
+    while sent < MAX_25MB {
+        let take = ((MAX_25MB - sent) as usize).min(chunk_bytes);
+        let data = if take == chunk_bytes {
+            chunk_b64.clone()
+        } else {
+            encode_b64(&vec![0x33u8; take])
+        };
+        let reply = exchange(
+            &mut ws,
+            json!({
+                "id": req_id,
+                "req": {
+                    "type": "attachment_upload_chunk",
+                    "upload_id": &upload_id,
+                    "data_base64": data
+                }
+            }),
+        )
+        .await;
+        assert_eq!(reply["res"]["ok"], true, "chunk failed: {reply}");
+        sent += take as u64;
+        req_id += 1;
+    }
+
+    let fin = exchange(
+        &mut ws,
+        json!({
+            "id": req_id,
+            "req": {
+                "type": "attachment_upload_finish",
+                "upload_id": &upload_id
+            }
+        }),
+    )
+    .await;
+    assert_eq!(fin["res"]["ok"], true, "finish failed: {fin}");
+    assert_eq!(
+        fin["res"]["data"]["rel_path"],
+        "scratch/uploads/big-archive.bin"
+    );
+    assert_eq!(fin["res"]["data"]["bytes_written"], MAX_25MB);
+
+    // 25 MiB + 1 byte is rejected cleanly.
+    let too_big = exchange(
+        &mut ws,
+        json!({
+            "id": req_id + 1,
+            "req": {
+                "type": "attachment_upload_start",
+                "session_key": "local:0wsdisc01",
+                "filename": "oversize.bin",
+                "expected_bytes": MAX_25MB + 1
+            }
+        }),
+    )
+    .await;
+    assert_eq!(too_big["res"]["ok"], false);
+    assert_eq!(too_big["res"]["error"]["code"], "file_too_large");
+}

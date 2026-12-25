@@ -2555,6 +2555,9 @@ fn collect_scratch_files(base: &Path, current: &Path, depth: usize, out: &mut Ve
         return;
     };
     for entry in entries.flatten() {
+        if depth == 0 && entry.file_name() == "uploads" {
+            continue;
+        }
         let path = entry.path();
         if path.is_dir() {
             if depth == 0 && entry.file_name() == "uploads" {

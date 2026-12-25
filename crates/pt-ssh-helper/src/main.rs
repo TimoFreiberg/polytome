@@ -21,11 +21,11 @@ use pt_host::prompt_history::PROMPT_HISTORY_DIR_NAME;
 use pt_host::{
     read_frame, resolve_artifact_policy, resolve_subasset, write_ready_marker, ArtifactPolicyError,
     ArtifactResolutionRequest, ControlRequest, ControlResponse, Frame, FrameKind, FrameWriter,
-    FsWatcherManager, HelperEvent, HelperWireError, OutboundStreamSender, PromptHistoryStore,
-    ProtocolError, PtyManager, ResolveTranscriptOptions, StreamHub, StreamSubscription,
-    SubassetError, WriteQueueError, BULK_CHUNK_BYTES, DEFAULT_STREAM_WINDOW_BYTES,
-    HELPER_PROTOCOL_VERSION, MAX_ARTIFACT_BYTES, MAX_FRAME_BYTES, MAX_IN_FLIGHT_REQUESTS,
-    STREAM_WINDOW_LOW_WATER,
+    FsWatcherManager, HelperEvent, HelperWireError, LocalAttachmentWriter, OutboundStreamSender,
+    PromptHistoryStore, ProtocolError, PtyManager, ResolveTranscriptOptions, StreamHub,
+    StreamSubscription, SubassetError, WriteQueueError, BULK_CHUNK_BYTES,
+    DEFAULT_STREAM_WINDOW_BYTES, HELPER_PROTOCOL_VERSION, MAX_ARTIFACT_BYTES, MAX_FRAME_BYTES,
+    MAX_IN_FLIGHT_REQUESTS, STREAM_WINDOW_LOW_WATER,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, BufReader};
@@ -530,7 +530,8 @@ async fn handle_inbound_frame(state: &Arc<ServerState>, frame: Frame) {
             }
 
             let pre_registered_rx = match &req {
-                ControlRequest::BulkUploadStart { stream_id, .. } => {
+                ControlRequest::BulkUploadStart { stream_id, .. }
+                | ControlRequest::UploadAttachmentStart { stream_id, .. } => {
                     Some((*stream_id, state.register_inbound_stream(*stream_id)))
                 }
                 _ => None,
@@ -1601,6 +1602,136 @@ async fn dispatch_request(
                 stream_id,
                 initial_window: DEFAULT_STREAM_WINDOW_BYTES,
             }))
+        }
+        ControlRequest::UploadAttachmentStart {
+            stream_id,
+            session_dir,
+            filename,
+            expected_bytes,
+        } => {
+            let mut rx = match pre_registered_rx {
+                Some((id, rx)) if id == stream_id => rx,
+                _ => state.register_inbound_stream(stream_id),
+            };
+            let writer_slot: Arc<Mutex<Option<LocalAttachmentWriter>>> = Arc::new(Mutex::new(None));
+            let create_session_dir = PathBuf::from(session_dir);
+            let create_filename = filename;
+            let create_slot = Arc::clone(&writer_slot);
+            let create_res = tokio::task::spawn_blocking(move || {
+                let writer =
+                    LocalAttachmentWriter::create(&create_session_dir, &create_filename, expected_bytes)?;
+                *create_slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(writer);
+                Ok::<_, pt_host::AttachmentUploadError>(())
+            })
+            .await
+            .map_err(|err| HelperWireError::Internal {
+                message: err.to_string(),
+            })?;
+            if let Err(err) = create_res {
+                state.unregister_inbound_stream(stream_id);
+                return Err(err.into());
+            }
+
+            let mut consumed_since_credit: u32 = 0;
+            loop {
+                match rx.recv().await {
+                    Some(InboundStreamEvent::Data(bytes)) => {
+                        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                        let write_slot = Arc::clone(&writer_slot);
+                        let write_res = tokio::task::spawn_blocking(move || {
+                            let mut guard = write_slot
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let writer = guard.as_mut().ok_or_else(|| {
+                                pt_host::AttachmentUploadError::Io(std::io::Error::other(
+                                    "attachment writer missing",
+                                ))
+                            })?;
+                            writer.write_chunk(&bytes)
+                        })
+                        .await
+                        .map_err(|err| HelperWireError::Internal {
+                            message: err.to_string(),
+                        })?;
+                        if let Err(err) = write_res {
+                            state.unregister_inbound_stream(stream_id);
+                            writer_slot
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .take();
+                            let _ = state.writer.queue_cancel_stream(stream_id);
+                            return Err(err.into());
+                        }
+                        consumed_since_credit = consumed_since_credit.saturating_add(len);
+                        if consumed_since_credit >= STREAM_WINDOW_LOW_WATER {
+                            let credit = consumed_since_credit;
+                            consumed_since_credit = 0;
+                            state
+                                .writer
+                                .queue_window_update(stream_id, credit)
+                                .map_err(|err| {
+                                    state.unregister_inbound_stream(stream_id);
+                                    writer_slot
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                        .take();
+                                    HelperWireError::Io {
+                                        message: format!(
+                                            "failed to queue flow-control window update: {err}"
+                                        ),
+                                    }
+                                })?;
+                        }
+                    }
+                    Some(InboundStreamEvent::End) => {
+                        state.unregister_inbound_stream(stream_id);
+                        let finish_slot = Arc::clone(&writer_slot);
+                        let result = tokio::task::spawn_blocking(move || {
+                            let writer = finish_slot
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .take()
+                                .ok_or_else(|| {
+                                    pt_host::AttachmentUploadError::Io(std::io::Error::other(
+                                        "attachment writer missing",
+                                    ))
+                                })?;
+                            writer.finish()
+                        })
+                        .await
+                        .map_err(|err| HelperWireError::Internal {
+                            message: err.to_string(),
+                        })??;
+                        return Ok(RequestOutcome::ok(
+                            ControlResponse::UploadAttachmentComplete {
+                                rel_path: result.rel_path,
+                                bytes_written: result.bytes_written,
+                                sha256: result.sha256,
+                            },
+                        ));
+                    }
+                    Some(InboundStreamEvent::Error(err)) => {
+                        state.unregister_inbound_stream(stream_id);
+                        writer_slot
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take();
+                        return Err(err);
+                    }
+                    Some(InboundStreamEvent::Cancelled) | None => {
+                        state.unregister_inbound_stream(stream_id);
+                        writer_slot
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take();
+                        return Err(HelperWireError::Cancelled {
+                            message: format!("attachment upload stream {stream_id} cancelled"),
+                        });
+                    }
+                }
+            }
         }
         other => Err(HelperWireError::Unsupported {
             message: format!("helper operation not implemented in this slice: {other:?}"),

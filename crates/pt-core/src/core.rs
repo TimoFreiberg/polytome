@@ -12,7 +12,8 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use pt_bridge::{
     AckQuitProbeResponse, AckResponse, ArchiveRejectReason, ArchiveRiskSummary, ArchiveSessionResponse,
     ArchiveStopOutcome, ArchivedSessionEntry, ArtifactEntry, ArtifactSandboxTicket,
-    ArtifactTicketTarget, BackgroundCurrentToolResponse, BootstrapSnapshot, BridgeEvent,
+    ArtifactTicketTarget, AttachmentUploadChunkResponse, AttachmentUploadFinishResponse,
+    AttachmentUploadStartResponse, BackgroundCurrentToolResponse, BootstrapSnapshot, BridgeEvent,
     BridgeRequest, CheckLocalPathResponse, ClearSessionNotificationsResponse,
     ConfigureSshHostsResponse,
     CreateOrResumeSessionResponse, DequeueNewestPromptResponse, DequeuedInputPayload,
@@ -68,7 +69,12 @@ use pt_host::prompt_history::PromptHistoryStore;
 use pt_host::pty::{PtyError, PtyManager};
 use pt_host::stream_hub::{StreamHub, StreamSubscription};
 use pt_host::watcher::{FsWatcherManager, WatcherError};
-use pt_host::{HelperClient, RemoteHostFs};
+use pt_host::{
+    AttachmentUploadError, ControlRequest, ControlResponse, HelperClient, HelperClientError,
+    HelperWireError, InFlightRequest, LocalAttachmentWriter, OutboundStreamSender, RemoteHostFs,
+    BRIDGE_UPLOAD_CHUNK_BYTES, BULK_CHUNK_BYTES, DEFAULT_STREAM_WINDOW_BYTES,
+    MAX_ATTACHMENT_UPLOAD_BYTES, MAX_BRIDGE_UPLOAD_CHUNK_BYTES,
+};
 
 use crate::config_watch::{
     AutoReloadCoordinator, ConfigWatcherStatus, EpochVerifyResult, ManagedDaemonInstance,
@@ -77,7 +83,8 @@ use crate::config_watch::{
 
 use crate::evidence::merge_reopened_evidence;
 use crate::helper_manager::{
-    HelperManager, RemoteArtifactError, RemoteArtifactReadRequest, RemoteExportError,
+    HelperConnectError, HelperManager, RemoteArtifactError, RemoteArtifactReadRequest,
+    RemoteExportError,
 };
 use crate::sandbox::{
     self, FilePayload, RemoteArtifactPayload, SandboxState, TicketState, TicketTarget,
@@ -558,6 +565,7 @@ impl Core {
             watcher,
             search,
             prompt_history,
+            uploads: AsyncMutex::new(HashMap::new()),
             fleet: AsyncMutex::new(FleetState {
                 order: initial_order,
                 sessions: HashMap::new(),
@@ -1305,6 +1313,7 @@ pub(crate) struct Inner {
     watcher: Arc<FsWatcherManager>,
     search: Arc<ConversationSearchIndex>,
     prompt_history: PromptHistoryStore,
+    uploads: AsyncMutex<HashMap<String, ActiveAttachmentUpload>>,
     fleet: AsyncMutex<FleetState>,
     subscriptions: StdMutex<SubscriptionTable>,
     evidence_sync_errors: StdMutex<HashMap<String, String>>,
@@ -1372,6 +1381,89 @@ pub(crate) struct Inner {
     last_badge_count: StdMutex<Option<usize>>,
     sleep_inhibitor: StdMutex<SleepInhibitor>,
     external_launcher: StdMutex<Option<ExternalLauncher>>,
+}
+
+enum ActiveAttachmentUpload {
+    Local {
+        writer: LocalAttachmentWriter,
+    },
+    Remote {
+        sender: OutboundStreamSender,
+        request: InFlightRequest,
+        bytes_sent: u64,
+        expected_bytes: Option<u64>,
+    },
+}
+
+fn attachment_upload_error_to_rpc(err: AttachmentUploadError) -> RpcError {
+    match err {
+        AttachmentUploadError::InvalidPath(msg) => rpc_error("invalid_path", msg),
+        AttachmentUploadError::PathOutsideRoot(msg) => rpc_error("path_outside_root", msg),
+        AttachmentUploadError::NotFound(msg) => rpc_error("not_found", msg),
+        AttachmentUploadError::FileTooLarge { size, max_bytes } => rpc_error(
+            "file_too_large",
+            format!("attachment size {size} exceeds limit of {max_bytes} bytes"),
+        ),
+        AttachmentUploadError::SizeMismatch { expected, actual } => rpc_error(
+            "size_mismatch",
+            format!("attachment size mismatch: expected {expected} bytes, received {actual}"),
+        ),
+        AttachmentUploadError::Io(io_err) => rpc_error("io_error", io_err.to_string()),
+    }
+}
+
+fn helper_connect_error_to_upload_rpc(err: HelperConnectError) -> RpcError {
+    match err {
+        HelperConnectError::UnconfiguredHost(host)
+        | HelperConnectError::NotInstalled(host)
+        | HelperConnectError::UnsupportedTransport(host) => rpc_error(
+            "unsupported_remote",
+            format!("Install the SSH helper on {host} to upload file attachments."),
+        ),
+        HelperConnectError::ProtocolMismatch {
+            host_id,
+            expected,
+            actual,
+        } => rpc_error(
+            "unsupported_remote",
+            format!(
+                "Update the SSH helper on {host_id} (protocol v{actual}, requires v{expected}) to upload file attachments."
+            ),
+        ),
+        HelperConnectError::Transport { host_id, message } => rpc_error(
+            "io_error",
+            format!("SSH helper transport error on {host_id}: {message}"),
+        ),
+    }
+}
+
+fn helper_client_error_to_upload_rpc(err: HelperClientError) -> RpcError {
+    match err {
+        HelperClientError::Remote(wire) => match wire {
+            HelperWireError::InvalidPath { message } => rpc_error("invalid_path", message),
+            HelperWireError::PathOutsideRoot { message } => {
+                rpc_error("path_outside_root", message)
+            }
+            HelperWireError::NotFound { message } => rpc_error("not_found", message),
+            HelperWireError::FileTooLarge { message, .. } => rpc_error("file_too_large", message),
+            HelperWireError::Unsupported { message } => rpc_error("unsupported_remote", message),
+            HelperWireError::ProtocolError { message } => rpc_error("size_mismatch", message),
+            HelperWireError::PermissionDenied { message } => {
+                rpc_error("permission_denied", message)
+            }
+            HelperWireError::Cancelled { message } => rpc_error("upload_cancelled", message),
+            other => rpc_error("io_error", other.to_string()),
+        },
+        HelperClientError::ProtocolMismatch { expected, actual } => rpc_error(
+            "unsupported_remote",
+            format!("SSH helper protocol mismatch (expected v{expected}, got v{actual})"),
+        ),
+        HelperClientError::Disconnected => {
+            rpc_error("io_error", "SSH helper connection closed during upload")
+        }
+        HelperClientError::Cancelled => rpc_error("upload_cancelled", "attachment upload cancelled"),
+        other => rpc_error("io_error", other.to_string()),
+    }
 }
 
 impl Inner {
@@ -10113,6 +10205,265 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .await
                 .map_err(client_error_to_rpc)?;
             encode(response)
+        }
+        BridgeRequest::AttachmentUploadStart {
+            session_key,
+            filename,
+            expected_bytes,
+        } => {
+            pt_host::sanitize_upload_filename(&filename)
+                .map_err(attachment_upload_error_to_rpc)?;
+            if let Some(expected) = expected_bytes {
+                if expected > MAX_ATTACHMENT_UPLOAD_BYTES {
+                    return Err(attachment_upload_error_to_rpc(
+                        AttachmentUploadError::FileTooLarge {
+                            size: expected,
+                            max_bytes: MAX_ATTACHMENT_UPLOAD_BYTES,
+                        },
+                    ));
+                }
+            }
+            let (host_id, session_id, local_session_dir) = {
+                let fleet = inner.fleet.lock().await;
+                let runtime = fleet.sessions.get(&session_key).ok_or_else(|| {
+                    rpc_error(
+                        "session_not_found",
+                        format!("unknown session: {session_key}"),
+                    )
+                })?;
+                (
+                    runtime.summary.host_id.clone(),
+                    runtime.summary.session_id.clone(),
+                    runtime.session_dir.clone(),
+                )
+            };
+
+            let upload = if host_id == "local" {
+                let session_dir = local_session_dir.unwrap_or_else(|| {
+                    inner
+                        .polytoken_data_dir
+                        .join("sessions-v1")
+                        .join(&session_id)
+                });
+                let fname = filename.clone();
+                let writer = tokio::task::spawn_blocking(move || {
+                    LocalAttachmentWriter::create(&session_dir, &fname, expected_bytes)
+                })
+                .await
+                .map_err(|err| rpc_error("internal_error", err.to_string()))?
+                .map_err(attachment_upload_error_to_rpc)?;
+                ActiveAttachmentUpload::Local { writer }
+            } else if let Some(alias) = host_id.strip_prefix("ssh:") {
+                let config = ssh_config(inner, alias).await.map_err(|_| {
+                    rpc_error(
+                        "unsupported_remote",
+                        format!("Install the SSH helper on {host_id} to upload file attachments."),
+                    )
+                })?;
+                let client = inner
+                    .helpers
+                    .get_or_connect(&host_id, Some(&config))
+                    .await
+                    .map_err(helper_connect_error_to_upload_rpc)?;
+                let data_path = config
+                    .data_path
+                    .as_deref()
+                    .unwrap_or("~/.local/share/polytoken")
+                    .trim_end_matches('/');
+                let remote_session_dir = format!("{data_path}/sessions-v1/{session_id}");
+                let stream_id = client.allocate_stream_id();
+                let request = client
+                    .start_request(ControlRequest::UploadAttachmentStart {
+                        stream_id,
+                        session_dir: remote_session_dir,
+                        filename,
+                        expected_bytes,
+                    })
+                    .await
+                    .map_err(helper_client_error_to_upload_rpc)?;
+                let sender = client
+                    .open_outbound_stream(stream_id, DEFAULT_STREAM_WINDOW_BYTES, BULK_CHUNK_BYTES)
+                    .map_err(helper_client_error_to_upload_rpc)?;
+                ActiveAttachmentUpload::Remote {
+                    sender,
+                    request,
+                    bytes_sent: 0,
+                    expected_bytes,
+                }
+            } else {
+                return Err(rpc_error(
+                    "invalid_host",
+                    format!("unsupported host_id: {host_id}"),
+                ));
+            };
+
+            let upload_id = uuid::Uuid::new_v4().to_string();
+            inner.uploads.lock().await.insert(upload_id.clone(), upload);
+            encode(AttachmentUploadStartResponse {
+                upload_id,
+                chunk_bytes: BRIDGE_UPLOAD_CHUNK_BYTES,
+                max_bytes: MAX_ATTACHMENT_UPLOAD_BYTES,
+            })
+        }
+        BridgeRequest::AttachmentUploadChunk {
+            upload_id,
+            data_base64,
+        } => {
+            let bytes = BASE64
+                .decode(&data_base64)
+                .map_err(|err| rpc_error("invalid_argument", format!("invalid base64: {err}")))?;
+            if bytes.len() > MAX_BRIDGE_UPLOAD_CHUNK_BYTES {
+                return Err(rpc_error(
+                    "invalid_argument",
+                    format!(
+                        "upload chunk length {} exceeds maximum {} bytes",
+                        bytes.len(),
+                        MAX_BRIDGE_UPLOAD_CHUNK_BYTES
+                    ),
+                ));
+            }
+
+            let upload = inner.uploads.lock().await.remove(&upload_id).ok_or_else(|| {
+                rpc_error("not_found", format!("unknown upload_id: {upload_id}"))
+            })?;
+
+            match upload {
+                ActiveAttachmentUpload::Local { mut writer } => {
+                    let write_res = tokio::task::spawn_blocking(move || {
+                        writer.write_chunk(&bytes).map(|()| writer)
+                    })
+                    .await
+                    .map_err(|err| rpc_error("internal_error", err.to_string()))?;
+                    match write_res {
+                        Ok(writer) => {
+                            let bytes_received = writer.bytes_written();
+                            inner
+                                .uploads
+                                .lock()
+                                .await
+                                .insert(upload_id.clone(), ActiveAttachmentUpload::Local { writer });
+                            encode(AttachmentUploadChunkResponse {
+                                upload_id,
+                                bytes_received,
+                            })
+                        }
+                        Err(err) => Err(attachment_upload_error_to_rpc(err)),
+                    }
+                }
+                ActiveAttachmentUpload::Remote {
+                    mut sender,
+                    request,
+                    mut bytes_sent,
+                    expected_bytes,
+                } => {
+                    let next_total = bytes_sent.saturating_add(bytes.len() as u64);
+                    if next_total > MAX_ATTACHMENT_UPLOAD_BYTES {
+                        let _ = request.cancel().await;
+                        let _ = tokio::time::timeout(Duration::from_millis(500), request.wait()).await;
+                        return Err(attachment_upload_error_to_rpc(
+                            AttachmentUploadError::FileTooLarge {
+                                size: next_total,
+                                max_bytes: MAX_ATTACHMENT_UPLOAD_BYTES,
+                            },
+                        ));
+                    }
+                    if let Some(expected) = expected_bytes {
+                        if next_total > expected {
+                            let _ = request.cancel().await;
+                            let _ = tokio::time::timeout(Duration::from_millis(500), request.wait()).await;
+                            return Err(attachment_upload_error_to_rpc(
+                                AttachmentUploadError::SizeMismatch {
+                                    expected,
+                                    actual: next_total,
+                                },
+                            ));
+                        }
+                    }
+                    if let Err(send_err) = sender.send_bytes(&bytes).await {
+                        // Prefer the helper's structured ControlError (e.g. FileTooLarge,
+                        // PathOutsideRoot, NotFound) if it already rejected the stream.
+                        if let Ok(Err(remote_err)) =
+                            tokio::time::timeout(Duration::from_secs(2), request.wait()).await
+                        {
+                            return Err(helper_client_error_to_upload_rpc(remote_err));
+                        }
+                        return Err(helper_client_error_to_upload_rpc(send_err.into()));
+                    }
+                    bytes_sent = next_total;
+                    inner.uploads.lock().await.insert(
+                        upload_id.clone(),
+                        ActiveAttachmentUpload::Remote {
+                            sender,
+                            request,
+                            bytes_sent,
+                            expected_bytes,
+                        },
+                    );
+                    encode(AttachmentUploadChunkResponse {
+                        upload_id,
+                        bytes_received: bytes_sent,
+                    })
+                }
+            }
+        }
+        BridgeRequest::AttachmentUploadFinish { upload_id } => {
+            let upload = inner.uploads.lock().await.remove(&upload_id).ok_or_else(|| {
+                rpc_error("not_found", format!("unknown upload_id: {upload_id}"))
+            })?;
+
+            match upload {
+                ActiveAttachmentUpload::Local { writer } => {
+                    let res = tokio::task::spawn_blocking(move || writer.finish())
+                        .await
+                        .map_err(|err| rpc_error("internal_error", err.to_string()))?
+                        .map_err(attachment_upload_error_to_rpc)?;
+                    encode(AttachmentUploadFinishResponse {
+                        rel_path: res.rel_path,
+                        bytes_written: res.bytes_written,
+                        sha256: res.sha256,
+                    })
+                }
+                ActiveAttachmentUpload::Remote {
+                    sender, request, ..
+                } => {
+                    if let Err(err) = sender.finish(Vec::new()) {
+                        if let Ok(Err(remote_err)) =
+                            tokio::time::timeout(Duration::from_secs(2), request.wait()).await
+                        {
+                            return Err(helper_client_error_to_upload_rpc(remote_err));
+                        }
+                        return Err(helper_client_error_to_upload_rpc(err.into()));
+                    }
+                    let resp = request
+                        .wait()
+                        .await
+                        .map_err(helper_client_error_to_upload_rpc)?;
+                    match resp {
+                        ControlResponse::UploadAttachmentComplete {
+                            rel_path,
+                            bytes_written,
+                            sha256,
+                        } => encode(AttachmentUploadFinishResponse {
+                            rel_path,
+                            bytes_written,
+                            sha256,
+                        }),
+                        other => Err(rpc_error(
+                            "protocol_error",
+                            format!("unexpected helper response for attachment upload: {other:?}"),
+                        )),
+                    }
+                }
+            }
+        }
+        BridgeRequest::AttachmentUploadAbort { upload_id } => {
+            if let Some(upload) = inner.uploads.lock().await.remove(&upload_id) {
+                if let ActiveAttachmentUpload::Remote { request, .. } = upload {
+                    let _ = request.cancel().await;
+                    let _ = tokio::time::timeout(Duration::from_millis(500), request.wait()).await;
+                }
+            }
+            encode(AckResponse::default())
         }
         BridgeRequest::OpenArtifactTicket {
             session_key,
@@ -28742,6 +29093,477 @@ mod tests {
             0,
             "recheck_ssh_helper must be strictly read-only and never spawn an install stream"
         );
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn chunked_attachment_upload_local_and_ssh_boundary_unique_traversal_and_missing_helper() {
+        use pt_fleet::{BoxFuture, SshExecStream, SshOutput, SshRunner, TunnelStream};
+        use pt_host::{
+            read_frame, write_ready_marker, ControlRequest, ControlResponse, Frame, FrameKind,
+            FrameWriter, HelperWireError, LocalAttachmentWriter, HELPER_PROTOCOL_VERSION,
+            MAX_FRAME_BYTES, STREAM_WINDOW_LOW_WATER,
+        };
+        use tokio::io::BufReader;
+
+        /// In-process SSH runner that serves `UploadAttachmentStart` using `pt-host`'s
+        /// `LocalAttachmentWriter` on `devbox` and reports `PT-SSH-HELPER-MISSING` on `nohelper`.
+        struct InProcessAttachmentHelperRunner {
+            remote_home: PathBuf,
+        }
+
+        impl SshRunner for InProcessAttachmentHelperRunner {
+            fn run_command<'a>(
+                &'a self,
+                _alias: &'a str,
+                _remote_script: &'a str,
+            ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+                Box::pin(async {
+                    Ok(SshOutput {
+                        status: Some(0),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    })
+                })
+            }
+
+            fn open_tunnel<'a>(
+                &'a self,
+                _alias: &'a str,
+                _remote_port: u16,
+            ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+                Box::pin(async { Err(FleetError::Ssh("unused".to_string())) })
+            }
+
+            fn spawn_exec_stream<'a>(
+                &'a self,
+                alias: &'a str,
+                _remote_script: &'a str,
+            ) -> BoxFuture<'a, Result<SshExecStream, FleetError>> {
+                let alias = alias.to_string();
+                let remote_home = self.remote_home.clone();
+                Box::pin(async move {
+                    let (client_read, mut server_write) = tokio::io::duplex(512 * 1024);
+                    let (server_read, client_write) = tokio::io::duplex(512 * 1024);
+
+                    if alias == "nohelper" {
+                        tokio::spawn(async move {
+                            use tokio::io::AsyncWriteExt;
+                            let _ = server_write.write_all(b"PT-SSH-HELPER-MISSING\n").await;
+                            let _ = server_write.flush().await;
+                        });
+                        return Ok(SshExecStream::from_parts(
+                            Box::new(client_read),
+                            Box::new(client_write),
+                        ));
+                    }
+
+                    tokio::spawn(async move {
+                        let _ = write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION).await;
+                        let (writer, _wh) = FrameWriter::spawn(server_write, MAX_FRAME_BYTES);
+                        let mut stdin = BufReader::new(server_read);
+                        let mut active_streams: HashMap<
+                            u64,
+                            (u64, LocalAttachmentWriter, u32),
+                        > = HashMap::new();
+
+                        while let Ok(Some(frame)) = read_frame(&mut stdin, MAX_FRAME_BYTES).await {
+                            match frame.kind {
+                                FrameKind::ControlRequest => {
+                                    let req_id = frame.id;
+                                    let Ok(req) =
+                                        serde_json::from_slice::<ControlRequest>(&frame.payload)
+                                    else {
+                                        continue;
+                                    };
+                                    match req {
+                                        ControlRequest::Hello { .. } => {
+                                            let resp = ControlResponse::Hello {
+                                                protocol_version: HELPER_PROTOCOL_VERSION,
+                                                pid: std::process::id(),
+                                                os: std::env::consts::OS.to_string(),
+                                                arch: std::env::consts::ARCH.to_string(),
+                                                home_dir: Some(
+                                                    remote_home.to_string_lossy().into_owned(),
+                                                ),
+                                                config_root: None,
+                                            };
+                                            if let Ok(f) = Frame::json(
+                                                FrameKind::ControlResponse,
+                                                req_id,
+                                                &resp,
+                                            ) {
+                                                let _ = writer.send_high(f).await;
+                                            }
+                                        }
+                                        ControlRequest::UploadAttachmentStart {
+                                            stream_id,
+                                            session_dir,
+                                            filename,
+                                            expected_bytes,
+                                        } => {
+                                            let resolved =
+                                                if let Some(rest) = session_dir.strip_prefix("~/") {
+                                                    remote_home.join(rest)
+                                                } else {
+                                                    PathBuf::from(session_dir)
+                                                };
+                                            match LocalAttachmentWriter::create(
+                                                &resolved,
+                                                &filename,
+                                                expected_bytes,
+                                            ) {
+                                                Ok(w) => {
+                                                    active_streams
+                                                        .insert(stream_id, (req_id, w, 0));
+                                                }
+                                                Err(err) => {
+                                                    let wire_err = HelperWireError::from(err);
+                                                    if let Ok(f) = Frame::json(
+                                                        FrameKind::ControlError,
+                                                        req_id,
+                                                        &wire_err,
+                                                    ) {
+                                                        let _ = writer.send_high(f).await;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                FrameKind::StreamData => {
+                                    if let Some((req_id, w, credit)) =
+                                        active_streams.get_mut(&frame.id)
+                                    {
+                                        let len = frame.payload.len() as u32;
+                                        match w.write_chunk(&frame.payload) {
+                                            Ok(()) => {
+                                                *credit = credit.saturating_add(len);
+                                                if *credit >= STREAM_WINDOW_LOW_WATER {
+                                                    let delta = *credit;
+                                                    *credit = 0;
+                                                    let _ =
+                                                        writer.queue_window_update(frame.id, delta);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let rid = *req_id;
+                                                active_streams.remove(&frame.id);
+                                                let wire_err = HelperWireError::from(err);
+                                                let _ = writer.queue_cancel_stream(frame.id);
+                                                if let Ok(f) = Frame::json(
+                                                    FrameKind::ControlError,
+                                                    rid,
+                                                    &wire_err,
+                                                ) {
+                                                    let _ = writer.send_high(f).await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                FrameKind::StreamEnd => {
+                                    if let Some((req_id, w, _)) = active_streams.remove(&frame.id) {
+                                        match w.finish() {
+                                            Ok(res) => {
+                                                let resp =
+                                                    ControlResponse::UploadAttachmentComplete {
+                                                        rel_path: res.rel_path,
+                                                        bytes_written: res.bytes_written,
+                                                        sha256: res.sha256,
+                                                    };
+                                                if let Ok(f) = Frame::json(
+                                                    FrameKind::ControlResponse,
+                                                    req_id,
+                                                    &resp,
+                                                ) {
+                                                    let _ = writer.send_high(f).await;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let wire_err = HelperWireError::from(err);
+                                                if let Ok(f) = Frame::json(
+                                                    FrameKind::ControlError,
+                                                    req_id,
+                                                    &wire_err,
+                                                ) {
+                                                    let _ = writer.send_high(f).await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                FrameKind::CancelRequest => {
+                                    active_streams.retain(|_, (rid, _, _)| *rid != frame.id);
+                                    let wire_err = HelperWireError::Cancelled {
+                                        message: format!("request {} cancelled", frame.id),
+                                    };
+                                    if let Ok(f) = Frame::json(
+                                        FrameKind::ControlError,
+                                        frame.id,
+                                        &wire_err,
+                                    ) {
+                                        let _ = writer.send_high(f).await;
+                                    }
+                                }
+                                FrameKind::CancelStream => {
+                                    active_streams.remove(&frame.id);
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+
+                    Ok(SshExecStream::from_parts(
+                        Box::new(client_read),
+                        Box::new(client_write),
+                    ))
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-h9-attachments-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = tmp.join("state");
+        let local_data_dir = tmp.join("local-data");
+        let local_session_dir = local_data_dir.join("sessions-v1/local-s1");
+        let remote_home = tmp.join("remote-home");
+        let remote_session_dir = remote_home.join(".local/share/polytoken/sessions-v1/remote-s1");
+        for dir in [&state_dir, &local_session_dir, &remote_session_dir] {
+            std::fs::create_dir_all(dir).expect("create test dir");
+        }
+
+        let core = Core::with_ssh_runner(
+            CoreOptions {
+                state_dir_override: Some(state_dir),
+                polytoken_data_dir_override: Some(local_data_dir),
+                ..CoreOptions::default()
+            },
+            Arc::new(InProcessAttachmentHelperRunner {
+                remote_home: remote_home.clone(),
+            }),
+        )
+        .await
+        .expect("core");
+
+        // Register local, SSH (with helper), and SSH (missing helper) sessions.
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            fleet.ssh_hosts.push(SshHostConfig {
+                alias: "devbox".to_string(),
+                data_path: None,
+                polytoken_bin: None,
+            });
+            fleet.ssh_hosts.push(SshHostConfig {
+                alias: "nohelper".to_string(),
+                data_path: None,
+                polytoken_bin: None,
+            });
+
+            let mut local_rt = runtime_from_archived(&ArchivedSessionEntry {
+                undo_token: "u-local".to_string(),
+                session_key: "local:local-s1".to_string(),
+                session_id: "local-s1".to_string(),
+                host_id: "local".to_string(),
+                project_path: tmp.to_string_lossy().into_owned(),
+                project_name: "proj".to_string(),
+                title: "Local".to_string(),
+                archived_at_ms: 1_700_000_000_000,
+                stop_outcome: pt_bridge::ArchiveStopOutcome::Stopped,
+                stop_detail: None,
+            });
+            local_rt.session_dir = Some(local_session_dir.clone());
+            fleet.sessions.insert("local:local-s1".to_string(), local_rt);
+
+            let remote_rt = runtime_from_archived(&ArchivedSessionEntry {
+                undo_token: "u-remote".to_string(),
+                session_key: "ssh:devbox:remote-s1".to_string(),
+                session_id: "remote-s1".to_string(),
+                host_id: "ssh:devbox".to_string(),
+                project_path: "/remote/proj".to_string(),
+                project_name: "proj".to_string(),
+                title: "Remote".to_string(),
+                archived_at_ms: 1_700_000_000_000,
+                stop_outcome: pt_bridge::ArchiveStopOutcome::Stopped,
+                stop_detail: None,
+            });
+            fleet
+                .sessions
+                .insert("ssh:devbox:remote-s1".to_string(), remote_rt);
+
+            let missing_rt = runtime_from_archived(&ArchivedSessionEntry {
+                undo_token: "u-missing".to_string(),
+                session_key: "ssh:nohelper:s1".to_string(),
+                session_id: "s1".to_string(),
+                host_id: "ssh:nohelper".to_string(),
+                project_path: "/remote/proj".to_string(),
+                project_name: "proj".to_string(),
+                title: "Missing Helper".to_string(),
+                archived_at_ms: 1_700_000_000_000,
+                stop_outcome: pt_bridge::ArchiveStopOutcome::Stopped,
+                stop_detail: None,
+            });
+            fleet
+                .sessions
+                .insert("ssh:nohelper:s1".to_string(), missing_rt);
+        }
+
+        // Exercise identical 25 MiB boundary, 25 MiB + 1 rejection with temp cleanup,
+        // unique filename allocation, and traversal rejection for BOTH local and SSH.
+        let one_mb = BASE64.encode(vec![0x77u8; 1024 * 1024]);
+        let one_byte = BASE64.encode([0x01u8]);
+
+        for (session_key, session_dir) in [
+            ("local:local-s1", local_session_dir.clone()),
+            ("ssh:devbox:remote-s1", remote_session_dir.clone()),
+        ] {
+            // Exact 25 MiB upload succeeds.
+            let start = core
+                .rpc(json!({
+                    "type": "attachment_upload_start",
+                    "session_key": session_key,
+                    "filename": "report.pdf",
+                    "expected_bytes": MAX_ATTACHMENT_UPLOAD_BYTES
+                }))
+                .await;
+            assert_eq!(start["ok"], json!(true), "start failed for {session_key}: {start}");
+            let upload_id = start["data"]["upload_id"].as_str().unwrap().to_string();
+            for _ in 0..25 {
+                let chunk = core
+                    .rpc(json!({
+                        "type": "attachment_upload_chunk",
+                        "upload_id": &upload_id,
+                        "data_base64": &one_mb
+                    }))
+                    .await;
+                assert_eq!(chunk["ok"], json!(true), "chunk failed for {session_key}: {chunk}");
+            }
+            let fin = core
+                .rpc(json!({
+                    "type": "attachment_upload_finish",
+                    "upload_id": &upload_id
+                }))
+                .await;
+            assert_eq!(fin["ok"], json!(true), "finish failed for {session_key}: {fin}");
+            assert_eq!(fin["data"]["rel_path"], json!("scratch/uploads/report.pdf"));
+            assert_eq!(fin["data"]["bytes_written"], json!(MAX_ATTACHMENT_UPLOAD_BYTES));
+
+            // Duplicate filename gets unique name.
+            let start2 = core
+                .rpc(json!({
+                    "type": "attachment_upload_start",
+                    "session_key": session_key,
+                    "filename": "report.pdf",
+                    "expected_bytes": 1
+                }))
+                .await;
+            let uid2 = start2["data"]["upload_id"].as_str().unwrap().to_string();
+            let _ = core
+                .rpc(json!({
+                    "type": "attachment_upload_chunk",
+                    "upload_id": &uid2,
+                    "data_base64": &one_byte
+                }))
+                .await;
+            let fin2 = core
+                .rpc(json!({
+                    "type": "attachment_upload_finish",
+                    "upload_id": &uid2
+                }))
+                .await;
+            assert_eq!(fin2["ok"], json!(true));
+            assert_eq!(fin2["data"]["rel_path"], json!("scratch/uploads/report-2.pdf"));
+
+            // 25 MiB + 1 byte without expected_bytes rejected mid-stream with temp cleanup.
+            let start3 = core
+                .rpc(json!({
+                    "type": "attachment_upload_start",
+                    "session_key": session_key,
+                    "filename": "too-big.bin"
+                }))
+                .await;
+            assert_eq!(start3["ok"], json!(true));
+            let uid3 = start3["data"]["upload_id"].as_str().unwrap().to_string();
+            for _ in 0..25 {
+                let c = core
+                    .rpc(json!({
+                        "type": "attachment_upload_chunk",
+                        "upload_id": &uid3,
+                        "data_base64": &one_mb
+                    }))
+                    .await;
+                assert_eq!(c["ok"], json!(true));
+            }
+            let overflow = core
+                .rpc(json!({
+                    "type": "attachment_upload_chunk",
+                    "upload_id": &uid3,
+                    "data_base64": &one_byte
+                }))
+                .await;
+            assert_eq!(overflow["ok"], json!(false));
+            assert_eq!(overflow["error"]["code"], json!("file_too_large"));
+
+            // Path traversal rejected.
+            let trav = core
+                .rpc(json!({
+                    "type": "attachment_upload_start",
+                    "session_key": session_key,
+                    "filename": "../evil.txt",
+                    "expected_bytes": 1
+                }))
+                .await;
+            assert_eq!(trav["ok"], json!(false));
+            assert_eq!(trav["error"]["code"], json!("path_outside_root"));
+
+            // Verify zero leftover .tmp files in scratch/uploads/.
+            let mut entries: Vec<String> = std::fs::read_dir(session_dir.join("scratch/uploads"))
+                .expect("read uploads dir")
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            entries.sort();
+            assert_eq!(
+                entries,
+                vec!["report-2.pdf".to_string(), "report.pdf".to_string()],
+                "unexpected leftover files for {session_key}"
+            );
+        }
+
+        // Missing-helper SSH session returns unsupported_remote cleanly.
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            let missing_rt = runtime_from_archived(&ArchivedSessionEntry {
+                undo_token: "u-missing".to_string(),
+                session_key: "ssh:nohelper:s1".to_string(),
+                session_id: "s1".to_string(),
+                host_id: "ssh:nohelper".to_string(),
+                project_path: "/remote/proj".to_string(),
+                project_name: "proj".to_string(),
+                title: "Missing Helper".to_string(),
+                archived_at_ms: 1_700_000_000_000,
+                stop_outcome: pt_bridge::ArchiveStopOutcome::Stopped,
+                stop_detail: None,
+            });
+            fleet
+                .sessions
+                .insert("ssh:nohelper:s1".to_string(), missing_rt);
+        }
+        let missing = core
+            .rpc(json!({
+                "type": "attachment_upload_start",
+                "session_key": "ssh:nohelper:s1",
+                "filename": "notes.txt",
+                "expected_bytes": 5
+            }))
+            .await;
+        assert_eq!(missing["ok"], json!(false));
+        assert_eq!(missing["error"]["code"], json!("unsupported_remote"));
 
         drop(core);
         let _ = std::fs::remove_dir_all(&tmp);

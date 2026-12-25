@@ -1985,6 +1985,22 @@ pub enum BridgeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offset: Option<u64>,
     },
+    AttachmentUploadStart {
+        session_key: SessionKey,
+        filename: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_bytes: Option<u64>,
+    },
+    AttachmentUploadChunk {
+        upload_id: String,
+        data_base64: String,
+    },
+    AttachmentUploadFinish {
+        upload_id: String,
+    },
+    AttachmentUploadAbort {
+        upload_id: String,
+    },
     OpenArtifactTicket {
         session_key: SessionKey,
         target: ArtifactTicketTarget,
@@ -2855,6 +2871,26 @@ pub struct ReadAttachmentResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_type: Option<String>,
     pub data_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentUploadStartResponse {
+    pub upload_id: String,
+    pub chunk_bytes: u32,
+    pub max_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentUploadChunkResponse {
+    pub upload_id: String,
+    pub bytes_received: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentUploadFinishResponse {
+    pub rel_path: String,
+    pub bytes_written: u64,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

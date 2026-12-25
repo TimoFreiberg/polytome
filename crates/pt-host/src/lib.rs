@@ -5,6 +5,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod artifact_policy;
+pub mod attachments;
 pub mod config_watch;
 pub mod file_links;
 pub mod helper_client;
@@ -23,6 +24,11 @@ pub use artifact_policy::{
     resolve_artifact, resolve_artifact_policy, resolve_subasset, session_scratch_root,
     ArtifactPolicy, ArtifactPolicyError, ArtifactResolutionRequest, ResolvedArtifact,
     ResolvedArtifactMeta, SubassetError, MAX_ARTIFACT_BYTES,
+};
+pub use attachments::{
+    prepare_uploads_dir, sanitize_upload_filename, AttachmentUploadError, AttachmentUploadResult,
+    LocalAttachmentWriter, BRIDGE_UPLOAD_CHUNK_BYTES, MAX_ATTACHMENT_UPLOAD_BYTES,
+    MAX_BRIDGE_UPLOAD_CHUNK_BYTES,
 };
 pub use config_watch::{ConfigWatcherHandle, DEFAULT_CONFIG_WATCH_DEBOUNCE};
 pub use file_links::ResolveTranscriptOptions;

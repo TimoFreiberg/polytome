@@ -68,12 +68,20 @@ import {
 } from "./references";
 import { focusLiveTerminal, isTerminalAlive } from "./TerminalPane";
 import {
-  SAFE_IMAGE_ACCEPT,
   hasDraggedFiles,
   isImageCandidateFile,
   normalizeSafeImageMime,
   prepareImageAttachment,
 } from "./imageAttachments";
+import {
+  addPendingFileAttachments,
+  clearPendingFileAttachments,
+  formatFileSize,
+  getPendingFileAttachments,
+  insertAttachmentRefs,
+  removePendingFileAttachment,
+  uploadPendingAttachments,
+} from "./fileAttachments";
 import { ImageLightbox, type LightboxImage } from "./ImageLightbox";
 import { Modal, hasOpenModal } from "./Modal";
 import {
@@ -742,10 +750,14 @@ export function Composer(p: {
     if (generation === null && prompt_id === null) return undefined;
     return { generation, prompt_id };
   };
+  const pendingFiles = () => getPendingFileAttachments(id);
   const hasPendingImages = () => pendingImageCount() > 0;
   const hasPendingFileImports = () => pendingFileImportCount() > 0;
   const hasPendingUploads = () => hasPendingImages() || hasPendingFileImports();
-  const hasDraft = () => content().trim().length > 0 || images().length > 0;
+  const hasDraft = () =>
+    content().trim().length > 0 ||
+    images().length > 0 ||
+    pendingFiles().length > 0;
   const hasDraftOrPendingImages = () => hasDraft() || hasPendingUploads();
   const isInterruptBlocked = () =>
     cancelling() || recallingQueue() || sending() || !!activeDialog();
@@ -3043,7 +3055,7 @@ export function Composer(p: {
   }
   async function processIncomingFiles(
     files: File[],
-    source: "drop" | "paste",
+    source: "drop" | "paste" | "picker",
     uriPaths?: string[],
   ) {
     const gen = draftGeneration;
@@ -3057,52 +3069,19 @@ export function Composer(p: {
         : [];
       if (!isDraftGenerationActive(gen)) return;
 
-      const matchedUriPaths = uriPaths
-        ? matchDroppedUriPaths(files, uriPaths)
-        : files.map(() => undefined);
-      const otherEntries = files
-        .map((file, index) => ({
-          file,
-          uriPath: matchedUriPaths[index],
-        }))
-        .filter(({ file }) => !imageFiles.includes(file));
-      const unsupported: string[] = [];
-      for (const { file: f, uriPath } of otherEntries) {
-        if (!isDraftGenerationActive(gen)) return;
-        const matchedPath = resolveDroppedProjectRef(f, source, uriPath);
-        if (matchedPath) {
-          insertFileRefToken(matchedPath);
-          continue;
-        }
-        const isTextLike =
-          f.type.startsWith("text/") ||
-          f.type === "application/json" ||
-          TEXT_DROP_EXT_RE.test(f.name);
-        if (isTextLike && f.size <= 512_000) {
-          try {
-            const txt = await f.text();
-            if (!isDraftGenerationActive(gen)) return;
-            insertPastedText(txt);
-            continue;
-          } catch {
-            if (!isDraftGenerationActive(gen)) return;
-            // Fall through to unsupported below.
-          }
-        }
-        unsupported.push(f.name || "unnamed file");
+      const otherFiles = files.filter((file) => !imageFiles.includes(file));
+      const fileErrors: string[] = [];
+      if (otherFiles.length > 0) {
+        const res = addPendingFileAttachments(id, otherFiles);
+        fileErrors.push(...res.errors);
       }
       if (!isDraftGenerationActive(gen)) return;
-      const notices = [...imageErrors];
-      if (unsupported.length) {
-        notices.push(
-          (source === "paste"
-            ? "Unsupported pasted file: "
-            : "Unsupported dropped file: ") + unsupported.join(", "),
-        );
-      }
+      const notices = [...imageErrors, ...fileErrors];
       if (notices.length) {
         info(notices.join(" "));
       }
+      void source;
+      void uriPaths;
     } finally {
       if (gen === draftGeneration && !disposed) {
         setPendingFileImportCount((n) => Math.max(0, n - 1));
@@ -4817,6 +4796,7 @@ export function Composer(p: {
         const launched = await p.client.launchDraft(id, {
           text,
           images: images(),
+          files: pendingFiles(),
           client_draft_id: draft,
         });
         targetSessionKey = launched.session_key;
@@ -4829,11 +4809,22 @@ export function Composer(p: {
         });
         info(result.stdout + result.stderr);
       } else {
+        const filesToUpload = pendingFiles();
+        let finalText = text;
+        if (filesToUpload.length > 0) {
+          const uploadedRelPaths = await uploadPendingAttachments(
+            call,
+            id,
+            filesToUpload,
+          );
+          finalText = insertAttachmentRefs(text, uploadedRelPaths);
+        }
         const submittedBasePayload = cloneDraftBasePayload({
           parts: parts(),
           images: images(),
         });
-        await submitPrompt(draft, text, images(), submittedBasePayload);
+        await submitPrompt(draft, finalText, images(), submittedBasePayload);
+        clearPendingFileAttachments(id);
       }
       if (text) {
         const prevHist =
@@ -5343,7 +5334,13 @@ export function Composer(p: {
           </button>
         </div>
       </Show>
-      <Show when={images().length > 0 || pendingImageCount() > 0}>
+      <Show
+        when={
+          images().length > 0 ||
+          pendingImageCount() > 0 ||
+          pendingFiles().length > 0
+        }
+      >
         <div class="row compose-attachments" data-composer-attachments>
           <For each={images()}>
             {(img, i) => {
@@ -5415,6 +5412,29 @@ export function Composer(p: {
                 aria-label="Preparing image attachment"
               >
                 <Loader2 class="spin" size={18} aria-hidden="true" />
+              </div>
+            )}
+          </For>
+          <For each={pendingFiles()}>
+            {(att) => (
+              <div class="compose-file-chip" data-composer-file>
+                <FileText size={14} aria-hidden="true" />
+                <span class="compose-file-chip-name" title={att.name}>
+                  {att.name}
+                </span>
+                <span class="compose-file-chip-size">
+                  {formatFileSize(att.size)}
+                </span>
+                <button
+                  type="button"
+                  class="compose-file-chip-remove"
+                  data-composer-file-remove
+                  title="Remove file"
+                  aria-label={`Remove attached file ${att.name}`}
+                  onClick={() => removePendingFileAttachment(id, att.id)}
+                >
+                  <X size={12} />
+                </button>
               </div>
             )}
           </For>
@@ -6125,12 +6145,14 @@ export function Composer(p: {
           <>
             <input
               type="file"
-              accept={SAFE_IMAGE_ACCEPT}
               hidden
               multiple
               ref={file}
               onChange={() => {
-                void attach(file.files, { strictImages: true });
+                void processIncomingFiles(
+                  Array.from(file.files || []),
+                  "picker",
+                );
                 file.value = "";
               }}
             />
@@ -6140,9 +6162,11 @@ export function Composer(p: {
               data-composer-attach
               title={(() => {
                 const chord = pretty(binding("attachImage"));
-                return chord ? `Attach image (${chord})` : "Attach image";
+                return chord
+                  ? `Attach file or image (${chord})`
+                  : "Attach file or image";
               })()}
-              aria-label="Attach image"
+              aria-label="Attach file or image"
               onClick={() => file.click()}
             >
               <Plus />

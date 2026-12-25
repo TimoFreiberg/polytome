@@ -1074,6 +1074,25 @@ export type BridgeRequest =
       offset?: number;
     }
   | {
+      type: "attachment_upload_start";
+      session_key: SessionKey;
+      filename: string;
+      expected_bytes?: number;
+    }
+  | {
+      type: "attachment_upload_chunk";
+      upload_id: string;
+      data_base64: string;
+    }
+  | {
+      type: "attachment_upload_finish";
+      upload_id: string;
+    }
+  | {
+      type: "attachment_upload_abort";
+      upload_id: string;
+    }
+  | {
       type: "open_artifact_ticket";
       session_key: SessionKey;
       target:
