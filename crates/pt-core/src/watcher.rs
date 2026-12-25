@@ -742,7 +742,9 @@ mod tests {
         let mgr = FsWatcherManager::with_debounce(hub.clone(), Duration::from_millis(80));
         let watch = mgr.start("local", &root, &["src".into()]).unwrap();
         let mut sub = hub.subscribe(&watch.stream_name);
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        // On macOS, FSEvents can deliver retroactive directory-creation events from setup
+        // (src, src/deep) right after the stream starts; drain them before the burst write.
+        while recv_event(&mut sub, Duration::from_millis(200)).await.is_some() {}
 
         for i in 0..6 { std::fs::write(src.join("a.txt"), format!("burst-{i}\n")).unwrap(); }
         std::fs::write(nested.join("ignored.txt"), "deep-updated\n").unwrap();
