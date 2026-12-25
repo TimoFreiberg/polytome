@@ -5663,14 +5663,27 @@ impl SessionReducer {
                 .map(String::as_str)
                 .unwrap_or(self.tracked_cwd.as_str());
             let mut remove_existing = false;
-            if let Some(norm) = write_target.and_then(|p| normalize_abs_path(p, active_cwd)) {
-                if self.evidence[existing_idx].kind != EvidenceKind::Cwd
-                    && !self.project_containment().is_allowed_for_session(&norm)
+            if let Some(target) = write_target.filter(|p| !p.trim().is_empty()) {
+                let containment = self.project_containment();
+                if self.evidence[existing_idx].kind == EvidenceKind::Cwd {
+                    if let Some(norm) = containment.resolve_abs_path(target, active_cwd) {
+                        if self.evidence[existing_idx].abs_path != norm {
+                            self.evidence[existing_idx].abs_path = norm;
+                            changed = true;
+                        }
+                    }
+                } else if let Some(norm) = containment.resolve_abs_path(target, active_cwd) {
+                    if !containment.is_allowed_for_session(&norm) {
+                        remove_existing = true;
+                    } else if self.evidence[existing_idx].abs_path != norm {
+                        self.evidence[existing_idx].abs_path = norm;
+                        changed = true;
+                    }
+                } else if containment.has_local_root()
+                    && (Path::new(target.trim()).is_absolute()
+                        || Path::new(active_cwd.trim()).is_absolute())
                 {
                     remove_existing = true;
-                } else if self.evidence[existing_idx].abs_path != norm {
-                    self.evidence[existing_idx].abs_path = norm;
-                    changed = true;
                 }
             }
             if remove_existing {
@@ -5703,6 +5716,7 @@ impl SessionReducer {
             .cloned()
             .unwrap_or_else(|| self.tracked_cwd.clone());
 
+        let containment = self.project_containment();
         let abs_path = if kind == EvidenceKind::Cwd {
             let stack = match &subagent_id {
                 Some(h) => self.subagent_cwds.entry(h.clone()).or_insert_with(|| vec![self.tracked_cwd.clone()]),
@@ -5716,7 +5730,7 @@ impl SessionReducer {
             } else {
                 let resolved = extract_tool_evidence_path(&pending.tool_name, &pending.input)
                     .as_deref()
-                    .and_then(|p| normalize_abs_path(p, &active_cwd));
+                    .and_then(|p| containment.resolve_abs_path(p, &active_cwd));
                 if let Some(ref dir) = resolved {
                     stack.push(dir.clone());
                 }
@@ -5734,15 +5748,13 @@ impl SessionReducer {
                 .map(str::to_string)
                 .or_else(|| extract_tool_evidence_path(&pending.tool_name, &pending.input))
                 .as_deref()
-                .and_then(|p| normalize_abs_path(p, &active_cwd))
+                .and_then(|p| containment.resolve_abs_path(p, &active_cwd))
         };
 
         let Some(abs_path) = abs_path else {
             return;
         };
-        if kind != EvidenceKind::Cwd
-            && !self.project_containment().is_allowed_for_session(&abs_path)
-        {
+        if kind != EvidenceKind::Cwd && !containment.is_allowed_for_session(&abs_path) {
             return;
         }
         self.upsert_evidence_entry(EvidenceEntry {
@@ -10002,6 +10014,133 @@ mod tests {
         let attached = reducer.attached();
         let paths: Vec<&str> = attached.flags.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, vec!["src/deleted.rs", abs_deleted.as_str()]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn evidence_tool_results_resolve_symlink_dotdot_before_lexical_collapse() {
+        use std::os::unix::fs::symlink;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("pt-reducer-symlink-dotdot-{nonce}"));
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        let outside_subdir = outside.join("subdir");
+        std::fs::create_dir_all(repo.join("src")).expect("create repo/src");
+        std::fs::create_dir_all(repo.join("lib")).expect("create repo/lib");
+        std::fs::create_dir_all(&outside_subdir).expect("create outside/subdir");
+
+        std::fs::write(outside.join("note"), "secret").expect("write outside/note");
+        symlink(&outside_subdir, repo.join("link")).expect("symlink link");
+        symlink(&outside_subdir, repo.join("other_link")).expect("symlink other_link");
+        symlink("other_link/../missing_note", repo.join("dangling_escape"))
+            .expect("symlink dangling_escape");
+
+        let deleted_src = repo.join("src/deleted.rs");
+        std::fs::write(&deleted_src, "fn gone() {}\n").expect("write src/deleted.rs");
+        std::fs::remove_file(&deleted_src).expect("remove src/deleted.rs");
+        let deleted_lib = repo.join("lib/deleted.rs");
+        std::fs::write(&deleted_lib, "fn gone_lib() {}\n").expect("write lib/deleted.rs");
+        std::fs::remove_file(&deleted_lib).expect("remove lib/deleted.rs");
+
+        let repo_str = repo.to_string_lossy().to_string();
+        let mut reducer = SessionReducer::new(SessionMetadata::local(
+            "ev-sym-dotdot",
+            repo_str.clone(),
+        ));
+
+        // 1. Existing outside file via link/../note (no canonical write_target) -> excluded.
+        reducer.record_pending_evidence_call(
+            "call-ext-existing".to_string(),
+            "file_read".to_string(),
+            serde_json::json!({ "path": "link/../note" }),
+            Some("p1".to_string()),
+            0,
+            None,
+        );
+        reducer.resolve_evidence_tool_result("call-ext-existing", false, None, None, None);
+
+        // 2. Missing outside file via link/../missing_note -> excluded.
+        reducer.record_pending_evidence_call(
+            "call-ext-missing".to_string(),
+            "file_read".to_string(),
+            serde_json::json!({ "path": "link/../missing_note" }),
+            Some("p1".to_string()),
+            0,
+            None,
+        );
+        reducer.resolve_evidence_tool_result("call-ext-missing", false, None, None, None);
+
+        // 3. Dangling symlink whose target contains other_link/../missing_note -> excluded.
+        reducer.record_pending_evidence_call(
+            "call-dangling-escape".to_string(),
+            "file_read".to_string(),
+            serde_json::json!({ "path": "dangling_escape" }),
+            Some("p1".to_string()),
+            0,
+            None,
+        );
+        reducer.resolve_evidence_tool_result("call-dangling-escape", false, None, None, None);
+
+        // 4. Ordinary deleted in-project file and real-dir src/../lib/deleted.rs -> retained.
+        reducer.record_pending_evidence_call(
+            "call-deleted-src".to_string(),
+            "file_edit_search_replace".to_string(),
+            serde_json::json!({ "path": "src/deleted.rs" }),
+            Some("p1".to_string()),
+            0,
+            None,
+        );
+        reducer.resolve_evidence_tool_result("call-deleted-src", false, None, None, None);
+
+        reducer.record_pending_evidence_call(
+            "call-deleted-lib-dotdot".to_string(),
+            "file_edit_search_replace".to_string(),
+            serde_json::json!({ "path": "src/../lib/deleted.rs" }),
+            Some("p1".to_string()),
+            0,
+            None,
+        );
+        reducer.resolve_evidence_tool_result("call-deleted-lib-dotdot", false, None, None, None);
+
+        // Existing entry updated with a write_target that escapes via link/../note -> removed.
+        reducer.record_pending_evidence_call(
+            "call-retargeted-escape".to_string(),
+            "file_write".to_string(),
+            serde_json::json!({ "path": "src/temp.rs" }),
+            Some("p1".to_string()),
+            0,
+            None,
+        );
+        reducer.resolve_evidence_tool_result("call-retargeted-escape", false, None, None, None);
+        assert_eq!(reducer.evidence.len(), 3);
+        reducer.resolve_evidence_tool_result(
+            "call-retargeted-escape",
+            false,
+            Some("link/../note"),
+            None,
+            None,
+        );
+
+        let kept: Vec<(&str, &str)> = reducer
+            .evidence
+            .iter()
+            .map(|e| (e.call_id.as_deref().unwrap_or(""), e.abs_path.as_str()))
+            .collect();
+        let expected_src = deleted_src.to_string_lossy().into_owned();
+        let expected_lib = deleted_lib.to_string_lossy().into_owned();
+        assert_eq!(
+            kept,
+            vec![
+                ("call-deleted-src", expected_src.as_str()),
+                ("call-deleted-lib-dotdot", expected_lib.as_str()),
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

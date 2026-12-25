@@ -1,6 +1,6 @@
 //! Per-session tool-touch evidence merging, rewind truncation, and helpers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
@@ -33,9 +33,33 @@ fn is_windows_drive_path(raw: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-/// Resolve an absolute local filesystem path by canonicalizing it directly when it exists,
-/// or canonicalizing its nearest existing ancestor when the leaf (or intermediate directories)
-/// do not exist, while following dangling symlinks up to a bounded hop limit.
+enum OwnedComponent {
+    Prefix(OsString),
+    RootDir,
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+fn push_components_front(queue: &mut VecDeque<OwnedComponent>, path: &Path) {
+    let comps: Vec<OwnedComponent> = path
+        .components()
+        .map(|comp| match comp {
+            Component::Prefix(prefix) => OwnedComponent::Prefix(prefix.as_os_str().to_os_string()),
+            Component::RootDir => OwnedComponent::RootDir,
+            Component::CurDir => OwnedComponent::CurDir,
+            Component::ParentDir => OwnedComponent::ParentDir,
+            Component::Normal(seg) => OwnedComponent::Normal(seg.to_os_string()),
+        })
+        .collect();
+    for comp in comps.into_iter().rev() {
+        queue.push_front(comp);
+    }
+}
+
+/// Resolve an absolute local filesystem path in true filesystem order, resolving symlinks
+/// component-by-component before applying parent (`..`) traversals, including when the leaf
+/// or intermediate directories do not exist or when following dangling symlinks.
 ///
 /// Returns `None` if `abs_path` is not absolute or exceeds the symlink hop limit.
 pub fn resolve_local_canonical_path(abs_path: &Path) -> Option<PathBuf> {
@@ -46,64 +70,54 @@ pub fn resolve_local_canonical_path(abs_path: &Path) -> Option<PathBuf> {
         return Some(canon);
     }
 
-    let mut current = normalize_lexical_path(abs_path);
-    for _ in 0..MAX_SYMLINK_HOPS {
-        if let Ok(canon) = std::fs::canonicalize(&current) {
-            return Some(canon);
-        }
+    let mut queue = VecDeque::new();
+    push_components_front(&mut queue, abs_path);
 
-        let mut probe = current.clone();
-        let mut tail: Vec<OsString> = Vec::new();
-        let mut followed_dangling = false;
+    let mut resolved = PathBuf::new();
+    let mut hops = 0usize;
 
-        while probe.file_name().is_some() {
-            if let Ok(canon) = std::fs::canonicalize(&probe) {
-                let mut resolved = canon;
-                for part in tail.into_iter().rev() {
-                    resolved.push(part);
-                }
-                return Some(resolved);
+    while let Some(comp) = queue.pop_front() {
+        match comp {
+            OwnedComponent::Prefix(prefix) => {
+                resolved.push(prefix);
             }
-            if let Ok(meta) = std::fs::symlink_metadata(&probe) {
-                if meta.file_type().is_symlink() {
-                    let target = std::fs::read_link(&probe).ok()?;
-                    let base = if target.is_absolute() {
-                        target
-                    } else {
-                        let parent = probe.parent()?;
-                        let canon_parent =
-                            std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-                        canon_parent.join(target)
-                    };
-                    let mut next = base;
-                    for part in tail.drain(..).rev() {
-                        next.push(part);
+            OwnedComponent::RootDir => {
+                resolved.push(std::path::MAIN_SEPARATOR_STR);
+            }
+            OwnedComponent::CurDir => {}
+            OwnedComponent::ParentDir => {
+                if matches!(resolved.components().next_back(), Some(Component::Normal(_))) {
+                    resolved.pop();
+                }
+            }
+            OwnedComponent::Normal(seg) => {
+                resolved.push(&seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+                    if meta.file_type().is_symlink() {
+                        if hops >= MAX_SYMLINK_HOPS {
+                            return None;
+                        }
+                        hops += 1;
+                        let target = std::fs::read_link(&resolved).ok()?;
+                        if target.is_absolute() {
+                            resolved.clear();
+                        } else {
+                            resolved.pop();
+                        }
+                        push_components_front(&mut queue, &target);
+                    } else if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                        resolved = canon;
                     }
-                    current = normalize_lexical_path(&next);
-                    followed_dangling = true;
-                    break;
                 }
             }
-            if let Some(name) = probe.file_name() {
-                tail.push(name.to_os_string());
-            }
-            if !probe.pop() {
-                break;
-            }
         }
-
-        if followed_dangling {
-            continue;
-        }
-
-        let mut resolved = std::fs::canonicalize(&probe).unwrap_or(probe);
-        for part in tail.into_iter().rev() {
-            resolved.push(part);
-        }
-        return Some(resolved);
     }
 
-    None
+    if resolved.as_os_str().is_empty() {
+        None
+    } else {
+        Some(resolved)
+    }
 }
 
 /// Project-root containment checker for review/overview eligibility.
@@ -148,6 +162,57 @@ impl ProjectContainment {
     /// session whose project root exists on disk as a directory).
     pub fn has_local_root(&self) -> bool {
         self.canonical_root.is_some()
+    }
+
+    /// Join `raw` onto `active_cwd` and resolve it into a clean absolute path.
+    ///
+    /// For local sessions whose project root exists on disk, resolves the original cwd-joined
+    /// path component-by-component on the filesystem BEFORE any lexical `..` collapsing so
+    /// symlink traversals such as `link/../note` follow `link` first. Results inside the
+    /// project root are rebased onto `lexical_root` so paths preserve the session's configured
+    /// project root prefix.
+    ///
+    /// For remote sessions or synthetic non-existent project roots, falls back to pure lexical
+    /// normalization.
+    pub fn resolve_abs_path(&self, raw: &str, active_cwd: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let raw_path = Path::new(trimmed);
+        let combined = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            let base = active_cwd.trim();
+            if base.is_empty() || !Path::new(base).is_absolute() {
+                return None;
+            }
+            Path::new(base).join(raw_path)
+        };
+
+        if let (Some(canon_root), Some(lex_root)) = (&self.canonical_root, &self.lexical_root) {
+            let resolved = resolve_local_canonical_path(&combined)?;
+            let out = if let Ok(rel) = resolved.strip_prefix(canon_root) {
+                if rel.as_os_str().is_empty() {
+                    lex_root.clone()
+                } else {
+                    lex_root.join(rel)
+                }
+            } else {
+                resolved
+            };
+            let out_str = out.to_string_lossy().into_owned();
+            return if out_str.is_empty() { None } else { Some(out_str) };
+        }
+
+        let out = normalize_lexical_path(&combined)
+            .to_string_lossy()
+            .into_owned();
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
     }
 
     /// Returns `true` iff `raw_path` should be retained by Rust-side containment filtering.
@@ -517,6 +582,126 @@ mod tests {
         // Remote sessions do not consult the local filesystem symlink
         let remote = ProjectContainment::new("ssh:remote-box", &repo_str);
         assert!(remote.is_contained(&repo.join("generated/report.html").to_string_lossy()));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_parent_traversal_resolves_symlinks_before_dotdot() {
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("pt-symlink-dotdot-test-{nonce}"));
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        let outside_subdir = outside.join("subdir");
+        std::fs::create_dir_all(repo.join("src")).expect("create repo/src");
+        std::fs::create_dir_all(repo.join("lib")).expect("create repo/lib");
+        std::fs::create_dir_all(&outside_subdir).expect("create outside/subdir");
+
+        // Existing outside file reached via repo/link/../note
+        let outside_note = outside.join("note");
+        std::fs::write(&outside_note, "secret").expect("write outside/note");
+
+        // Directory symlinks escaping into /outside/subdir
+        symlink(&outside_subdir, repo.join("link")).expect("symlink link");
+        symlink(&outside_subdir, repo.join("other_link")).expect("symlink other_link");
+
+        // Dangling symlinks whose targets contain another symlink followed by `..`
+        symlink("other_link/../missing_note", repo.join("dangling_escape"))
+            .expect("symlink dangling_escape");
+        symlink(
+            repo.join("other_link/../missing_note"),
+            repo.join("dangling_abs_escape"),
+        )
+        .expect("symlink dangling_abs_escape");
+
+        // Ordinary deleted in-project files
+        let deleted_src = repo.join("src/deleted.rs");
+        std::fs::write(&deleted_src, "fn gone() {}\n").expect("write src/deleted.rs");
+        std::fs::remove_file(&deleted_src).expect("remove src/deleted.rs");
+        let deleted_lib = repo.join("lib/deleted.rs");
+        std::fs::write(&deleted_lib, "fn gone_lib() {}\n").expect("write lib/deleted.rs");
+        std::fs::remove_file(&deleted_lib).expect("remove lib/deleted.rs");
+
+        let canon_repo = std::fs::canonicalize(&repo).expect("canon repo");
+        let canon_outside = std::fs::canonicalize(&outside).expect("canon outside");
+        let repo_str = repo.to_string_lossy().to_string();
+        let containment = ProjectContainment::new("local", &repo_str);
+
+        // 1. Existing target via link/../note resolves to /outside/note and is excluded.
+        assert_eq!(
+            resolve_local_canonical_path(&repo.join("link/../note")),
+            Some(canon_outside.join("note"))
+        );
+        assert!(!containment.is_contained(&repo.join("link/../note").to_string_lossy()));
+        assert!(!containment.is_contained("link/../note"));
+        let resolved_existing = containment
+            .resolve_abs_path("link/../note", &repo_str)
+            .expect("resolve existing");
+        assert_eq!(resolved_existing, canon_outside.join("note").to_string_lossy());
+        assert!(!containment.is_allowed_for_session(&resolved_existing));
+
+        // 2. Missing target via link/../missing_note resolves to /outside/missing_note and is excluded.
+        assert_eq!(
+            resolve_local_canonical_path(&repo.join("link/../missing_note")),
+            Some(canon_outside.join("missing_note"))
+        );
+        assert!(!containment.is_contained(&repo.join("link/../missing_note").to_string_lossy()));
+        assert!(!containment.is_contained("link/../missing_note"));
+        let resolved_missing = containment
+            .resolve_abs_path("link/../missing_note", &repo_str)
+            .expect("resolve missing");
+        assert_eq!(
+            resolved_missing,
+            canon_outside.join("missing_note").to_string_lossy()
+        );
+        assert!(!containment.is_allowed_for_session(&resolved_missing));
+
+        // 3. Dangling symlinks targeting other_link/../missing_note resolve outside and are excluded.
+        assert_eq!(
+            resolve_local_canonical_path(&repo.join("dangling_escape")),
+            Some(canon_outside.join("missing_note"))
+        );
+        assert_eq!(
+            resolve_local_canonical_path(&repo.join("dangling_abs_escape")),
+            Some(canon_outside.join("missing_note"))
+        );
+        assert!(!containment.is_contained(&repo.join("dangling_escape").to_string_lossy()));
+        assert!(!containment.is_contained("dangling_escape"));
+        assert!(!containment.is_contained(&repo.join("dangling_abs_escape").to_string_lossy()));
+        assert!(!containment.is_contained("dangling_abs_escape"));
+
+        // 4. Ordinary deleted in-project file and real-dir src/../lib/deleted.rs remain eligible.
+        assert_eq!(
+            resolve_local_canonical_path(&deleted_src),
+            Some(canon_repo.join("src/deleted.rs"))
+        );
+        assert_eq!(
+            resolve_local_canonical_path(&repo.join("src/../lib/deleted.rs")),
+            Some(canon_repo.join("lib/deleted.rs"))
+        );
+        assert!(containment.is_contained(&deleted_src.to_string_lossy()));
+        assert!(containment.is_contained("src/deleted.rs"));
+        assert!(containment.is_contained(&repo.join("src/../lib/deleted.rs").to_string_lossy()));
+        assert!(containment.is_contained("src/../lib/deleted.rs"));
+        assert_eq!(
+            containment.resolve_abs_path("src/../lib/deleted.rs", &repo_str),
+            Some(deleted_lib.to_string_lossy().into_owned())
+        );
+
+        // Remote sessions keep lexical fallback.
+        let remote = ProjectContainment::new("ssh:devbox", &repo_str);
+        assert_eq!(
+            remote.resolve_abs_path("link/../note", &repo_str),
+            Some(repo.join("note").to_string_lossy().into_owned())
+        );
+        assert!(remote.is_contained("link/../note"));
 
         let _ = std::fs::remove_dir_all(&base);
     }
