@@ -1681,4 +1681,167 @@ test.describe("FR #12, #13, #14, #26: Selection comment popup & composer scroll"
     });
     await expect(page.locator(".composer-source > .composer-placeholder")).toBeVisible();
   });
+
+  test("strips only the synthetic caret anchor side when user text contains leading or trailing U+200B", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    const savedDrafts: Array<{ parts?: unknown[] }> = [];
+    await setupMock(page, {
+      onPutStore: (req) => {
+        if (req.namespace === "prompt_drafts" && req.key === "local:sel" && req.value) {
+          savedDrafts.push(req.value as { parts?: unknown[] });
+        }
+      },
+    });
+    await page.goto("/");
+
+    const composer = page.locator("[data-composer]");
+    await expect(composer).toBeVisible();
+    const pin = page.locator(".pin");
+
+    // 1. Caret at offset 0 of the post-chip anchor, inserting "\u200Babc"
+    //    -> synthetic trailing anchor is stripped, leaving "\u200Babc".
+    await selectParagraphText(page, 0);
+    await expect(pin).toBeVisible();
+    await pin.getByRole("button", { name: "Comment" }).dblclick();
+    await expect(pin).toHaveCount(0);
+    await expect(composer.locator(".chip")).toHaveCount(1);
+    await expect(composer).toBeFocused();
+
+    const offset0Result = await composer.evaluate((el) => {
+      const sel = window.getSelection()!;
+      const anchorNode = sel.anchorNode as Text;
+      if (!anchorNode || anchorNode.nodeType !== Node.TEXT_NODE) {
+        throw new Error("Expected caret in post-chip anchor Text node");
+      }
+      const r0 = document.createRange();
+      r0.setStart(anchorNode, 0);
+      r0.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(r0);
+
+      el.dispatchEvent(
+        new InputEvent("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "insertText",
+          data: "\u200Babc",
+        }),
+      );
+      anchorNode.data = "\u200Babc\u200B";
+      const rAfter = document.createRange();
+      rAfter.setStart(anchorNode, 4);
+      rAfter.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(rAfter);
+      el.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          inputType: "insertText",
+          data: "\u200Babc",
+        }),
+      );
+
+      return {
+        nodeData: anchorNode.data,
+        selAnchorSameNode: sel.anchorNode === anchorNode,
+        selAnchorOffset: sel.anchorOffset,
+      };
+    });
+
+    expect(offset0Result).toEqual({
+      nodeData: "\u200Babc",
+      selAnchorSameNode: true,
+      selAnchorOffset: 4,
+    });
+    await expect
+      .poll(() =>
+        savedDrafts
+          .at(-1)
+          ?.parts?.filter((p) => typeof p === "string" && p !== "\n"),
+      )
+      .toEqual(["\u200Babc"]);
+
+    // 2. Caret at offset 1 of the post-chip anchor, inserting "abc\u200B"
+    //    -> synthetic leading anchor is stripped, leaving "abc\u200B".
+    await composer.fill("");
+    await selectParagraphText(page, 0);
+    await expect(pin).toBeVisible();
+    await pin.getByRole("button", { name: "Comment" }).dblclick();
+    await expect(pin).toHaveCount(0);
+    await expect(composer.locator(".chip")).toHaveCount(1);
+    await expect(composer).toBeFocused();
+
+    const offset1Result = await composer.evaluate((el) => {
+      const sel = window.getSelection()!;
+      const anchorNode = sel.anchorNode as Text;
+      if (!anchorNode || anchorNode.nodeType !== Node.TEXT_NODE) {
+        throw new Error("Expected caret in post-chip anchor Text node");
+      }
+      // First touch offset 0 with a cancelled beforeinput, then move back to offset 1
+      // to verify beforeinput resets the tracked side to "start".
+      const r0 = document.createRange();
+      r0.setStart(anchorNode, 0);
+      r0.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(r0);
+      el.dispatchEvent(
+        new InputEvent("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "insertText",
+          data: "",
+        }),
+      );
+
+      const r1 = document.createRange();
+      r1.setStart(anchorNode, 1);
+      r1.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(r1);
+      el.dispatchEvent(
+        new InputEvent("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "insertText",
+          data: "abc\u200B",
+        }),
+      );
+      anchorNode.data = "\u200Babc\u200B";
+      const rAfter = document.createRange();
+      rAfter.setStart(anchorNode, 5);
+      rAfter.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(rAfter);
+      el.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          inputType: "insertText",
+          data: "abc\u200B",
+        }),
+      );
+
+      return {
+        nodeData: anchorNode.data,
+        selAnchorSameNode: sel.anchorNode === anchorNode,
+        selAnchorOffset: sel.anchorOffset,
+      };
+    });
+
+    expect(offset1Result).toEqual({
+      nodeData: "abc\u200B",
+      selAnchorSameNode: true,
+      selAnchorOffset: 4,
+    });
+    await expect
+      .poll(() =>
+        savedDrafts
+          .at(-1)
+          ?.parts?.filter((p) => typeof p === "string" && p !== "\n"),
+      )
+      .toEqual(["abc\u200B"]);
+  });
 });

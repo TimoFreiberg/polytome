@@ -525,10 +525,39 @@ export function Composer(p: {
       ),
     );
   const CARET_ANCHOR_CHAR = "\u200B";
-  const caretAnchorNodes = new WeakSet<Text>();
+  const caretAnchorNodes = new WeakMap<Text, "start" | "end">();
+  function updateCaretAnchorSideFromRange(
+    startContainer: Node | null | undefined,
+    startOffset: number,
+  ) {
+    if (!startContainer || startContainer.nodeType !== Node.TEXT_NODE) return;
+    const node = startContainer as Text;
+    if (!caretAnchorNodes.has(node) || node.data !== CARET_ANCHOR_CHAR) return;
+    caretAnchorNodes.set(node, startOffset === 0 ? "end" : "start");
+  }
+  function updateCaretAnchorSide(e?: InputEvent) {
+    const targetRange = e?.getTargetRanges?.()[0];
+    if (targetRange && targetRange.startContainer.nodeType === Node.TEXT_NODE) {
+      updateCaretAnchorSideFromRange(
+        targetRange.startContainer,
+        targetRange.startOffset,
+      );
+      return;
+    }
+    const sel = getSelection();
+    if (!sel || !sel.rangeCount) return;
+    const r = sel.getRangeAt(0);
+    updateCaretAnchorSideFromRange(r.startContainer, r.startOffset);
+  }
   function caretAnchorCharIndex(node: Text): number {
-    if (!caretAnchorNodes.has(node)) return -1;
+    const side = caretAnchorNodes.get(node);
+    if (!side) return -1;
     const data = node.data;
+    if (side === "end") {
+      if (data.endsWith(CARET_ANCHOR_CHAR)) return data.length - 1;
+      if (data.startsWith(CARET_ANCHOR_CHAR)) return 0;
+      return -1;
+    }
     if (data.startsWith(CARET_ANCHOR_CHAR)) return 0;
     if (data.endsWith(CARET_ANCHOR_CHAR)) return data.length - 1;
     return -1;
@@ -2404,12 +2433,12 @@ export function Composer(p: {
       (next as Text).data.length > 0
     ) {
       const nextText = next as Text;
-      r.setStart(
-        nextText,
-        caretAnchorNodes.has(nextText) && nextText.data === CARET_ANCHOR_CHAR
-          ? 1
-          : 0,
-      );
+      const isPureAnchor =
+        caretAnchorNodes.has(nextText) && nextText.data === CARET_ANCHOR_CHAR;
+      if (isPureAnchor) {
+        caretAnchorNodes.set(nextText, "start");
+      }
+      r.setStart(nextText, isPureAnchor ? 1 : 0);
       r.collapse(true);
     } else {
       let anchor: Text;
@@ -2420,7 +2449,7 @@ export function Composer(p: {
         anchor = document.createTextNode(CARET_ANCHOR_CHAR);
         n.after(anchor);
       }
-      caretAnchorNodes.add(anchor);
+      caretAnchorNodes.set(anchor, "start");
       r.setStart(anchor, anchor.data.length);
       r.collapse(true);
     }
@@ -2783,6 +2812,7 @@ export function Composer(p: {
       pushPasteUndo(before, beforeSelection);
       return;
     }
+    updateCaretAnchorSide();
     const ok = document.execCommand("insertText", false, raw);
     if (!ok) insert(raw);
   }
@@ -5642,8 +5672,12 @@ export function Composer(p: {
         }
         aria-label="Message session"
         ref={el}
+        onBeforeInput={(e) => {
+          updateCaretAnchorSide(e);
+        }}
         onCompositionStart={(e) => {
           if (e.target !== el) return;
+          updateCaretAnchorSide();
           setComposing(true);
           compositionEndedAt = 0;
         }}
