@@ -223,20 +223,48 @@ export function installSidebarGeometryDiagnostics(): () => void {
         return;
       }
       const snap = collectSidebarDiagnostics();
+      const rows = Array.from(
+        document.querySelectorAll<HTMLElement>("aside.sidebar .session.row"),
+      );
+      const expectedRow =
+        rows.find((row) => {
+          const rr = row.getBoundingClientRect();
+          return (
+            e.clientX >= rr.left &&
+            e.clientX <= rr.right &&
+            e.clientY >= rr.top &&
+            e.clientY <= rr.bottom
+          );
+        }) ?? null;
       const targetRow =
         e.target instanceof Element
           ? e.target.closest<HTMLElement>(".session.row")
           : null;
+      const hasElementFromPoint =
+        typeof document.elementFromPoint === "function";
+      const hitEl = hasElementFromPoint
+        ? document.elementFromPoint(e.clientX, e.clientY)
+        : null;
+      const hitRow = hitEl?.closest<HTMLElement>(".session.row") ?? null;
+      const expectedSessionId = expectedRow?.dataset.sessionId ?? null;
+      const targetSessionId = targetRow?.dataset.sessionId ?? null;
+      const hitSessionId = hitRow?.dataset.sessionId ?? null;
+      const pointerMismatch =
+        targetRow !== expectedRow ||
+        (hasElementFromPoint && hitRow !== expectedRow);
       const ancestorScrolled =
         snap.windowScrollY !== 0 ||
         (snap.documentElement?.scrollTop ?? 0) !== 0 ||
         (snap.body?.scrollTop ?? 0) !== 0 ||
         (snap.shell?.scrollTop ?? 0) !== 0 ||
         (snap.sidebar?.scrollTop ?? 0) !== 0;
-      if (snap.hitMismatches.length > 0 || ancestorScrolled) {
+      if (snap.hitMismatches.length > 0 || ancestorScrolled || pointerMismatch) {
         console.warn("[pt-sidebar-geometry] divergence detected", {
           pointer: { x: e.clientX, y: e.clientY },
-          targetSessionId: targetRow?.dataset.sessionId ?? null,
+          expectedSessionId,
+          targetSessionId,
+          hitSessionId,
+          pointerMismatch,
           ancestorScrolled,
           snapshot: snap,
         });

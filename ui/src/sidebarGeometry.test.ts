@@ -29,6 +29,7 @@ describe("sidebarGeometry", () => {
   afterEach(() => {
     document.body.innerHTML = "";
     delete window.__ptSidebarDiagnostics;
+    window.history.replaceState({}, "", "/");
     vi.restoreAllMocks();
   });
 
@@ -126,5 +127,98 @@ describe("sidebarGeometry", () => {
     expect(snap.totalRows).toBe(0);
     dispose();
     expect(window.__ptSidebarDiagnostics).toBeUndefined();
+  });
+
+  test("installSidebarGeometryDiagnostics warns when pointer coordinates disagree with event target or elementFromPoint", () => {
+    const shell = document.createElement("div");
+    shell.className = "shell";
+    const sidebar = document.createElement("aside");
+    sidebar.className = "sidebar";
+    const scroller = document.createElement("div");
+    scroller.className = "fill scroll";
+    const rowA = document.createElement("div");
+    rowA.className = "session row";
+    rowA.dataset.sessionId = "local:s-a";
+    const rowB = document.createElement("div");
+    rowB.className = "session row";
+    rowB.dataset.sessionId = "local:s-b";
+
+    scroller.append(rowA, rowB);
+    sidebar.append(scroller);
+    shell.append(sidebar);
+    document.body.append(shell);
+
+    mockRect(scroller, { top: 100, bottom: 300 });
+    mockRect(rowA, { top: 110, bottom: 142 });
+    mockRect(rowB, { top: 142, bottom: 174 });
+
+    // Row center samples match their own rows (no hitMismatches), and all scroll offsets are 0.
+    // Near the bottom edge of rowA (y = 140), elementFromPoint is shifted onto rowB.
+    document.elementFromPoint = vi.fn((_x: number, y: number) => {
+      if (y === 126) return rowA;
+      if (y === 158) return rowB;
+      if (y === 140) return rowB;
+      return rowA;
+    });
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    window.history.replaceState({}, "", "/?debug-sidebar-geometry");
+    const dispose = installSidebarGeometryDiagnostics();
+
+    try {
+      // 1. Clean click inside rowA where both target and elementFromPoint agree -> no warning.
+      rowA.dispatchEvent(
+        new MouseEvent("pointerdown", {
+          bubbles: true,
+          clientX: 40,
+          clientY: 126,
+        }),
+      );
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      // 2. Click inside rowA's rect where e.target is rowB (even if elementFromPoint returns rowA) -> warns.
+      rowB.dispatchEvent(
+        new MouseEvent("pointerdown", {
+          bubbles: true,
+          clientX: 40,
+          clientY: 126,
+        }),
+      );
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenLastCalledWith(
+        "[pt-sidebar-geometry] divergence detected",
+        expect.objectContaining({
+          expectedSessionId: "local:s-a",
+          targetSessionId: "local:s-b",
+          hitSessionId: "local:s-a",
+          pointerMismatch: true,
+          ancestorScrolled: false,
+          snapshot: expect.objectContaining({ hitMismatches: [] }),
+        }),
+      );
+
+      // 3. Click near rowA's edge (y = 140) where e.target is rowA but elementFromPoint reports rowB -> warns.
+      rowA.dispatchEvent(
+        new MouseEvent("pointerdown", {
+          bubbles: true,
+          clientX: 40,
+          clientY: 140,
+        }),
+      );
+      expect(warnSpy).toHaveBeenCalledTimes(2);
+      expect(warnSpy).toHaveBeenLastCalledWith(
+        "[pt-sidebar-geometry] divergence detected",
+        expect.objectContaining({
+          expectedSessionId: "local:s-a",
+          targetSessionId: "local:s-a",
+          hitSessionId: "local:s-b",
+          pointerMismatch: true,
+          ancestorScrolled: false,
+          snapshot: expect.objectContaining({ hitMismatches: [] }),
+        }),
+      );
+    } finally {
+      dispose();
+    }
   });
 });

@@ -1844,4 +1844,203 @@ test.describe("FR #12, #13, #14, #26: Selection comment popup & composer scroll"
       )
       .toEqual(["abc\u200B"]);
   });
+
+  test("retires synthetic caret anchor on non-collapsed [0, 1] replacement with trailing U+200B, but keeps it live on canceled beforeinput", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    const savedDrafts: Array<{ parts?: unknown[] }> = [];
+    await setupMock(page, {
+      onPutStore: (req) => {
+        if (
+          req.namespace === "prompt_drafts" &&
+          req.key === "local:sel" &&
+          req.value
+        ) {
+          savedDrafts.push(req.value as { parts?: unknown[] });
+        }
+      },
+    });
+    await page.goto("/");
+
+    const composer = page.locator("[data-composer]");
+    await expect(composer).toBeVisible();
+    const pin = page.locator(".pin");
+
+    // 1. Select [0, 1] on the post-chip anchor and replace with "abc\u200B" in the same Text node.
+    //    The synthetic anchor is already replaced, so "abc\u200B" must be preserved verbatim.
+    await selectParagraphText(page, 0);
+    await expect(pin).toBeVisible();
+    await pin.getByRole("button", { name: "Comment" }).dblclick();
+    await expect(pin).toHaveCount(0);
+    await expect(composer.locator(".chip")).toHaveCount(1);
+    await expect(composer).toBeFocused();
+
+    const replacedResult = await composer.evaluate((el) => {
+      const sel = window.getSelection()!;
+      const anchorNode = sel.anchorNode as Text;
+      if (!anchorNode || anchorNode.nodeType !== Node.TEXT_NODE) {
+        throw new Error("Expected caret in post-chip anchor Text node");
+      }
+      const rSel = document.createRange();
+      rSel.setStart(anchorNode, 0);
+      rSel.setEnd(anchorNode, 1);
+      sel.removeAllRanges();
+      sel.addRange(rSel);
+
+      el.dispatchEvent(
+        new InputEvent("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "insertText",
+          data: "abc\u200B",
+        }),
+      );
+      anchorNode.data = "abc\u200B";
+      const rAfter = document.createRange();
+      rAfter.setStart(anchorNode, anchorNode.data.length);
+      rAfter.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(rAfter);
+      el.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          inputType: "insertText",
+          data: "abc\u200B",
+        }),
+      );
+
+      return {
+        nodeData: anchorNode.data,
+        selAnchorSameNode: sel.anchorNode === anchorNode,
+        selAnchorOffset: sel.anchorOffset,
+      };
+    });
+
+    expect(replacedResult).toEqual({
+      nodeData: "abc\u200B",
+      selAnchorSameNode: true,
+      selAnchorOffset: 4,
+    });
+    await expect
+      .poll(() =>
+        savedDrafts
+          .at(-1)
+          ?.parts?.filter((p) => typeof p === "string" && p !== "\n"),
+      )
+      .toEqual(["abc\u200B"]);
+
+    // 2. Canceled beforeinput covering [0, 1] does NOT retire the live anchor:
+    //    subsequent collapsed typing still strips the synthetic anchor, and removing the chip strips an orphaned anchor.
+    await composer.fill("");
+    await selectParagraphText(page, 0);
+    await expect(pin).toBeVisible();
+    await pin.getByRole("button", { name: "Comment" }).dblclick();
+    await expect(pin).toHaveCount(0);
+    await expect(composer.locator(".chip")).toHaveCount(1);
+    await expect(composer).toBeFocused();
+
+    const canceledThenTypedResult = await composer.evaluate((el) => {
+      const sel = window.getSelection()!;
+      const anchorNode = sel.anchorNode as Text;
+      if (!anchorNode || anchorNode.nodeType !== Node.TEXT_NODE) {
+        throw new Error("Expected caret in post-chip anchor Text node");
+      }
+      // Dispatch a beforeinput covering [0, 1] that is canceled (no DOM mutation, no input event).
+      const rSel = document.createRange();
+      rSel.setStart(anchorNode, 0);
+      rSel.setEnd(anchorNode, 1);
+      sel.removeAllRanges();
+      sel.addRange(rSel);
+      el.dispatchEvent(
+        new InputEvent("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "insertText",
+          data: "ignored",
+        }),
+      );
+
+      // Now collapse to offset 1 and insert "hi" — synthetic leading U+200B must still be stripped.
+      const r1 = document.createRange();
+      r1.setStart(anchorNode, 1);
+      r1.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(r1);
+      el.dispatchEvent(
+        new InputEvent("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "insertText",
+          data: "hi",
+        }),
+      );
+      anchorNode.data = "\u200Bhi";
+      const rAfter = document.createRange();
+      rAfter.setStart(anchorNode, anchorNode.data.length);
+      rAfter.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(rAfter);
+      el.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          inputType: "insertText",
+          data: "hi",
+        }),
+      );
+
+      return {
+        nodeData: anchorNode.data,
+        selAnchorSameNode: sel.anchorNode === anchorNode,
+        selAnchorOffset: sel.anchorOffset,
+      };
+    });
+
+    expect(canceledThenTypedResult).toEqual({
+      nodeData: "hi",
+      selAnchorSameNode: true,
+      selAnchorOffset: 2,
+    });
+
+    // Also verify a canceled beforeinput covering [0, 1] followed by chip removal strips the orphaned anchor.
+    await composer.fill("");
+    await selectParagraphText(page, 0);
+    await expect(pin).toBeVisible();
+    await pin.getByRole("button", { name: "Comment" }).dblclick();
+    await expect(pin).toHaveCount(0);
+    await expect(composer.locator(".chip")).toHaveCount(1);
+    await expect(composer).toBeFocused();
+
+    await composer.evaluate((el) => {
+      const sel = window.getSelection()!;
+      const anchorNode = sel.anchorNode as Text;
+      if (!anchorNode || anchorNode.nodeType !== Node.TEXT_NODE) {
+        throw new Error("Expected caret in post-chip anchor Text node");
+      }
+      const rSel = document.createRange();
+      rSel.setStart(anchorNode, 0);
+      rSel.setEnd(anchorNode, 1);
+      sel.removeAllRanges();
+      sel.addRange(rSel);
+      el.dispatchEvent(
+        new InputEvent("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "insertText",
+          data: "ignored",
+        }),
+      );
+    });
+
+    await composer.locator(".chip [data-chip-remove]").click();
+    await expect(composer.locator(".chip")).toHaveCount(0);
+    await expect
+      .poll(() => composer.evaluate((el) => el.textContent || ""))
+      .toBe("");
+    await expect(
+      page.locator(".composer-source > .composer-placeholder"),
+    ).toBeVisible();
+  });
 });

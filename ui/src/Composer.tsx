@@ -526,28 +526,74 @@ export function Composer(p: {
     );
   const CARET_ANCHOR_CHAR = "\u200B";
   const caretAnchorNodes = new WeakMap<Text, "start" | "end">();
+  const pendingRetireCaretAnchors = new Set<Text>();
   function updateCaretAnchorSideFromRange(
     startContainer: Node | null | undefined,
     startOffset: number,
+    endContainer: Node | null | undefined,
+    endOffset: number,
   ) {
-    if (!startContainer || startContainer.nodeType !== Node.TEXT_NODE) return;
-    const node = startContainer as Text;
-    if (!caretAnchorNodes.has(node) || node.data !== CARET_ANCHOR_CHAR) return;
-    caretAnchorNodes.set(node, startOffset === 0 ? "end" : "start");
+    pendingRetireCaretAnchors.clear();
+    if (!startContainer || !endContainer) return;
+    const collapsed =
+      startContainer === endContainer && startOffset === endOffset;
+    if (collapsed) {
+      if (startContainer.nodeType !== Node.TEXT_NODE) return;
+      const node = startContainer as Text;
+      if (!caretAnchorNodes.has(node) || node.data !== CARET_ANCHOR_CHAR) {
+        return;
+      }
+      caretAnchorNodes.set(node, startOffset === 0 ? "end" : "start");
+      return;
+    }
+    if (startContainer.nodeType === Node.TEXT_NODE) {
+      const node = startContainer as Text;
+      if (
+        caretAnchorNodes.has(node) &&
+        node.data === CARET_ANCHOR_CHAR &&
+        startOffset === 0 &&
+        (endContainer !== node || endOffset >= 1)
+      ) {
+        pendingRetireCaretAnchors.add(node);
+      }
+    }
+    if (
+      endContainer !== startContainer &&
+      endContainer.nodeType === Node.TEXT_NODE
+    ) {
+      const node = endContainer as Text;
+      if (
+        caretAnchorNodes.has(node) &&
+        node.data === CARET_ANCHOR_CHAR &&
+        endOffset >= 1
+      ) {
+        pendingRetireCaretAnchors.add(node);
+      }
+    }
   }
   function updateCaretAnchorSide(e?: InputEvent) {
     const targetRange = e?.getTargetRanges?.()[0];
-    if (targetRange && targetRange.startContainer.nodeType === Node.TEXT_NODE) {
+    if (targetRange) {
       updateCaretAnchorSideFromRange(
         targetRange.startContainer,
         targetRange.startOffset,
+        targetRange.endContainer,
+        targetRange.endOffset,
       );
       return;
     }
     const sel = getSelection();
-    if (!sel || !sel.rangeCount) return;
+    if (!sel || !sel.rangeCount) {
+      pendingRetireCaretAnchors.clear();
+      return;
+    }
     const r = sel.getRangeAt(0);
-    updateCaretAnchorSideFromRange(r.startContainer, r.startOffset);
+    updateCaretAnchorSideFromRange(
+      r.startContainer,
+      r.startOffset,
+      r.endContainer,
+      r.endOffset,
+    );
   }
   function caretAnchorCharIndex(node: Text): number {
     const side = caretAnchorNodes.get(node);
@@ -627,6 +673,7 @@ export function Composer(p: {
     disposed = true;
     isMounted = false;
     draftHydrated = false;
+    pendingRetireCaretAnchors.clear();
     invalidateDraftGeneration();
     invalidateActiveDialog();
   });
@@ -2208,14 +2255,22 @@ export function Composer(p: {
     if (el.querySelector(".chip, [data-composer-code-block]")) return false;
     return !hasNonAnchorText();
   }
-  function stripStaleCaretAnchors() {
-    if (!el) return;
+  function stripStaleCaretAnchors(opts?: { retirePending?: boolean }) {
+    const retirePending = opts?.retirePending === true;
+    if (!el) {
+      pendingRetireCaretAnchors.clear();
+      return;
+    }
     const sel = getSelection();
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
     const toUpdate: Array<{ node: Text; anchorIdx: number }> = [];
     let node: Text | null;
     while ((node = walker.nextNode() as Text | null)) {
       if (!caretAnchorNodes.has(node)) continue;
+      if (retirePending && pendingRetireCaretAnchors.has(node)) {
+        caretAnchorNodes.delete(node);
+        continue;
+      }
       const anchorIdx = caretAnchorCharIndex(node);
       if (anchorIdx < 0) {
         caretAnchorNodes.delete(node);
@@ -2229,6 +2284,7 @@ export function Composer(p: {
         toUpdate.push({ node, anchorIdx });
       }
     }
+    pendingRetireCaretAnchors.clear();
     if (!toUpdate.length) return;
     let anchorNode = sel?.anchorNode ?? null;
     let anchorOffset = sel?.anchorOffset ?? 0;
@@ -5673,7 +5729,9 @@ export function Composer(p: {
         aria-label="Message session"
         ref={el}
         onBeforeInput={(e) => {
-          updateCaretAnchorSide(e);
+          if (!composing() && !e.isComposing) {
+            updateCaretAnchorSide(e);
+          }
         }}
         onCompositionStart={(e) => {
           if (e.target !== el) return;
@@ -5686,7 +5744,7 @@ export function Composer(p: {
           setComposing(false);
           compositionEndedAt = performance.now();
           surface?.prepare();
-          stripStaleCaretAnchors();
+          stripStaleCaretAnchors({ retirePending: (e.data?.length ?? 0) > 0 });
           syncContent();
         }}
         onFocus={() => {
@@ -5704,7 +5762,7 @@ export function Composer(p: {
             createdRecallStashThisWalk = false;
           }
           if (!composing() && !e.isComposing) {
-            stripStaleCaretAnchors();
+            stripStaleCaretAnchors({ retirePending: true });
           }
           save();
         }}
