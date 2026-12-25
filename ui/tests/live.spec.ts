@@ -4645,6 +4645,7 @@ test("REQ-010 sidebar draft badge, notifications, double-click rename, project c
     turn_in_flight: false,
     waiting_interrogative: null,
     unread_completion: false,
+    error_domains: { turn: "connection_reset" },
     discreet_error: "connection_reset",
   });
   emitRemoteActivity({
@@ -4754,8 +4755,11 @@ test("REQ-010 sidebar draft badge, notifications, double-click rename, project c
   await p.locator('[data-rs-action="review"]').click();
   await p.locator('[data-tab-id="jj"] .rs-tab-btn').dblclick();
   await p.locator("[data-overview-trigger]").click();
+  await p.getByText(/^Finished \(/).click();
   await p.locator('[data-overview-popover] [data-overview-item^="job:"]').first().click();
   await expect(p.locator(".rs-tab")).toHaveCount(2);
+
+  await p.locator("[data-overview-close]").click();
 
   // Count localStorage writes during split resizer drag -> 0 during pointermove, 1 on pointerup!
   const dragWriteStats = await p.evaluate(() => {
@@ -6380,6 +6384,7 @@ test("REQ-024: point-and-comment hotkey intercepts buttons inside open popups, a
   await p.locator("[data-overview-trigger]").click();
   const overview = p.locator("[data-overview-popover]");
   await expect(overview).toBeVisible();
+  await overview.getByText("Finished (20)").click();
   const lastJob = overview.locator('[data-overview-item="job:job-20"]');
   await lastJob.scrollIntoViewIfNeeded();
   await expect(lastJob).toBeInViewport();
@@ -6408,6 +6413,7 @@ test("REQ-024: point-and-comment hotkey intercepts buttons inside open popups, a
   });
 
   const newJob = overview.locator('[data-overview-item="job:job-21"]');
+  await expect(lastJob).toBeVisible();
   await newJob.scrollIntoViewIfNeeded();
   await expect(newJob).toBeInViewport();
 });

@@ -15,6 +15,8 @@ Put this tag on its own line in assistant Markdown, outside code spans and fence
 
 Use an absolute path, a workspace-relative path or a local `file:///` URI. Omit the title attribute to use the filename. Remote URLs cannot be embed sources.
 
+To show a scratch or workspace file in Polytome’s session Overview, print its full absolute path at least once in your response, or embed it or link to it.
+
 ## Sandbox
 
 Inline CSS, JavaScript, SVG and the data you need. Do not use CDN scripts, external stylesheets or fonts, remote images, network requests or `fetch()`. The file sandbox enforces this content security policy.

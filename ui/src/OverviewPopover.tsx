@@ -8,6 +8,7 @@ import type {
   SessionViewSnapshot,
 } from "./bridge-contract";
 import { isHtmlRelPath } from "./Documents";
+import { overviewJobGroup } from "./jobStatus";
 import { isImeEvent } from "./keys";
 import { editKindBadge } from "./Transcript";
 import {
@@ -98,21 +99,52 @@ export function OverviewPopover(p: {
       return true;
     });
   });
-  const jobs = createMemo(() => p.view.attached.jobs ?? []);
+  const jobs = createMemo(() => {
+    const groups: Record<ReturnType<typeof overviewJobGroup>, JobSummary[]> = {
+      visible: [], failed: [], finished: [],
+    };
+    for (const job of p.view.attached.jobs ?? []) {
+      groups[overviewJobGroup(job.status)].push(job);
+    }
+    return {
+      visible: groups.visible,
+      finished: [...groups.failed, ...groups.finished],
+      failed: groups.failed.length,
+    };
+  });
+  const jobCount = () => jobs().visible.length + jobs().finished.length;
 
-  const fileItems = createMemo<OverviewFileItem[]>(() => {
+  const fileItems = createMemo(() => {
+    const other: Extract<OverviewFileItem, { source: "attached_artifact" }>[] = [];
+    const plan = activePlan()?.path;
+    const projectPlan = plan && resolveProjectRelativePath(plan, p.projectPath);
+    const absolutePlan = plan?.startsWith("/") && resolveProjectRelativePath(plan, "/");
     const items: OverviewFileItem[] = [];
     const seenPaths = new Set<string>();
+    if (projectPlan) seenPaths.add(projectPlan);
     const reviewPaths = new Set(reviewItems().map((file) => file.relPath));
 
-    for (const entry of p.view.attached.artifacts ?? []) {
+    const artifacts = (p.view.attached.artifacts ?? []).filter(({ path }) => {
+      if (projectPlan && resolveProjectRelativePath(path, p.projectPath) === projectPlan) return false;
+      return !(absolutePlan && path.startsWith("/") && resolveProjectRelativePath(path, "/") === absolutePlan);
+    });
+    const names = new Map<string, number>();
+    for (const entry of artifacts) {
+      const name = basenameOf(entry.path);
+      names.set(name, (names.get(name) ?? 0) + 1);
+    }
+    for (const entry of artifacts) {
       const norm = resolveProjectRelativePath(entry.path, p.projectPath);
       if (norm) seenPaths.add(norm);
-      items.push({
+      const scratch = entry.source === "scratch";
+      const target = scratch && !entry.mentioned ? other : items;
+      target.push({
         key: `attached:${entry.artifact_key}`,
         itemId: `artifact:attached:${entry.artifact_key}`,
         source: "attached_artifact",
-        title: entry.title || basenameOf(entry.path),
+        title: scratch && (names.get(basenameOf(entry.path)) ?? 0) > 1
+          ? entry.artifact_key
+          : entry.title || basenameOf(entry.path),
         subtitle: entry.kind,
         entry,
       });
@@ -159,15 +191,92 @@ export function OverviewPopover(p: {
       });
     }
 
-    return items;
+    other.sort((a, b) => (b.entry.updated_at_ms ?? 0) - (a.entry.updated_at_ms ?? 0));
+    return { visible: items, other };
   });
+  const fileCount = () => fileItems().visible.length + fileItems().other.length;
+
+  const fileRow = (item: OverviewFileItem) => (
+    <li>
+      <button
+        type="button"
+        class="overview-row"
+        data-overview-item={item.itemId}
+        onClick={() => {
+          if (item.source === "attached_artifact") p.onOpenAttachedArtifact(item.entry);
+          else if (item.source === "evidence_html" || item.source === "file") p.onOpenHtmlFile(item.relPath);
+          else p.onOpenSurface(item.entry);
+        }}
+      >
+        <Show
+          when={item.source === "surface"}
+          fallback={
+            <Show
+              when={item.source === "file"}
+              fallback={<FileCode2 class="overview-icon" />}
+            >
+              <FileText class="overview-icon" />
+            </Show>
+          }
+        >
+          <Globe class="overview-icon" />
+        </Show>
+        <Show
+          when={item.source === "file" || item.source === "evidence_html"}
+          fallback={
+            <>
+              <span class="overview-row-main truncate preserve-space">{formatBoundaryWhitespace(item.title)}</span>
+              <span class="overview-badge mono truncate preserve-space">
+                {formatBoundaryWhitespace("subtitle" in item ? item.subtitle : "")}
+              </span>
+            </>
+          }
+        >
+          <span class="overview-row-stack">
+            <span class="overview-row-top">
+              <span class="overview-row-main truncate preserve-space">{formatBoundaryWhitespace(item.title)}</span>
+              <Show when={item.source === "file" && item.mode}>
+                <span class="overview-badge overview-mode-badge mono" data-overview-mode>
+                  {item.source === "file" ? item.mode : ""}
+                </span>
+              </Show>
+            </span>
+            <span class="overview-row-path mono" data-overview-path>
+              {formatBoundaryWhitespace("pathSubtitle" in item ? item.pathSubtitle : "")}
+            </span>
+          </span>
+        </Show>
+      </button>
+    </li>
+  );
+
+  const jobRow = (job: JobSummary) => (
+    <li>
+      <button
+        type="button"
+        class="overview-row"
+        data-overview-item={`job:${job.handle}`}
+        onClick={() => {
+          p.onOpenJob(job);
+        }}
+      >
+        <Show when={job.job_kind === "subagent"} fallback={<Terminal class="overview-icon" />}>
+          <Bot class="overview-icon" />
+        </Show>
+        <span class="overview-row-main truncate">{job.label || job.handle}</span>
+        <span class={`overview-status is-${job.status}`} data-overview-job-status={job.status}>
+          {job.status}
+        </span>
+      </button>
+    </li>
+  );
 
   const isEmpty = createMemo(
     () =>
       !activePlan() &&
       !reviewItems().length &&
-      !fileItems().length &&
-      !jobs().length,
+      !fileCount() &&
+      !jobCount(),
   );
 
   createEffect(() => {
@@ -316,104 +425,45 @@ export function OverviewPopover(p: {
               </section>
             </Show>
 
-            <Show when={fileItems().length > 0}>
+            <Show when={fileCount() > 0}>
               <section class="overview-group" data-overview-group="files">
                 <div class="overview-group-head">
                   <span class="overview-group-title">
-                    Files <span class="overview-count" data-overview-count="files">{fileItems().length}</span>
+                    Files <span class="overview-count" data-overview-count="files">{fileCount()}</span>
                   </span>
                 </div>
                 <ul class="overview-list">
-                  <For each={fileItems()}>
-                    {(item) => (
-                      <li>
-                        <button
-                          type="button"
-                          class="overview-row"
-                          data-overview-item={item.itemId}
-                          onClick={() => {
-                            if (item.source === "attached_artifact") p.onOpenAttachedArtifact(item.entry);
-                            else if (item.source === "evidence_html" || item.source === "file") p.onOpenHtmlFile(item.relPath);
-                            else p.onOpenSurface(item.entry);
-                          }}
-                        >
-                          <Show
-                            when={item.source === "surface"}
-                            fallback={
-                              <Show
-                                when={item.source === "file"}
-                                fallback={<FileCode2 class="overview-icon" />}
-                              >
-                                <FileText class="overview-icon" />
-                              </Show>
-                            }
-                          >
-                            <Globe class="overview-icon" />
-                          </Show>
-                          <Show
-                            when={item.source === "file" || item.source === "evidence_html"}
-                            fallback={
-                              <>
-                                <span class="overview-row-main truncate preserve-space">{formatBoundaryWhitespace(item.title)}</span>
-                                <span class="overview-badge mono truncate preserve-space">
-                                  {formatBoundaryWhitespace("subtitle" in item ? item.subtitle : "")}
-                                </span>
-                              </>
-                            }
-                          >
-                            <span class="overview-row-stack">
-                              <span class="overview-row-top">
-                                <span class="overview-row-main truncate preserve-space">{formatBoundaryWhitespace(item.title)}</span>
-                                <Show when={item.source === "file" && item.mode}>
-                                  <span class="overview-badge overview-mode-badge mono" data-overview-mode>
-                                    {item.source === "file" ? item.mode : ""}
-                                  </span>
-                                </Show>
-                              </span>
-                              <span class="overview-row-path mono" data-overview-path>
-                                {formatBoundaryWhitespace("pathSubtitle" in item ? item.pathSubtitle : "")}
-                              </span>
-                            </span>
-                          </Show>
-                        </button>
-                      </li>
-                    )}
-                  </For>
+                  <For each={fileItems().visible}>{fileRow}</For>
                 </ul>
+                <Show when={fileItems().other.length > 0}>
+                  <details>
+                    <summary class="overview-row">Other scratch files ({fileItems().other.length})</summary>
+                    <ul class="overview-list">
+                      <For each={fileItems().other}>{fileRow}</For>
+                    </ul>
+                  </details>
+                </Show>
               </section>
             </Show>
 
-            <Show when={jobs().length > 0}>
+            <Show when={jobCount() > 0}>
               <section class="overview-group" data-overview-group="jobs">
                 <div class="overview-group-head">
                   <span class="overview-group-title">
-                    Jobs <span class="overview-count" data-overview-count="jobs">{jobs().length}</span>
+                    Jobs <span class="overview-count" data-overview-count="jobs">{jobCount()}</span>
                   </span>
                 </div>
                 <ul class="overview-list">
-                  <For each={jobs()}>
-                    {(job) => (
-                      <li>
-                        <button
-                          type="button"
-                          class="overview-row"
-                          data-overview-item={`job:${job.handle}`}
-                          onClick={() => {
-                            p.onOpenJob(job);
-                          }}
-                        >
-                          <Show when={job.job_kind === "subagent"} fallback={<Terminal class="overview-icon" />}>
-                            <Bot class="overview-icon" />
-                          </Show>
-                          <span class="overview-row-main truncate">{job.label || job.handle}</span>
-                          <span class={`overview-status is-${job.status}`} data-overview-job-status={job.status}>
-                            {job.status}
-                          </span>
-                        </button>
-                      </li>
-                    )}
-                  </For>
+                  <For each={jobs().visible}>{jobRow}</For>
                 </ul>
+                <Show when={jobs().finished.length > 0}>
+                  <details>
+                    <summary class="overview-row">Finished ({jobs().finished.length}{jobs().failed ? ` · ${jobs().failed} failed` : ""})</summary>
+                    <ul class="overview-list">
+                      <For each={jobs().finished}>{jobRow}</For>
+                    </ul>
+                  </details>
+                </Show>
               </section>
             </Show>
           </div>

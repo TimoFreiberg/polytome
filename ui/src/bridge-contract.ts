@@ -464,6 +464,7 @@ export interface FlaggedFileEntry {
 
 export interface ArtifactEntry {
   artifact_key: string;
+  mentioned?: boolean;
   kind: "html" | "markdown" | "mermaid" | "plan" | "image" | "other";
   title: string;
   path: string;

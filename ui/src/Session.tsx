@@ -322,13 +322,16 @@ export function SessionPane(p: {
     let observedFindBar: HTMLElement | null = null;
     let observedThreadWrap: HTMLElement | null = null;
     let observedBannerEls: Element[] = [];
-    const updateFindBarOffset = () => {
+    const updateOverviewBounds = () => {
+      const composer = stage.querySelector(".compose-wrap");
+      const stageRect = stage.getBoundingClientRect();
+      const bottom = composer ? Math.ceil(stageRect.bottom - composer.getBoundingClientRect().top) : 0;
+      stage.style.setProperty("--overview-bottom", `${bottom + 8}px`);
       const findBar = stage.querySelector<HTMLElement>("[data-find-bar]");
       if (!findBar) {
         stage.style.removeProperty("--pt-find-bar-bottom");
         return;
       }
-      const stageRect = stage.getBoundingClientRect();
       const findRect = findBar.getBoundingClientRect();
       const offset = Math.max(
         0,
@@ -338,7 +341,7 @@ export function SessionPane(p: {
     };
     const ro =
       typeof ResizeObserver !== "undefined"
-        ? new ResizeObserver(() => updateFindBarOffset())
+        ? new ResizeObserver(() => updateOverviewBounds())
         : null;
     const threadWrapMo =
       typeof MutationObserver !== "undefined"
@@ -360,12 +363,12 @@ export function SessionPane(p: {
         for (const el of observedBannerEls) ro.unobserve(el);
         observedFindBar = stage.querySelector<HTMLElement>("[data-find-bar]");
         observedBannerEls = Array.from(
-          stage.querySelectorAll(".stopped-banner, .fyi-banner"),
+          stage.querySelectorAll(".stopped-banner, .fyi-banner, .compose-wrap"),
         );
         if (observedFindBar) ro.observe(observedFindBar);
         for (const el of observedBannerEls) ro.observe(el);
       }
-      updateFindBarOffset();
+      updateOverviewBounds();
     };
     ro?.observe(stage);
     const stageMo =
@@ -378,6 +381,7 @@ export function SessionPane(p: {
       stageMo?.disconnect();
       threadWrapMo?.disconnect();
       ro?.disconnect();
+      stage.style.removeProperty("--overview-bottom");
       stage.style.removeProperty("--pt-find-bar-bottom");
     });
   });

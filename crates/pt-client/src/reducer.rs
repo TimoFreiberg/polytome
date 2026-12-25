@@ -40,6 +40,7 @@ use crate::reload::{
     reload_status_from_error, reload_status_from_response, reload_status_from_unknown_event,
     reload_status_waiting_for_idle,
 };
+use crate::scratch_mentions::ScratchMentions;
 
 /// Session identity and lifecycle metadata supplied by the host/fleet layer.
 #[derive(Debug, Clone)]
@@ -1060,54 +1061,49 @@ impl TurnTracker {
         keyed.into_iter().map(|(_, blocks)| blocks).collect()
     }
 
-    fn materialize(&self) -> TranscriptTurn {
-        let steps = self.visible_steps();
-        let collapsed = matches!(
-            self.completion,
-            TurnCompletionState::CompletedCollapsed { .. }
-        );
-
-        let mut final_answer: Option<String> = None;
-        let mut promoted_last_step_from: Option<usize> = None;
-        if collapsed {
-            if let Some(last_step) = steps.last() {
-                let mut first_trailing_text = last_step.len();
-                for (idx, block) in last_step.iter().enumerate().rev() {
-                    if matches!(block, VisibleBlock::Text(_)) {
-                        first_trailing_text = idx;
-                    } else {
-                        break;
-                    }
-                }
-                if first_trailing_text < last_step.len() {
-                    let text = last_step[first_trailing_text..]
-                        .iter()
-                        .filter_map(|block| match block {
-                            VisibleBlock::Text(s) => Some(*s),
-                            VisibleBlock::Tool(_) => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
-                    final_answer = Some(text);
-                    promoted_last_step_from = Some(first_trailing_text);
-                }
-            }
+    // Share the final-answer boundary with scratch indexing, without cloning
+    // tool payloads or building activity groups for off-screen history.
+    fn split_answer(&self) -> (Vec<Vec<VisibleBlock<'_>>>, Option<String>) {
+        let mut steps = self.visible_steps();
+        if !matches!(self.completion, TurnCompletionState::CompletedCollapsed { .. }) {
+            return (steps, None);
         }
+        let Some(last) = steps.last_mut() else {
+            return (steps, None);
+        };
+        let start = last.iter().rposition(|b| matches!(b, VisibleBlock::Tool(_)))
+            .map_or(0, |i| i + 1);
+        let answer = (start < last.len()).then(|| {
+            last.drain(start..)
+                .filter_map(|block| match block {
+                    VisibleBlock::Text(text) => Some(text),
+                    VisibleBlock::Tool(_) => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        });
+        (steps, answer)
+    }
 
+    fn index_mentions(&self, mentions: &mut ScratchMentions) {
+        let (steps, answer) = self.split_answer();
+        let prose = steps.into_iter().flatten().filter_map(|block| match block {
+            VisibleBlock::Text(text) => Some(text),
+            VisibleBlock::Tool(_) => None,
+        });
+        mentions.index(prose, answer.as_deref());
+    }
+
+    fn materialize(&self) -> TranscriptTurn {
+        let (steps, final_answer) = self.split_answer();
         let mut pre_answer_prose = Vec::new();
         let mut activity_groups: Vec<DeterministicActivityGroup> = Vec::new();
         let mut content_order = Vec::new();
         let mut emitted_tools: HashSet<&str> = HashSet::new();
         let mut last_group_index: Option<usize> = None;
-        let last_step_idx = steps.len().saturating_sub(1);
 
-        for (step_idx, step) in steps.iter().enumerate() {
-            let block_limit = if step_idx == last_step_idx {
-                promoted_last_step_from.unwrap_or(step.len())
-            } else {
-                step.len()
-            };
-            for block in &step[..block_limit] {
+        for step in &steps {
+            for block in step {
                 match *block {
                     VisibleBlock::Text(text) => {
                         let prose_index = pre_answer_prose.len();
@@ -1236,6 +1232,7 @@ pub struct SessionReducer {
     last_history_delta_error: Option<String>,
     slots: Vec<TranscriptSlot>,
     turns: HashMap<String, TurnTracker>,
+    scratch_mentions: ScratchMentions,
     dirty_turns: Vec<String>,
     markers: HashMap<String, LifecycleMarkerItem>,
     unknown_order: Vec<String>,
@@ -2221,7 +2218,7 @@ fn pending_from_preview(
 // Scratch artifact scanning
 // ============================================================================
 
-fn artifact_kind_for_extension(extension: &str) -> Option<ArtifactKind> {
+pub(crate) fn artifact_kind_for_extension(extension: &str) -> Option<ArtifactKind> {
     match extension.to_ascii_lowercase().as_str() {
         "html" | "htm" => Some(ArtifactKind::Html),
         "md" => Some(ArtifactKind::Markdown),
@@ -2275,6 +2272,7 @@ pub fn scan_scratch_artifacts(scratch_dir: &Path) -> Vec<ArtifactEntry> {
                 .map(|duration| duration.as_millis() as i64);
             Some(ArtifactEntry {
                 artifact_key: relative,
+                mentioned: false,
                 kind,
                 title,
                 path: path.to_string_lossy().into_owned(),
@@ -2368,6 +2366,7 @@ impl SessionReducer {
             last_history_delta_error: None,
             slots: Vec::new(),
             turns: HashMap::new(),
+            scratch_mentions: ScratchMentions::default(),
             dirty_turns: Vec::new(),
             markers: HashMap::new(),
             unknown_order: Vec::new(),
@@ -2411,6 +2410,28 @@ impl SessionReducer {
 
     pub fn history_truncation(&self) -> Option<&BaselineHistoryTruncation> {
         self.history_truncation.as_ref()
+    }
+
+    /// Replay only public assistant steps and outcomes for a stopped session.
+    pub fn index_saved_output(&mut self, item: &PublicHistoryItemV1) {
+        if matches!(
+            item.body,
+            PublicHistoryBodyV1::AssistantMessage(_) | PublicHistoryBodyV1::TurnOutcomeV1(_)
+        ) {
+            self.apply_history_item(item, false, false);
+        }
+    }
+
+    fn index_replayed_output(&mut self) {
+        for turn in self.turns.values() {
+            turn.index_mentions(&mut self.scratch_mentions);
+        }
+    }
+
+    pub fn mark_saved_artifacts(&mut self, artifacts: &mut [ArtifactEntry]) {
+        self.finalize_inactive_turns(None);
+        self.index_replayed_output();
+        self.scratch_mentions.mark(artifacts);
     }
 
     pub fn set_snapshot_window_turns(&mut self, turns: usize) {
@@ -3218,10 +3239,11 @@ impl SessionReducer {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let artifacts = state
+        let mut artifacts = state
             .and_then(|state| state.session_dir.as_ref())
             .map(|session_dir| scan_scratch_artifacts(&PathBuf::from(session_dir).join("scratch")))
             .unwrap_or_default();
+        self.scratch_mentions.mark(&mut artifacts);
         let surfaces = sync
             .map(|sync| {
                 sync.surfaces
@@ -3428,6 +3450,8 @@ impl SessionReducer {
             match slot {
                 TranscriptSlot::Turn(turn_id) => {
                     if let Some(turn) = self.turns.remove(&turn_id) {
+                        // An incremental history page can evict a turn before its delta flushes.
+                        turn.index_mentions(&mut self.scratch_mentions);
                         let prompt_id = turn.prompt_id.or_else(|| Some(turn_id));
                         self.evicted_turns.push((turn.turn_index, prompt_id));
                     }
@@ -3713,6 +3737,7 @@ impl SessionReducer {
         self.cursor = sync_value.cursor.clone();
         self.slots.clear();
         self.turns.clear();
+        self.scratch_mentions = ScratchMentions::default();
         self.evicted_turns.clear();
         self.evicted_turn_count = 0;
         self.markers.clear();
@@ -3919,6 +3944,8 @@ impl SessionReducer {
         all_diagnostics.extend(jobs_diagnostics);
         pre_events.extend(self.record_unknown_diagnostics(&all_diagnostics));
         let evicted = self.enforce_retained_turn_cap();
+        // Eviction indexes removed turns. Include all retained turns before windowing.
+        self.index_replayed_output();
         if !evicted {
             self.history_window_gen = self.history_window_gen.wrapping_add(1);
         }
@@ -4043,16 +4070,31 @@ impl SessionReducer {
         events
     }
 
-    fn turn_delta_events(&self, turn_id: &str) -> Vec<BridgeEvent> {
+    fn turn_delta_events(&mut self, turn_id: &str) -> Vec<BridgeEvent> {
         let Some(turn) = self.turns.get(turn_id) else {
             return Vec::new();
         };
-        vec![BridgeEvent::SessionTurnDelta {
+        let turn = turn.materialize();
+        let changed = self.scratch_mentions.index(
+            turn.pre_answer_prose.iter().map(String::as_str),
+            turn.final_answer_markdown.as_deref(),
+        );
+        let mut events = vec![BridgeEvent::SessionTurnDelta {
             session_key: self.metadata.session_key.clone(),
-            turn: turn.materialize(),
+            turn,
             fyi_updates: self.fyi_updates(),
             queued_inputs: self.queued_inputs(),
-        }]
+        }];
+        if changed {
+            let attached = self.attached();
+            if attached.artifacts.iter().any(|entry| entry.mentioned) {
+                events.push(BridgeEvent::SessionAttachedUpdated {
+                    session_key: self.metadata.session_key.clone(),
+                    attached,
+                });
+            }
+        }
+        events
     }
 
     fn queue_updated_events(&mut self) -> Vec<BridgeEvent> {
@@ -8865,6 +8907,81 @@ mod tests {
         let _ = r.replace_baseline(resync_again, SnapshotReplaceReason::Resync);
         assert_eq!(r.activity().error_domains.turn.as_deref(), Some("Turn failed"));
         assert!(r.activity().unread_error);
+    }
+
+    #[test]
+    fn scratch_mentions_survive_paging_eviction_and_baseline_replay() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let scratch = dir.join("scratch");
+        std::fs::create_dir_all(scratch.join("out")).unwrap();
+        for name in ["embed.html", "image.png", "out/a b.md", "out/report.md", "bare.md",
+                     "absolute.md", "prompt.md", "tool.md", "result.md", "early.md",
+                     "partial.md", "report.md", "child.md", "later.md"] {
+            std::fs::write(scratch.join(name), "").unwrap();
+        }
+        let assistant = |raw_index, blocks| -> PublicHistoryItemV1 {
+            serde_json::from_value(serde_json::json!({
+                "raw_index": raw_index, "lineage": "main", "prompt_id": "p",
+                "attribution": { "provenance": "model", "secret_coverage": "none" },
+                "body": { "type": "assistant_message", "blocks": blocks }
+            })).unwrap()
+        };
+        let mut baseline = make_idle_baseline(0, serde_json::Value::Null);
+        baseline.state.value.session_dir = Some(dir.display().to_string());
+        let mut result = make_user_history_item(2, "p", "", vec![]);
+        result.body = serde_json::from_value(tool_result_history("call", "[link](result.md)")).unwrap();
+        baseline.history_items = vec![
+            make_user_history_item(0, "p", "[private](prompt.md)", vec![]),
+            assistant(1, vec![
+                text_block(&format!(r#"early.md <agent-embed src="{}/embed.html" />
+                    ![plot](image.png "Plot") [doc](<file://{}/out/a b.md> "Title")"#,
+                    scratch.display(), scratch.display())),
+                tool_use_block("call", "shell_exec", serde_json::json!({"cmd":"[x](tool.md)"})),
+            ]),
+            result,
+            assistant(3, vec![text_block(&format!(
+                "See `out/./report.md`, bare.md and {}/absolute.md. Not partial.md.bak or /elsewhere/report.md",
+                scratch.display()
+            ))]),
+            make_user_history_item(4, "next", "Next", vec![]),
+        ];
+        baseline.sync.value.history.total_items = 5;
+        let promoted = |r: &SessionReducer| r.attached().artifacts.into_iter()
+            .filter(|a| a.mentioned).map(|a| a.artifact_key).collect::<Vec<_>>();
+        let mut r = test_reducer();
+        r.set_snapshot_window_turns(1);
+        r.replace_baseline(baseline.clone(), SnapshotReplaceReason::Initial);
+        let snap = r.snapshot();
+        assert!(snap.has_older_history);
+        let expected = ["absolute.md", "bare.md", "embed.html", "image.png", "out/a b.md", "out/report.md"];
+        assert_eq!(promoted(&r), expected);
+        r.load_older_history(&snap.oldest_history_token.unwrap(), None).unwrap();
+        assert_eq!(promoted(&r), expected);
+
+        let mut reopened = test_reducer();
+        reopened.set_max_retained_turns(1);
+        reopened.replace_baseline(baseline, SnapshotReplaceReason::Initial);
+        assert_eq!(reopened.evicted_turn_count(), 1);
+        assert_eq!(promoted(&reopened), expected);
+
+        send_turn_started(&mut r, "live");
+        let mut child = text_delta("live", 0, "[internal](child.md)");
+        if let DaemonEvent::ContentBlockDelta(event) = &mut child {
+            event.subagent_handle = Some("child".into());
+        }
+        send_daemon(&mut r, child);
+        send_daemon(&mut r, text_delta("live", 0, "later.md"));
+        r.flush_dirty_turns();
+        assert_eq!(promoted(&r), expected);
+        send_daemon(&mut r, turn_outcome_ev("live", "completed"));
+        assert!(promoted(&r).iter().any(|name| name == "later.md"));
+        assert!(!promoted(&r).iter().any(|name| name == "child.md"));
+
+        let mut rewound = make_idle_baseline(0, serde_json::Value::Null);
+        rewound.state.value.session_dir = Some(dir.display().to_string());
+        r.replace_baseline(rewound, SnapshotReplaceReason::Rewind);
+        assert!(promoted(&r).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

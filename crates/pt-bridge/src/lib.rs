@@ -979,6 +979,8 @@ pub enum ArtifactSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactEntry {
     pub artifact_key: String,
+    #[serde(default)]
+    pub mentioned: bool,
     pub kind: ArtifactKind,
     pub title: String,
     pub path: String,

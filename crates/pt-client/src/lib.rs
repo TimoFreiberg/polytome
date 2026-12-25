@@ -1,5 +1,6 @@
 //! Polytoken daemon client and deterministic session projection (`pt-client`).
 
+mod scratch_mentions;
 pub mod activity;
 pub mod client;
 pub mod error;

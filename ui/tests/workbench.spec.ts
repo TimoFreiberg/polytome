@@ -162,6 +162,7 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
     await page.locator("[data-overview-trigger]").click();
     const overview = page.locator("[data-overview-popover]");
     await expect(overview).toBeVisible();
+    await page.getByText("Finished (1)").click();
     const jobItem = overview.locator('[data-overview-item^="job:"]').first();
     await expect(jobItem).toBeVisible({ timeout: 10_000 });
     const jobId = await jobItem.getAttribute("data-overview-item");
@@ -173,6 +174,7 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
     await page.locator(`[data-tab-id="${jobId}"] .rs-tab-btn`).dblclick();
 
     await expect(overview).toBeVisible();
+    await page.getByText("Other scratch files (1)").click();
     const artifactItem = overview
       .locator('[data-overview-item^="artifact:attached:"]')
       .first();
@@ -231,7 +233,7 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
       "aria-label",
       "Collapse right sidebar",
     );
-    await expect(topbarToggle).toHaveAttribute("title", "Collapse right sidebar");
+    await expect(topbarToggle).toHaveAttribute("title", /^Collapse right sidebar \(.+\)$/);
 
     // Verify every pane launcher is unclipped and reachable at both normal (1340x870) and narrow (760x520).
     async function assertLaunchersUnclipped() {
@@ -301,7 +303,8 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
     if ((await overview.count()) === 0) {
       await page.locator("[data-overview-trigger]").click();
     }
-    await page.locator(`[data-overview-popover] [data-overview-item="${jobId}"]`).click();
+    if (!(await jobItem.isVisible())) await overview.getByText("Finished (1)").click();
+    await jobItem.click();
     await expect(page.locator("[data-workbench]")).toHaveAttribute(
       "data-workbench-layout",
       "full",
@@ -328,6 +331,7 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
     await expect(betaComposer).toContainText(betaDraft);
 
     await page.locator("[data-overview-trigger]").click();
+    await page.getByText("Other scratch files (1)").click();
     const betaArtifactItem = page
       .locator('[data-overview-popover] [data-overview-item^="artifact:attached:"]')
       .first();
@@ -505,6 +509,8 @@ test("B2 layout cycle (hidden/split/full), resizable split persistence, floating
 
     // 2. Open Diff tab and test keyboard shortcuts (Alt+KeyZ for zoom, Meta+Shift+KeyB for toggleDrawer).
     await page.locator("[data-toggle-drawer]").click();
+    await expect(wb).toHaveAttribute("data-workbench-layout", "full");
+    await page.locator("[data-right-sidebar-zoom]").click();
     await page.locator('[data-rs-action="review"]').click();
     await expect(wb).toHaveAttribute("data-workbench-layout", "split");
     await expect(page.locator('[data-pane="jj"] .diff-line').first()).toBeVisible({
@@ -722,6 +728,7 @@ test("B2 split resize over HTML artifact iframe follows pointer and does not sti
 
     // Open architecture.html artifact in split mode via Overview.
     await page.locator("[data-overview-trigger]").click();
+    await page.getByText("Other scratch files (1)").click();
     const artifactItem = page
       .locator('[data-overview-popover] [data-overview-item^="artifact:"]')
       .filter({ hasText: "architecture.html" })
@@ -848,6 +855,7 @@ test("B3 preview tab replacement, italic styling, double-click & comment-start p
     const openOverviewJob = async () => {
       await ensureOverviewOpen();
       const item = page.locator('[data-overview-popover] [data-overview-item^="job:"]').first();
+      if (!(await item.isVisible())) await page.getByText("Finished (1)").click();
       await expect(item).toBeVisible({ timeout: 10_000 });
       const id = (await item.getAttribute("data-overview-item"))!;
       await item.click();
@@ -858,6 +866,7 @@ test("B3 preview tab replacement, italic styling, double-click & comment-start p
       const item = page
         .locator('[data-overview-popover] [data-overview-item^="artifact:attached:"]')
         .first();
+      if (!(await item.isVisible())) await page.getByText("Other scratch files (1)").click();
       await expect(item).toBeVisible({ timeout: 10_000 });
       const id = (await item.getAttribute("data-overview-item"))!.replace(
         "artifact:attached:",
@@ -962,8 +971,10 @@ test("B3 preview tab replacement, italic styling, double-click & comment-start p
     await expect(jobTab).toHaveClass(/active/);
 
     // 7. Close 3 tabs in known order: artifact -> diff -> job.
+    await artifactTab.hover();
     await page.locator(`[data-tab-close="${artifactId}"]`).click();
     await expect(page.locator(".rs-tab")).toHaveCount(2);
+    await diffTab.hover();
     await page.locator('[data-tab-close="jj"]').click();
     await expect(page.locator(".rs-tab")).toHaveCount(1);
     await page.locator(`[data-tab-close="${jobId}"]`).click();

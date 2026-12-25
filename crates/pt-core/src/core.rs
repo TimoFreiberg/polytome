@@ -7639,6 +7639,30 @@ async fn start_live_subscription_claimed(
     Ok(snapshot)
 }
 
+pub(crate) fn stopped_artifacts(dir: &Path, session_id: &str, project: &str) -> Vec<ArtifactEntry> {
+    let mut artifacts = scan_scratch_artifacts(&dir.join("scratch"));
+    if artifacts.is_empty() {
+        return artifacts;
+    }
+    // Stopped snapshots have no transcript. Use the same public history and
+    // completion rules as live sessions, even after a client restart.
+    if let Ok(raw) = std::fs::read_to_string(dir.join("log.jsonl")) {
+        let mut reducer = pt_client::SessionReducer::new(SessionMetadata::local(session_id, project));
+        match crate::search::visit_log_jsonl(session_id, &raw, |item| {
+            reducer.index_saved_output(&item);
+        }) {
+            Ok(warnings) => {
+                for warning in warnings {
+                    eprintln!("pt-core: {warning}");
+                }
+            }
+            Err(err) => eprintln!("pt-core: {err}"),
+        }
+        reducer.mark_saved_artifacts(&mut artifacts);
+    }
+    artifacts
+}
+
 fn hydrate_stopped_snapshot(runtime: &SessionRuntime) -> SessionViewSnapshot {
     let summary = &runtime.summary;
     let mut title = summary.title.clone();
@@ -7716,7 +7740,7 @@ fn hydrate_stopped_snapshot(runtime: &SessionRuntime) -> SessionViewSnapshot {
     let artifacts = runtime
         .session_dir
         .as_ref()
-        .map(|dir| scan_scratch_artifacts(&dir.join("scratch")))
+        .map(|dir| stopped_artifacts(dir, &summary.session_id, &summary.project_path))
         .unwrap_or_else(|| runtime.artifacts.clone());
     SessionViewSnapshot {
         session_key: summary.session_key.clone(),

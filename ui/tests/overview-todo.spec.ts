@@ -159,6 +159,7 @@ test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sideba
                     title: "Architecture",
                     path: "scratch/architecture.html",
                     source: "scratch",
+                    mentioned: true,
                   },
                 ],
                 surfaces: [],
@@ -456,7 +457,7 @@ test("N5: real pt-sim-fixture session populates OverviewPopover groups and opens
 
     await page.setViewportSize({ width: 1340, height: 870 });
     await page.goto(bootUrl, { waitUntil: "domcontentloaded" });
-    await page.getByRole("button", { name: "N5 Live Overview", exact: true }).click();
+    await page.locator(".session button.fill").filter({ hasText: "N5 Live Overview" }).click();
 
     const composer = page.locator("[data-composer]");
     await expect(composer).toBeVisible();
@@ -474,14 +475,15 @@ test("N5: real pt-sim-fixture session populates OverviewPopover groups and opens
     await expect(page.getByText("Grouped the latency bars")).toBeVisible({ timeout: 20_000 });
 
     const trigger = page.locator("[data-overview-trigger]");
-    await trigger.click();
     const popover = page.locator("[data-overview-popover]");
+    if (!(await popover.isVisible())) await trigger.click();
     await expect(popover).toBeVisible();
     await expect(popover.locator('[data-overview-group="review"]')).toBeVisible();
     await expect(popover.locator('[data-overview-group="files"]')).toBeVisible();
     await expect(popover.locator('[data-overview-group="jobs"]')).toBeVisible();
     await expect(popover.locator('[data-overview-group="files"] [data-overview-item^="surface:"]')).toBeVisible();
 
+    await popover.getByText("Other scratch files (1)").click();
     // Clicking the scratch HTML artifact opens the isolated Artifact right-sidebar tab while keeping Overview open.
     await popover.locator('[data-overview-group="files"] [data-overview-item^="artifact:"]').first().click();
     await expect(popover).toBeVisible();
@@ -3242,6 +3244,7 @@ test("OverviewPopover excludes out-of-project scratch/external edits, reads, and
                     title: "Scratch Report",
                     path: "scratch/report.html",
                     source: "scratch",
+                    mentioned: true,
                   },
                 ],
                 surfaces: [],

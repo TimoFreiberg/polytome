@@ -7972,7 +7972,7 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
 .diff-filter-clear:hover { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
 
 /* Overview Popover & Compact Todo Bar (Slice N5) */
-.overview-popover { position: absolute; top: 8px; right: 14px; z-index: 40; width: min(var(--ov-width, 320px), calc(100% - 28px)); max-height: min(440px, calc(100% - 24px)); display: flex; flex-direction: column; background: var(--popup); border: 1px solid var(--divider); border-radius: var(--panel-radius); box-shadow: var(--shadow); overflow: hidden; transition: top 160ms ease, width 160ms ease; }
+.overview-popover { position: absolute; top: 8px; right: 14px; z-index: 40; width: min(var(--ov-width, 320px), calc(100% - 28px)); max-height: calc(100% - 8px - var(--overview-bottom, 16px)); display: flex; flex-direction: column; background: var(--popup); border: 1px solid var(--divider); border-radius: var(--panel-radius); box-shadow: var(--shadow); overflow: hidden; transition: top 160ms ease, width 160ms ease; }
 .overview-popover:focus { outline: none; }
 @container chat-stage (min-width: 880px) {
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .overview-popover,
@@ -8009,10 +8009,10 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   .chat-stage.has-overview-open .find-bar { right: var(--ov-reserve, 348px); width: min(360px, calc(100% - var(--ov-reserve, 348px) - 18px)); }
 }
 @container chat-stage (max-width: 719px) {
-  .chat-stage.has-overview-open:has(.find-bar) .overview-popover { top: var(--pt-find-bar-bottom, 62px); max-height: min(440px, calc(100% - var(--pt-find-bar-bottom, 62px) - 14px)); }
+  .chat-stage.has-overview-open:has(.find-bar) .overview-popover { top: var(--pt-find-bar-bottom, 62px); max-height: calc(100% - var(--pt-find-bar-bottom, 62px) - var(--overview-bottom, 16px)); }
 }
 @container chat-stage (max-width: 520px) {
-  .overview-popover { left: 10px; right: 10px; width: auto; max-height: calc(100% - 20px); }
+  .overview-popover { left: 10px; right: 10px; width: auto; }
 }
 .overview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px 7px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--rail) 78%, var(--box)); }
 .overview-title { font-size: calc(12px * var(--pt-font-scale, 1)); font-weight: 600; color: var(--fg); letter-spacing: 0.01em; }
@@ -8028,6 +8028,7 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
 .overview-group-action { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; font-size: calc(11px * var(--pt-font-scale, 1)); border: 1px solid color-mix(in srgb, var(--gold) 30%, transparent); border-radius: var(--radius); background: color-mix(in srgb, var(--gold) 10%, transparent); color: var(--fg); }
 .overview-group-action:hover { border-color: color-mix(in srgb, var(--gold) 55%, transparent); background: color-mix(in srgb, var(--gold) 18%, transparent); }
 .overview-group-action svg.lucide { width: 12px; height: 12px; }
+summary.overview-row { display: list-item; cursor: pointer; color: var(--mut); }
 .overview-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .overview-row { width: 100%; display: flex; align-items: center; gap: 6px; padding: 5px 7px; border: 1px solid transparent; border-radius: var(--radius); background: transparent; color: var(--fg); font-size: calc(12.5px * var(--pt-font-scale, 1)); text-align: left; min-width: 0; }
 .overview-row:hover, .overview-row:focus-visible { background: var(--active); border-color: color-mix(in srgb, var(--line) 50%, transparent); }

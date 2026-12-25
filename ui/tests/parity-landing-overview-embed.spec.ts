@@ -228,7 +228,7 @@ test("OverviewPopover stays open non-modally while stepping through plan, diff, 
           status: "running",
         },
       ],
-      flags: [{ path: "/work/atlas/src/app.ts", mode: "read" }],
+      flags: [{ path: "/work/atlas/src/app.ts", mode: "read" }, { path: "./PLAN.md" }],
       artifacts: [
         {
           artifact_key: "art-1",
@@ -236,6 +236,7 @@ test("OverviewPopover stays open non-modally while stepping through plan, diff, 
           title: "Architecture",
           path: "docs/arch.html",
           source: "scratch",
+          mentioned: true,
         },
       ],
     },
@@ -285,6 +286,7 @@ test("OverviewPopover stays open non-modally while stepping through plan, diff, 
   const trigger = page.locator("[data-overview-trigger]");
   await expect(popover).toBeVisible();
 
+  await expect(popover.locator('[data-overview-item="file:flag:PLAN.md"]')).toHaveCount(0);
   await popover.locator('[data-overview-item="plan"]').click();
   await expect(popover).toBeVisible();
   await expect(page.locator('[data-pane="plan"]')).toBeVisible();
@@ -392,4 +394,56 @@ test("Inline <agent-embed> is chromeless with hover/focus-revealed top-right exp
   await expect(errBox).toBeVisible();
   const errBorder = await errBox.evaluate((el) => getComputedStyle(el).borderTopWidth);
   expect(errBorder).toBe("1px");
+});
+
+test("Overview keeps deliverables and active or unknown jobs visible above folded history", async ({ page }) => {
+  const scratch = (key: string, updated_at_ms: number, mentioned = false) => ({
+    artifact_key: key, source: "scratch", kind: "markdown", title: key.split("/").at(-1),
+    path: `/sessions/demo/scratch/${key}`, updated_at_ms, mentioned,
+  });
+  const statuses = ["completed", "running", "failed", "future_state", "cancelled", "timed_out"];
+  await setupParityBridge(page, {
+    transcript: [{
+      kind: "turn", turn_id: "t-1", prompt_id: "p-1", user_prompt: { text: "Review" },
+      pre_answer_prose: [], activity_groups: [], final_answer_markdown: "Done.",
+      completion: { state: "completed" },
+    }],
+    plan: { path: "/sessions/demo//scratch/./plan.md" },
+    attached: {
+      artifacts: [
+        scratch("plan.md", 99, true), scratch("report.md", 1, true),
+        scratch("a/review.md", 2), scratch("z/review.md", 3),
+        ...Array.from({ length: 20 }, (_, i) => scratch(`note-${i}.md`, 1)),
+      ],
+      jobs: statuses.map((status) => ({ status, handle: status, job_kind: "shell" })),
+    },
+  });
+  await page.setViewportSize({ width: 1100, height: 1000 });
+  await page.goto("/?pt_token=test");
+  await page.locator("[data-overview-trigger]").click();
+  const pop = page.locator("[data-overview-popover]");
+  const files = pop.locator('[data-overview-group="files"]');
+  await expect(files).not.toContainText("plan.md");
+  await expect(files.getByText("report.md")).toBeVisible();
+  await expect(files.getByText("a/review.md")).toBeHidden();
+  const jobs = pop.locator("[data-overview-job-status]:visible");
+  await expect(jobs).toHaveText(["running", "future_state"]);
+  await pop.getByText("Finished (4 · 2 failed)").click();
+  await expect(jobs).toHaveText(["running", "future_state", "failed", "timed_out", "completed", "cancelled"]);
+  await files.getByText("Other scratch files (22)").click();
+  await expect(files.locator("details .overview-row-main").nth(0)).toHaveText("z/review.md");
+  await expect(files.locator("details .overview-row-main").nth(1)).toHaveText("a/review.md");
+  await expect.poll(async () => (await pop.boundingBox())!.height).toBeGreaterThan(440);
+  for (const width of [1100, 510]) {
+    await page.setViewportSize({ width, height: 1000 });
+    await expect.poll(() => pop.evaluate(el =>
+      el.getBoundingClientRect().bottom - document.querySelector(".compose-wrap")!.getBoundingClientRect().top,
+    )).toBeLessThan(0);
+  }
+  await page.setViewportSize({ width: 1100, height: 1000 });
+  await expect(jobs).toHaveCount(6);
+  await pop.locator('[data-overview-close]').click();
+  await page.locator("[data-overview-trigger]").click();
+  await expect(jobs).toHaveCount(2);
+  await expect(files.getByText("z/review.md")).toBeHidden();
 });

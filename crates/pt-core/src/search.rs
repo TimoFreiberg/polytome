@@ -1087,17 +1087,13 @@ fn collect_unknown_object_keys(
     unknown
 }
 
-/// Parse Polytoken v0.10.4 `sessions-v1/<session_id>/log.jsonl` records (`PublicHistoryItemV1`
-/// envelopes) into searchable user & assistant messages with transcript-accurate `turn_index`
-/// and `prompt_id`. Validates the strict `v0.10.4` schema and surfaces unknown variants or
-/// unexpected extra fields as inspectable warnings (with `session_id`, 1-based line number, and
-/// field/variant details). Returns `Err(warning)` on malformed JSON or broken envelope shapes.
-fn parse_log_jsonl(session_id: &str, raw: &str) -> Result<ParsedLog, String> {
-    let mut messages: Vec<ParsedMessage> = Vec::new();
+/// Decode public log records for both search and stopped-session Overview.
+pub(crate) fn visit_log_jsonl(
+    session_id: &str,
+    raw: &str,
+    mut visit: impl FnMut(PublicHistoryItemV1),
+) -> Result<Vec<String>, String> {
     let mut warnings: Vec<String> = Vec::new();
-    let mut turn_order: Vec<String> = Vec::new();
-    let mut turn_index_by_id: HashMap<String, u64> = HashMap::new();
-
     for (idx, raw_line) in raw.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
@@ -1216,6 +1212,22 @@ fn parse_log_jsonl(session_id: &str, raw: &str) -> Result<ParsedLog, String> {
             }
         }
 
+        visit(item);
+    }
+    Ok(warnings)
+}
+
+/// Parse Polytoken v0.10.4 `sessions-v1/<session_id>/log.jsonl` records (`PublicHistoryItemV1`
+/// envelopes) into searchable user & assistant messages with transcript-accurate `turn_index`
+/// and `prompt_id`. Validates the strict `v0.10.4` schema and surfaces unknown variants or
+/// unexpected extra fields as inspectable warnings (with `session_id`, 1-based line number, and
+/// field/variant details). Returns `Err(warning)` on malformed JSON or broken envelope shapes.
+fn parse_log_jsonl(session_id: &str, raw: &str) -> Result<ParsedLog, String> {
+    let mut messages: Vec<ParsedMessage> = Vec::new();
+    let mut turn_order: Vec<String> = Vec::new();
+    let mut turn_index_by_id: HashMap<String, u64> = HashMap::new();
+
+    let warnings = visit_log_jsonl(session_id, raw, |item| {
         let raw_index = item.raw_index;
         let prompt_id = item
             .prompt_id
@@ -1315,7 +1327,7 @@ fn parse_log_jsonl(session_id: &str, raw: &str) -> Result<ParsedLog, String> {
             // Unknown history variant: warning already recorded via `collect_wire_diagnostics`.
             PublicHistoryBodyV1::Unknown(_) => {}
         }
-    }
+    })?;
 
     Ok(ParsedLog { messages, warnings })
 }
@@ -1539,6 +1551,27 @@ mod tests {
             .join("\n")
             + "\n";
         std::fs::write(dir.join("log.jsonl"), body).unwrap();
+    }
+
+    #[test]
+    fn stopped_overview_rebuilds_mentions_from_public_history() {
+        let (root, _, data) = temp_dirs("stopped-overview");
+        write_session(&data, "demo", "Demo", "/repo", None, &[
+            user_record(0, "p", "[private](private.md)"),
+            assistant_text_record(1, "p", "notes.md [link](linked.md)"),
+            assistant_text_record(2, "p", "See `report.md`"),
+            envelope_non_public(3),
+        ]);
+        let dir = data.join("sessions-v1/demo");
+        std::fs::create_dir(dir.join("scratch")).unwrap();
+        for name in ["private.md", "notes.md", "linked.md", "report.md"] {
+            std::fs::write(dir.join("scratch").join(name), "").unwrap();
+        }
+        let artifacts = crate::core::stopped_artifacts(&dir, "demo", "/repo");
+        let promoted: Vec<_> = artifacts.iter().filter(|a| a.mentioned)
+            .map(|a| a.artifact_key.as_str()).collect();
+        assert_eq!(promoted, ["linked.md", "report.md"]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

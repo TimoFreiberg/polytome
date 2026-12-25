@@ -21,7 +21,6 @@ const polytokenBinary =
     join(homedir(), ".cargo/bin/polytoken"),
   ].find((candidate) => existsSync(candidate)) ||
   "polytoken";
-const screenshotDir = "/Users/timo/src/polytoken-gui/.workspaces/e2e-screenshots";
 
 test.use({
   viewport: { width: 1340, height: 870 },
@@ -83,7 +82,7 @@ async function snap(page: Page, testInfo: TestInfo, name: string) {
     testInfo.project.use.browserName ?? testInfo.project.name;
   if (testInfo.project.name !== "chrome" && browserName !== "chromium")
     return;
-  await mkdir(screenshotDir, { recursive: true });
+
   const viewport = page.viewportSize() ?? { width: 1340, height: 870 };
   // Capture at 2x device pixels without changing the page's CSS layout.
   const cdp = await page.context().newCDPSession(page);
@@ -99,7 +98,7 @@ async function snap(page: Page, testInfo: TestInfo, name: string) {
         scale: 2,
       },
     });
-    await writeFile(join(screenshotDir, name), Buffer.from(shot.data, "base64"));
+    await writeFile(testInfo.outputPath(name), Buffer.from(shot.data, "base64"));
   } finally {
     await cdp.detach().catch(() => {});
   }
@@ -205,9 +204,7 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     await expect(page.locator("[data-composer]")).toBeVisible({
       timeout: 15_000,
     });
-    const cacheBadge = page.locator(
-      '.session small[title^="Estimated prompt cache"]',
-    );
+    const cacheBadge = page.locator('[data-cache-status="warm"]');
     await expect(cacheBadge).toHaveCount(0);
 
     // 1. Real composer prompt, streaming scripted turn, collapse, cache badge.
@@ -256,8 +253,12 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     expect(paneWidths[1]).toBeGreaterThanOrEqual(280);
     expect(Math.abs(paneWidths[0] - paneWidths[1])).toBeLessThan(200);
 
+    // Pin the Diff preview before opening the artifact.
+    await page.locator('[data-tab-id="jj"] .rs-tab-btn').dblclick();
+
     // 3. Cross-origin sandboxed artifact iframe + point and comment.
     await page.locator("[data-overview-trigger]").click();
+    await page.getByText("Other scratch files (1)").click();
     await page
       .locator('[data-overview-popover] [data-overview-item^="artifact:"]')
       .filter({ hasText: "architecture.html" })
@@ -266,7 +267,7 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     await expect(page.locator(".rs-tab")).toHaveCount(2);
     const artifactPane = page.locator('[data-pane="file:architecture.html"]');
     const iframe = artifactPane.locator("iframe");
-    await expect(iframe).toHaveAttribute("sandbox", "allow-scripts");
+    await expect(iframe).toHaveAttribute("sandbox", "allow-scripts allow-forms");
     const frameSrc = await iframe.getAttribute("src");
     const frameUrl = new URL(frameSrc!);
     const appUrl = new URL(page.url());
@@ -298,6 +299,7 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     await expect(artifactPane).toHaveClass(/target/, { timeout: 3000 });
 
     // Screenshot 01: conversation split beside the artifact (JJ tab closed).
+    await page.locator('[data-tab-id="jj"]').hover();
     await page.locator('[data-tab-close="jj"]').click();
     await expect(page.locator(".rs-tab")).toHaveCount(1);
     await expect(page.locator(".pane")).toHaveCount(2);
@@ -306,6 +308,7 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     // Reopen Diff for screenshot 02 and keep conversation + JJ visible.
     await page.keyboard.press("Meta+Alt+KeyB");
     await expect(page.locator(".rs-tab")).toHaveCount(2);
+    await page.locator('[data-tab-id="file:architecture.html"]').hover();
     await page.locator('[data-tab-close="file:architecture.html"]').click();
     await expect(page.locator(".rs-tab")).toHaveCount(1);
     await expect(page.locator(".pane")).toHaveCount(2);
@@ -367,26 +370,25 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
 
     // Hosts modal exposes connection states and SSH alias configuration.
     await page.getByTitle("Add project").click();
-    await page.getByLabel("Device or host").selectOption("manage");
-    const hostsDialog = page.getByRole("dialog", { name: "Manage SSH hosts" });
-    await expect(hostsDialog).toContainText("Local");
-    await expect(hostsDialog.getByLabel("SSH host alias")).toBeVisible();
-    await hostsDialog.getByTitle("Close").click();
-    await expect(hostsDialog).toHaveCount(0);
+    await page.getByLabel("Device or host").click();
+    await page.getByRole("option", { name: "Manage SSH hosts…" }).click();
+    const settings = page.getByRole("dialog", { name: "Settings" });
+    const hostsPane = settings.locator("[data-ssh-hosts-pane]");
+    await expect(hostsPane).toContainText("Local");
+    await expect(hostsPane.getByLabel("SSH host alias")).toBeVisible();
 
     // Appearance applies dynamic tokens from pt-core as CSS custom properties.
-    await page.getByTitle("Settings").click();
-    const appearance = page.getByRole("dialog", { name: "Settings" });
-    await appearance.getByRole("radio", { name: "Dark" }).click();
-    await appearance.getByRole("button", { name: /Rose Pine/ }).click();
+    await settings.locator('[data-settings-tab="Appearance"]').click();
+    await settings.locator('[data-theme-variant="dark"]').click();
+    await settings.locator('[data-theme-choice="rose-pine"]').click();
     const bgToken = await page
       .locator(".shell")
       .evaluate((el) =>
         getComputedStyle(el).getPropertyValue("--bg").trim(),
       );
     expect(bgToken).toBe("#191724");
-    await appearance.getByTitle("Close").click();
-    await expect(appearance).toHaveCount(0);
+    await settings.getByTitle("Close").click();
+    await expect(settings).toHaveCount(0);
 
     expect(pageErrors).toEqual([]);
   } finally {
