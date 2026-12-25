@@ -15,7 +15,7 @@
 //! - `id: u64` — request or stream ID (`0` for connection-scoped frames)
 //! - `payload: [u8; length]`
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use pt_bridge::{
@@ -977,7 +977,11 @@ struct PendingWindowUpdates {
 
 #[derive(Default)]
 struct PendingStreamCancels {
-    set: HashSet<u64>,
+    /// Monotonic count of frames committed into `high_tx`.
+    high_enqueued: u64,
+    /// Pending `CancelStream` IDs mapped to the `high_enqueued` sequence that must be
+    /// drained from `high_rx` before the cancel frame may be written.
+    pending: HashMap<u64, u64>,
     order: VecDeque<u64>,
     closed: bool,
 }
@@ -1002,7 +1006,7 @@ pub enum WriteQueueError {
 /// stream's independent flow-control window.
 #[derive(Clone)]
 pub struct FrameWriter {
-    high_tx: mpsc::Sender<Frame>,
+    high_tx: mpsc::Sender<(u64, Frame)>,
     stream_cancels: Arc<Mutex<PendingStreamCancels>>,
     window_updates: Arc<Mutex<PendingWindowUpdates>>,
     bulk: Arc<Mutex<BulkStreamsState>>,
@@ -1061,19 +1065,45 @@ impl FrameWriter {
                 max_bytes: self.max_frame_bytes,
             }));
         }
-        self.high_tx
-            .send(frame)
+        let permit = self
+            .high_tx
+            .reserve()
             .await
             .map_err(|_| WriteQueueError::Closed)?;
+        {
+            let mut guard = self
+                .stream_cancels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.high_enqueued += 1;
+            let seq = guard.high_enqueued;
+            permit.send((seq, frame));
+        }
         self.wake.notify_one();
         Ok(())
     }
 
     /// Try to enqueue a high-priority frame without awaiting (best-effort, e.g. from `Drop`).
     pub fn try_send_high(&self, frame: Frame) -> Result<(), WriteQueueError> {
-        self.high_tx
-            .try_send(frame)
+        if frame.payload.len() > self.max_frame_bytes {
+            return Err(WriteQueueError::Protocol(ProtocolError::FrameTooLarge {
+                length: u32::try_from(frame.payload.len()).unwrap_or(u32::MAX),
+                max_bytes: self.max_frame_bytes,
+            }));
+        }
+        let permit = self
+            .high_tx
+            .try_reserve()
             .map_err(|_| WriteQueueError::Closed)?;
+        {
+            let mut guard = self
+                .stream_cancels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.high_enqueued += 1;
+            let seq = guard.high_enqueued;
+            permit.send((seq, frame));
+        }
         self.wake.notify_one();
         Ok(())
     }
@@ -1081,7 +1111,8 @@ impl FrameWriter {
     /// Queue a `CancelStream` frame for `stream_id` without dropping under backpressure.
     ///
     /// Duplicate cancellations for the same stream coalesce into a single frame drained
-    /// ahead of bulk data frames.
+    /// ahead of bulk data frames, while preserving ordering behind any high-priority
+    /// control frames (such as `BulkDownloadStart`) that were already enqueued.
     pub fn queue_cancel_stream(&self, stream_id: u64) -> Result<(), WriteQueueError> {
         let mut guard = self
             .stream_cancels
@@ -1090,8 +1121,15 @@ impl FrameWriter {
         if guard.closed {
             return Err(WriteQueueError::Closed);
         }
-        if guard.set.insert(stream_id) {
-            guard.order.push_back(stream_id);
+        let barrier = guard.high_enqueued;
+        match guard.pending.entry(stream_id) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                *entry.get_mut() = barrier;
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(barrier);
+                guard.order.push_back(stream_id);
+            }
         }
         drop(guard);
         self.wake.notify_one();
@@ -1225,7 +1263,7 @@ impl FrameWriter {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             sc.closed = true;
-            sc.set.clear();
+            sc.pending.clear();
             sc.order.clear();
         }
         {
@@ -1394,7 +1432,7 @@ impl Drop for OutboundStreamSender {
 
 async fn run_frame_writer<W: AsyncWrite + Unpin>(
     mut writer: W,
-    mut high_rx: mpsc::Receiver<Frame>,
+    mut high_rx: mpsc::Receiver<(u64, Frame)>,
     stream_cancels: Arc<Mutex<PendingStreamCancels>>,
     window_updates: Arc<Mutex<PendingWindowUpdates>>,
     bulk: Arc<Mutex<BulkStreamsState>>,
@@ -1402,12 +1440,17 @@ async fn run_frame_writer<W: AsyncWrite + Unpin>(
     max_frame_bytes: usize,
 ) -> Result<(), ProtocolError> {
     let mut high_closed = false;
+    let mut high_drained: u64 = 0;
 
     let res = 'writer: loop {
-        // 1. Always drain coalesced CancelStreams, WindowUpdates, and all ready high-priority
-        //    control frames first.
+        // 1. Always drain ready coalesced CancelStreams, WindowUpdates, and high-priority
+        //    control frames ahead of bulk data. Each CancelStream waits until all
+        //    high-priority frames queued before it have been written so a cancel never
+        //    overtakes an earlier stream-initiating request (e.g. BulkDownloadStart).
         let mut wrote_any_high = false;
-        while let Some(stream_id) = pop_next_stream_cancel(&stream_cancels) {
+        while let Some(stream_id) =
+            pop_ready_stream_cancel(&stream_cancels, high_drained, high_closed)
+        {
             let frame = Frame::cancel_stream(stream_id);
             if let Err(err) = write_frame(&mut writer, &frame, max_frame_bytes).await {
                 break 'writer Err(err);
@@ -1421,24 +1464,38 @@ async fn run_frame_writer<W: AsyncWrite + Unpin>(
             }
             wrote_any_high = true;
         }
+        let mut high_just_closed = false;
         while !high_closed {
             match high_rx.try_recv() {
-                Ok(frame) => {
+                Ok((seq, frame)) => {
                     if let Err(err) = write_frame(&mut writer, &frame, max_frame_bytes).await {
                         break 'writer Err(err);
                     }
+                    high_drained = seq;
                     wrote_any_high = true;
                 }
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     high_closed = true;
+                    high_just_closed = true;
                     break;
                 }
             }
         }
-        if wrote_any_high {
-            if let Err(err) = writer.flush().await {
-                break 'writer Err(ProtocolError::Io(err));
+        while let Some(stream_id) =
+            pop_ready_stream_cancel(&stream_cancels, high_drained, high_closed)
+        {
+            let frame = Frame::cancel_stream(stream_id);
+            if let Err(err) = write_frame(&mut writer, &frame, max_frame_bytes).await {
+                break 'writer Err(err);
+            }
+            wrote_any_high = true;
+        }
+        if wrote_any_high || high_just_closed {
+            if wrote_any_high {
+                if let Err(err) = writer.flush().await {
+                    break 'writer Err(ProtocolError::Io(err));
+                }
             }
             // Loop immediately to check if more high-priority frames arrived while flushing.
             continue;
@@ -1488,10 +1545,11 @@ async fn run_frame_writer<W: AsyncWrite + Unpin>(
             biased;
             maybe_frame = high_rx.recv(), if !high_closed => {
                 match maybe_frame {
-                    Some(frame) => {
+                    Some((seq, frame)) => {
                         if let Err(err) = write_frame(&mut writer, &frame, max_frame_bytes).await {
                             break 'writer Err(err);
                         }
+                        high_drained = seq;
                         if let Err(err) = writer.flush().await {
                             break 'writer Err(ProtocolError::Io(err));
                         }
@@ -1511,7 +1569,7 @@ async fn run_frame_writer<W: AsyncWrite + Unpin>(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         sc.closed = true;
-        sc.set.clear();
+        sc.pending.clear();
         sc.order.clear();
     }
     {
@@ -1537,16 +1595,31 @@ async fn run_frame_writer<W: AsyncWrite + Unpin>(
     res
 }
 
-fn pop_next_stream_cancel(stream_cancels: &Arc<Mutex<PendingStreamCancels>>) -> Option<u64> {
+fn pop_ready_stream_cancel(
+    stream_cancels: &Arc<Mutex<PendingStreamCancels>>,
+    high_drained: u64,
+    high_closed: bool,
+) -> Option<u64> {
     let mut guard = stream_cancels
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut deferred = VecDeque::new();
+    let mut ready = None;
     while let Some(stream_id) = guard.order.pop_front() {
-        if guard.set.remove(&stream_id) {
-            return Some(stream_id);
+        let Some(&barrier) = guard.pending.get(&stream_id) else {
+            continue;
+        };
+        if high_closed || barrier <= high_drained {
+            guard.pending.remove(&stream_id);
+            ready = Some(stream_id);
+            break;
         }
+        deferred.push_back(stream_id);
     }
-    None
+    while let Some(stream_id) = deferred.pop_back() {
+        guard.order.push_front(stream_id);
+    }
+    ready
 }
 
 fn pop_next_window_update(window_updates: &Arc<Mutex<PendingWindowUpdates>>) -> Option<(u64, u32)> {
@@ -1825,6 +1898,103 @@ mod tests {
             .expect("writer task ok");
         assert_eq!(cancelled_ids, vec![7, 9]);
         assert_eq!(seen_pings, queued_pings);
+    }
+
+    #[tokio::test]
+    async fn cancel_stream_never_overtakes_bulk_download_start_under_backpressure() {
+        // Tiny duplex buffer so the writer immediately stalls on the transport.
+        let (mut reader_end, writer_end) = tokio::io::duplex(32);
+        let (fw, writer_handle) = FrameWriter::spawn(writer_end, MAX_FRAME_BYTES);
+
+        // Queue an initial large control frame so the writer task is blocked mid-write,
+        // ensuring subsequent high-priority frames sit in high_tx behind backpressure.
+        let filler = Frame::json(
+            FrameKind::ControlRequest,
+            1,
+            &ControlRequest::Echo {
+                payload: "x".repeat(256),
+            },
+        )
+        .expect("encode filler");
+        fw.send_high(filler).await.expect("send filler");
+
+        let start_frame = Frame::json(
+            FrameKind::ControlRequest,
+            2,
+            &ControlRequest::BulkDownloadStart {
+                stream_id: 42,
+                total_bytes: 1024 * 1024,
+                chunk_bytes: Some(BULK_CHUNK_BYTES as u32),
+                pattern_byte: Some(0xAB),
+            },
+        )
+        .expect("encode BulkDownloadStart");
+        fw.send_high(start_frame)
+            .await
+            .expect("send BulkDownloadStart");
+
+        // Immediately cancel stream 42 (simulating InboundStream::drop right after enqueueing).
+        fw.queue_cancel_stream(42)
+            .expect("queue_cancel_stream under backpressure");
+
+        // Enqueue a second start + immediate cancel to verify repeated sequencing.
+        let start_frame_2 = Frame::json(
+            FrameKind::ControlRequest,
+            3,
+            &ControlRequest::BulkDownloadStart {
+                stream_id: 43,
+                total_bytes: 1024 * 1024,
+                chunk_bytes: Some(BULK_CHUNK_BYTES as u32),
+                pattern_byte: Some(0xCD),
+            },
+        )
+        .expect("encode second BulkDownloadStart");
+        fw.send_high(start_frame_2)
+            .await
+            .expect("send second BulkDownloadStart");
+        fw.queue_cancel_stream(43)
+            .expect("queue second cancel_stream under backpressure");
+
+        drop(fw);
+
+        let mut observed = Vec::new();
+        while let Some(frame) = read_frame(&mut reader_end, MAX_FRAME_BYTES)
+            .await
+            .expect("read frame")
+        {
+            observed.push((frame.kind, frame.id));
+        }
+
+        writer_handle
+            .await
+            .expect("writer task join")
+            .expect("writer clean exit");
+
+        let start_42_pos = observed
+            .iter()
+            .position(|&(kind, id)| kind == FrameKind::ControlRequest && id == 2)
+            .expect("BulkDownloadStart(42) must be written");
+        let cancel_42_pos = observed
+            .iter()
+            .position(|&(kind, id)| kind == FrameKind::CancelStream && id == 42)
+            .expect("CancelStream(42) must be written");
+        assert!(
+            start_42_pos < cancel_42_pos,
+            "CancelStream(42) overtook BulkDownloadStart(42): {observed:?}"
+        );
+
+        let start_43_pos = observed
+            .iter()
+            .position(|&(kind, id)| kind == FrameKind::ControlRequest && id == 3)
+            .expect("BulkDownloadStart(43) must be written");
+        let cancel_43_pos = observed
+            .iter()
+            .position(|&(kind, id)| kind == FrameKind::CancelStream && id == 43)
+            .expect("CancelStream(43) must be written");
+        assert!(
+            start_43_pos < cancel_43_pos,
+            "CancelStream(43) overtook BulkDownloadStart(43): {observed:?}"
+        );
     }
 
     #[tokio::test]

@@ -161,12 +161,31 @@ impl RequestOutcome {
 struct ServerState {
     writer: FrameWriter,
     in_flight: Mutex<HashMap<u64, InFlightTask>>,
+    /// Maps a `BulkDownloadStart` request ID to its detached outbound stream ID until
+    /// the producer finishes, so a `CancelRequest` arriving while `StreamStarted` is in
+    /// flight still cancels the detached download stream cleanly.
+    active_download_requests: Mutex<HashMap<u64, u64>>,
     inbound_streams: Mutex<HashMap<u64, mpsc::Sender<InboundStreamEvent>>>,
     streams: StreamHub,
     pty_forwarders: Mutex<HashMap<String, JoinHandle<()>>>,
     pty_manager: Arc<PtyManager>,
     fs_watchers: Arc<FsWatcherManager>,
     watch_forwarders: Mutex<HashMap<String, JoinHandle<()>>>,
+}
+
+struct DownloadRequestCleanup {
+    state: Arc<ServerState>,
+    req_id: u64,
+}
+
+impl Drop for DownloadRequestCleanup {
+    fn drop(&mut self) {
+        self.state
+            .active_download_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.req_id);
+    }
 }
 
 impl ServerState {
@@ -177,6 +196,7 @@ impl ServerState {
         Self {
             writer,
             in_flight: Mutex::new(HashMap::new()),
+            active_download_requests: Mutex::new(HashMap::new()),
             inbound_streams: Mutex::new(HashMap::new()),
             streams,
             pty_forwarders: Mutex::new(HashMap::new()),
@@ -306,6 +326,10 @@ impl ServerState {
             task.cancel_flag.store(true, Ordering::Release);
             task.handle.abort();
         }
+        self.active_download_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         let streams = {
             let mut guard = self
                 .inbound_streams
@@ -511,6 +535,7 @@ async fn handle_inbound_frame(state: &Arc<ServerState>, frame: Frame) {
             let handle = tokio::spawn(async move {
                 let mut result = dispatch_request(
                     &state_clone,
+                    req_id,
                     req,
                     pre_registered_rx,
                     pre_opened_outbound,
@@ -569,10 +594,15 @@ async fn handle_inbound_frame(state: &Arc<ServerState>, frame: Frame) {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(&req_id);
+            let detached_stream_id = state
+                .active_download_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&req_id);
             if let Some(task) = removed_task {
                 task.cancel_flag.store(true, Ordering::Release);
                 task.handle.abort();
-                if let Some(stream_id) = task.associated_stream_id {
+                if let Some(stream_id) = task.associated_stream_id.or(detached_stream_id) {
                     state.cancel_stream(stream_id);
                 }
                 send_control_error(
@@ -583,6 +613,8 @@ async fn handle_inbound_frame(state: &Arc<ServerState>, frame: Frame) {
                     },
                 )
                 .await;
+            } else if let Some(stream_id) = detached_stream_id {
+                state.cancel_stream(stream_id);
             }
         }
         FrameKind::CancelStream => {
@@ -647,6 +679,7 @@ async fn handle_inbound_frame(state: &Arc<ServerState>, frame: Frame) {
 
 async fn dispatch_request(
     state: &Arc<ServerState>,
+    req_id: u64,
     req: ControlRequest,
     pre_registered_rx: Option<(u64, mpsc::Receiver<InboundStreamEvent>)>,
     pre_opened_outbound: Option<(u64, OutboundStreamSender)>,
@@ -711,7 +744,18 @@ async fn dispatch_request(
                 });
             }
 
+            state
+                .active_download_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(req_id, stream_id);
+            let cleanup = DownloadRequestCleanup {
+                state: Arc::clone(state),
+                req_id,
+            };
+
             tokio::spawn(async move {
+                let _cleanup = cleanup;
                 let chunk = vec![fill; chunk_size];
                 let mut remaining = total_bytes;
                 while remaining > 0 {
@@ -1152,6 +1196,184 @@ mod tests {
         drop(state);
         drop(writer);
         let _ = tokio::time::timeout(Duration::from_secs(2), writer_handle).await;
+    }
+
+    #[tokio::test]
+    async fn cancel_request_while_stream_started_is_in_flight_terminates_download_producer() {
+        let (mut reader_end, writer_end) = tokio::io::duplex(64 * 1024);
+        let (writer, writer_handle) = FrameWriter::spawn(writer_end, MAX_FRAME_BYTES);
+        let state = Arc::new(ServerState::new(writer.clone()));
+
+        // Start a 10 MiB download (far larger than the 256 KiB initial window, so the detached
+        // producer will block waiting for WindowUpdate unless cancelled).
+        let req_frame = Frame::json(
+            FrameKind::ControlRequest,
+            11,
+            &ControlRequest::BulkDownloadStart {
+                stream_id: 77,
+                total_bytes: 10 * 1024 * 1024,
+                chunk_bytes: Some(BULK_CHUNK_BYTES as u32),
+                pattern_byte: Some(0xEE),
+            },
+        )
+        .expect("encode BulkDownloadStart");
+        handle_inbound_frame(&state, req_frame).await;
+
+        // Wait until the helper has already detached the producer, removed request 11 from
+        // `in_flight`, and emitted `ControlResponse::StreamStarted`.
+        let started_frame = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_frame(&mut reader_end, MAX_FRAME_BYTES),
+        )
+        .await
+        .expect("read StreamStarted timeout")
+        .expect("read StreamStarted")
+        .expect("StreamStarted frame present");
+        assert_eq!(started_frame.kind, FrameKind::ControlResponse);
+        assert_eq!(started_frame.id, 11);
+        let resp: ControlResponse =
+            serde_json::from_slice(&started_frame.payload).expect("decode StreamStarted");
+        assert!(matches!(
+            resp,
+            ControlResponse::StreamStarted { stream_id: 77, .. }
+        ));
+        assert_eq!(state.writer.active_outbound_stream_count(), 1);
+
+        // Simulate the client cancelling request 11 while `StreamStarted` was in flight:
+        // only `CancelRequest(11)` arrives (no `CancelStream(77)`).
+        handle_inbound_frame(&state, Frame::cancel_request(11)).await;
+
+        // The detached download producer must be cancelled immediately and clean up its mapping.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let active_streams = state.writer.active_outbound_stream_count();
+            let active_reqs = state
+                .active_download_requests
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len();
+            if active_streams == 0 && active_reqs == 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "detached download producer leaked after CancelRequest (active_streams={active_streams}, active_reqs={active_reqs})"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        state.shutdown();
+        drop(state);
+        drop(writer);
+        let _ = tokio::time::timeout(Duration::from_secs(2), writer_handle).await;
+    }
+
+    #[tokio::test]
+    async fn helper_client_cancel_request_while_stream_started_in_flight_emits_ordered_cancel_stream() {
+        let (client_read, mut server_write) = tokio::io::duplex(64 * 1024);
+        let (mut server_read, client_write) = tokio::io::duplex(64 * 1024);
+
+        pt_host::write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION)
+            .await
+            .expect("write ready marker");
+
+        let client = pt_host::HelperClient::connect(client_read, client_write)
+            .await
+            .expect("connect client");
+        let (server_writer, server_writer_handle) = FrameWriter::spawn(server_write, MAX_FRAME_BYTES);
+        let state = Arc::new(ServerState::new(server_writer.clone()));
+
+        let stream_id = client.allocate_stream_id();
+        let mut inbound = client.register_inbound_stream(stream_id);
+        let req = client
+            .start_request(ControlRequest::BulkDownloadStart {
+                stream_id,
+                total_bytes: 10 * 1024 * 1024,
+                chunk_bytes: Some(BULK_CHUNK_BYTES as u32),
+                pattern_byte: Some(0xAA),
+            })
+            .await
+            .expect("start download");
+
+        // Helper receives BulkDownloadStart, detaches the producer, and queues StreamStarted
+        // (which is now in flight to the client).
+        let start_frame = read_frame(&mut server_read, MAX_FRAME_BYTES)
+            .await
+            .expect("read start")
+            .expect("start frame");
+        handle_inbound_frame(&state, start_frame).await;
+
+        // Wait until the helper has detached the download stream.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while state
+            .active_download_requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+        {
+            assert!(tokio::time::Instant::now() < deadline, "download did not start");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Client cancels via InFlightRequest::cancel() while StreamStarted is in flight,
+        // polls inbound.next_chunk() (which marks `finished = true` so drop won't send
+        // CancelStream), and drops the receiver.
+        req.cancel().await.expect("cancel download request");
+        let chunk_res = tokio::time::timeout(Duration::from_secs(2), inbound.next_chunk())
+            .await
+            .expect("next_chunk timeout");
+        assert!(matches!(chunk_res, Err(pt_host::HelperClientError::Cancelled)));
+        drop(inbound);
+
+        // Drain the client's CancelRequest + ordered CancelStream frames into the helper.
+        let f1 = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_frame(&mut server_read, MAX_FRAME_BYTES),
+        )
+        .await
+        .expect("read cancel 1 timeout")
+        .expect("read cancel 1")
+        .expect("cancel 1 frame");
+        assert_eq!(f1.kind, FrameKind::CancelRequest);
+        assert_eq!(f1.id, req.id());
+        handle_inbound_frame(&state, f1).await;
+
+        let f2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_frame(&mut server_read, MAX_FRAME_BYTES),
+        )
+        .await
+        .expect("read cancel 2 timeout")
+        .expect("read cancel 2")
+        .expect("cancel 2 frame");
+        assert_eq!(f2.kind, FrameKind::CancelStream);
+        assert_eq!(f2.id, stream_id);
+        handle_inbound_frame(&state, f2).await;
+
+        // Verify the helper-side download producer terminated cleanly without leaking.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let active_streams = state.writer.active_outbound_stream_count();
+            let active_reqs = state
+                .active_download_requests
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len();
+            if active_streams == 0 && active_reqs == 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "detached download producer leaked (active_streams={active_streams}, active_reqs={active_reqs})"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        client.close();
+        state.shutdown();
+        drop(state);
+        drop(server_writer);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_writer_handle).await;
     }
 
     #[cfg(unix)]
