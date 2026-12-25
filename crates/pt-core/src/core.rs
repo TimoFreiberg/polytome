@@ -21,7 +21,8 @@ use pt_bridge::{
     InterrogativeKindTag, ListHistoricalSessionsResponse, ListProjectsResponse,
     McpControlAction, PartialClientPreferences, PickProjectFolderResponse,
     PreviewNotificationSoundResponse,
-    ProjectCandidateEntry, PromptDisposition, ReloadDaemonResponse, RpcEnvelopeResult, RpcError,
+    ProjectCandidateEntry, PromptDisposition, RecheckSshHelperResponse, ReloadDaemonResponse,
+    RpcEnvelopeResult, RpcError,
     SandboxContentKind, SavedAckResponse, SearchSessionFilesResponse, SendPromptResponse,
     SessionActivitySummary, SessionAttachedState, SessionCatalogState, SessionErrorDomain,
     SessionEvidenceResponse, SessionHeaderState, SessionLifecycleState, SessionReloadPhase,
@@ -181,6 +182,7 @@ pub struct CoreOptions {
     /// Directory containing bundled `pt-ssh-helper` target binaries and `manifest.json`
     /// (e.g. `Polytome.app/Contents/Resources/ssh-helper` or a `--helper-dir` override).
     pub helper_dir: Option<PathBuf>,
+    pub helper_install_timeouts_override: Option<pt_host::HelperInstallTimeouts>,
     pub config_watch_debounce_override: Option<Duration>,
     pub config_reload_queued_timeout_override: Option<Duration>,
     /// Opt-in flag enabling background idle local daemon auto-reaping.
@@ -221,6 +223,10 @@ impl std::fmt::Debug for CoreOptions {
             )
             .field("polytoken_bin_override", &self.polytoken_bin_override)
             .field("helper_dir", &self.helper_dir)
+            .field(
+                "helper_install_timeouts_override",
+                &self.helper_install_timeouts_override,
+            )
             .field(
                 "config_watch_debounce_override",
                 &self.config_watch_debounce_override,
@@ -289,6 +295,7 @@ impl Default for CoreOptions {
             polytoken_config_dir_override: None,
             polytoken_bin_override: None,
             helper_dir: None,
+            helper_install_timeouts_override: None,
             config_watch_debounce_override: None,
             config_reload_queued_timeout_override: None,
             idle_daemon_auto_reap_enabled: false,
@@ -532,6 +539,9 @@ impl Core {
             polytoken_config_dir: config_dir,
             polytoken_bin,
             helper_dir: options.helper_dir,
+            helper_install_timeouts: options
+                .helper_install_timeouts_override
+                .unwrap_or_default(),
             local,
             ssh_runner,
             helpers,
@@ -1278,6 +1288,7 @@ pub(crate) struct Inner {
     polytoken_config_dir: Option<PathBuf>,
     polytoken_bin: PathBuf,
     helper_dir: Option<PathBuf>,
+    helper_install_timeouts: pt_host::HelperInstallTimeouts,
     local: LocalHostProvider,
     ssh_runner: Arc<dyn SshRunner>,
     helpers: Arc<HelperManager>,
@@ -5979,18 +5990,50 @@ async fn refresh_ssh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(),
     Ok(())
 }
 
+fn format_helper_timeout(duration: Duration) -> String {
+    if duration.as_secs() >= 1 && duration.subsec_millis() == 0 {
+        format!("{}s", duration.as_secs())
+    } else {
+        format!("{}ms", duration.as_millis())
+    }
+}
+
+fn ssh_helper_status_from_probe_result(
+    alias: &str,
+    probe_timeout: Duration,
+    probe_res: Result<
+        Result<pt_host::RemoteHelperProbe, pt_host::HelperInstallError>,
+        tokio::time::error::Elapsed,
+    >,
+) -> SshHelperStatus {
+    match probe_res {
+        Ok(Ok(probe)) => probe.status,
+        Ok(Err(err)) => SshHelperStatus::ProbeFailed {
+            reason: err.to_string(),
+        },
+        Err(_) => SshHelperStatus::ProbeFailed {
+            reason: format!(
+                "SSH helper probe on {alias} timed out after {}",
+                format_helper_timeout(probe_timeout)
+            ),
+        },
+    }
+}
+
 fn spawn_ssh_helper_probe(inner: &Arc<Inner>, alias: String) {
     let weak = Arc::downgrade(inner);
     let runner = inner.ssh_runner.clone();
+    let probe_timeout = inner.helper_install_timeouts.probe;
     tokio::spawn(async move {
         let probe_res = tokio::time::timeout(
-            Duration::from_secs(5),
+            probe_timeout,
             pt_host::probe_remote_helper(runner.as_ref(), &alias),
         )
         .await;
         let Some(inner) = weak.upgrade() else {
             return;
         };
+        let next_status = ssh_helper_status_from_probe_result(&alias, probe_timeout, probe_res);
         let should_emit = {
             let mut fleet = inner.fleet.lock().await;
             fleet.ssh_helper_probing.remove(&alias);
@@ -6001,10 +6044,8 @@ fn spawn_ssh_helper_probe(inner: &Arc<Inner>, alias: String) {
                 Some(SshHelperStatus::Installing | SshHelperStatus::Ready { .. })
             ) {
                 false
-            } else if let Ok(Ok(probe)) = probe_res {
-                fleet.set_ssh_helper_status(&alias, probe.status)
             } else {
-                false
+                fleet.set_ssh_helper_status(&alias, next_status)
             }
         };
         if should_emit {
@@ -8185,6 +8226,52 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             encode(ConfigureSshHostsResponse { hosts })
         }
         BridgeRequest::InstallSshHelper { host_id } => {
+            struct InstallStatusGuard {
+                inner: std::sync::Weak<Inner>,
+                alias: String,
+                armed: bool,
+            }
+            impl InstallStatusGuard {
+                fn disarm(&mut self) {
+                    self.armed = false;
+                }
+            }
+            impl Drop for InstallStatusGuard {
+                fn drop(&mut self) {
+                    if !self.armed {
+                        return;
+                    }
+                    let Some(inner) = self.inner.upgrade() else {
+                        return;
+                    };
+                    let alias = self.alias.clone();
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let changed = {
+                                let mut fleet = inner.fleet.lock().await;
+                                if matches!(
+                                    fleet.ssh_helper_status.get(&alias),
+                                    Some(SshHelperStatus::Installing)
+                                ) {
+                                    fleet.set_ssh_helper_status(
+                                        &alias,
+                                        SshHelperStatus::Unavailable {
+                                            reason: "SSH helper installation was cancelled"
+                                                .to_string(),
+                                        },
+                                    )
+                                } else {
+                                    false
+                                }
+                            };
+                            if changed {
+                                inner.emit_hosts_updated().await;
+                            }
+                        });
+                    }
+                }
+            }
+
             let alias = host_id
                 .strip_prefix("ssh:")
                 .filter(|a| !a.is_empty())
@@ -8214,12 +8301,23 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 }
                 fleet.set_ssh_helper_status(&alias, SshHelperStatus::Installing);
             }
+            let mut guard = InstallStatusGuard {
+                inner: Arc::downgrade(inner),
+                alias: alias.clone(),
+                armed: true,
+            };
             inner.emit_hosts_updated().await;
 
             let runner = inner.ssh_runner.clone();
             let helper_dir = inner.helper_dir.clone();
-            match pt_host::install_remote_helper(runner.as_ref(), &alias, helper_dir.as_deref())
-                .await
+            let timeouts = inner.helper_install_timeouts;
+            match pt_host::install_remote_helper_with_timeouts(
+                runner.as_ref(),
+                &alias,
+                helper_dir.as_deref(),
+                timeouts,
+            )
+            .await
             {
                 Ok(installed) => {
                     let status = SshHelperStatus::Ready {
@@ -8230,6 +8328,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                         let mut fleet = inner.fleet.lock().await;
                         fleet.set_ssh_helper_status(&alias, status.clone());
                     }
+                    guard.disarm();
                     inner.emit_hosts_updated().await;
                     encode(InstallSshHelperResponse {
                         host_id,
@@ -8246,10 +8345,68 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                         let mut fleet = inner.fleet.lock().await;
                         fleet.set_ssh_helper_status(&alias, status);
                     }
+                    guard.disarm();
                     inner.emit_hosts_updated().await;
                     Err(rpc_error(code, message))
                 }
             }
+        }
+        BridgeRequest::RecheckSshHelper { host_id } => {
+            let alias = host_id
+                .strip_prefix("ssh:")
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| {
+                    rpc_error(
+                        "invalid_host",
+                        format!("SSH helper can only be probed on SSH hosts (got {host_id})"),
+                    )
+                })?
+                .to_string();
+            {
+                let fleet = inner.fleet.lock().await;
+                if !fleet.ssh_hosts.iter().any(|h| h.alias == alias) {
+                    return Err(rpc_error(
+                        "host_not_found",
+                        format!("SSH host {alias} is not configured"),
+                    ));
+                }
+                if matches!(
+                    fleet.ssh_helper_status.get(&alias),
+                    Some(SshHelperStatus::Installing)
+                ) {
+                    return Err(rpc_error(
+                        "already_installing",
+                        format!("SSH helper installation is already in progress for {alias}"),
+                    ));
+                }
+            }
+
+            let runner = inner.ssh_runner.clone();
+            let probe_timeout = inner.helper_install_timeouts.probe;
+            let probe_res = tokio::time::timeout(
+                probe_timeout,
+                pt_host::probe_remote_helper(runner.as_ref(), &alias),
+            )
+            .await;
+            let status = ssh_helper_status_from_probe_result(&alias, probe_timeout, probe_res);
+            let final_status = {
+                let mut fleet = inner.fleet.lock().await;
+                fleet.ssh_helper_probing.remove(&alias);
+                if matches!(
+                    fleet.ssh_helper_status.get(&alias),
+                    Some(SshHelperStatus::Installing)
+                ) {
+                    SshHelperStatus::Installing
+                } else {
+                    fleet.set_ssh_helper_status(&alias, status.clone());
+                    status
+                }
+            };
+            inner.emit_hosts_updated().await;
+            encode(RecheckSshHelperResponse {
+                host_id,
+                helper_status: final_status,
+            })
         }
         BridgeRequest::CreateSession {
             host_id,
@@ -27854,6 +28011,368 @@ mod tests {
             .await;
         assert_eq!(os_term["ok"], json!(false));
         assert_eq!(os_term["error"]["code"], json!("unsupported_remote"));
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hung_install_times_out_clears_installing_and_allows_retry() {
+        use pt_fleet::{BoxFuture, SshExecStream, SshOutput, TunnelStream, sha256_hex};
+        use pt_host::{
+            format_ready_marker, HelperBinaryEntry, HelperInstallTimeouts, HelperManifest,
+            HELPER_BINARY_NAME, HELPER_MANIFEST_FILE, HELPER_PROTOCOL_VERSION,
+        };
+        use std::process::Stdio;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct HangOnceSshRunner {
+            home: PathBuf,
+            hang_handshake: Arc<AtomicBool>,
+        }
+
+        impl SshRunner for HangOnceSshRunner {
+            fn run_command<'a>(
+                &'a self,
+                _alias: &'a str,
+                command: &'a str,
+            ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+                let home = self.home.clone();
+                let cmd = command.to_string();
+                Box::pin(async move {
+                    if cmd.contains("===SESSION") {
+                        return Ok(SshOutput {
+                            status: Some(0),
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        });
+                    }
+                    let output = tokio::process::Command::new("/bin/sh")
+                        .arg("-c")
+                        .arg(&cmd)
+                        .env("HOME", &home)
+                        .output()
+                        .await
+                        .map_err(|e| FleetError::Spawn(e.to_string()))?;
+                    Ok(SshOutput {
+                        status: output.status.code(),
+                        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                    })
+                })
+            }
+
+            fn open_tunnel<'a>(
+                &'a self,
+                _alias: &'a str,
+                _remote_port: u16,
+            ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+                Box::pin(async { Err(FleetError::Ssh("unused".into())) })
+            }
+
+            fn spawn_exec_stream<'a>(
+                &'a self,
+                _alias: &'a str,
+                script: &'a str,
+            ) -> BoxFuture<'a, Result<SshExecStream, FleetError>> {
+                let home = self.home.clone();
+                let effective = if script.contains("--stdio")
+                    && self.hang_handshake.swap(false, Ordering::SeqCst)
+                {
+                    "sleep 30".to_string()
+                } else {
+                    script.to_string()
+                };
+                let mut script_bytes = effective.into_bytes();
+                if !script_bytes.ends_with(b"\n") {
+                    script_bytes.push(b'\n');
+                }
+                Box::pin(async move {
+                    let mut child = tokio::process::Command::new("/bin/sh")
+                        .arg("-s")
+                        .env("HOME", &home)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .kill_on_drop(true)
+                        .spawn()
+                        .map_err(|e| FleetError::Spawn(e.to_string()))?;
+                    let mut stdin = child.stdin.take().unwrap();
+                    let stdout = child.stdout.take().unwrap();
+                    let mut stderr = child.stderr.take().unwrap();
+                    stdin.write_all(&script_bytes).await.map_err(FleetError::Io)?;
+                    stdin.flush().await.map_err(FleetError::Io)?;
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let _ = stderr.read_to_end(&mut buf).await;
+                        let _ = child.wait().await;
+                    });
+                    Ok(SshExecStream::from_parts(Box::new(stdout), Box::new(stdin)))
+                })
+            }
+        }
+
+        let tmp =
+            std::env::temp_dir().join(format!("pt-core-ssh-hang-{}", uuid::Uuid::new_v4()));
+        let fake_home = tmp.join("remote-home");
+        let helper_dir = tmp.join("helpers");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(&helper_dir).unwrap();
+
+        let target = if cfg!(target_os = "macos") {
+            if cfg!(target_arch = "aarch64") {
+                "aarch64-apple-darwin"
+            } else {
+                "x86_64-apple-darwin"
+            }
+        } else if cfg!(target_arch = "aarch64") {
+            "aarch64-unknown-linux-musl"
+        } else {
+            "x86_64-unknown-linux-musl"
+        };
+
+        let helper_script = format!(
+            "#!/bin/sh\nprintf '%s' '{}'\ncat >/dev/null\n",
+            format_ready_marker(HELPER_PROTOCOL_VERSION)
+        );
+        let rel = format!("{target}/{HELPER_BINARY_NAME}");
+        let full = helper_dir.join(&rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, helper_script.as_bytes()).unwrap();
+        let manifest = HelperManifest {
+            protocol_version: HELPER_PROTOCOL_VERSION,
+            helpers: vec![HelperBinaryEntry {
+                target: target.to_string(),
+                path: rel,
+                size: helper_script.len() as u64,
+                sha256: sha256_hex(helper_script.as_bytes()),
+            }],
+        };
+        std::fs::write(
+            helper_dir.join(HELPER_MANIFEST_FILE),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let runner = Arc::new(HangOnceSshRunner {
+            home: fake_home.clone(),
+            hang_handshake: Arc::new(AtomicBool::new(true)),
+        });
+        let core = Core::with_ssh_runner(
+            CoreOptions {
+                polytoken_data_dir_override: Some(tmp.join("data")),
+                state_dir_override: Some(tmp.join("state")),
+                helper_dir: Some(helper_dir.clone()),
+                helper_install_timeouts_override: Some(HelperInstallTimeouts {
+                    probe: Duration::from_secs(2),
+                    upload: Duration::from_secs(2),
+                    handshake: Duration::from_millis(150),
+                    publish: Duration::from_secs(2),
+                    cleanup: Duration::from_secs(2),
+                }),
+                ..CoreOptions::default()
+            },
+            runner,
+        )
+        .await
+        .expect("core");
+
+        let cfg = core
+            .rpc(json!({
+                "type": "configure_ssh_hosts",
+                "hosts": [{ "alias": "devbox" }]
+            }))
+            .await;
+        assert_eq!(cfg["ok"], json!(true));
+
+        // First install hangs during handshake -> times out cleanly, clears Installing -> Unavailable.
+        let first = core
+            .rpc(json!({
+                "type": "install_ssh_helper",
+                "host_id": "ssh:devbox"
+            }))
+            .await;
+        assert_eq!(first["ok"], json!(false));
+        assert_eq!(first["error"]["code"], json!("ssh_helper_handshake_failed"));
+        assert!(
+            first["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("timed out"),
+            "expected timeout message, got {first}"
+        );
+
+        let boot_mid = core.rpc(json!({ "type": "get_bootstrap" })).await;
+        let devbox_mid = boot_mid["data"]["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["host_id"] == "ssh:devbox")
+            .unwrap();
+        assert_eq!(devbox_mid["helper_status"]["state"], json!("unavailable"));
+
+        // Retry succeeds cleanly instead of failing with already_installing.
+        let retry = core
+            .rpc(json!({
+                "type": "install_ssh_helper",
+                "host_id": "ssh:devbox"
+            }))
+            .await;
+        assert_eq!(retry["ok"], json!(true), "retry should succeed: {retry}");
+        assert_eq!(retry["data"]["helper_status"]["state"], json!("ready"));
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_failure_surfaces_probe_failed_status_and_recheck_rpc_is_read_only() {
+        use pt_fleet::{BoxFuture, SshExecStream, SshOutput, TunnelStream};
+        use pt_host::HelperInstallTimeouts;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct ProbeFailThenRecoverRunner {
+            home: PathBuf,
+            fail_probe: Arc<AtomicBool>,
+            exec_stream_calls: Arc<AtomicUsize>,
+        }
+
+        impl SshRunner for ProbeFailThenRecoverRunner {
+            fn run_command<'a>(
+                &'a self,
+                _alias: &'a str,
+                command: &'a str,
+            ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+                let home = self.home.clone();
+                let cmd = command.to_string();
+                let fail_probe = self.fail_probe.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if cmd.contains("===SESSION") {
+                        return Ok(SshOutput {
+                            status: Some(0),
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        });
+                    }
+                    if cmd.contains("__PT_HELPER_PROBE_BEGIN__") && fail_probe {
+                        return Ok(SshOutput {
+                            status: Some(255),
+                            stdout: String::new(),
+                            stderr: "ssh: transient probe failure".to_string(),
+                        });
+                    }
+                    let output = tokio::process::Command::new("/bin/sh")
+                        .arg("-c")
+                        .arg(&cmd)
+                        .env("HOME", &home)
+                        .output()
+                        .await
+                        .map_err(|e| FleetError::Spawn(e.to_string()))?;
+                    Ok(SshOutput {
+                        status: output.status.code(),
+                        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                    })
+                })
+            }
+
+            fn open_tunnel<'a>(
+                &'a self,
+                _alias: &'a str,
+                _remote_port: u16,
+            ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+                Box::pin(async { Err(FleetError::Ssh("unused".into())) })
+            }
+
+            fn spawn_exec_stream<'a>(
+                &'a self,
+                _alias: &'a str,
+                _script: &'a str,
+            ) -> BoxFuture<'a, Result<SshExecStream, FleetError>> {
+                self.exec_stream_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(FleetError::Ssh("install must not be called".into())) })
+            }
+        }
+
+        let tmp =
+            std::env::temp_dir().join(format!("pt-core-ssh-probe-{}", uuid::Uuid::new_v4()));
+        let fake_home = tmp.join("remote-home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+
+        let fail_probe = Arc::new(AtomicBool::new(true));
+        let exec_stream_calls = Arc::new(AtomicUsize::new(0));
+        let runner = Arc::new(ProbeFailThenRecoverRunner {
+            home: fake_home.clone(),
+            fail_probe: fail_probe.clone(),
+            exec_stream_calls: exec_stream_calls.clone(),
+        });
+
+        let core = Core::with_ssh_runner(
+            CoreOptions {
+                polytoken_data_dir_override: Some(tmp.join("data")),
+                state_dir_override: Some(tmp.join("state")),
+                helper_install_timeouts_override: Some(HelperInstallTimeouts {
+                    probe: Duration::from_secs(2),
+                    ..HelperInstallTimeouts::default()
+                }),
+                ..CoreOptions::default()
+            },
+            runner,
+        )
+        .await
+        .expect("core");
+
+        let cfg = core
+            .rpc(json!({
+                "type": "configure_ssh_hosts",
+                "hosts": [{ "alias": "devbox" }]
+            }))
+            .await;
+        assert_eq!(cfg["ok"], json!(true));
+
+        // Wait for background probe failure to surface as ProbeFailed rather than None.
+        let mut saw_probe_failed = false;
+        for _ in 0..40 {
+            let boot = core.rpc(json!({ "type": "get_bootstrap" })).await;
+            let hosts = boot["data"]["hosts"].as_array().unwrap();
+            if let Some(devbox) = hosts.iter().find(|h| h["host_id"] == "ssh:devbox") {
+                if devbox["helper_status"]["state"] == "probe_failed" {
+                    assert!(
+                        devbox["helper_status"]["reason"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("transient probe failure")
+                    );
+                    saw_probe_failed = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            saw_probe_failed,
+            "expected failed probe to surface probe_failed status"
+        );
+
+        // Recover remote probe and invoke read-only recheck_ssh_helper RPC.
+        fail_probe.store(false, Ordering::SeqCst);
+        let recheck = core
+            .rpc(json!({
+                "type": "recheck_ssh_helper",
+                "host_id": "ssh:devbox"
+            }))
+            .await;
+        assert_eq!(recheck["ok"], json!(true), "recheck failed: {recheck}");
+        assert_eq!(recheck["data"]["host_id"], json!("ssh:devbox"));
+        assert_eq!(recheck["data"]["helper_status"]["state"], json!("missing"));
+        assert_eq!(
+            exec_stream_calls.load(Ordering::SeqCst),
+            0,
+            "recheck_ssh_helper must be strictly read-only and never spawn an install stream"
+        );
 
         drop(core);
         let _ = std::fs::remove_dir_all(&tmp);

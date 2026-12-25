@@ -5,12 +5,15 @@
 //! 2. Resolve and verify the matching bundled binary from `HelperManifest`.
 //! 3. Create `~/.local/lib/polytome/` (`0700`) and stream binary bytes over
 //!    [`SshRunner::spawn_exec_stream`] using a wait-for-ready-marker handshake into a unique temp file.
-//! 4. Verify exact byte size and SHA-256 (via `sha256sum` or `shasum -a 256` when present).
-//! 5. `chmod 0700` and atomically rename (`mv -f`) to `pt-ssh-helper-<protocol>-<short-hash>`.
-//! 6. Run a real `exec <installed_path> --stdio` handshake verifying `PT-SSH-HELPER-READY v<protocol>`.
-//! 7. Prune older helper binaries while keeping the previous one.
+//! 4. Verify exact byte size and SHA-256 (via `sha256sum` or `shasum -a 256` when present)
+//!    and `chmod 0700` the staged temp file.
+//! 5. Run a bounded `exec <tmp_path> --stdio` handshake verifying `PT-SSH-HELPER-READY v<protocol>`
+//!    before publishing.
+//! 6. Atomically rename (`mv -f`) the validated temp file to `pt-ssh-helper-<protocol>-<short-hash>`.
+//! 7. Prune older confirmed helper binaries while keeping the previous one.
 
 use std::path::Path;
+use std::time::Duration;
 
 use pt_bridge::SshHelperStatus;
 use pt_fleet::{FleetError, SshRunner};
@@ -59,6 +62,36 @@ pub struct RemoteHelperProbe {
     pub target: Option<String>,
     pub installed_binaries: Vec<InstalledHelperBinary>,
     pub status: SshHelperStatus,
+}
+
+/// Explicit timeout bounds for each phase of remote helper probing and installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HelperInstallTimeouts {
+    pub probe: Duration,
+    pub upload: Duration,
+    pub handshake: Duration,
+    pub publish: Duration,
+    pub cleanup: Duration,
+}
+
+impl Default for HelperInstallTimeouts {
+    fn default() -> Self {
+        Self {
+            probe: Duration::from_secs(5),
+            upload: Duration::from_secs(60),
+            handshake: Duration::from_secs(10),
+            publish: Duration::from_secs(10),
+            cleanup: Duration::from_secs(5),
+        }
+    }
+}
+
+fn format_timeout_duration(duration: Duration) -> String {
+    if duration.as_secs() >= 1 && duration.subsec_millis() == 0 {
+        format!("{}s", duration.as_secs())
+    } else {
+        format!("{}ms", duration.as_millis())
+    }
 }
 
 /// Result of a successful atomic install + handshake on a remote SSH host.
@@ -159,7 +192,7 @@ pub fn format_helper_binary_name(protocol_version: u32, sha256: &str) -> String 
     )
 }
 
-/// Parse `pt-ssh-helper-<protocol>-<short-hash>` into `(protocol_version, short_hash)`.
+/// Parse `pt-ssh-helper-<protocol>-<short-hash>` into `(protocol_version, short-hash)`.
 /// Temporary files (containing `.tmp.`) and malformed names return `None`.
 pub fn parse_helper_binary_name(filename: &str) -> Option<(u32, String)> {
     if filename.contains(".tmp.") {
@@ -167,8 +200,11 @@ pub fn parse_helper_binary_name(filename: &str) -> Option<(u32, String)> {
     }
     let rest = filename.strip_prefix(REMOTE_HELPER_FILE_PREFIX)?;
     let (proto_str, hash_str) = rest.split_once('-')?;
+    if proto_str.is_empty() || !proto_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let protocol_version = proto_str.parse::<u32>().ok()?;
-    if hash_str.is_empty() || !hash_str.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    if hash_str.is_empty() || !hash_str.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     Some((protocol_version, hash_str.to_string()))
@@ -381,32 +417,33 @@ fn resolve_bundled_helper(
     }
 }
 
-/// Build a single-line `exec /bin/sh -c '...'` command for streaming the helper binary.
+/// Build a single-line `exec /bin/sh -c '...'` command for staging the helper binary.
 ///
 /// Using `exec /bin/sh -c` ensures the outer `/bin/sh -s` shell is replaced before
 /// `PT-SSH-UPLOAD-READY` is emitted, so read-ahead shells cannot swallow early binary bytes.
-fn build_atomic_upload_script(
+/// The binary is staged at `tmp_path` with mode `0700` and is NOT published to its final name
+/// until a handshake against `tmp_path` succeeds.
+fn build_stage_upload_script(
     remote_dir: &str,
     tmp_path: &str,
-    final_path: &str,
     expected_size: u64,
     expected_sha256: &str,
 ) -> String {
     let inner = format!(
         concat!(
-            "dir={dir}; tmp={tmp}; final={final_p}; exp_size={exp_size}; exp_sha={exp_sha}; ",
+            "dir={dir}; tmp={tmp}; exp_size={exp_size}; exp_sha={exp_sha}; ",
             "if ! mkdir -p \"$dir\" || ! chmod 0700 \"$dir\"; then ",
             "printf '{err}UNWRITABLE_HOME mkdir_failed\\n'; exit 1; fi; ",
             "if ! : > \"$tmp\"; then ",
-            "rm -f \"$tmp\" 2>/dev/null || true; ",
+            "rm -f -- \"$tmp\" 2>/dev/null || true; ",
             "printf '{err}UNWRITABLE_HOME create_tmp_failed\\n'; exit 1; fi; ",
             "printf '{ready}\\n'; ",
             "if ! cat > \"$tmp\"; then ",
-            "rm -f \"$tmp\" 2>/dev/null || true; ",
+            "rm -f -- \"$tmp\" 2>/dev/null || true; ",
             "printf '{err}CAT_FAILED\\n'; exit 1; fi; ",
             "actual_size=$(wc -c < \"$tmp\" | tr -d '[:space:]'); ",
             "if [ \"$actual_size\" != \"$exp_size\" ]; then ",
-            "rm -f \"$tmp\" 2>/dev/null || true; ",
+            "rm -f -- \"$tmp\" 2>/dev/null || true; ",
             "printf '{err}TRUNCATED_UPLOAD actual=%s expected=%s\\n' \"$actual_size\" \"$exp_size\"; exit 1; fi; ",
             "sha_verified=no; actual_sha=''; ",
             "if command -v sha256sum >/dev/null 2>&1; then ",
@@ -414,16 +451,15 @@ fn build_atomic_upload_script(
             "elif command -v shasum >/dev/null 2>&1; then ",
             "actual_sha=$(shasum -a 256 \"$tmp\" | awk '{{print $1}}'); sha_verified=yes; fi; ",
             "if [ \"$sha_verified\" = 'yes' ] && [ \"$actual_sha\" != \"$exp_sha\" ]; then ",
-            "rm -f \"$tmp\" 2>/dev/null || true; ",
+            "rm -f -- \"$tmp\" 2>/dev/null || true; ",
             "printf '{err}CHECKSUM_MISMATCH actual=%s expected=%s\\n' \"$actual_sha\" \"$exp_sha\"; exit 1; fi; ",
-            "if ! chmod 0700 \"$tmp\" || ! mv -f \"$tmp\" \"$final\"; then ",
-            "rm -f \"$tmp\" 2>/dev/null || true; ",
-            "printf '{err}RENAME_FAILED\\n'; exit 1; fi; ",
+            "if ! chmod 0700 \"$tmp\"; then ",
+            "rm -f -- \"$tmp\" 2>/dev/null || true; ",
+            "printf '{err}CHMOD_FAILED\\n'; exit 1; fi; ",
             "printf '{ok} sha_verified=%s\\n' \"$sha_verified\""
         ),
         dir = shell_quote(remote_dir),
         tmp = shell_quote(tmp_path),
-        final_p = shell_quote(final_path),
         exp_size = expected_size,
         exp_sha = shell_quote(expected_sha256),
         ready = UPLOAD_READY_MARKER,
@@ -433,22 +469,47 @@ fn build_atomic_upload_script(
     format!("exec /bin/sh -c {}", shell_quote(&inner))
 }
 
+fn build_publish_script(tmp_path: &str, final_path: &str) -> String {
+    format!(
+        "tmp={tmp}; final={final_p}; if ! mv -f -- \"$tmp\" \"$final\"; then rm -f -- \"$tmp\" 2>/dev/null || true; exit 1; fi",
+        tmp = shell_quote(tmp_path),
+        final_p = shell_quote(final_path),
+    )
+}
+
+fn build_cleanup_tmp_script(tmp_path: &str) -> String {
+    format!("rm -f -- {} 2>/dev/null || true", shell_quote(tmp_path))
+}
+
 fn build_prune_script(remote_dir: &str, keep_filename: &str) -> String {
     format!(
         concat!(
             "dir={dir}; keep={keep}; ",
-            "[ -d \"$dir\" ] || exit 0; ",
+            "cd \"$dir\" 2>/dev/null || exit 0; ",
+            "set --; ",
+            "for f in {prefix}*; do ",
+            "  [ ! -L \"$f\" ] && [ -f \"$f\" ] || continue; ",
+            "  [ \"$f\" = \"$keep\" ] && continue; ",
+            "  case \"$f\" in ",
+            "    {prefix}[0-9]*-[0-9a-fA-F]*) ",
+            "      rest=${{f#{prefix}}}; ",
+            "      proto=${{rest%%-*}}; ",
+            "      hash=${{rest#*-}}; ",
+            "      case \"$proto\" in ''|*[!0-9]*) continue ;; esac; ",
+            "      case \"$hash\" in ''|*[!0-9a-fA-F]*) continue ;; esac; ",
+            "      set -- \"$@\" \"$f\" ",
+            "      ;; ",
+            "  esac; ",
+            "done; ",
+            "[ \"$#\" -gt 1 ] || exit 0; ",
             "kept_prev=0; ",
-            "for f in $(ls -1t \"$dir\"/{prefix}* 2>/dev/null || true); do ",
-            "  [ -f \"$f\" ] || continue; ",
-            "  base=$(basename \"$f\"); ",
-            "  case \"$base\" in *.tmp.*) continue ;; esac; ",
-            "  if [ \"$base\" = \"$keep\" ]; then continue; fi; ",
+            "ls -1t -- \"$@\" 2>/dev/null | while IFS= read -r name; do ",
+            "  [ -n \"$name\" ] || continue; ",
             "  if [ \"$kept_prev\" -lt 1 ]; then ",
             "    kept_prev=$((kept_prev + 1)); ",
             "    continue; ",
             "  fi; ",
-            "  rm -f \"$f\" 2>/dev/null || true; ",
+            "  rm -f -- \"$name\" 2>/dev/null || true; ",
             "done"
         ),
         dir = shell_quote(remote_dir),
@@ -579,7 +640,10 @@ fn classify_upload_error(
                 .to_string();
             return HelperInstallError::ChecksumMismatch { expected, actual };
         }
-        if payload.starts_with("RENAME_FAILED") || payload.starts_with("CAT_FAILED") {
+        if payload.starts_with("RENAME_FAILED")
+            || payload.starts_with("CHMOD_FAILED")
+            || payload.starts_with("CAT_FAILED")
+        {
             if contains_noexec_or_permission_denied(stderr_trimmed) {
                 return HelperInstallError::UnwritableHome {
                     path: remote_dir.to_string(),
@@ -605,14 +669,45 @@ fn classify_upload_error(
     HelperInstallError::UploadFailed { detail }
 }
 
-/// Probe a remote SSH host, atomically install the matching bundled `pt-ssh-helper`,
-/// verify its handshake, and prune older helper binaries (keeping the previous one).
+async fn cleanup_remote_temp(
+    ssh: &dyn SshRunner,
+    alias: &str,
+    tmp_path: &str,
+    timeout: Duration,
+) {
+    let script = build_cleanup_tmp_script(tmp_path);
+    let _ = tokio::time::timeout(timeout, ssh.run_command(alias, &script)).await;
+}
+
+/// Probe a remote SSH host, stage and validate the matching bundled `pt-ssh-helper`
+/// with a real handshake, atomically publish it, and prune older helper binaries.
 pub async fn install_remote_helper(
     ssh: &dyn SshRunner,
     alias: &str,
     helper_dir: Option<&Path>,
 ) -> Result<InstalledRemoteHelper, HelperInstallError> {
-    let probe = probe_remote_helper(ssh, alias).await?;
+    install_remote_helper_with_timeouts(ssh, alias, helper_dir, HelperInstallTimeouts::default())
+        .await
+}
+
+/// Same as [`install_remote_helper`], with explicit per-phase timeouts.
+pub async fn install_remote_helper_with_timeouts(
+    ssh: &dyn SshRunner,
+    alias: &str,
+    helper_dir: Option<&Path>,
+    timeouts: HelperInstallTimeouts,
+) -> Result<InstalledRemoteHelper, HelperInstallError> {
+    let probe = match tokio::time::timeout(timeouts.probe, probe_remote_helper(ssh, alias)).await {
+        Ok(res) => res?,
+        Err(_) => {
+            return Err(HelperInstallError::ProbeFailed {
+                detail: format!(
+                    "remote probe timed out after {}",
+                    format_timeout_duration(timeouts.probe)
+                ),
+            });
+        }
+    };
 
     let target = probe.target.ok_or_else(|| HelperInstallError::UnsupportedTarget {
         uname_s: probe.uname_s.clone(),
@@ -641,122 +736,191 @@ pub async fn install_remote_helper(
     let tmp_path = format!("{remote_dir}/{final_name}.tmp.{}", Uuid::new_v4().simple());
 
     // 1. Stream binary bytes using the wait-for-ready-marker pattern into a unique temp file,
-    // verify size + SHA-256, chmod 0700, and atomically rename into place.
-    let upload_script = build_atomic_upload_script(
-        &remote_dir,
-        &tmp_path,
-        &final_path,
-        expected_size,
-        &expected_sha256,
-    );
-    let stream = ssh.spawn_exec_stream(alias, &upload_script).await?;
-    let (reader, mut writer, stderr) = stream.into_split();
-    let mut buf_reader = BufReader::new(reader);
+    // verify size + SHA-256, and chmod 0700 (without publishing to `final_path` yet).
+    let upload_script =
+        build_stage_upload_script(&remote_dir, &tmp_path, expected_size, &expected_sha256);
+    let upload_outcome = tokio::time::timeout(timeouts.upload, async {
+        let stream = ssh.spawn_exec_stream(alias, &upload_script).await?;
+        let (reader, mut writer, stderr) = stream.into_split();
+        let mut buf_reader = BufReader::new(reader);
 
-    if let Err((err_payload, preview)) = wait_for_upload_ready(&mut buf_reader).await {
-        drop(writer);
-        // Drain a bit so stderr capture settles.
-        let _ = read_upload_outcome(&mut buf_reader).await;
-        let stderr_text = stderr.snapshot();
-        return Err(classify_upload_error(
-            err_payload.as_deref(),
-            &stderr_text,
-            &remote_dir,
-            expected_size,
-            &expected_sha256,
-            &preview,
-        ));
-    }
-
-    // Stream binary bytes after the ready marker; tolerate broken pipe so we can read
-    // the remote error classification (e.g., DiskFull).
-    let mut write_err: Option<std::io::Error> = None;
-    for chunk in bytes.chunks(UPLOAD_CHUNK_BYTES) {
-        if let Err(err) = writer.write_all(chunk).await {
-            write_err = Some(err);
-            break;
-        }
-    }
-    if write_err.is_none() {
-        if let Err(err) = writer.flush().await {
-            write_err = Some(err);
-        }
-    }
-    // Close stdin so remote `cat` receives EOF while keeping stdout open for verification output.
-    let _ = writer.shutdown().await;
-    drop(writer);
-
-    let (ok_line, err_line) = read_upload_outcome(&mut buf_reader).await?;
-    let stderr_text = stderr.snapshot();
-    drop(buf_reader);
-
-    let sha256_verified = match (ok_line, err_line) {
-        (Some(ok), None) => parse_kv(&ok, "sha_verified") == Some("yes"),
-        (_, err_payload) => {
-            let fallback = write_err
-                .map(|e| format!("stream write failed: {e}"))
-                .unwrap_or_default();
+        if let Err((err_payload, preview)) = wait_for_upload_ready(&mut buf_reader).await {
+            drop(writer);
+            // Drain a bit so stderr capture settles.
+            let _ = read_upload_outcome(&mut buf_reader).await;
+            let stderr_text = stderr.snapshot();
             return Err(classify_upload_error(
                 err_payload.as_deref(),
                 &stderr_text,
                 &remote_dir,
                 expected_size,
                 &expected_sha256,
-                &fallback,
+                &preview,
             ));
+        }
+
+        // Stream binary bytes after the ready marker; tolerate broken pipe so we can read
+        // the remote error classification (e.g., DiskFull).
+        let mut write_err: Option<std::io::Error> = None;
+        for chunk in bytes.chunks(UPLOAD_CHUNK_BYTES) {
+            if let Err(err) = writer.write_all(chunk).await {
+                write_err = Some(err);
+                break;
+            }
+        }
+        if write_err.is_none() {
+            if let Err(err) = writer.flush().await {
+                write_err = Some(err);
+            }
+        }
+        // Close stdin so remote `cat` receives EOF while keeping stdout open for verification output.
+        let _ = writer.shutdown().await;
+        drop(writer);
+
+        let (ok_line, err_line) = read_upload_outcome(&mut buf_reader).await?;
+        let stderr_text = stderr.snapshot();
+        drop(buf_reader);
+
+        match (ok_line, err_line) {
+            (Some(ok), None) => Ok(parse_kv(&ok, "sha_verified") == Some("yes")),
+            (_, err_payload) => {
+                let fallback = write_err
+                    .map(|e| format!("stream write failed: {e}"))
+                    .unwrap_or_default();
+                Err(classify_upload_error(
+                    err_payload.as_deref(),
+                    &stderr_text,
+                    &remote_dir,
+                    expected_size,
+                    &expected_sha256,
+                    &fallback,
+                ))
+            }
+        }
+    })
+    .await;
+
+    let sha256_verified = match upload_outcome {
+        Ok(Ok(verified)) => verified,
+        Ok(Err(err)) => {
+            cleanup_remote_temp(ssh, alias, &tmp_path, timeouts.cleanup).await;
+            return Err(err);
+        }
+        Err(_) => {
+            cleanup_remote_temp(ssh, alias, &tmp_path, timeouts.cleanup).await;
+            return Err(HelperInstallError::UploadFailed {
+                detail: format!(
+                    "helper upload timed out after {}",
+                    format_timeout_duration(timeouts.upload)
+                ),
+            });
         }
     };
 
-    // 2. Run a real handshake (`exec <final_path> --stdio`) verifying `PT-SSH-HELPER-READY v<protocol>`.
-    let handshake_script = format!("exec {} --stdio", shell_quote(&final_path));
-    let hs_stream = ssh.spawn_exec_stream(alias, &handshake_script).await?;
-    let (hs_reader, hs_writer, hs_stderr) = hs_stream.into_split();
-    let mut hs_buf_reader = BufReader::new(hs_reader);
+    // 2. Run a bounded real handshake against the staged temp file (`exec <tmp_path> --stdio`)
+    // BEFORE atomically publishing to `final_path`.
+    let handshake_script = format!("exec {} --stdio", shell_quote(&tmp_path));
+    let handshake_outcome = tokio::time::timeout(timeouts.handshake, async {
+        let hs_stream = ssh.spawn_exec_stream(alias, &handshake_script).await?;
+        let (hs_reader, hs_writer, hs_stderr) = hs_stream.into_split();
+        let mut hs_buf_reader = BufReader::new(hs_reader);
 
-    match read_ready_marker(&mut hs_buf_reader, MAX_BANNER_BYTES).await {
-        Ok(version) => {
-            if version != HELPER_PROTOCOL_VERSION {
-                return Err(HelperInstallError::ProtocolMismatch {
-                    expected: HELPER_PROTOCOL_VERSION,
-                    actual: version,
-                });
+        let res = match read_ready_marker(&mut hs_buf_reader, MAX_BANNER_BYTES).await {
+            Ok(version) => {
+                if version != HELPER_PROTOCOL_VERSION {
+                    Err(HelperInstallError::ProtocolMismatch {
+                        expected: HELPER_PROTOCOL_VERSION,
+                        actual: version,
+                    })
+                } else {
+                    Ok(())
+                }
             }
-        }
-        Err(ProtocolError::ProtocolMismatch { expected, actual }) => {
-            return Err(HelperInstallError::ProtocolMismatch { expected, actual });
-        }
-        Err(err) => {
-            drop(hs_writer);
-            // Allow bounded stderr capture to flush before snapshotting.
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            let stderr_snap = hs_stderr.snapshot();
-            if contains_noexec_or_permission_denied(&stderr_snap)
-                || contains_noexec_or_permission_denied(&err.to_string())
-            {
-                return Err(HelperInstallError::NoExecHome {
-                    path: final_path,
-                    detail: if !stderr_snap.trim().is_empty() {
-                        stderr_snap.trim().to_string()
-                    } else {
-                        err.to_string()
-                    },
-                });
+            Err(ProtocolError::ProtocolMismatch { expected, actual }) => {
+                Err(HelperInstallError::ProtocolMismatch { expected, actual })
             }
-            let detail = if !stderr_snap.trim().is_empty() {
-                format!("{err} (stderr: {})", stderr_snap.trim())
-            } else {
-                err.to_string()
-            };
-            return Err(HelperInstallError::HandshakeFailed { detail });
+            Err(err) => {
+                drop(hs_writer);
+                // Allow bounded stderr capture to flush before snapshotting.
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let stderr_snap = hs_stderr.snapshot();
+                if contains_noexec_or_permission_denied(&stderr_snap)
+                    || contains_noexec_or_permission_denied(&err.to_string())
+                {
+                    return Err(HelperInstallError::NoExecHome {
+                        path: tmp_path.clone(),
+                        detail: if !stderr_snap.trim().is_empty() {
+                            stderr_snap.trim().to_string()
+                        } else {
+                            err.to_string()
+                        },
+                    });
+                }
+                let detail = if !stderr_snap.trim().is_empty() {
+                    format!("{err} (stderr: {})", stderr_snap.trim())
+                } else {
+                    err.to_string()
+                };
+                return Err(HelperInstallError::HandshakeFailed { detail });
+            }
+        };
+        // Close handshake stream cleanly so remote helper exits on stdin EOF.
+        drop(hs_writer);
+        drop(hs_buf_reader);
+        res
+    })
+    .await;
+
+    match handshake_outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            cleanup_remote_temp(ssh, alias, &tmp_path, timeouts.cleanup).await;
+            return Err(err);
+        }
+        Err(_) => {
+            cleanup_remote_temp(ssh, alias, &tmp_path, timeouts.cleanup).await;
+            return Err(HelperInstallError::HandshakeFailed {
+                detail: format!(
+                    "helper handshake timed out after {}",
+                    format_timeout_duration(timeouts.handshake)
+                ),
+            });
         }
     }
-    // Close handshake stream cleanly so remote helper exits on stdin EOF.
-    drop(hs_writer);
-    drop(hs_buf_reader);
 
-    // 3. Best-effort prune of older helper binaries, keeping the previous 1.
+    // 3. Atomically publish the validated binary to its final path.
+    let publish_script = build_publish_script(&tmp_path, &final_path);
+    match tokio::time::timeout(timeouts.publish, ssh.run_command(alias, &publish_script)).await {
+        Ok(Ok(out)) if out.status == Some(0) => {}
+        Ok(Ok(out)) => {
+            cleanup_remote_temp(ssh, alias, &tmp_path, timeouts.cleanup).await;
+            return Err(classify_upload_error(
+                Some("RENAME_FAILED"),
+                &out.stderr,
+                &remote_dir,
+                expected_size,
+                &expected_sha256,
+                &format!("atomic publish exited with status {:?}", out.status),
+            ));
+        }
+        Ok(Err(err)) => {
+            cleanup_remote_temp(ssh, alias, &tmp_path, timeouts.cleanup).await;
+            return Err(HelperInstallError::Ssh(err));
+        }
+        Err(_) => {
+            cleanup_remote_temp(ssh, alias, &tmp_path, timeouts.cleanup).await;
+            return Err(HelperInstallError::UploadFailed {
+                detail: format!(
+                    "helper publish timed out after {}",
+                    format_timeout_duration(timeouts.publish)
+                ),
+            });
+        }
+    }
+
+    // 4. Best-effort prune of older confirmed helper binaries, keeping the previous 1.
     let prune_script = build_prune_script(&remote_dir, &final_name);
-    let _ = ssh.run_command(alias, &prune_script).await;
+    let _ = tokio::time::timeout(timeouts.cleanup, ssh.run_command(alias, &prune_script)).await;
 
     Ok(InstalledRemoteHelper {
         protocol_version: resolved.protocol_version,
@@ -1015,6 +1179,11 @@ mod tests {
             parse_helper_binary_name("pt-ssh-helper-1-abcdef123456.tmp.999"),
             None
         );
+        assert_eq!(parse_helper_binary_name("pt-ssh-helper-notes"), None);
+        assert_eq!(parse_helper_binary_name("pt-ssh-helper-backup.bak"), None);
+        assert_eq!(parse_helper_binary_name("pt-ssh-helper-1-abcdef.bak"), None);
+        assert_eq!(parse_helper_binary_name("pt-ssh-helper-1-nothexzz"), None);
+        assert_eq!(parse_helper_binary_name("pt-ssh-helper-+1-abcdef"), None);
         assert_eq!(parse_helper_binary_name("other-file"), None);
     }
 
@@ -1244,6 +1413,20 @@ mod tests {
             "expected NoExecHome, got {err:?}"
         );
         assert_eq!(err.error_code(), "noexec_home");
+
+        // No published binary or leftover temp file should remain after a failed handshake.
+        let lib_dir = home.path().join(REMOTE_HELPER_REL_DIR);
+        let remaining: Vec<String> = std::fs::read_dir(&lib_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "expected no published or temp files after noexec failure, found {remaining:?}"
+        );
+        let probe_after = probe_remote_helper(&ssh, "devbox").await.unwrap();
+        assert_eq!(probe_after.status, SshHelperStatus::Missing);
     }
 
     #[tokio::test]
@@ -1342,6 +1525,233 @@ mod tests {
             "expected ProtocolMismatch, got {err:?}"
         );
         assert_eq!(err.error_code(), "protocol_mismatch");
+
+        // Handshake runs against staged temp file BEFORE rename, so no published binary or
+        // leftover temp file should remain and a subsequent probe still reports Missing.
+        let lib_dir = home.path().join(REMOTE_HELPER_REL_DIR);
+        let remaining: Vec<String> = std::fs::read_dir(&lib_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "expected no published or temp files after protocol mismatch, found {remaining:?}"
+        );
+        let probe_after = probe_remote_helper(&ssh, "devbox").await.unwrap();
+        assert_eq!(probe_after.status, SshHelperStatus::Missing);
+    }
+
+    #[tokio::test]
+    async fn prune_preserves_unrelated_files_and_handles_spaces_in_home() {
+        let home = TempDir::new("pt fake home with spaces");
+        let bundle = TempDir::new("pt-fake-bundle-spaces");
+        let (uname_s, uname_m, target) = host_target_triple();
+
+        let helper_bytes = fake_helper_executable(HELPER_PROTOCOL_VERSION);
+        let entry = write_bundle(bundle.path(), target, &helper_bytes);
+
+        let lib_dir = home.path().join(REMOTE_HELPER_REL_DIR);
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        // Unrelated files sharing the `pt-ssh-helper-` prefix must never be deleted.
+        let notes = lib_dir.join("pt-ssh-helper-notes");
+        let backup = lib_dir.join("pt-ssh-helper-backup.bak");
+        let suffixed_bak = lib_dir.join("pt-ssh-helper-1-abcdef123456.bak");
+        let spaced_notes = lib_dir.join("pt-ssh-helper-my notes.txt");
+        let tmp_other = lib_dir.join("pt-ssh-helper-1-abcdef123456.tmp.other");
+        std::fs::write(&notes, b"keep-notes").unwrap();
+        std::fs::write(&backup, b"keep-backup").unwrap();
+        std::fs::write(&suffixed_bak, b"keep-bak").unwrap();
+        std::fs::write(&spaced_notes, b"keep-spaced").unwrap();
+        std::fs::write(&tmp_other, b"keep-other-tmp").unwrap();
+
+        // Two older valid binaries: oldest should be pruned, previous should be kept.
+        let oldest = lib_dir.join("pt-ssh-helper-0-000000000001");
+        let previous = lib_dir.join("pt-ssh-helper-0-000000000002");
+        std::fs::write(&oldest, b"old-1").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(&previous, b"old-2").unwrap();
+
+        let ssh = FakeSshHost::new(
+            home.path().to_path_buf(),
+            FakeHostBehavior {
+                uname_s: Some(uname_s.into()),
+                uname_m: Some(uname_m.into()),
+                ..Default::default()
+            },
+        );
+
+        let installed = install_remote_helper(&ssh, "devbox", Some(bundle.path()))
+            .await
+            .unwrap();
+        let expected_name = format_helper_binary_name(HELPER_PROTOCOL_VERSION, &entry.sha256);
+        assert!(installed.binary_path.ends_with(&expected_name));
+        assert!(Path::new(&installed.binary_path).is_file());
+
+        // Confirmed old binary retention: keep newest previous, prune oldest.
+        assert!(previous.exists(), "most recent previous valid binary should be kept");
+        assert!(!oldest.exists(), "oldest valid binary should be pruned");
+
+        // All unrelated files remain untouched.
+        assert_eq!(std::fs::read(&notes).unwrap(), b"keep-notes");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"keep-backup");
+        assert_eq!(std::fs::read(&suffixed_bak).unwrap(), b"keep-bak");
+        assert_eq!(std::fs::read(&spaced_notes).unwrap(), b"keep-spaced");
+        assert_eq!(std::fs::read(&tmp_other).unwrap(), b"keep-other-tmp");
+    }
+
+    #[tokio::test]
+    async fn failed_handshake_preserves_outdated_probe_state() {
+        let home = TempDir::new("pt-fake-home-outdated-fail");
+        let bundle = TempDir::new("pt-fake-bundle-outdated-fail");
+        let (uname_s, uname_m, target) = host_target_triple();
+
+        let bad_helper = fake_helper_executable(HELPER_PROTOCOL_VERSION + 5);
+        let entry = write_bundle(bundle.path(), target, &bad_helper);
+
+        let lib_dir = home.path().join(REMOTE_HELPER_REL_DIR);
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let old_path = lib_dir.join("pt-ssh-helper-0-deadbeef1234");
+        std::fs::write(&old_path, b"old-helper").unwrap();
+
+        let ssh = FakeSshHost::new(
+            home.path().to_path_buf(),
+            FakeHostBehavior {
+                uname_s: Some(uname_s.into()),
+                uname_m: Some(uname_m.into()),
+                ..Default::default()
+            },
+        );
+
+        let err = install_remote_helper(&ssh, "devbox", Some(bundle.path()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HelperInstallError::ProtocolMismatch { .. }));
+
+        let published = lib_dir.join(format_helper_binary_name(
+            HELPER_PROTOCOL_VERSION,
+            &entry.sha256,
+        ));
+        assert!(
+            !published.exists(),
+            "failed handshake must not publish the new binary"
+        );
+        assert!(old_path.exists(), "existing outdated binary must remain intact");
+
+        let probe_after = probe_remote_helper(&ssh, "devbox").await.unwrap();
+        assert_eq!(
+            probe_after.status,
+            SshHelperStatus::Outdated {
+                remote_protocol: 0,
+                required_protocol: HELPER_PROTOCOL_VERSION,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn hung_handshake_and_hung_upload_time_out_cleanly() {
+        let home = TempDir::new("pt-fake-home-hang");
+        let bundle = TempDir::new("pt-fake-bundle-hang");
+        let (uname_s, uname_m, target) = host_target_triple();
+
+        // Helper keeps stdout open without emitting its ready marker.
+        let hung_helper = b"#!/bin/sh\nsleep 30\n".to_vec();
+        let entry = write_bundle(bundle.path(), target, &hung_helper);
+
+        let ssh = FakeSshHost::new(
+            home.path().to_path_buf(),
+            FakeHostBehavior {
+                uname_s: Some(uname_s.into()),
+                uname_m: Some(uname_m.into()),
+                ..Default::default()
+            },
+        );
+
+        let short_timeouts = HelperInstallTimeouts {
+            probe: Duration::from_secs(2),
+            upload: Duration::from_millis(200),
+            handshake: Duration::from_millis(150),
+            publish: Duration::from_secs(2),
+            cleanup: Duration::from_secs(2),
+        };
+
+        // 1. Hung handshake times out cleanly and removes temp file without publishing.
+        let err = install_remote_helper_with_timeouts(
+            &ssh,
+            "devbox",
+            Some(bundle.path()),
+            short_timeouts,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, HelperInstallError::HandshakeFailed { ref detail } if detail.contains("timed out")),
+            "expected timed-out HandshakeFailed, got {err:?}"
+        );
+        let lib_dir = home.path().join(REMOTE_HELPER_REL_DIR);
+        let published = lib_dir.join(format_helper_binary_name(
+            HELPER_PROTOCOL_VERSION,
+            &entry.sha256,
+        ));
+        assert!(!published.exists(), "timed-out handshake must not publish binary");
+        assert!(
+            std::fs::read_dir(&lib_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|e| !e.file_name().to_string_lossy().contains(".tmp.")),
+            "timed-out handshake must clean up temp file"
+        );
+
+        // 2. Hung upload stream (never sends PT-SSH-UPLOAD-READY) times out cleanly.
+        struct HungUploadHost(FakeSshHost);
+        impl SshRunner for HungUploadHost {
+            fn run_command<'a>(
+                &'a self,
+                alias: &'a str,
+                command: &'a str,
+            ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+                self.0.run_command(alias, command)
+            }
+            fn open_tunnel<'a>(
+                &'a self,
+                alias: &'a str,
+                remote_port: u16,
+            ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+                self.0.open_tunnel(alias, remote_port)
+            }
+            fn spawn_exec_stream<'a>(
+                &'a self,
+                alias: &'a str,
+                script: &'a str,
+            ) -> BoxFuture<'a, Result<SshExecStream, FleetError>> {
+                if script.contains("PT-SSH-UPLOAD-READY") {
+                    return self.0.spawn_exec_stream(alias, "sleep 30");
+                }
+                self.0.spawn_exec_stream(alias, script)
+            }
+        }
+
+        let hung_upload = HungUploadHost(FakeSshHost::new(
+            home.path().to_path_buf(),
+            FakeHostBehavior {
+                uname_s: Some(uname_s.into()),
+                uname_m: Some(uname_m.into()),
+                ..Default::default()
+            },
+        ));
+        let err = install_remote_helper_with_timeouts(
+            &hung_upload,
+            "devbox",
+            Some(bundle.path()),
+            short_timeouts,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, HelperInstallError::UploadFailed { ref detail } if detail.contains("timed out")),
+            "expected timed-out UploadFailed, got {err:?}"
+        );
     }
 
     #[tokio::test]

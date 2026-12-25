@@ -368,10 +368,16 @@ export interface InstallSshHelperResponse {
   helper_status: SshHelperStatus;
 }
 
+export interface RecheckSshHelperResponse {
+  host_id: HostId;
+  helper_status: SshHelperStatus;
+}
+
 export interface BridgeResponseMap {
   get_bootstrap: BootstrapSnapshot;
   configure_ssh_hosts: { hosts: HostSummary[] };
   install_ssh_helper: InstallSshHelperResponse;
+  recheck_ssh_helper: RecheckSshHelperResponse;
   create_session: CreateOrResumeSessionResponse;
   resume_session: CreateOrResumeSessionResponse;
   archive_session: ArchiveSessionResponse;

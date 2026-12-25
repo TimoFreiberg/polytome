@@ -70,6 +70,7 @@ export type SshHelperStatus =
       required_protocol: number;
     }
   | { state: "installing" }
+  | { state: "probe_failed"; reason: string }
   | { state: "unavailable"; reason: string };
 
 export interface HostSummary {
@@ -875,6 +876,10 @@ export type BridgeRequest =
     }
   | {
       type: "install_ssh_helper";
+      host_id: HostId;
+    }
+  | {
+      type: "recheck_ssh_helper";
       host_id: HostId;
     }
   | {

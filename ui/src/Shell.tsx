@@ -6293,6 +6293,9 @@ export function Shell(p: {
                                   onInstall={async (hostId) => {
                                     await c.installSshHelper?.(hostId);
                                   }}
+                                  onRecheck={async (hostId) => {
+                                    await c.recheckSshHelper?.(hostId);
+                                  }}
                                 />
                               </div>
                             );

@@ -30,10 +30,10 @@ pub use helper_client::{
     InboundStream, DEFAULT_HELPER_CONNECT_TIMEOUT, DEFAULT_HELPER_RPC_TIMEOUT,
 };
 pub use helper_install::{
-    format_helper_binary_name, install_remote_helper, parse_helper_binary_name,
-    probe_remote_helper, HelperInstallError, InstalledHelperBinary, InstalledRemoteHelper,
-    RemoteHelperProbe, REMOTE_HELPER_FILE_PREFIX, REMOTE_HELPER_REL_DIR,
-    REMOTE_HELPER_SHORT_HASH_LEN,
+    format_helper_binary_name, install_remote_helper, install_remote_helper_with_timeouts,
+    parse_helper_binary_name, probe_remote_helper, HelperInstallError, HelperInstallTimeouts,
+    InstalledHelperBinary, InstalledRemoteHelper, RemoteHelperProbe, REMOTE_HELPER_FILE_PREFIX,
+    REMOTE_HELPER_REL_DIR, REMOTE_HELPER_SHORT_HASH_LEN,
 };
 pub use helper_manifest::{
     target_triple_for_uname, HelperBinaryEntry, HelperManifest, HelperManifestError,

@@ -181,6 +181,7 @@ export interface Client {
   reconnectNow?: () => void;
   reconnectHost?: (hostId: string) => Promise<void>;
   installSshHelper?: (hostId: string) => Promise<void>;
+  recheckSshHelper?: (hostId: string) => Promise<void>;
   view?: (id: string) => SessionViewSnapshot | undefined;
   isSubscriptionReady?: (id: string) => boolean;
   loadOlderHistory?: (id: string) => Promise<LoadOlderHistoryStatus>;

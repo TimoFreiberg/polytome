@@ -209,6 +209,9 @@ pub enum SshHelperStatus {
         required_protocol: u32,
     },
     Installing,
+    ProbeFailed {
+        reason: String,
+    },
     Unavailable {
         reason: String,
     },
@@ -1717,6 +1720,9 @@ pub enum BridgeRequest {
     InstallSshHelper {
         host_id: HostId,
     },
+    RecheckSshHelper {
+        host_id: HostId,
+    },
     CreateSession {
         host_id: HostId,
         project_path: String,
@@ -2373,6 +2379,12 @@ pub struct ConfigureSshHostsResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallSshHelperResponse {
+    pub host_id: HostId,
+    pub helper_status: SshHelperStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecheckSshHelperResponse {
     pub host_id: HostId,
     pub helper_status: SshHelperStatus,
 }

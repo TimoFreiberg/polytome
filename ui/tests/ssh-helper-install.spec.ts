@@ -342,4 +342,132 @@ test.describe("SSH helper one-click Install / Update prompt (H4)", () => {
     await expect(banner).toHaveCount(0);
     expect(attempt).toBe(2);
   });
+
+  test("probe_failed shows Recheck button and triggers read-only recheck_ssh_helper rather than install", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+
+    const remote = makeRemoteSession("ssh:flakybox", "flakybox", "s-remote-3");
+    const installCalls: Array<{ host_id: string }> = [];
+    const recheckCalls: Array<{ host_id: string }> = [];
+    let hostState: Record<string, unknown> = {
+      host_id: "ssh:flakybox",
+      label: "flakybox",
+      is_local: false,
+      ssh_target: "flakybox",
+      connection_state: "connected",
+      helper_status: {
+        state: "probe_failed",
+        reason: "SSH helper probe on flakybox timed out after 5s",
+      },
+    };
+
+    await page.routeWebSocket("**/api/bridge*", (ws) => {
+      ws.onMessage((raw) => {
+        const { id, req } = JSON.parse(String(raw));
+        if (!req || typeof req.type !== "string") return;
+        const reply = (data: unknown = { applied: true }) =>
+          ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+        if (req.type === "get_bootstrap") {
+          return reply({
+            app_mode: "headless_dev",
+            polytoken_binary_version: "0.10.5",
+            client_epoch: 1,
+            hosts: [
+              {
+                host_id: "local",
+                label: "Local",
+                is_local: true,
+                connection_state: "connected",
+              },
+              hostState,
+            ],
+            sessions: [remote.summary],
+            archived_recent: [],
+            themes: [],
+            slash_commands: [],
+            tui_actions: [],
+            tools: [],
+            client_store: {
+              prompt_drafts: {},
+              interview_drafts: {},
+              view_strips: {},
+              workbench_tabs: {},
+              preferences: {
+                keymap_overrides: {},
+                ssh_hosts: [{ alias: "flakybox" }],
+              },
+            },
+          });
+        }
+        if (req.type === "subscribe_session") {
+          return reply(remote.snapshot);
+        }
+        if (req.type === "install_ssh_helper") {
+          installCalls.push({ host_id: req.host_id });
+          return ws.send(
+            JSON.stringify({
+              id,
+              res: { ok: false, error: { code: "unexpected", message: "install must not be called" } },
+            }),
+          );
+        }
+        if (req.type === "recheck_ssh_helper") {
+          recheckCalls.push({ host_id: req.host_id });
+          hostState = {
+            ...hostState,
+            helper_status: { state: "missing" },
+          };
+          ws.send(
+            JSON.stringify({
+              event: {
+                type: "hosts_updated",
+                hosts: [
+                  {
+                    host_id: "local",
+                    label: "Local",
+                    is_local: true,
+                    connection_state: "connected",
+                  },
+                  hostState,
+                ],
+              },
+            }),
+          );
+          return reply({
+            host_id: req.host_id,
+            helper_status: hostState.helper_status,
+          });
+        }
+        return reply();
+      });
+    });
+
+    await page.goto("/?pt_token=test");
+    await page.locator(".session", { hasText: "Remote devbox session" }).click();
+
+    const banner = page.locator('[data-ssh-helper-banner="ssh:flakybox"]');
+    await expect(banner).toBeVisible();
+    await expect(banner).toHaveAttribute("data-ssh-helper-state", "probe_failed");
+    await expect(banner.locator("[data-ssh-helper-copy]")).toHaveText(
+      "Could not check SSH helper status on flakybox.",
+    );
+    await expect(banner.locator("[data-ssh-helper-error]")).toContainText(
+      "timed out after 5s",
+    );
+
+    const recheckBtn = banner.locator('[data-ssh-helper-action="recheck"]');
+    await expect(recheckBtn).toHaveText("Recheck");
+    await recheckBtn.click();
+
+    // After read-only recheck resolves to Missing, banner switches to Install without ever calling install_ssh_helper.
+    await expect(banner).toHaveAttribute("data-ssh-helper-state", "missing");
+    await expect(banner.locator('[data-ssh-helper-action="install"]')).toHaveText("Install");
+    expect(recheckCalls).toEqual([{ host_id: "ssh:flakybox" }]);
+    expect(installCalls).toEqual([]);
+  });
 });

@@ -782,6 +782,13 @@ export function SessionPane(p: {
                         await c.call({ type: "install_ssh_helper", host_id: hostId });
                       }
                     }}
+                    onRecheck={async (hostId) => {
+                      if (c.recheckSshHelper) {
+                        await c.recheckSshHelper(hostId);
+                      } else {
+                        await c.call({ type: "recheck_ssh_helper", host_id: hostId });
+                      }
+                    }}
                   />
                 )}
               </Show>

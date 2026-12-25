@@ -6,6 +6,7 @@ import { formatError } from "./formatError";
 export function SshHelperBanner(p: {
   host: HostSummary;
   onInstall: (hostId: string) => Promise<void>;
+  onRecheck?: (hostId: string) => Promise<void>;
   compact?: boolean;
 }) {
   const [busy, setBusy] = createSignal(false);
@@ -18,7 +19,7 @@ export function SshHelperBanner(p: {
     if (st?.state === "ready") {
       setLocalError("");
       setBusy(false);
-    } else if (st?.state === "unavailable") {
+    } else if (st?.state === "unavailable" || st?.state === "probe_failed") {
       setBusy(false);
     }
   });
@@ -30,16 +31,29 @@ export function SshHelperBanner(p: {
     return true;
   };
 
-  const installing = () => busy() || status()?.state === "installing";
+  const isProbeFailed = () => status()?.state === "probe_failed";
+  const installing = () =>
+    (!isProbeFailed() && busy()) || status()?.state === "installing";
+  const rechecking = () => isProbeFailed() && busy();
+  const actionBusy = () => installing() || rechecking();
 
   const errorText = () => {
     const st = status();
+    if (st?.state === "probe_failed" && st.reason) return st.reason;
     if (st?.state === "unavailable" && st.reason) return st.reason;
     return localError();
   };
 
+  const copyText = () => {
+    if (isProbeFailed()) {
+      return `Could not check SSH helper status on ${p.host.label}.`;
+    }
+    return `Install a small helper on ${p.host.label} to enable files, terminals and attachments.`;
+  };
+
   const actionLabel = () => {
     const st = status();
+    if (st?.state === "probe_failed") return "Recheck";
     if (errorText() || st?.state === "unavailable") return "Retry";
     if (st?.state === "outdated") return "Update";
     return "Install";
@@ -47,19 +61,33 @@ export function SshHelperBanner(p: {
 
   const actionKind = () => {
     const st = status();
+    if (st?.state === "probe_failed") return "recheck";
     if (errorText() || st?.state === "unavailable") return "retry";
     if (st?.state === "outdated") return "update";
     return "install";
   };
 
-  async function triggerInstall() {
-    if (installing()) return;
+  async function triggerAction() {
+    if (actionBusy()) return;
     setBusy(true);
     setLocalError("");
     try {
-      await p.onInstall(p.host.host_id);
+      if (isProbeFailed()) {
+        if (p.onRecheck) {
+          await p.onRecheck(p.host.host_id);
+        }
+      } else {
+        await p.onInstall(p.host.host_id);
+      }
     } catch (err) {
-      setLocalError(formatError(err, "Failed to install SSH helper."));
+      setLocalError(
+        formatError(
+          err,
+          isProbeFailed()
+            ? "Failed to check SSH helper status."
+            : "Failed to install SSH helper.",
+        ),
+      );
     } finally {
       setBusy(false);
     }
@@ -76,7 +104,7 @@ export function SshHelperBanner(p: {
         <div class="ssh-helper-banner-body">
           <div class="ssh-helper-banner-row">
             <Show
-              when={!installing()}
+              when={!actionBusy()}
               fallback={
                 <LoaderCircle
                   class="spin ssh-helper-banner-icon"
@@ -100,10 +128,10 @@ export function SshHelperBanner(p: {
               </Show>
             </Show>
             <span class="ssh-helper-banner-copy" data-ssh-helper-copy>
-              Install a small helper on {p.host.label} to enable files, terminals and attachments.
+              {copyText()}
             </span>
           </div>
-          <Show when={errorText() && !installing()}>
+          <Show when={errorText() && !actionBusy()}>
             <small class="ssh-helper-banner-error error" data-ssh-helper-error>
               {errorText()}
             </small>
@@ -113,10 +141,10 @@ export function SshHelperBanner(p: {
           type="button"
           class="primary ssh-helper-banner-btn"
           data-ssh-helper-action={actionKind()}
-          disabled={installing()}
-          onClick={() => void triggerInstall()}
+          disabled={actionBusy()}
+          onClick={() => void triggerAction()}
         >
-          {installing() ? "Installing…" : actionLabel()}
+          {rechecking() ? "Checking…" : installing() ? "Installing…" : actionLabel()}
         </button>
       </div>
     </Show>
