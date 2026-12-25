@@ -36,12 +36,20 @@ const SAMPLE_PLAIN = [
   "Line three",
 ].join("\n");
 
+const SAMPLE_LONG_LINE = [
+  "package main",
+  `const veryLongLine = "${"abcdefghij0123456789".repeat(16)}"`,
+  "func end() {}",
+].join("\n");
+
 async function setupMock(page: Page) {
   const files: Record<string, { content: string; sha256: string }> = {
     "cmd/main.go": { content: SAMPLE_GO, sha256: "sha-go-1" },
     ".env": { content: SAMPLE_ENV, sha256: "sha-env-1" },
     Dockerfile: { content: SAMPLE_DOCKERFILE, sha256: "sha-docker-1" },
     "notes.unknown": { content: SAMPLE_PLAIN, sha256: "sha-plain-1" },
+    "cmd/long.go": { content: SAMPLE_LONG_LINE, sha256: "sha-long-1" },
+    "empty.txt": { content: "", sha256: "sha-empty-1" },
   };
 
   await page.routeWebSocket("**/api/bridge*", (ws) => {
@@ -143,6 +151,20 @@ async function setupMock(page: Page) {
         return reply({ files: [] });
       }
       if (req.type === "fs_read") {
+        if (req.rel_path === "huge.bin") {
+          return ws.send(
+            JSON.stringify({
+              id,
+              res: {
+                ok: false,
+                error: {
+                  code: "file_too_large",
+                  message: "File exceeds maximum preview size",
+                },
+              },
+            }),
+          );
+        }
         const entry = files[req.rel_path];
         if (!entry) {
           return ws.send(
@@ -278,6 +300,81 @@ test("File viewer: indentation, overscroll containment, gutter, language pill, l
   const plainViewer = await openFile(page, "notes.unknown");
   await expect(plainViewer.locator("[data-cm-editor]")).toHaveAttribute("data-cm-lang", "plain");
   await expect(plainViewer.locator("[data-file-lang-pill]")).toHaveText("Plain text");
+
+  // 6. Unwrapped long line: horizontal scroll keeps sticky gutter opaque
+  const longViewer = await openFile(page, "cmd/long.go");
+  const longHost = longViewer.locator("[data-cm-editor]");
+  const longScroller = longHost.locator(".cm-scroller");
+  const longGutters = longHost.locator(".cm-gutters");
+  await expect(longGutters).toBeVisible();
+
+  const scrollMetrics = await longScroller.evaluate((el) => {
+    el.scrollLeft = 240;
+    return {
+      scrollLeft: el.scrollLeft,
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    };
+  });
+  expect(scrollMetrics.scrollWidth).toBeGreaterThan(scrollMetrics.clientWidth);
+  expect(scrollMetrics.scrollLeft).toBeGreaterThan(0);
+
+  const gutterStyle = await longHost.evaluate((host) => {
+    const editor = host.querySelector<HTMLElement>(".cm-editor");
+    const gutter = host.querySelector<HTMLElement>(".cm-gutters");
+    if (!editor || !gutter) return null;
+    const editorBg = getComputedStyle(editor).backgroundColor;
+    const gutterStyles = getComputedStyle(gutter);
+    return {
+      editorBg,
+      gutterBg: gutterStyles.backgroundColor,
+      position: gutterStyles.position,
+    };
+  });
+  expect(gutterStyle).not.toBeNull();
+  expect(gutterStyle!.position).toBe("sticky");
+  expect(gutterStyle!.gutterBg).not.toBe("rgba(0, 0, 0, 0)");
+  expect(gutterStyle!.gutterBg).not.toBe("transparent");
+  expect(gutterStyle!.gutterBg).toBe(gutterStyle!.editorBg);
+
+  // 7. Failed read (oversized file): Copy file contents and Find in file are disabled
+  const errViewer = await openFile(page, "huge.bin");
+  await expect(errViewer.locator("[data-fs-error]")).toBeVisible();
+  const copiedCountBeforeError = await page.evaluate(
+    () => ((window as unknown as { __copiedTexts?: string[] }).__copiedTexts ?? []).length,
+  );
+  await errViewer.locator("[data-file-toolbar-overflow]").click();
+  const errMenu = page.locator("[data-file-toolbar-overflow-menu]");
+  await expect(errMenu).toBeVisible();
+  await expect(errMenu.locator("[data-file-copy-contents]")).toBeDisabled();
+  await expect(errMenu.locator("[data-file-find]")).toBeDisabled();
+  await expect(errMenu.locator("[data-copy-file-path]")).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await expect(errMenu).toHaveCount(0);
+  const copiedCountAfterError = await page.evaluate(
+    () => ((window as unknown as { __copiedTexts?: string[] }).__copiedTexts ?? []).length,
+  );
+  expect(copiedCountAfterError).toBe(copiedCountBeforeError);
+
+  // 8. Genuinely empty file (""): Copy file contents and Find in file stay enabled and copy ""
+  const emptyViewer = await openFile(page, "empty.txt");
+  await expect(emptyViewer.locator("[data-cm-editor]")).toBeVisible();
+  await emptyViewer.locator("[data-file-toolbar-overflow]").click();
+  const emptyMenu = page.locator("[data-file-toolbar-overflow-menu]");
+  await expect(emptyMenu).toBeVisible();
+  await expect(emptyMenu.locator("[data-file-find]")).toBeEnabled();
+  await expect(emptyMenu.locator("[data-file-copy-contents]")).toBeEnabled();
+  await emptyMenu.locator("[data-file-copy-contents]").click();
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as unknown as { __copiedTexts?: string[] }).__copiedTexts ?? []),
+    )
+    .toHaveLength(copiedCountBeforeError + 1);
+  const lastCopied = await page.evaluate(() => {
+    const arr = (window as unknown as { __copiedTexts?: string[] }).__copiedTexts ?? [];
+    return arr[arr.length - 1];
+  });
+  expect(lastCopied).toBe("");
 
   expect(pageErrors).toEqual([]);
 });

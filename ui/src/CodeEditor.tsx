@@ -151,7 +151,7 @@ const polytokenEditorTheme = EditorView.theme({
   ".cm-content": { padding: "10px 0", caretColor: "var(--accent)" },
   ".cm-line": { padding: "0 16px 0 14px" },
   ".cm-gutters": {
-    backgroundColor: "transparent",
+    backgroundColor: "var(--bg)",
     color: "var(--dim)",
     borderRight: "1px solid color-mix(in srgb, var(--divider) 55%, transparent)",
     fontVariantNumeric: "tabular-nums",

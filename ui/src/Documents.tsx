@@ -1999,7 +1999,9 @@ function FileViewer(
   }
 
   async function copyFileContents() {
-    const ok = await writeClipboard(displayedContent());
+    const content = copyableContent();
+    if (content === undefined) return;
+    const ok = await writeClipboard(content);
     if (ok) {
       setCopiedContents(true);
       window.setTimeout(() => setCopiedContents(false), 1500);
@@ -2169,7 +2171,17 @@ function FileViewer(
     }
     return data.state === "ready" ? data() : undefined;
   };
-  const displayedContent = () => buffer()?.content ?? loadedData()?.content ?? "";
+  const copyableContent = () => buffer()?.content ?? loadedData()?.content;
+  const displayedContent = () => copyableContent() ?? "";
+  const canCopyContents = () => copyableContent() !== undefined;
+  const canFindInEditor = () =>
+    !isMissingFile() && !data.error && !!loadedData() && !!editorHandle();
+  const canFindInReadMode = () =>
+    !isMissingFile() &&
+    !data.error &&
+    !!loadedData() &&
+    isReadMode() &&
+    !!mdScroller();
 
   const conflictDiff = createMemo(() => {
     const conflict = saveConflict();
@@ -2866,8 +2878,11 @@ function FileViewer(
           label: "Find in file",
           icon: () => <Search />,
           shortcut: "⌘F",
+          disabled: !canFindInEditor(),
           attrs: { "data-file-find": "" },
-          onSelect: () => editorHandle()?.openSearch(),
+          onSelect: () => {
+            if (canFindInEditor()) editorHandle()?.openSearch();
+          },
         },
         {
           label: "Word wrap",
@@ -2884,8 +2899,11 @@ function FileViewer(
         label: "Find in document",
         icon: () => <Search />,
         shortcut: "⌘F",
+        disabled: !canFindInReadMode(),
         attrs: { "data-md-find-trigger": "", "data-file-find": "" },
-        onSelect: triggerReadFind,
+        onSelect: () => {
+          if (canFindInReadMode()) triggerReadFind();
+        },
       });
     }
     items.push(
@@ -2893,6 +2911,7 @@ function FileViewer(
       {
         label: copiedContents() ? "Copied file contents" : "Copy file contents",
         icon: () => (copiedContents() ? <Check /> : <Copy />),
+        disabled: !canCopyContents(),
         attrs: { "data-file-copy-contents": "" },
         onSelect: () => void copyFileContents(),
       },
