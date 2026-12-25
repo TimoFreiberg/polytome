@@ -57,8 +57,8 @@ pub use shell_env::{
 };
 pub use ssh::{
     BoxFuture, LocalTunnel, MockRemoteSession, MockSshRunner, SshDiscoveredSession, SshExecReader,
-    SshExecStderr, SshExecStream, SshExecWriter, SshHostProvider, SshOutput, SshRunner,
-    SystemSshRunner, TunnelStream,
+    SshExecStderr, SshExecStream, SshExecWriter, SshHostProvider, SshOutput, SshResumedSession,
+    SshRunner, SystemSshRunner, TunnelStream,
 };
 
 fn is_valid_output_token_char(ch: char) -> bool {

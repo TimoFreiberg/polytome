@@ -1042,6 +1042,8 @@ struct SimState {
     tui_attachment: Option<pt_wire::TuiAttachmentSnapshot>,
     tui_attachment_extra_fields: BTreeMap<String, Value>,
     sync_extra_fields: BTreeMap<String, Value>,
+    state_extra_fields: BTreeMap<String, Value>,
+    jobs_extra_fields: BTreeMap<String, Value>,
     sync_turn_phase_override: Option<String>,
     fail_tui_attachment_gets: usize,
     written_record_path: Option<PathBuf>,
@@ -1500,6 +1502,18 @@ impl SimController {
     pub fn set_sync_extra_fields(&self, fields: BTreeMap<String, Value>) {
         let mut st = self.shared.state();
         st.sync_extra_fields = fields;
+    }
+
+    /// Injects extra/unknown top-level fields into `GET /state` responses.
+    pub fn set_state_extra_fields(&self, fields: BTreeMap<String, Value>) {
+        let mut st = self.shared.state();
+        st.state_extra_fields = fields;
+    }
+
+    /// Injects extra/unknown fields into each job item returned by `GET /jobs`.
+    pub fn set_jobs_extra_fields(&self, fields: BTreeMap<String, Value>) {
+        let mut st = self.shared.state();
+        st.jobs_extra_fields = fields;
     }
 
     /// Overrides the `turn.phase` reported by `GET /sync` without altering `/state`.
@@ -2565,6 +2579,8 @@ impl SimDaemon {
             tui_attachment: None,
             tui_attachment_extra_fields: BTreeMap::new(),
             sync_extra_fields: BTreeMap::new(),
+            state_extra_fields: BTreeMap::new(),
+            jobs_extra_fields: BTreeMap::new(),
             sync_turn_phase_override: None,
             fail_tui_attachment_gets: 0,
             written_record_path: None,
@@ -3367,7 +3383,7 @@ async fn get_state(State(shared): State<Arc<SimShared>>) -> Response {
         test_provider_rule_stats: None,
         title_applied: st.title_applied,
         turn_in_flight: st.turn_in_flight,
-        unknown_fields: BTreeMap::new(),
+        unknown_fields: st.state_extra_fields.clone(),
     };
     json_response(StatusCode::OK, &snapshot)
 }
@@ -5560,7 +5576,21 @@ async fn post_terminate(State(shared): State<Arc<SimShared>>) -> Response {
 
 async fn get_jobs(State(shared): State<Arc<SimShared>>) -> Response {
     let st = shared.state();
-    let jobs = st.jobs.values().map(job_snapshot_value).collect::<Vec<_>>();
+    let jobs = st
+        .jobs
+        .values()
+        .map(|job| {
+            let mut val = job_snapshot_value(job);
+            if !st.jobs_extra_fields.is_empty() {
+                if let Some(obj) = val.as_object_mut() {
+                    for (k, v) in &st.jobs_extra_fields {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            val
+        })
+        .collect::<Vec<_>>();
     json_response(StatusCode::OK, &jobs)
 }
 

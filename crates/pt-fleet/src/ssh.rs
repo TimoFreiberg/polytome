@@ -835,6 +835,12 @@ impl MockRemoteSession {
 }
 
 #[derive(Debug, Default)]
+struct MockContinueAction {
+    stdout: String,
+    revive: Option<(String, u32, u16)>,
+}
+
+#[derive(Debug, Default)]
 struct MockHostState {
     sessions: Vec<MockRemoteSession>,
     vcs_diff: Option<String>,
@@ -844,6 +850,7 @@ struct MockHostState {
     fail_next_commands: usize,
     command_delay_ms: u64,
     new_session_stdout: Option<String>,
+    continue_action: Option<MockContinueAction>,
 }
 
 /// Deterministic `SshRunner` that keeps remote sessions and credentials in memory and
@@ -909,6 +916,31 @@ impl MockSshRunner {
 
     pub fn set_new_session_stdout(&self, alias: &str, stdout: impl Into<String>) {
         self.with_host(alias, |host| host.new_session_stdout = Some(stdout.into()));
+    }
+
+    pub fn set_continue_session_stdout(&self, alias: &str, stdout: impl Into<String>) {
+        self.with_host(alias, |host| {
+            host.continue_action = Some(MockContinueAction {
+                stdout: stdout.into(),
+                revive: None,
+            });
+        });
+    }
+
+    pub fn set_continue_session_revive(
+        &self,
+        alias: &str,
+        session_id: impl Into<String>,
+        new_pid: u32,
+        new_port: u16,
+        stdout: impl Into<String>,
+    ) {
+        self.with_host(alias, |host| {
+            host.continue_action = Some(MockContinueAction {
+                stdout: stdout.into(),
+                revive: Some((session_id.into(), new_pid, new_port)),
+            });
+        });
     }
 
     pub fn remove_session(&self, alias: &str, session_id: &str) {
@@ -1121,9 +1153,26 @@ impl SshRunner for MockSshRunner {
                 });
             }
             if command.contains(" continue ") {
+                let stdout = if let Some(action) = host.continue_action.as_ref() {
+                    let stdout = action.stdout.clone();
+                    if let Some((sid, new_pid, new_port)) = action.revive.clone() {
+                        if let Some(session) = host
+                            .sessions
+                            .iter_mut()
+                            .find(|session| session.session_id == sid)
+                        {
+                            session.pid = new_pid;
+                            session.port = new_port;
+                            session.pid_alive = true;
+                        }
+                    }
+                    stdout
+                } else {
+                    "session_id=000001-mock\nport=4000\n".to_string()
+                };
                 return Ok(SshOutput {
                     status: Some(0),
-                    stdout: "session_id=000001-mock\nport=4000\n".to_string(),
+                    stdout,
                     stderr: String::new(),
                 });
             }
@@ -1178,6 +1227,14 @@ pub struct SshDiscoveredSession {
     pub summary: SessionSummary,
     pub record: Option<SessionRecord>,
     pub credential: Option<ZeroizingToken>,
+}
+
+/// Result of resuming an SSH session, including whether Polytome positively proved it
+/// launched the discovered live daemon process.
+#[derive(Debug, Clone)]
+pub struct SshResumedSession {
+    pub session: SshDiscoveredSession,
+    pub launched_by_polytome: bool,
 }
 
 impl SshDiscoveredSession {
@@ -1459,6 +1516,18 @@ impl SshHostProvider {
         self.discover_with_filter(None).await
     }
 
+    pub async fn discover_session_by_id(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SshDiscoveredSession>, FleetError> {
+        let mut tracked = std::collections::HashSet::new();
+        tracked.insert(session_id.to_string());
+        let sessions = self.discover_active_and_tracked(&tracked).await?;
+        Ok(sessions
+            .into_iter()
+            .find(|session| session.session_id() == session_id))
+    }
+
     async fn discover_with_filter(
         &self,
         tracked_session_ids: Option<&std::collections::HashSet<String>>,
@@ -1703,9 +1772,37 @@ impl SshHostProvider {
         &self,
         session_id: &str,
     ) -> Result<SshDiscoveredSession, FleetError> {
+        self.resume_session_with_ownership(session_id)
+            .await
+            .map(|resumed| resumed.session)
+    }
+
+    pub async fn resume_session_with_ownership(
+        &self,
+        session_id: &str,
+    ) -> Result<SshResumedSession, FleetError> {
+        // Fresh positive pre-launch discovery check right before spawning.
+        // Missing, already-live, or unreadable sessions must NOT be treated as Polytome-launched.
+        let pre_session = self.discover_session_by_id(session_id).await.ok().flatten();
+        let confirmed_stopped = pre_session.as_ref().is_some_and(|session| {
+            session.summary.lifecycle == pt_bridge::SessionLifecycleState::Stopped
+                && session.summary.activity.discreet_error.is_none()
+        });
+        let pre_pid = pre_session
+            .as_ref()
+            .and_then(|session| session.record.as_ref())
+            .and_then(|record| record.pid);
+        let pre_started_at = pre_session
+            .as_ref()
+            .and_then(|session| session.record.as_ref())
+            .and_then(|record| record.started_at.clone());
+
+        let sessions_root = format!("{}/sessions-v1", self.data_path().trim_end_matches('/'));
+        let record_file = format!("{sessions_root}/{session_id}/record.json");
         let command = format!(
-            "{}POLYTOKEN_DATA_PATH={} {} continue {} --no-attach",
+            "{}PT_PRE_ALIVE=0; rec_file={}; if [ -f \"$rec_file\" ]; then rpid=$(sed -n 's/.*\"pid\"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' \"$rec_file\" | head -n 1); if [ -n \"$rpid\" ] && [ \"$rpid\" -gt 0 ] 2>/dev/null; then kill -0 \"$rpid\" 2>/dev/null && PT_PRE_ALIVE=1; else PT_PRE_ALIVE=1; fi; fi; printf 'PT_PRE_ALIVE=%s\\n' \"$PT_PRE_ALIVE\"; POLYTOKEN_DATA_PATH={} {} continue {} --no-attach",
             REMOTE_PATH_EXPORT_PREFIX,
+            quote_remote_tilde_path(&record_file),
             quote_remote_tilde_path(self.data_path()),
             shell_quote(self.polytoken_bin()),
             shell_quote(session_id),
@@ -1721,15 +1818,60 @@ impl SshHostProvider {
                 output.stderr.trim()
             )));
         }
-        let sessions = self.discover_sessions().await?;
-        sessions
-            .into_iter()
-            .find(|session| session.session_id() == session_id)
+
+        let pre_alive_reported =
+            crate::extract_output_field(&output.stdout, "PT_PRE_ALIVE").as_deref() == Some("1");
+        let reported_session_id = crate::extract_output_field(&output.stdout, "session_id")
+            .or_else(|| crate::extract_output_field(&output.stderr, "session_id"));
+        let reported_pid = crate::extract_output_field(&output.stdout, "pid")
+            .or_else(|| crate::extract_output_field(&output.stderr, "pid"))
+            .and_then(|raw| raw.parse::<u32>().ok());
+        let reported_port = crate::extract_output_field(&output.stdout, "port")
+            .or_else(|| crate::extract_output_field(&output.stderr, "port"))
+            .and_then(|raw| raw.parse::<u16>().ok());
+
+        let discovered = self
+            .discover_session_by_id(session_id)
+            .await?
             .ok_or_else(|| {
                 FleetError::Timeout(format!(
                     "remote session {session_id} was not discovered after continue"
                 ))
-            })
+            })?;
+
+        let discovered_pid = discovered.record.as_ref().and_then(|record| record.pid);
+        let discovered_port = discovered.record.as_ref().and_then(|record| record.port);
+        let discovered_started_at = discovered
+            .record
+            .as_ref()
+            .and_then(|record| record.started_at.as_ref());
+
+        let is_live_healthy = discovered.summary.lifecycle == pt_bridge::SessionLifecycleState::Live
+            && discovered.summary.activity.discreet_error.is_none()
+            && discovered_pid.is_some_and(|pid| pid > 0);
+        let unchanged_pre_record = pre_pid.is_some()
+            && discovered_pid == pre_pid
+            && pre_started_at.as_ref() == discovered_started_at;
+        let session_id_ok = reported_session_id
+            .as_deref()
+            .is_none_or(|reported| reported == session_id);
+        let pid_ok = reported_pid.is_none_or(|rpid| discovered_pid == Some(rpid));
+        let port_ok = reported_port.is_none_or(|rport| discovered_port == Some(rport));
+        let has_instance_correlation = reported_pid.is_some() || reported_port.is_some();
+
+        let launched_by_polytome = confirmed_stopped
+            && !pre_alive_reported
+            && is_live_healthy
+            && !unchanged_pre_record
+            && session_id_ok
+            && pid_ok
+            && port_ok
+            && has_instance_correlation;
+
+        Ok(SshResumedSession {
+            session: discovered,
+            launched_by_polytome,
+        })
     }
 
     fn repo<'a>(&'a self,path:&str)->Repo<'a> {
@@ -2845,5 +2987,132 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resume_session_with_ownership_requires_confirmed_stopped_and_instance_correlation() {
+        let config = SshHostConfig {
+            alias: "devbox".to_string(),
+            data_path: None,
+            polytoken_bin: None,
+            config_path: None,
+        };
+
+        // Case 1: Stopped session revived by continue with matching PT_PRE_ALIVE=0 + pid + port -> managed.
+        let runner = Arc::new(MockSshRunner::new());
+        let mut stopped = MockRemoteSession::new("sess-stopped", "/srv/app", 4100, "tok-1");
+        stopped.pid = 1111;
+        stopped.pid_alive = false;
+        runner.add_session("devbox", stopped);
+        runner.set_continue_session_revive(
+            "devbox",
+            "sess-stopped",
+            2222,
+            4200,
+            "PT_PRE_ALIVE=0\nsession_id=sess-stopped\npid=2222\nport=4200\n",
+        );
+        let provider = SshHostProvider::new(config.clone(), runner);
+        let resumed = provider
+            .resume_session_with_ownership("sess-stopped")
+            .await
+            .expect("resume stopped session");
+        assert!(
+            resumed.launched_by_polytome,
+            "positively correlated launch from confirmed-stopped state must be Polytome-owned"
+        );
+        assert_eq!(
+            resumed.session.record.as_ref().and_then(|r| r.pid),
+            Some(2222)
+        );
+        assert_eq!(resumed.session.port(), Some(4200));
+
+        // Case 2: Already-live remote session -> must stay manual-only.
+        let runner = Arc::new(MockSshRunner::new());
+        let mut live = MockRemoteSession::new("sess-live", "/srv/app", 4101, "tok-2");
+        live.pid = 3333;
+        live.pid_alive = true;
+        runner.add_session("devbox", live);
+        runner.set_continue_session_stdout(
+            "devbox",
+            "PT_PRE_ALIVE=1\nsession_id=sess-live\npid=3333\nport=4101\n",
+        );
+        let provider = SshHostProvider::new(config.clone(), runner);
+        let resumed = provider
+            .resume_session_with_ownership("sess-live")
+            .await
+            .expect("resume already-live session");
+        assert!(
+            !resumed.launched_by_polytome,
+            "already-live external SSH session must stay manual-only"
+        );
+
+        // Case 3: Stopped during pre-check, but remote shell observed PT_PRE_ALIVE=1 (external race) -> manual-only.
+        let runner = Arc::new(MockSshRunner::new());
+        let mut raced = MockRemoteSession::new("sess-raced", "/srv/app", 4102, "tok-3");
+        raced.pid = 4444;
+        raced.pid_alive = false;
+        runner.add_session("devbox", raced);
+        runner.set_continue_session_revive(
+            "devbox",
+            "sess-raced",
+            5555,
+            4202,
+            "PT_PRE_ALIVE=1\nsession_id=sess-raced\npid=5555\nport=4202\n",
+        );
+        let provider = SshHostProvider::new(config.clone(), runner);
+        let resumed = provider
+            .resume_session_with_ownership("sess-raced")
+            .await
+            .expect("resume raced session");
+        assert!(
+            !resumed.launched_by_polytome,
+            "PT_PRE_ALIVE=1 race must stay manual-only"
+        );
+
+        // Case 4: Stopped during pre-check, but continue output omits pid/port (uncorrelated) -> manual-only.
+        let runner = Arc::new(MockSshRunner::new());
+        let mut uncorr = MockRemoteSession::new("sess-uncorr", "/srv/app", 4103, "tok-4");
+        uncorr.pid = 6666;
+        uncorr.pid_alive = false;
+        runner.add_session("devbox", uncorr);
+        runner.set_continue_session_revive(
+            "devbox",
+            "sess-uncorr",
+            7777,
+            4203,
+            "PT_PRE_ALIVE=0\nsession_id=sess-uncorr\n",
+        );
+        let provider = SshHostProvider::new(config.clone(), runner);
+        let resumed = provider
+            .resume_session_with_ownership("sess-uncorr")
+            .await
+            .expect("resume uncorrelated session");
+        assert!(
+            !resumed.launched_by_polytome,
+            "continue output without pid/port correlation must stay manual-only"
+        );
+
+        // Case 5: Stopped during pre-check, but continue reports a different pid than discovered -> manual-only.
+        let runner = Arc::new(MockSshRunner::new());
+        let mut mismatch = MockRemoteSession::new("sess-mismatch", "/srv/app", 4104, "tok-5");
+        mismatch.pid = 8888;
+        mismatch.pid_alive = false;
+        runner.add_session("devbox", mismatch);
+        runner.set_continue_session_revive(
+            "devbox",
+            "sess-mismatch",
+            9999,
+            4204,
+            "PT_PRE_ALIVE=0\nsession_id=sess-mismatch\npid=9998\nport=4204\n",
+        );
+        let provider = SshHostProvider::new(config, runner);
+        let resumed = provider
+            .resume_session_with_ownership("sess-mismatch")
+            .await
+            .expect("resume mismatched-pid session");
+        assert!(
+            !resumed.launched_by_polytome,
+            "mismatched PID between continue output and discovered daemon must stay manual-only"
+        );
     }
 }

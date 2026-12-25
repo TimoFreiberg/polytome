@@ -1853,10 +1853,10 @@ async fn dispatch_request(
                         message: "ConfigWatchStart cancelled before creation".to_string(),
                     });
                 }
-                let initial_fingerprint = compute_config_fingerprint(&resolved.config_file);
+                let config_file = resolved.config_file;
                 let watcher_res = ConfigWatcherHandle::start_with_fingerprint(
                     resolved.config_dir,
-                    resolved.config_file,
+                    config_file.clone(),
                     debounce,
                     move |generation, fingerprint| {
                         let _ = gen_tx.send(HelperEvent::ConfigChanged {
@@ -1875,7 +1875,15 @@ async fn dispatch_request(
                         message: "ConfigWatchStart cancelled during creation".to_string(),
                     });
                 }
-                Ok::<_, HelperWireError>((initial_fingerprint, watcher_res))
+                match watcher_res {
+                    Ok((handle, initial_fingerprint)) => {
+                        Ok::<_, HelperWireError>((initial_fingerprint, Ok(handle)))
+                    }
+                    Err(err_msg) => {
+                        let fallback_fingerprint = compute_config_fingerprint(&config_file);
+                        Ok::<_, HelperWireError>((fallback_fingerprint, Err(err_msg)))
+                    }
+                }
             })
             .await
             .map_err(|err| HelperWireError::Internal {

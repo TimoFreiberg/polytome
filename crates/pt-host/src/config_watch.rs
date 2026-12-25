@@ -415,23 +415,55 @@ impl ConfigWatcherHandle {
             move |gen, _fingerprint| on_generation(gen),
             on_status,
         )
+        .map(|(handle, _fingerprint)| handle)
     }
 
     /// Start watching `config_dir` / `config_file` with `debounce`.
-    /// Calls `on_change(gen, fingerprint)` for each settled change and `on_status(status)` on status changes.
+    ///
+    /// Arms the OS watcher first (buffering events through startup), then captures the
+    /// initial baseline snapshot and returns `(handle, initial_fingerprint)` derived from
+    /// that exact post-arm snapshot so saves occurring during startup can never be lost.
+    /// Calls `on_change(gen, fingerprint)` for each settled change and `on_status(status)`
+    /// on status changes.
     pub fn start_with_fingerprint<G, S>(
         config_dir: PathBuf,
         config_file: PathBuf,
         debounce: Duration,
         on_change: G,
         on_status: S,
-    ) -> Result<Self, String>
+    ) -> Result<(Self, String), String>
     where
         G: Fn(u64, String) + Send + 'static,
         S: Fn(ConfigWatcherStatus) + Send + 'static,
     {
+        Self::start_with_fingerprint_impl(
+            config_dir,
+            config_file,
+            debounce,
+            on_change,
+            on_status,
+            || {},
+            || {},
+        )
+    }
+
+    fn start_with_fingerprint_impl<G, S, A, B>(
+        config_dir: PathBuf,
+        config_file: PathBuf,
+        debounce: Duration,
+        on_change: G,
+        on_status: S,
+        after_arm_before_snapshot: A,
+        after_snapshot_before_spawn: B,
+    ) -> Result<(Self, String), String>
+    where
+        G: Fn(u64, String) + Send + 'static,
+        S: Fn(ConfigWatcherStatus) + Send + 'static,
+        A: FnOnce(),
+        B: FnOnce(),
+    {
         let config_path_str = config_file.to_string_lossy().into_owned();
-        let initial_plan = compute_watch_plan(&config_dir, &config_file);
+        let mut initial_plan = compute_watch_plan(&config_dir, &config_file);
         if initial_plan.os_dirs.is_empty() {
             return Err(format!(
                 "no existing ancestor directory found for {}",
@@ -452,6 +484,22 @@ impl ConfigWatcherHandle {
 
         let mut active_dirs = HashMap::new();
         sync_watched_dirs(&mut watcher, &mut active_dirs, &initial_plan.os_dirs)?;
+        // Re-check the watch plan once after arming so any directory/symlink created while
+        // the initial watches were being installed is also armed before capturing baseline.
+        let refreshed_plan = compute_watch_plan(&config_dir, &config_file);
+        if refreshed_plan.os_dirs != initial_plan.os_dirs {
+            sync_watched_dirs(&mut watcher, &mut active_dirs, &refreshed_plan.os_dirs)?;
+            initial_plan = refreshed_plan;
+        }
+
+        after_arm_before_snapshot();
+
+        // Capture the baseline snapshot AFTER OS watches are armed so any earlier edit is
+        // reflected in `initial_fingerprint` and any subsequent edit is buffered in `rx`.
+        let initial_snapshot = ConfigSnapshot::capture(&config_file);
+        let initial_fingerprint = initial_snapshot.fingerprint(&config_file);
+
+        after_snapshot_before_spawn();
 
         let worker = std::thread::Builder::new()
             .name("pt-config-watch".to_string())
@@ -464,6 +512,7 @@ impl ConfigWatcherHandle {
                     config_path_str,
                     initial_plan,
                     active_dirs,
+                    initial_snapshot,
                     debounce,
                     on_change,
                     on_status,
@@ -471,10 +520,13 @@ impl ConfigWatcherHandle {
             })
             .map_err(|err| format!("failed to spawn config watcher thread: {err}"))?;
 
-        Ok(Self {
-            tx,
-            worker: Some(worker),
-        })
+        Ok((
+            Self {
+                tx,
+                worker: Some(worker),
+            },
+            initial_fingerprint,
+        ))
     }
 }
 
@@ -530,6 +582,7 @@ fn run_config_watch_loop<G, S>(
     config_path_str: String,
     mut plan: WatchPlan,
     mut active_dirs: HashMap<PathBuf, Option<DirIdentity>>,
+    initial_snapshot: ConfigSnapshot,
     debounce: Duration,
     on_change: G,
     on_status: S,
@@ -537,7 +590,7 @@ fn run_config_watch_loop<G, S>(
     G: Fn(u64, String) + Send + 'static,
     S: Fn(ConfigWatcherStatus) + Send + 'static,
 {
-    let mut last_settled = ConfigSnapshot::capture(&config_file);
+    let mut last_settled = initial_snapshot;
     let mut generation: u64 = 0;
     let mut pending_deadline: Option<Instant> = None;
     let mut last_active = true;
@@ -864,5 +917,82 @@ mod tests {
         // Deleting returns to the missing fingerprint.
         std::fs::remove_file(&cfg_file).unwrap();
         assert_eq!(compute_config_fingerprint(&cfg_file), fp_missing_1);
+    }
+
+    #[test]
+    fn save_during_watcher_startup_is_never_silently_lost() {
+        let root = TempDir::new("startup-race");
+        let cfg_dir = root.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_file = cfg_dir.join("config.yaml");
+
+        // Case 1: Save A -> B occurs after OS watcher is armed, before baseline snapshot is captured.
+        // The returned post-arm baseline fingerprint MUST reflect B (not stale A).
+        std::fs::write(&cfg_file, "provider: A\n").unwrap();
+        let fp_a = compute_config_fingerprint(&cfg_file);
+        let cfg_file_write_1 = cfg_file.clone();
+        let (_handle1, returned_fp_1) = ConfigWatcherHandle::start_with_fingerprint_impl(
+            cfg_dir.clone(),
+            cfg_file.clone(),
+            Duration::from_millis(30),
+            |_gen, _fp| {},
+            |_| {},
+            move || {
+                let tmp = cfg_file_write_1.with_extension("yaml.tmp");
+                std::fs::write(&tmp, "provider: B\n").unwrap();
+                std::fs::rename(&tmp, &cfg_file_write_1).unwrap();
+            },
+            || {},
+        )
+        .expect("start watcher case 1");
+        let fp_b = compute_config_fingerprint(&cfg_file);
+        assert_ne!(fp_a, fp_b);
+        assert_eq!(
+            returned_fp_1, fp_b,
+            "post-arm baseline fingerprint must include save that occurred during startup"
+        );
+        drop(_handle1);
+
+        // Case 2: Save B -> C occurs after baseline snapshot is captured, before the worker loop
+        // even starts polling. Because the OS watch was already armed before baseline capture,
+        // the returned fingerprint is B and the buffered OS event MUST emit C via on_change.
+        let observed_fp = Arc::new(std::sync::Mutex::new(None::<String>));
+        let observed_fp_cb = Arc::clone(&observed_fp);
+        let gens = Arc::new(AtomicU64::new(0));
+        let gens_cb = Arc::clone(&gens);
+        let cfg_file_write_2 = cfg_file.clone();
+        let (_handle2, returned_fp_2) = ConfigWatcherHandle::start_with_fingerprint_impl(
+            cfg_dir.clone(),
+            cfg_file.clone(),
+            Duration::from_millis(30),
+            move |g, fp| {
+                *observed_fp_cb.lock().unwrap() = Some(fp);
+                gens_cb.store(g, Ordering::SeqCst);
+            },
+            |_| {},
+            || {},
+            move || {
+                let tmp = cfg_file_write_2.with_extension("yaml.tmp");
+                std::fs::write(&tmp, "provider: C\n").unwrap();
+                std::fs::rename(&tmp, &cfg_file_write_2).unwrap();
+            },
+        )
+        .expect("start watcher case 2");
+        let fp_c = compute_config_fingerprint(&cfg_file);
+        assert_ne!(fp_b, fp_c);
+        assert_eq!(
+            returned_fp_2, fp_b,
+            "baseline fingerprint captured before save C should be B"
+        );
+        let g = wait_for_gen(&gens, 1, Duration::from_secs(3));
+        assert!(
+            g >= 1,
+            "buffered save C after baseline snapshot must trigger on_change"
+        );
+        assert_eq!(
+            observed_fp.lock().unwrap().as_deref(),
+            Some(fp_c.as_str()),
+            "emitted fingerprint must reflect save C"
+        );
     }
 }

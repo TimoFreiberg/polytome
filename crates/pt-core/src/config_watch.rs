@@ -1,6 +1,6 @@
 //! Automatic config reload coordination for app-managed daemon instances.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -44,6 +44,9 @@ pub(crate) struct DaemonReloadScheduleState {
     pub retry_count: u32,
     pub next_retry_at: Option<tokio::time::Instant>,
     pub pending_origin: PendingReloadOrigin,
+    /// Deduplication keys for unknown-wire diagnostics already emitted during auto-reload
+    /// admission probes for this daemon instance, so retries do not spam identical events.
+    pub emitted_probe_unknown_wire: HashSet<String>,
 }
 
 /// Outcome of verifying or binding a managed daemon's `daemon_epoch`.
@@ -200,6 +203,7 @@ impl AutoReloadCoordinator {
                         retry_count: 0,
                         next_retry_at: None,
                         pending_origin: PendingReloadOrigin::None,
+                        emitted_probe_unknown_wire: HashSet::new(),
                     },
                 },
             );
@@ -599,6 +603,27 @@ impl AutoReloadCoordinator {
                 }
             }
         }
+    }
+
+    /// Records an unknown-wire diagnostic deduplication key observed during an auto-reload
+    /// admission probe for `(session_key, expected_token)`. Returns `true` only when the
+    /// instance is still current and this key has not yet been emitted for it.
+    pub fn record_probe_unknown_wire(
+        &self,
+        session_key: &str,
+        expected_token: u64,
+        dedup_key: String,
+    ) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let Some(entry) = state.entries.get_mut(session_key) else {
+            return false;
+        };
+        if entry.instance.instance_token != expected_token {
+            return false;
+        }
+        entry.schedule.emitted_probe_unknown_wire.insert(dedup_key)
     }
 
     /// Applies bounded exponential backoff for transient transport/conflict/unreachable errors

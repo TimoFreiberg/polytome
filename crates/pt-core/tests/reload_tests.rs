@@ -1785,4 +1785,273 @@ fi
         drop(core);
         sim.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn auto_reload_queued_prompts_block_admission_until_queue_drains() {
+        let root = TempDir::new("auto-queued-prompts");
+        let state = root.path().join("state");
+        let data = root.path().join("data");
+        let cfg_dir = root.path().join("config");
+        let project = root.path().join("project");
+        let staging = root.path().join("staging");
+        let queue = root.path().join("queue.txt");
+        let fake_bin = root.path().join("polytoken");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+
+        let cfg_file = cfg_dir.join("config.yaml");
+        std::fs::write(&cfg_file, r#"{"variables":{"provider":"INIT"}}"#).unwrap();
+
+        let sim = start_staged_sim(&staging, &project, "auto-queued-prompts").await;
+        sim.controller()
+            .set_reload_behavior(SimReloadBehavior::FixtureProvider {
+                path: cfg_file.clone(),
+            });
+        // Idle turn with no active jobs/questions, but one queued prompt waiting.
+        sim.controller().set_queued_inputs(vec![pt_wire::PublicQueuedInputV1 {
+            queue_item_id: "q-1".to_string(),
+            content_preview: "follow-up prompt".to_string(),
+            image_count: 0,
+            unknown_fields: BTreeMap::new(),
+        }]);
+        std::fs::write(&queue, "auto-queued-prompts\n").unwrap();
+        write_fake_polytoken(&fake_bin, &staging, &queue);
+
+        let core = Core::with_options(core_options_with_config(
+            &state,
+            &data,
+            Some(&cfg_dir),
+            &fake_bin,
+        ))
+        .await
+        .expect("start core");
+
+        let _ = expect_ok(
+            &core
+                .rpc(json!({
+                    "type": "create_session",
+                    "host_id": "local",
+                    "project_path": project.to_string_lossy(),
+                }))
+                .await,
+        );
+        let key = "local:auto-queued-prompts";
+
+        atomic_write(&cfg_file, br#"{"variables":{"provider":"AFTER_QUEUE"}}"#);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert_eq!(
+            sim.controller().reload_count(),
+            0,
+            "nonempty queue.items must block automatic reload"
+        );
+
+        let snap = expect_ok(
+            &core
+                .rpc(json!({ "type": "subscribe_session", "session_key": key }))
+                .await,
+        )
+        .clone();
+        assert_eq!(snap["header"]["reload_status"]["phase"], "waiting_for_idle");
+        assert!(
+            snap["header"]["reload_status"]["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("queued prompt"),
+            "waiting_for_idle detail should explain queued prompt: {}",
+            snap["header"]["reload_status"]
+        );
+
+        // Drain the queue -> auto-reload proceeds on retry.
+        sim.controller().set_queued_inputs(Vec::new());
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                sim.controller().fixture_provider().as_deref() == Some("AFTER_QUEUE")
+            })
+            .await,
+            "auto-reload must succeed once queued prompts drain"
+        );
+
+        drop(core);
+        sim.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn auto_reload_unknown_wire_on_jobs_sync_or_state_blocks_and_emits_deduplicated_diagnostics() {
+        let root = TempDir::new("auto-unknown-wire");
+        let state = root.path().join("state");
+        let data = root.path().join("data");
+        let cfg_dir = root.path().join("config");
+        let project = root.path().join("project");
+        let staging = root.path().join("staging");
+        let queue = root.path().join("queue.txt");
+        let fake_bin = root.path().join("polytoken");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+
+        let cfg_file = cfg_dir.join("config.yaml");
+        std::fs::write(&cfg_file, r#"{"variables":{"provider":"INIT"}}"#).unwrap();
+
+        let sim = start_staged_sim(&staging, &project, "auto-unknown-wire").await;
+        sim.controller()
+            .set_reload_behavior(SimReloadBehavior::FixtureProvider {
+                path: cfg_file.clone(),
+            });
+        // Add a terminal ("completed") job with an unfamiliar wire field on /jobs.
+        sim.controller()
+            .add_job("j-term", "shell_exec", "completed", "done");
+        let mut jobs_extra = BTreeMap::new();
+        jobs_extra.insert("mystery_job_flag".to_string(), json!(true));
+        sim.controller().set_jobs_extra_fields(jobs_extra);
+
+        std::fs::write(&queue, "auto-unknown-wire\n").unwrap();
+        write_fake_polytoken(&fake_bin, &staging, &queue);
+
+        let core = Core::with_options(core_options_with_config(
+            &state,
+            &data,
+            Some(&cfg_dir),
+            &fake_bin,
+        ))
+        .await
+        .expect("start core");
+
+        let mut events_rx = core.subscribe();
+        let _ = expect_ok(
+            &core
+                .rpc(json!({
+                    "type": "create_session",
+                    "host_id": "local",
+                    "project_path": project.to_string_lossy(),
+                }))
+                .await,
+        );
+        let key = "local:auto-unknown-wire";
+
+        // 1. Unknown field on /jobs blocks admission and emits SessionUnknownWire.
+        atomic_write(&cfg_file, br#"{"variables":{"provider":"V2"}}"#);
+        let mut unknown_wire_events: Vec<Value> = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(50), events_rx.recv()).await {
+                Ok(Ok(ev)) => {
+                    let v = serde_json::to_value(&ev).unwrap();
+                    if v["type"] == "session_unknown_wire" && v["session_key"] == key {
+                        unknown_wire_events.push(v);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            sim.controller().reload_count(),
+            0,
+            "unknown field on /jobs must block auto-reload even when job status is terminal"
+        );
+        assert_eq!(
+            unknown_wire_events.len(),
+            1,
+            "expected SessionUnknownWire diagnostic for /jobs unknown field"
+        );
+        assert!(
+            unknown_wire_events[0]["diagnostic"]["unhandled_field_paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p.as_str().unwrap_or("").contains("mystery_job_flag")),
+            "diagnostic should name mystery_job_flag: {}",
+            unknown_wire_events[0]
+        );
+
+        // Trigger another config save while the same /jobs unknown field persists -> must NOT emit duplicate.
+        atomic_write(&cfg_file, br#"{"variables":{"provider":"V3"}}"#);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        while let Ok(ev) = events_rx.try_recv() {
+            let v = serde_json::to_value(&ev).unwrap();
+            if v["type"] == "session_unknown_wire" && v["session_key"] == key {
+                unknown_wire_events.push(v);
+            }
+        }
+        assert_eq!(
+            unknown_wire_events.len(),
+            1,
+            "retrying with the same /jobs unknown field must deduplicate SessionUnknownWire"
+        );
+        assert_eq!(sim.controller().reload_count(), 0);
+
+        // 2. Switch to an unknown field on /state -> still blocked, emits one new SessionUnknownWire.
+        sim.controller().set_jobs_extra_fields(BTreeMap::new());
+        let mut state_extra = BTreeMap::new();
+        state_extra.insert("mystery_state_field".to_string(), json!("x"));
+        sim.controller().set_state_extra_fields(state_extra);
+        atomic_write(&cfg_file, br#"{"variables":{"provider":"V4"}}"#);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(50), events_rx.recv()).await {
+                Ok(Ok(ev)) => {
+                    let v = serde_json::to_value(&ev).unwrap();
+                    if v["type"] == "session_unknown_wire" && v["session_key"] == key {
+                        unknown_wire_events.push(v);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(sim.controller().reload_count(), 0);
+        assert_eq!(unknown_wire_events.len(), 2);
+        assert!(
+            unknown_wire_events[1]["diagnostic"]["unhandled_field_paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p.as_str().unwrap_or("").contains("mystery_state_field")),
+            "diagnostic should name mystery_state_field: {}",
+            unknown_wire_events[1]
+        );
+
+        // 3. Switch to an unknown field on /sync -> still blocked, emits one new SessionUnknownWire.
+        sim.controller().set_state_extra_fields(BTreeMap::new());
+        let mut sync_extra = BTreeMap::new();
+        sync_extra.insert("mystery_sync_field".to_string(), json!(123));
+        sim.controller().set_sync_extra_fields(sync_extra);
+        atomic_write(&cfg_file, br#"{"variables":{"provider":"V5"}}"#);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(50), events_rx.recv()).await {
+                Ok(Ok(ev)) => {
+                    let v = serde_json::to_value(&ev).unwrap();
+                    if v["type"] == "session_unknown_wire" && v["session_key"] == key {
+                        unknown_wire_events.push(v);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(sim.controller().reload_count(), 0);
+        assert_eq!(unknown_wire_events.len(), 3);
+        assert!(
+            unknown_wire_events[2]["diagnostic"]["unhandled_field_paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p.as_str().unwrap_or("").contains("mystery_sync_field")),
+            "diagnostic should name mystery_sync_field: {}",
+            unknown_wire_events[2]
+        );
+
+        // 4. Clearing all unknown wire fields allows auto-reload to proceed.
+        sim.controller().set_sync_extra_fields(BTreeMap::new());
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                sim.controller().fixture_provider().as_deref() == Some("V5")
+            })
+            .await,
+            "auto-reload must succeed once unknown wire fields clear"
+        );
+
+        drop(core);
+        sim.shutdown().await;
+    }
 }
