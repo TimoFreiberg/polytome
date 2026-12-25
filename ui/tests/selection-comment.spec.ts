@@ -843,4 +843,254 @@ test.describe("FR #12, #13, #14, #26: Selection comment popup & composer scroll"
     await expect(composer.locator("[data-composer-code-block]")).toHaveCount(0);
     await expect(composer).toHaveText("preREPLACED");
   });
+
+  test("right-to-left drag releasing outside paragraph (.thread padding & sidebar) shows .pin anchored near selection", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await setupMock(page);
+    await page.goto("/");
+
+    const para = page.locator(".pane .markdown p").first();
+    await expect(para).toBeVisible();
+    const paraBox = await para.boundingBox();
+    if (!paraBox) throw new Error("Paragraph has no bounding box");
+
+    // 1. Drag right-to-left over the paragraph and release in the left .thread padding.
+    const threadBox = await page.locator(".pane .thread").first().boundingBox();
+    if (!threadBox) throw new Error("Thread has no bounding box");
+    const releasePaddingX = Math.max(threadBox.x + 2, paraBox.x - 16);
+    const midY = paraBox.y + paraBox.height / 2;
+
+    await page.mouse.move(paraBox.x + 180, midY);
+    await page.mouse.down();
+    await page.mouse.move(releasePaddingX, midY, { steps: 8 });
+    await page.mouse.up();
+
+    const pin = page.locator(".pin");
+    await expect(pin).toBeVisible();
+    const selRect1 = await page.evaluate(() => {
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0) return null;
+      const r = sel.getRangeAt(0).getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+    });
+    expect(selRect1).not.toBeNull();
+    const pinBox1 = await pin.boundingBox();
+    expect(pinBox1).not.toBeNull();
+    expect(pinBox1!.x).toBeGreaterThanOrEqual(selRect1!.left - 24);
+    expect(pinBox1!.x).toBeLessThanOrEqual(selRect1!.right + 24);
+
+    // Dismiss and clear selection before next drag.
+    await page.keyboard.press("Escape");
+    await expect(pin).toHaveCount(0);
+    await page.evaluate(() => window.getSelection()?.removeAllRanges());
+
+    // 2. Drag right-to-left over the paragraph and release far outside in aside.sidebar.
+    const sidebar = page.locator("aside.sidebar").first();
+    await expect(sidebar).toBeVisible();
+    const sidebarBox = await sidebar.boundingBox();
+    if (!sidebarBox) throw new Error("Sidebar has no bounding box");
+    const sidebarReleaseX = sidebarBox.x + sidebarBox.width / 2;
+    const sidebarReleaseY = sidebarBox.y + 80;
+
+    await page.mouse.move(paraBox.x + 200, midY);
+    await page.mouse.down();
+    await page.mouse.move(sidebarReleaseX, sidebarReleaseY, { steps: 10 });
+    await page.mouse.up();
+
+    await expect(pin).toBeVisible();
+    const selRect2 = await page.evaluate(() => {
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0) return null;
+      const r = sel.getRangeAt(0).getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+    });
+    expect(selRect2).not.toBeNull();
+    const pinBox2 = await pin.boundingBox();
+    expect(pinBox2).not.toBeNull();
+    // Popup must be clamped near the selection, not stranded over the sidebar.
+    expect(pinBox2!.x).toBeGreaterThanOrEqual(selRect2!.left - 24);
+    expect(pinBox2!.x).toBeGreaterThan(sidebarBox.x + sidebarBox.width - 8);
+    expect(pinBox2!.y).toBeGreaterThanOrEqual(selRect2!.top - 24);
+    expect(pinBox2!.y).toBeLessThanOrEqual(selRect2!.bottom + 40);
+  });
+
+  test("clicking elsewhere while an existing transcript selection stays unchanged does not re-open .pin", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await setupMock(page);
+    await page.goto("/");
+
+    await selectParagraphText(page, 0);
+    const pin = page.locator(".pin");
+    await expect(pin).toBeVisible();
+
+    // Dismiss .pin with Escape while keeping the DOM text selection intact.
+    await page.keyboard.press("Escape");
+    await expect(pin).toHaveCount(0);
+
+    const selectedBefore = await page.evaluate(() =>
+      (window.getSelection()?.toString() || "").trim(),
+    );
+    expect(selectedBefore.length).toBeGreaterThan(0);
+
+    // Click on a sidebar area (user-select: none) that does not change the transcript selection.
+    const sidebar = page.locator("aside.sidebar").first();
+    const sidebarBox = await sidebar.boundingBox();
+    if (!sidebarBox) throw new Error("Sidebar has no bounding box");
+    await page.mouse.click(sidebarBox.x + 12, sidebarBox.y + 12);
+
+    // Verify selection is still intact and .pin did NOT re-open.
+    await page.waitForTimeout(120);
+    await expect(pin).toHaveCount(0);
+    const selectedAfter = await page.evaluate(() =>
+      (window.getSelection()?.toString() || "").trim(),
+    );
+    expect(selectedAfter).toBe(selectedBefore);
+  });
+
+  test("double-click and triple-click inside a paragraph both show the .pin comment button", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await setupMock(page);
+    await page.goto("/");
+
+    const para = page.locator(".pane .markdown p").first();
+    await expect(para).toBeVisible();
+    const box = await para.boundingBox();
+    if (!box) throw new Error("Paragraph has no bounding box");
+    const x = box.x + 20;
+    const y = box.y + box.height / 2;
+
+    // Double-click selects a word and shows .pin.
+    await page.mouse.dblclick(x, y);
+    const pin = page.locator(".pin");
+    await expect(pin).toBeVisible();
+    const dblText = await page.evaluate(() =>
+      (window.getSelection()?.toString() || "").trim(),
+    );
+    expect(dblText.length).toBeGreaterThan(0);
+
+    // Clear selection and dismiss.
+    await page.keyboard.press("Escape");
+    await expect(pin).toHaveCount(0);
+    await page.evaluate(() => window.getSelection()?.removeAllRanges());
+
+    // Triple-click selects the full paragraph and shows .pin.
+    await page.mouse.click(x, y, { clickCount: 3 });
+    await expect(pin).toBeVisible();
+    const tripleText = await page.evaluate(() =>
+      (window.getSelection()?.toString() || "").trim(),
+    );
+    expect(tripleText.length).toBeGreaterThan(dblText.length);
+  });
+
+  test("outside-window release fallback (pointermove with buttons=0 and window blur without mouseup) shows .pin anchored to selection", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await setupMock(page);
+    await page.goto("/");
+
+    const para = page.locator(".pane .markdown p").first();
+    await expect(para).toBeVisible();
+    const paraBox = await para.boundingBox();
+    if (!paraBox) throw new Error("Paragraph has no bounding box");
+    const pin = page.locator(".pin");
+
+    // 1. Simulate mousedown + selection change + pointermove with buttons=0 (no mouseup, as in WKWebView).
+    await para.evaluate((p) => {
+      const rect = p.getBoundingClientRect();
+      p.dispatchEvent(
+        new MouseEvent("mousedown", {
+          bubbles: true,
+          buttons: 1,
+          clientX: rect.left + 120,
+          clientY: rect.top + rect.height / 2,
+        }),
+      );
+      const textNode = p.firstChild;
+      if (!textNode) throw new Error("Missing paragraph text node");
+      const range = document.createRange();
+      range.setStart(textNode, 0);
+      range.setEnd(textNode, Math.min(18, (textNode.textContent || "").length));
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+      document.dispatchEvent(new Event("selectionchange"));
+      window.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          buttons: 0,
+          clientX: 4,
+          clientY: 4,
+        }),
+      );
+    });
+
+    await expect(pin).toBeVisible();
+    const selRect1 = await page.evaluate(() => {
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0) return null;
+      const r = sel.getRangeAt(0).getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+    });
+    expect(selRect1).not.toBeNull();
+    const pinBox1 = await pin.boundingBox();
+    expect(pinBox1).not.toBeNull();
+    expect(pinBox1!.x).toBeGreaterThanOrEqual(selRect1!.left - 24);
+    expect(pinBox1!.x).toBeLessThanOrEqual(selRect1!.right + 24);
+
+    // Dismiss and clear selection.
+    await page.keyboard.press("Escape");
+    await expect(pin).toHaveCount(0);
+    await page.evaluate(() => window.getSelection()?.removeAllRanges());
+
+    // 2. Simulate mousedown + selection change + window blur without mouseup.
+    await para.evaluate((p) => {
+      const rect = p.getBoundingClientRect();
+      p.dispatchEvent(
+        new MouseEvent("mousedown", {
+          bubbles: true,
+          buttons: 1,
+          clientX: rect.left + 140,
+          clientY: rect.top + rect.height / 2,
+        }),
+      );
+      const textNode = p.firstChild;
+      if (!textNode) throw new Error("Missing paragraph text node");
+      const range = document.createRange();
+      range.setStart(textNode, 0);
+      range.setEnd(textNode, Math.min(20, (textNode.textContent || "").length));
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+      document.dispatchEvent(new Event("selectionchange"));
+      window.dispatchEvent(new Event("blur"));
+    });
+
+    await expect(pin).toBeVisible();
+    const selRect2 = await page.evaluate(() => {
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0) return null;
+      const r = sel.getRangeAt(0).getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+    });
+    expect(selRect2).not.toBeNull();
+    const pinBox2 = await pin.boundingBox();
+    expect(pinBox2).not.toBeNull();
+    expect(pinBox2!.x).toBeGreaterThanOrEqual(selRect2!.left - 24);
+    expect(pinBox2!.x).toBeLessThanOrEqual(selRect2!.right + 24);
+  });
 });

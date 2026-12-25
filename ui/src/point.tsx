@@ -34,6 +34,27 @@ import {
   consumeStashedTerminalSelection,
   type TerminalSelectionSnapshot,
 } from "./TerminalPane";
+import {
+  clampPointToRect,
+  domSelectionsEqual,
+  resolvePointElement as element,
+  resolveSelectionElement,
+  snapshotDomSelection,
+  type DomSelectionSnapshot,
+} from "./pointSelection";
+
+function terminalSelectionsEqual(
+  a: TerminalSelectionSnapshot | null,
+  b: TerminalSelectionSnapshot | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.sessionKey === b.sessionKey &&
+    a.terminalId === b.terminalId &&
+    a.text === b.text
+  );
+}
 
 type Hit = {
   r: NewReferenceInput;
@@ -51,7 +72,23 @@ export function Point(p: { client: Live; sessionKey: string }) {
     ta: HTMLTextAreaElement | undefined,
     actionBtn: HTMLButtonElement | undefined,
     pendingSelectTimer: number | undefined,
-    stashedDomSelection: NewReferenceInput | null = null;
+    stashedDomSelection: NewReferenceInput | null = null,
+    pointerDown = false,
+    pointerDownInTerminal = false,
+    selectionChangedDuringPointer = false,
+    terminalSelectionChangedDuringPointer = false,
+    lastPointerX = 0,
+    lastPointerY = 0,
+    domSelectionAtPointerDown: DomSelectionSnapshot | null = null,
+    terminalSelectionAtPointerDown: TerminalSelectionSnapshot | null = null;
+  function resetPointerSelectionState() {
+    pointerDown = false;
+    pointerDownInTerminal = false;
+    selectionChangedDuringPointer = false;
+    terminalSelectionChangedDuringPointer = false;
+    domSelectionAtPointerDown = null;
+    terminalSelectionAtPointerDown = null;
+  }
   function cancelPendingSelect() {
     if (pendingSelectTimer !== undefined) {
       window.clearTimeout(pendingSelectTimer);
@@ -63,33 +100,6 @@ export function Point(p: { client: Live; sessionKey: string }) {
     document.body.classList.toggle("pointing", on);
     hovered?.classList.remove("target");
     window.dispatchEvent(new Event("pt-frame-mode"));
-  }
-  function element(t: EventTarget | null, allowInteractive = false) {
-    if (!(t instanceof HTMLElement || t instanceof SVGElement)) return;
-    if (
-      t.closest(
-        ".pin,.compose,.overlay,[data-ui-control],[data-find-bar],[data-jump-latest],input,textarea",
-      )
-    )
-      return;
-    const ce = t.closest<HTMLElement>("[contenteditable]");
-    if (ce) {
-      const annotated = t.closest<HTMLElement>("[data-origin]");
-      if (annotated && ce.contains(annotated) && annotated !== ce) {
-        return annotated;
-      }
-      return;
-    }
-    if (allowInteractive) {
-      return (
-        t.closest<HTMLElement>(
-          "summary,[data-origin],.markdown p,.markdown li,pre,td,h1,h2,h3",
-        ) ?? undefined
-      );
-    }
-    return t.closest<HTMLElement>(
-      "[data-origin],.markdown p,.markdown li,pre,td,h1,h2,h3",
-    );
   }
   function computeSubpath(
     root: HTMLElement | null | undefined,
@@ -454,7 +464,22 @@ export function Point(p: { client: Live; sessionKey: string }) {
     cancelPendingSelect();
     set();
   }
+  function handlePointerMouseDown(e: MouseEvent) {
+    const targetEl = e.target instanceof Element ? e.target : null;
+    if (targetEl?.closest(".pin")) return;
+    pointerDown = true;
+    pointerDownInTerminal = Boolean(targetEl?.closest("[data-terminal-pane]"));
+    selectionChangedDuringPointer = false;
+    terminalSelectionChangedDuringPointer = false;
+    lastPointerX = e.clientX;
+    lastPointerY = e.clientY;
+    domSelectionAtPointerDown = snapshotDomSelection();
+    terminalSelectionAtPointerDown = captureTerminalSelection(p.sessionKey);
+  }
   function handleSelectionChange() {
+    if (pointerDown) {
+      selectionChangedDuringPointer = true;
+    }
     const h = hit();
     if (!h || h.editing) return;
     if (h.r.source === "terminal") {
@@ -470,44 +495,94 @@ export function Point(p: { client: Live; sessionKey: string }) {
       set();
     }
   }
-  function select(e: MouseEvent) {
+  function finalizeSelectionGesture(
+    target: EventTarget | null,
+    clientX: number,
+    clientY: number,
+  ) {
+    const wasInTerminal = pointerDownInTerminal;
+    const didSelectionChange = selectionChangedDuringPointer;
+    const didTerminalChange = terminalSelectionChangedDuringPointer;
+    const prevDomSelection = domSelectionAtPointerDown;
+    const prevTerminalSelection = terminalSelectionAtPointerDown;
+    resetPointerSelectionState();
+
+    const targetEl = target instanceof Element ? target : null;
     if (enabled() || hit()?.editing) return;
-    if ((e.target as Element | null)?.closest(".pin")) return;
+    if (targetEl?.closest(".pin")) return;
     cancelPendingSelect();
-    const target = e.target;
-    const clientX = e.clientX;
-    const clientY = e.clientY;
     pendingSelectTimer = window.setTimeout(() => {
       pendingSelectTimer = undefined;
       if (enabled() || hit()?.editing) return;
-      if ((target as Element | null)?.closest("[data-terminal-pane]")) {
+      const isTerminalGesture =
+        wasInTerminal ||
+        didTerminalChange ||
+        Boolean(targetEl?.closest("[data-terminal-pane]"));
+      if (isTerminalGesture) {
         const snap = captureTerminalSelection(p.sessionKey);
-        if (snap) {
-          pop(buildTerminalReferenceInput(snap), clientX, clientY, false);
+        if (!snap) return;
+        if (
+          !wasInTerminal &&
+          !didTerminalChange &&
+          terminalSelectionsEqual(snap, prevTerminalSelection)
+        ) {
+          return;
         }
+        const termPane =
+          Array.from(
+            document.querySelectorAll<HTMLElement>("[data-terminal-pane]"),
+          ).find((el) => el.dataset.terminalSessionKey === p.sessionKey) ??
+          document.querySelector<HTMLElement>("[data-terminal-pane]");
+        const pos = clampPointToRect(
+          clientX,
+          clientY,
+          termPane?.getBoundingClientRect(),
+        );
+        pop(buildTerminalReferenceInput(snap), pos.x, pos.y, false);
         return;
       }
       const sel = getSelection();
-      if (!sel || sel.isCollapsed || !sel.rangeCount) return;
-      const text = sel.toString();
-      if (!text.trim()) return;
-      const el = element(target);
-      if (!el || !el.closest(".pane")) return;
-      pop(inspect(el, text, sel), clientX, clientY, false);
+      const settled = snapshotDomSelection(sel);
+      if (!sel || !settled) return;
+      if (
+        !didSelectionChange &&
+        domSelectionsEqual(settled, prevDomSelection)
+      ) {
+        return;
+      }
+      const el = resolveSelectionElement(sel);
+      if (!el) return;
+      const rect =
+        sel.rangeCount > 0 ? sel.getRangeAt(0).getBoundingClientRect() : null;
+      const pos = clampPointToRect(clientX, clientY, rect);
+      pop(inspect(el, settled.text, sel), pos.x, pos.y, false);
     }, 0);
+  }
+  function select(e: MouseEvent) {
+    finalizeSelectionGesture(e.target, e.clientX, e.clientY);
+  }
+  function handlePointerMoveFallback(e: PointerEvent) {
+    if (!pointerDown) return;
+    lastPointerX = e.clientX;
+    lastPointerY = e.clientY;
+    if (e.buttons === 0) {
+      finalizeSelectionGesture(e.target, e.clientX, e.clientY);
+    }
+  }
+  function handleWindowBlur() {
+    if (pointerDown && selectionChangedDuringPointer) {
+      finalizeSelectionGesture(null, lastPointerX, lastPointerY);
+      return;
+    }
+    resetPointerSelectionState();
   }
   function captureNonTerminalDomSelection(): NewReferenceInput | null {
     const sel = getSelection();
     if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
     const text = sel.toString();
     if (!text.trim()) return null;
-    const anchorEl =
-      sel.anchorNode instanceof Element
-        ? sel.anchorNode
-        : sel.anchorNode?.parentElement ?? null;
-    if (anchorEl?.closest("[data-terminal-pane]")) return null;
-    const el = element(anchorEl);
-    if (!el || !el.closest(".pane")) return null;
+    const el = resolveSelectionElement(sel);
+    if (!el) return null;
     return inspect(el, text, sel);
   }
   function captureFocusedTerminalSelection(): TerminalSelectionSnapshot | null {
@@ -546,6 +621,10 @@ export function Point(p: { client: Live; sessionKey: string }) {
       e as CustomEvent<{ sessionKey?: string; hasSelection?: boolean }>
     ).detail;
     if (detail?.sessionKey && detail.sessionKey !== p.sessionKey) return;
+    if (pointerDown) {
+      selectionChangedDuringPointer = true;
+      terminalSelectionChangedDuringPointer = true;
+    }
     if (detail?.hasSelection) return;
     const h = hit();
     if (!h || h.editing || h.r.source !== "terminal") return;
@@ -707,9 +786,12 @@ export function Point(p: { client: Live; sessionKey: string }) {
     window.addEventListener("pointerdown", blockPointerWhilePointing, true);
     window.addEventListener("mousedown", blockPointerWhilePointing, true);
     window.addEventListener("mousedown", dismissOnOutsidePointerDown, true);
+    window.addEventListener("mousedown", handlePointerMouseDown, true);
     window.addEventListener("click", click, true);
     window.addEventListener("pointerover", hover);
+    window.addEventListener("pointermove", handlePointerMoveFallback);
     window.addEventListener("mouseup", select);
+    window.addEventListener("blur", handleWindowBlur);
     document.addEventListener("selectionchange", handleSelectionChange);
     window.addEventListener(
       "pt-terminal-selection-change",
@@ -720,6 +802,7 @@ export function Point(p: { client: Live; sessionKey: string }) {
     window.addEventListener("pt-point", toggle);
     onCleanup(() => {
       cancelPendingSelect();
+      resetPointerSelectionState();
       stashedDomSelection = null;
       disposeRefer();
       mode(false);
@@ -729,9 +812,12 @@ export function Point(p: { client: Live; sessionKey: string }) {
       window.removeEventListener("pointerdown", blockPointerWhilePointing, true);
       window.removeEventListener("mousedown", blockPointerWhilePointing, true);
       window.removeEventListener("mousedown", dismissOnOutsidePointerDown, true);
+      window.removeEventListener("mousedown", handlePointerMouseDown, true);
       window.removeEventListener("click", click, true);
       window.removeEventListener("pointerover", hover);
+      window.removeEventListener("pointermove", handlePointerMoveFallback);
       window.removeEventListener("mouseup", select);
+      window.removeEventListener("blur", handleWindowBlur);
       document.removeEventListener("selectionchange", handleSelectionChange);
       window.removeEventListener(
         "pt-terminal-selection-change",
