@@ -73,6 +73,9 @@ export type Session = {
   unreadError?: boolean;
   error?: string;
   warmUntil?: number;
+  lastUserPromptAtMs?: number;
+  startedAtMs?: number;
+  createdAtMs?: number;
   lastActiveAtMs?: number;
   latestFyi?: string;
   reloadStatus?: SessionReloadStatus | null;
@@ -118,6 +121,8 @@ export interface Client {
   }>;
   pickFolder?: () => Promise<string | null>;
   saveProjectRoots?: (roots: string[]) => Promise<void>;
+  pinnedSessionOrder?: () => string[];
+  setPinnedSessionOrder?: (ids: string[]) => Promise<void>;
   pinnedProjects?: () => string[];
   setPinnedProjects?: (projects: string[]) => Promise<void>;
   toggleStar?: (id: string) => Promise<boolean>;

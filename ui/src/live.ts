@@ -293,6 +293,8 @@ function attachments(v?: SessionViewSnapshot): Pane[] {
   return out;
 }
 function row(x: SessionSummary, v?: SessionViewSnapshot): Session {
+  const started = x.started_at ? Date.parse(x.started_at) : NaN;
+  const startedAtMs = Number.isFinite(started) ? started : undefined;
   const turnInFlight = !!x.activity?.turn_in_flight;
   const hasActiveJobs =
     (x.activity?.active_job_count ?? 0) > 0 ||
@@ -321,13 +323,13 @@ function row(x: SessionSummary, v?: SessionViewSnapshot): Session {
       (x.lifecycle === "error" ? "Session error" : undefined),
     warmUntil:
       x.warm_cache?.state === "warm" ? x.warm_cache.expires_at_ms : undefined,
+    lastUserPromptAtMs: x.last_user_prompt_at_ms ?? undefined,
+    startedAtMs,
     lastActiveAtMs:
       typeof x.last_active_at_ms === "number" &&
       Number.isFinite(x.last_active_at_ms)
         ? x.last_active_at_ms
-        : x.started_at
-          ? Date.parse(x.started_at) || undefined
-          : undefined,
+        : startedAtMs,
     latestFyi: v
       ? v.fyi_updates?.at(-1)?.trim() || undefined
       : x.latest_fyi?.trim() || undefined,
@@ -1022,7 +1024,15 @@ export async function live(): Promise<Live> {
     rawArchive: ArchivedSessionEntry[],
   ) => {
     const archive = rawArchive ?? [];
-    const incomingSessions = rawSessions ?? [];
+    const previousPrompts = new Map(
+      rows.sessions.map((s) => [s.session_key, s.last_user_prompt_at_ms]),
+    );
+    const incomingSessions = (rawSessions ?? []).map((s) => {
+      const previous = previousPrompts.get(s.session_key);
+      return previous != null && previous > (s.last_user_prompt_at_ms ?? -1)
+        ? { ...s, last_user_prompt_at_ms: previous }
+        : s;
+    });
     const rawById = new Map(
       incomingSessions.map((s) => [s.session_key, s]),
     );
@@ -2071,6 +2081,28 @@ export async function live(): Promise<Live> {
     },
     onDisposed: dispose,
   });
+  const [pendingPrompts, setPendingPrompts] = createStore<
+    Record<string, number | undefined>
+  >({});
+  const callWithPromptTime: Rpc = (request) => {
+    if (request.type !== "send_prompt") return call(request);
+    const id = request.session_key;
+    const sentAt = Date.now();
+    setPendingPrompts(id, sentAt);
+    return call(request)
+      .then((response) => {
+        update(
+          "sessions",
+          (s) => s.session_key === id,
+          "last_user_prompt_at_ms",
+          (ms) => Math.max(ms ?? 0, sentAt),
+        );
+        return response;
+      })
+      .finally(() => {
+        if (pendingPrompts[id] === sentAt) setPendingPrompts(id, undefined);
+      });
+  };
   type Prefs = ClientStoreSnapshot["preferences"];
   type PrefKey = keyof Prefs;
   type CommittedPrefEntry = {
@@ -2504,6 +2536,7 @@ export async function live(): Promise<Live> {
       .filter((d) => isDraftSessionRetainable(d))
       .map((d) => ({
         id: d.id,
+        createdAtMs: d.createdAtMs,
         hostId: d.hostId,
         hostLabel: d.hostLabel,
         projectPath: d.projectPath,
@@ -2691,6 +2724,7 @@ export async function live(): Promise<Live> {
       host: d.hostLabel || (d.hostId === "local" ? "local" : d.hostId.replace(/^ssh:/, "")),
       hostId: d.hostId,
       isDraft: true,
+      createdAtMs: d.createdAtMs,
       launching: !!d.launching,
       running: !!d.launching,
       busy: !!d.launching,
@@ -2712,23 +2746,24 @@ export async function live(): Promise<Live> {
       const record = row(x);
       for (const key of Object.keys(record) as (keyof Session)[])
         Object.defineProperty(record, key, {
-          get: () =>
-            key === "attachments"
-              ? attachments(views[id])
-              : key === "reloadStatus"
-                ? (views[id]?.header.reload_status ?? null)
-                : key === "mcpError"
-                  ? hasMcpServerError(views[id]?.catalog.mcp_servers)
-                  : key === "harnessType"
-                    ? (views[id]?.header.harness_type ??
-                      current().harness_type ??
-                      null)
-                    : row(
-                        current(),
-                        key === "latestFyi" && active() === id
-                          ? views[id]
-                          : undefined,
-                      )[key],
+          get: () => {
+            if (key === "lastUserPromptAtMs") {
+              const pending = pendingPrompts[id];
+              const confirmed = current().last_user_prompt_at_ms;
+              return pending === undefined
+                ? confirmed ?? undefined
+                : Math.max(pending, confirmed ?? 0);
+            }
+            if (key === "attachments") return attachments(views[id]);
+            if (key === "reloadStatus") return views[id]?.header.reload_status ?? null;
+            if (key === "mcpError") return hasMcpServerError(views[id]?.catalog.mcp_servers);
+            if (key === "harnessType")
+              return views[id]?.header.harness_type ?? current().harness_type ?? null;
+            return row(
+              current(),
+              key === "latestFyi" && active() === id ? views[id] : undefined,
+            )[key];
+          },
         });
       stable.set(id, record);
     }
@@ -3050,7 +3085,7 @@ export async function live(): Promise<Live> {
   }
   return {
     boot,
-    call,
+    call: callWithPromptTime,
     failure,
     bridgeState,
     reconnectNow,
@@ -3111,6 +3146,7 @@ export async function live(): Promise<Live> {
     createDraft(dest) {
       const id = "new:" + crypto.randomUUID();
       const entry: RuntimeDraftSession = {
+        createdAtMs: Date.now(),
         id,
         hostId: dest.hostId,
         hostLabel:
@@ -3344,7 +3380,7 @@ export async function live(): Promise<Live> {
         disposition: "accepted" | "queued";
       };
       try {
-        const res = await call({
+        const res = await callWithPromptTime({
           type: "send_prompt",
           session_key: realKey,
           client_draft_id: payload.client_draft_id,
@@ -3437,6 +3473,10 @@ export async function live(): Promise<Live> {
     },
     saveProjectRoots: async (roots) => {
       await savePrefs({ project_roots: roots });
+    },
+    pinnedSessionOrder: () => preferences().pinned_session_order ?? [],
+    setPinnedSessionOrder: async (ids) => {
+      await savePrefs({ pinned_session_order: ids });
     },
     pinnedProjects: () => pinnedProjects(),
     setPinnedProjects: async (projects) => {
@@ -4074,6 +4114,7 @@ export async function live(): Promise<Live> {
           const snapshot: ArchivedLocalDraft = {
             draft: {
               id: draft.id,
+              createdAtMs: draft.createdAtMs,
               hostId: draft.hostId,
               hostLabel: draft.hostLabel,
               projectPath: draft.projectPath,

@@ -212,6 +212,7 @@ pub(crate) fn build_session_summary(
         starred,
         started_at,
         last_active_at_ms,
+        last_user_prompt_at_ms: None,
         latest_fyi: None,
         harness_type: session_meta.and_then(|meta| meta.harness_type.clone()),
         lifecycle: if live {

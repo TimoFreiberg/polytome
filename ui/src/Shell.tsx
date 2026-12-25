@@ -1,3 +1,4 @@
+import { orderProjects, orderSessions, projectName, startPinDrag } from "./sidebarOrder";
 import {
   createEffect,
   createSignal,
@@ -860,9 +861,27 @@ export function Shell(p: {
       note("Could not update pinned projects. " + formatError(err));
     });
   }
+  const sessionPins = () => c.pinnedSessionOrder?.() ?? [];
+  function saveSessionPins(ids: string[]) {
+    void c.setPinnedSessionOrder?.(ids).catch((err) => {
+      note("Could not save pinned session order. " + formatError(err));
+    });
+  }
+  function saveGroupPins(ids: string[]) {
+    const group = new Set(ids);
+    saveSessionPins([...ids, ...sessionPins().filter((id) => !group.has(id))]);
+  }
   function togglePinSession(x: Session) {
     if (!c.toggleStar || x.isDraft) return;
-    void c.toggleStar(x.id).catch((err) => {
+    void c.toggleStar(x.id).then((starred) => {
+      if (starred) {
+        const others = orderedGroupSessions(groupKeyOf(x), "all", false)
+          .filter((s) => s.starred && s.id !== x.id).map((s) => s.id);
+        saveGroupPins([x.id, ...others]);
+      } else {
+        saveSessionPins(sessionPins().filter((id) => id !== x.id));
+      }
+    }).catch((err) => {
       note("Could not pin session. " + formatError(err));
     });
   }
@@ -1036,10 +1055,7 @@ export function Shell(p: {
     const inGroup = c
       .sessions()
       .filter((x) => groupKeyOf(x) === g && !isSessionSnoozed(x));
-    const ordered = [
-      ...inGroup.filter((x) => !!x.starred),
-      ...inGroup.filter((x) => !x.starred),
-    ];
+    const ordered = orderSessions(inGroup, sessionPins());
     if (activityOnly) {
       return ordered.filter((x) => matchesActivityView(x));
     }
@@ -1059,22 +1075,12 @@ export function Shell(p: {
   const current = createMemo(
       () => c.sessions().find((x) => x.id === id()) ?? c.sessions()[0],
     ),
-    rawGroups = createMemo(() => [
-      ...new Set(
-        c
-          .sessions()
-          .filter((x) => !isSessionSnoozed(x))
-          .map((x) => groupKeyOf(x)),
-      ),
-    ]),
     groups = createMemo(() => {
-      const all = rawGroups();
-      const pinned = pinnedProjectSet();
-      if (pinned.size === 0) return all;
-      return [
-        ...all.filter((g) => pinned.has(projectPinIdOf(g))),
-        ...all.filter((g) => !pinned.has(projectPinIdOf(g))),
-      ];
+      const names = new Map<string, string>();
+      for (const x of c.sessions()) {
+        if (!isSessionSnoozed(x)) names.set(groupKeyOf(x), x.project);
+      }
+      return orderProjects(names, pinnedProjectList());
     }),
     filteredGroups = createMemo(() => {
       const f = activityFilter();
@@ -2113,7 +2119,7 @@ export function Shell(p: {
     const rows = c.sessions();
     const fallbackNext =
       recentVisited((v) => !removing.has(v) && rows.some((r) => r.id === v)) ??
-      rows.find((r) => !removing.has(r.id))?.id ??
+      visibleSessions().find((r) => !removing.has(r.id))?.id ??
       "";
     clear();
     stop(targets[0].id);
@@ -2377,11 +2383,11 @@ export function Shell(p: {
     stop(liveSession.id);
     asyncArchiveFailures.delete(liveSession.id);
     const was = current()?.id === liveSession.id,
-      rows = c.sessions(),
+      rows = visibleSessions(),
       idx = rows.findIndex((r) => r.id === liveSession.id);
     const next =
-      recentVisited((v) => v !== liveSession.id && rows.some((r) => r.id === v)) ??
-      (idx >= 0 ? rows[idx + 1]?.id ?? rows[idx - 1]?.id : undefined);
+      recentVisited((v) => v !== liveSession.id && c.sessions().some((r) => r.id === v)) ??
+      (idx >= 0 ? rows[idx + 1]?.id ?? rows[idx - 1]?.id : rows[0]?.id);
     // The archive call drops the row locally before its first await, so switch panes now
     // instead of waiting for the daemon to finish shutting down.
     markArchivePending([liveSession.id]);
@@ -3670,9 +3676,8 @@ export function Shell(p: {
     e.preventDefault();
     e.stopPropagation();
     closeCtxMenu();
-    if (!first) return;
-    const hostId = hostIdOfSession(first);
-    const actualPath = first.projectPath || first.project;
+    const [hostId, path] = groupKey.split("\0");
+    const actualPath = first?.projectPath || path;
     if (!actualPath) return;
     const anchorEl = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
     const anchor = anchorEl?.getBoundingClientRect();
@@ -4828,7 +4833,7 @@ export function Shell(p: {
           </Show>
           <div class="fill scroll" onScroll={() => dismissHoverPreview()}>
             <Show
-              when={c.sessions().length === 0 && !isFilterActive()}
+              when={c.sessions().length === 0 && !groups().length && !isFilterActive()}
             >
               <p class="sidebar-empty muted" data-sidebar-empty>
                 No sessions yet
@@ -4871,13 +4876,11 @@ export function Shell(p: {
                   const nextGroup = filteredGroups()[groupIdx() + 1];
                   return !!nextGroup && !isProjectPinned(nextGroup);
                 };
-                const projName = () =>
-                  firstSession()?.project ||
-                  g.split("\0")[1]?.split("/").filter(Boolean).at(-1) ||
-                  g;
+                const projName = () => firstSession()?.project || projectName(g);
+                const projectPath = () => firstSession()?.projectPath || g.split("\0")[1];
                 const hostId = () => g.split("\0")[0];
                 const hostBadge = () =>
-                  hostLabelOf(hostId(), firstSession()?.host);
+                  hostLabelOf(hostId(), firstSession()?.host || host()?.label);
                 const remote = () => hostId() !== "local";
                 const host = () => c.hosts?.().find(h => h.host_id === hostId());
                 const state = () => host()?.connection_state ?? "disconnected";
@@ -4902,9 +4905,16 @@ export function Shell(p: {
                     >
                       <button
                         class="project fill"
+                        onPointerDown={(e) => {
+                          if (!pinned()) return;
+                          startPinDrag(e, pinnedProjectList(), projPinId(), "data-project-group", (ids) => {
+                            void c.setPinnedProjects?.(ids).catch((err) =>
+                              note("Could not update pinned projects. " + formatError(err)));
+                          });
+                        }}
                         aria-expanded={!closed()}
                         style={{ "--folder-tint": remote() ? hostTint(hostId()) : undefined }}
-                        title={`${hostId() === "local" ? "Local" : "SSH · " + hostBadge()} · ${firstSession()?.projectPath || projName()}`}
+                        title={`${hostId() === "local" ? "Local" : "SSH · " + hostBadge()} · ${projectPath()}`}
                         onClick={() => {
                           if (isFilterActive()) return;
                           let f = closed()
@@ -4961,7 +4971,10 @@ export function Shell(p: {
                           aria-label={"New session in " + projectLabel()}
                           onClick={(e) => {
                             e.stopPropagation();
-                            const dest = destinationFromSession(firstSession());
+                            const dest = firstSession() ? destinationFromSession(firstSession()) : {
+                              hostId: hostId(), hostLabel: hostBadge(),
+                              projectPath: projectPath(), projectName: projName(),
+                            };
                             if (dest) startConversationInProject(dest);
                             else dialog("Open project");
                           }}
@@ -5020,6 +5033,12 @@ export function Shell(p: {
                                   fallback={
                                     <button
                                       class="fill"
+                                      onPointerDown={(e) => {
+                                        if (!x.starred) return;
+                                        const ids = orderedGroupSessions(g, "all", false)
+                                          .filter((s) => s.starred).map((s) => s.id);
+                                        startPinDrag(e, ids, x.id, "data-session-id", saveGroupPins);
+                                      }}
                                       onClick={(e) => onSessionClick(e, x)}
                                       onDblClick={(e) => {
                                         e.preventDefault();

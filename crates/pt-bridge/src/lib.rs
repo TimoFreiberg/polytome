@@ -356,6 +356,8 @@ pub struct SessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_user_prompt_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_active_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_fyi: Option<String>,
@@ -1289,6 +1291,8 @@ pub struct ClientPreferences {
     #[serde(default)]
     pub recent_projects: Vec<RecentProjectEntry>,
     #[serde(default)]
+    pub pinned_session_order: Vec<String>,
+    #[serde(default)]
     pub pinned_projects: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_size_px: Option<u8>,
@@ -1315,6 +1319,7 @@ impl Default for ClientPreferences {
             ssh_hosts: Vec::new(),
             project_roots: default_project_roots(),
             recent_projects: Vec::new(),
+            pinned_session_order: Vec::new(),
             pinned_projects: Vec::new(),
             font_size_px: None,
             notifications_turn_mode: None,
@@ -1341,6 +1346,8 @@ pub struct PartialClientPreferences {
     pub project_roots: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_projects: Option<Vec<RecentProjectEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_session_order: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_projects: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2955,6 +2962,7 @@ mod tests {
             starred: true,
             started_at: Some("2026-12-14T10:45:00Z".to_string()),
             last_active_at_ms: Some(1_765_709_500_000),
+            last_user_prompt_at_ms: None,
             latest_fyi: None,
             harness_type: None,
             lifecycle: SessionLifecycleState::Live,

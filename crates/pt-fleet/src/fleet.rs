@@ -74,13 +74,16 @@ impl FleetManager {
 
     pub fn upsert_discovered(&mut self, discovered: DiscoveredSession) {
         let key = discovered.summary.session_key.clone();
-        let managed = Self::managed_from_discovered(discovered);
-        if self.managed.contains_key(&key) {
-            self.managed.insert(key, managed);
+        let mut managed = Self::managed_from_discovered(discovered);
+        if let Some(previous) = self.managed.get(&key) {
+            managed.summary.last_user_prompt_at_ms = managed
+                .summary
+                .last_user_prompt_at_ms
+                .max(previous.summary.last_user_prompt_at_ms);
         } else {
             self.order.push(key.clone());
-            self.managed.insert(key, managed);
         }
+        self.managed.insert(key, managed);
     }
 
     /// Rediscover live local sessions and merge them into the working set.
@@ -268,32 +271,33 @@ impl FleetManager {
             return Err(FleetError::UnknownArchiveToken(undo_token.to_string()));
         };
         let entry = self.archived_recent.remove(position);
-        let mut managed = self
-            .archived_managed
-            .remove(undo_token)
-            .unwrap_or_else(|| ManagedSession {
-                summary: SessionSummary {
-                    session_key: entry.session_key.clone(),
-                    host_id: entry.host_id.clone(),
-                    remote_host_label: None,
-                    session_id: entry.session_id.clone(),
-                    project_path: entry.project_path.clone(),
-                    project_name: entry.project_name.clone(),
-                    title: entry.title.clone(),
-                    starred: false,
-                    started_at: None,
-                    last_active_at_ms: u64::try_from(entry.archived_at_ms).ok(),
-                    latest_fyi: None,
-                    harness_type: None,
-                    lifecycle: SessionLifecycleState::Stopped,
-                    activity: empty_activity(),
-                    warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
-                    archive_risk: empty_risk(),
-                },
-                session_dir: None,
-                record: None,
-                token: None,
-            });
+        let mut managed =
+            self.archived_managed
+                .remove(undo_token)
+                .unwrap_or_else(|| ManagedSession {
+                    summary: SessionSummary {
+                        session_key: entry.session_key.clone(),
+                        host_id: entry.host_id.clone(),
+                        remote_host_label: None,
+                        session_id: entry.session_id.clone(),
+                        project_path: entry.project_path.clone(),
+                        project_name: entry.project_name.clone(),
+                        title: entry.title.clone(),
+                        starred: false,
+                        started_at: None,
+                        last_active_at_ms: u64::try_from(entry.archived_at_ms).ok(),
+                        last_user_prompt_at_ms: None,
+                        latest_fyi: None,
+                        harness_type: None,
+                        lifecycle: SessionLifecycleState::Stopped,
+                        activity: empty_activity(),
+                        warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
+                        archive_risk: empty_risk(),
+                    },
+                    session_dir: None,
+                    record: None,
+                    token: None,
+                });
         managed.summary.session_key = entry.session_key.clone();
         managed.summary.host_id = entry.host_id.clone();
         managed.summary.session_id = entry.session_id.clone();

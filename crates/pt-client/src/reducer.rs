@@ -53,6 +53,7 @@ pub struct SessionMetadata {
     pub project_name: String,
     pub started_at: Option<String>,
     pub last_active_at_ms: Option<u64>,
+    pub last_user_prompt_at_ms: Option<u64>,
     pub harness_type: Option<String>,
     pub lifecycle: SessionLifecycleState,
 }
@@ -76,6 +77,7 @@ impl SessionMetadata {
             project_name,
             started_at: None,
             last_active_at_ms: None,
+            last_user_prompt_at_ms: None,
             harness_type: None,
             lifecycle: SessionLifecycleState::Live,
         }
@@ -3643,6 +3645,7 @@ impl SessionReducer {
             starred: header.starred,
             started_at: self.metadata.started_at.clone(),
             last_active_at_ms,
+            last_user_prompt_at_ms: self.metadata.last_user_prompt_at_ms,
             latest_fyi: self.latest_fyi(),
             harness_type: self.metadata.harness_type.clone(),
             lifecycle: self.metadata.lifecycle,
@@ -4317,6 +4320,13 @@ impl SessionReducer {
     // History projection
     // ------------------------------------------------------------------
 
+    fn observe_prompt(&mut self, ms: Option<i64>) {
+        self.metadata.last_user_prompt_at_ms = self
+            .metadata
+            .last_user_prompt_at_ms
+            .max(ms.and_then(|ts| u64::try_from(ts).ok()));
+    }
+
     fn apply_history_item(
         &mut self,
         item: &PublicHistoryItemV1,
@@ -4338,6 +4348,7 @@ impl SessionReducer {
                     .unwrap_or_else(|| format!("turn-{}", item.raw_index));
                 let user_ts_ms =
                     emitted_ms.or_else(|| item.prompt_id.as_deref().and_then(parse_uuid_v7_ms));
+                self.observe_prompt(user_ts_ms);
                 let prior_finalized = if emit && !self.turns.contains_key(&turn_id) {
                     self.finalize_inactive_turns(Some(&turn_id))
                 } else {
@@ -4713,7 +4724,14 @@ impl SessionReducer {
             return events;
         }
         self.cursor = record.revision.clone();
-        let emitted_ms = parse_rfc3339_ms(&record.emitted_at).unwrap_or_else(now_ms);
+        let timestamp = parse_rfc3339_ms(&record.emitted_at);
+        if matches!(
+            record.record,
+            SyncRecordKindV1::PromptAccepted(_) | SyncRecordKindV1::TurnStarted(_)
+        ) {
+            self.observe_prompt(timestamp);
+        }
+        let emitted_ms = timestamp.unwrap_or_else(now_ms);
         match &record.record {
             SyncRecordKindV1::EpochStarted(body) => {
                 if !self.daemon_epoch.is_empty() && body.epoch != self.daemon_epoch {
@@ -6916,6 +6934,38 @@ mod tests {
     }
 
     #[test]
+    fn prompt_time_tracks_newest_user_history_only() {
+        let mut reducer = SessionReducer::new(SessionMetadata::local("test", "/tmp"));
+        let mut item = make_user_history_item(0, "a", "hello", vec![]);
+        reducer.apply_history_item(&item, false, false);
+        item.raw_index = 1;
+        item.emitted_at = Some("2026-12-18T10:00:00Z".into());
+        reducer.apply_history_item(&item, false, false);
+        assert_eq!(
+            reducer.summary().last_user_prompt_at_ms,
+            Some(parse_rfc3339_ms("2026-12-19T20:00:00Z").unwrap() as u64)
+        );
+    }
+
+    #[test]
+    fn live_turn_start_updates_prompt_time_but_reply_does_not() {
+        let mut reducer = SessionReducer::new(SessionMetadata::local("test", "/tmp"));
+        send_turn_started(&mut reducer, "p1");
+        let started = parse_rfc3339_ms("2026-12-20T21:00:00Z").unwrap() as u64;
+        assert_eq!(reducer.summary().last_user_prompt_at_ms, Some(started));
+        send_history(
+            &mut reducer,
+            1,
+            "p1",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [text_block("Done.")],
+            }),
+        );
+        assert_eq!(reducer.summary().last_user_prompt_at_ms, Some(started));
+    }
+
+    #[test]
     fn summary_populates_latest_fyi_from_conversation_updates() {
         let mut reducer = SessionReducer::new(SessionMetadata {
             session_key: "local:fyi-test".to_string(),
@@ -6926,6 +6976,7 @@ mod tests {
             project_name: "proj".to_string(),
             started_at: None,
             last_active_at_ms: None,
+            last_user_prompt_at_ms: None,
             harness_type: None,
             lifecycle: SessionLifecycleState::Live,
         });

@@ -34,6 +34,7 @@ export type DraftPayload = DraftBasePayload & {
 };
 
 export type StoredDraftSession = {
+  createdAtMs?: number;
   id: string;
   hostId: string;
   hostLabel: string;
@@ -82,6 +83,7 @@ export function normalizeStoredDraftSession(
       : undefined;
   return {
     id: obj.id,
+    ...(typeof obj.createdAtMs === "number" ? { createdAtMs: obj.createdAtMs } : {}),
     hostId,
     hostLabel,
     projectPath,

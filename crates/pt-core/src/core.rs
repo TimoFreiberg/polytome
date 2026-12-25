@@ -1742,6 +1742,7 @@ impl SummaryFingerprint {
 
 #[derive(Debug, Clone, Default)]
 struct BackgroundTracker {
+    last_user_prompt_at_ms: Option<u64>,
     initialized: bool,
     last_cursor: String,
     /// Daemon epoch associated with the tracker's history-derived state.
@@ -1772,6 +1773,28 @@ struct BackgroundTracker {
 }
 
 impl BackgroundTracker {
+    fn observe_history_time(
+        &mut self,
+        item: &pt_wire::PublicHistoryItemV1,
+        active: &mut Option<u64>,
+    ) {
+        let emitted = item
+            .emitted_at
+            .as_deref()
+            .and_then(pt_client::parse_rfc3339_ms);
+        *active = (*active).max(emitted.and_then(|ts| u64::try_from(ts).ok()));
+        if matches!(item.body, PublicHistoryBodyV1::UserMessage(_)) {
+            let prompt = emitted.or_else(|| {
+                item.prompt_id
+                    .as_deref()
+                    .and_then(pt_client::parse_uuid_v7_ms)
+            });
+            self.last_user_prompt_at_ms = self
+                .last_user_prompt_at_ms
+                .max(prompt.and_then(|ts| u64::try_from(ts).ok()));
+        }
+    }
+
     fn processed_boundary_items(&self) -> u64 {
         let raw_water = self
             .last_raw_index
@@ -1958,14 +1981,21 @@ impl FleetState {
     fn upsert_session_checking_identity(
         &mut self,
         key: String,
-        runtime: SessionRuntime,
+        mut runtime: SessionRuntime,
         merge_existing: bool,
     ) -> Option<(String, SessionIdentity)> {
-        let old_sig = self.sessions.get(&key).and_then(daemon_signature);
-        let old_lifecycle = self.sessions.get(&key).map(|rt| rt.summary.lifecycle);
+        let previous = self.sessions.get(&key);
+        let old_sig = previous.and_then(daemon_signature);
+        if let Some(old) = previous {
+            runtime.summary.last_user_prompt_at_ms = runtime
+                .summary
+                .last_user_prompt_at_ms
+                .max(old.summary.last_user_prompt_at_ms);
+        }
+        let old_lifecycle = previous.map(|rt| rt.summary.lifecycle);
         let new_sig = daemon_signature(&runtime);
         let new_lifecycle = runtime.summary.lifecycle;
-        let had_existing = self.sessions.contains_key(&key);
+        let had_existing = previous.is_some();
         let identity_changed = old_sig != new_sig || old_lifecycle != Some(new_lifecycle);
         if merge_existing && had_existing {
             if let Some(existing) = self.sessions.get_mut(&key) {
@@ -3036,6 +3066,7 @@ fn runtime_from_archived(entry: &ArchivedSessionEntry) -> SessionRuntime {
             starred: false,
             started_at: None,
             last_active_at_ms: u64::try_from(entry.archived_at_ms).ok(),
+            last_user_prompt_at_ms: None,
             latest_fyi: None,
             harness_type: None,
             lifecycle: SessionLifecycleState::Stopped,
@@ -3313,14 +3344,7 @@ fn apply_polled_activity_snapshot(
                 for (index, item) in tail.items().enumerate() {
                     tracker.record_item_fingerprint(item);
                     max_raw = Some(max_raw.map_or(item.raw_index, |cur| cur.max(item.raw_index)));
-                    if let Some(ms) = item
-                        .emitted_at
-                        .as_deref()
-                        .and_then(pt_client::parse_rfc3339_ms)
-                        .and_then(|ms| u64::try_from(ms).ok())
-                    {
-                        *last_active_at_ms = max_optional_u64(*last_active_at_ms, Some(ms));
-                    }
+                    tracker.observe_history_time(item, last_active_at_ms);
                     if effective_offset + index as u64 >= baseline_limit {
                         post_baseline_items.push(item);
                         continue;
@@ -3534,14 +3558,7 @@ fn apply_polled_activity_snapshot(
                     continue;
                 }
                 next_raw = Some(next_raw.map_or(item.raw_index, |cur| cur.max(item.raw_index)));
-                if let Some(ms) = item
-                    .emitted_at
-                    .as_deref()
-                    .and_then(pt_client::parse_rfc3339_ms)
-                    .and_then(|ms| u64::try_from(ms).ok())
-                {
-                    *last_active_at_ms = max_optional_u64(*last_active_at_ms, Some(ms));
-                }
+                tracker.observe_history_time(item, last_active_at_ms);
                 match &item.body {
                     PublicHistoryBodyV1::UserMessage(_)
                     | PublicHistoryBodyV1::AssistantMessage(_) => {
@@ -5438,6 +5455,10 @@ async fn run_polls_and_apply(
                 if let Some(latest_fyi) = outcome.latest_fyi {
                     rt.summary.latest_fyi = latest_fyi;
                 }
+                rt.summary.last_user_prompt_at_ms = rt
+                    .summary
+                    .last_user_prompt_at_ms
+                    .max(outcome.tracker.last_user_prompt_at_ms);
                 rt.summary.last_active_at_ms =
                     max_optional_u64(rt.summary.last_active_at_ms, outcome.last_active_at_ms);
                 rt.acknowledged_error = outcome
@@ -5729,6 +5750,7 @@ fn stop_entry_returning_seed(entry: SubscriptionEntry) -> BackgroundTracker {
     let handoff = entry.subscriber.handoff_snapshot();
     BackgroundTracker {
         initialized: true,
+        last_user_prompt_at_ms: None,
         last_cursor: handoff.cursor,
         last_daemon_epoch: (!handoff.daemon_epoch.is_empty()).then_some(handoff.daemon_epoch),
         history_offset: handoff.history_offset,
@@ -7095,10 +7117,11 @@ async fn update_runtime_summary_for_gen(
     let Some(runtime) = fleet.sessions.get_mut(session_key) else {
         return false;
     };
-    summary.last_active_at_ms = max_optional_u64(
-        runtime.summary.last_active_at_ms,
-        summary.last_active_at_ms,
-    );
+    summary.last_user_prompt_at_ms = summary
+        .last_user_prompt_at_ms
+        .max(runtime.summary.last_user_prompt_at_ms);
+    summary.last_active_at_ms =
+        max_optional_u64(runtime.summary.last_active_at_ms, summary.last_active_at_ms);
     // Trust the authoritative `SessionActivityMachine` projection in `summary.activity`
     // (no ORing stale completion flags or recalculating unread errors independently).
     if summary.activity.turn_in_flight
@@ -7219,6 +7242,7 @@ async fn start_live_subscription_claimed(
         project_name: runtime.summary.project_name.clone(),
         started_at: runtime.summary.started_at.clone(),
         last_active_at_ms: runtime.summary.last_active_at_ms,
+        last_user_prompt_at_ms: runtime.summary.last_user_prompt_at_ms,
         harness_type: runtime.summary.harness_type.clone(),
         lifecycle: runtime.summary.lifecycle,
     };
@@ -8475,11 +8499,17 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     data: image.data_base64,
                 })
                 .collect::<Vec<_>>();
+            let submitted_at = u64::try_from(now_ms()).ok();
             let accepted = connection
                 .client
                 .prompt(text.clone(), image_parts)
                 .await
                 .map_err(client_error_to_rpc)?;
+            if let Some(rt) = inner.fleet.lock().await.sessions.get_mut(&session_key) {
+                rt.summary.last_user_prompt_at_ms =
+                    rt.summary.last_user_prompt_at_ms.max(submitted_at);
+            }
+            inner.emit_sessions_updated().await;
             if !text.trim().is_empty() {
                 let local_project = {
                     let fleet = inner.fleet.lock().await;
@@ -10202,8 +10232,7 @@ async fn register_session(
     runtime: SessionRuntime,
 ) -> Result<SessionSummary, RpcError> {
     let key = runtime.summary.session_key.clone();
-    let summary = runtime.summary.clone();
-    let (reconcile_actions, persist_result) = {
+    let (reconcile_actions, persist_result, summary) = {
         let mut fleet = inner.fleet.lock().await;
         fleet.stopping_sessions.remove(&key);
         fleet.purge_archived_recent_for_key(&key);
@@ -10217,7 +10246,7 @@ async fn register_session(
             .lock()
             .map_err(|_| anyhow::anyhow!("membership store lock poisoned"))
             .and_then(|mut m| m.admit_working(&key));
-        (actions, persist_res)
+        (actions, persist_res, fleet.sessions[&key].summary.clone())
     };
     dispatch_reconcile_actions(inner, reconcile_actions);
     inner.emit_sessions_updated().await;
@@ -12656,40 +12685,42 @@ mod tests {
 
     #[test]
     fn badge_count_counts_waiting_and_unread_deduplicated_per_session() {
-        let make_session = |key: &str, waiting: bool, unread: bool, unread_error: bool| SessionSummary {
-            session_key: key.to_string(),
-            host_id: "local".to_string(),
-            remote_host_label: None,
-            session_id: key.to_string(),
-            project_path: "/tmp/p".to_string(),
-            project_name: "p".to_string(),
-            title: key.to_string(),
-            starred: false,
-            started_at: None,
-            last_active_at_ms: None,
-            latest_fyi: None,
-            harness_type: None,
-            lifecycle: SessionLifecycleState::Live,
-            activity: SessionActivitySummary {
-                turn_in_flight: false,
-                active_job_count: 0,
-                active_service_count: 0,
-                waiting_interrogative: waiting.then(|| WaitingInterrogativeSummary {
-                    id: "q1".to_string(),
-                    kind: InterrogativeKindTag::Permission,
-                    summary: None,
-                }),
-                unread_completion: unread,
-                unread_error,
-                discreet_error: unread_error.then(|| "Turn failed".to_string()),
-                error_domains: pt_bridge::SessionErrorDomains::default(),
-            },
-            warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
-            archive_risk: ArchiveRiskSummary {
-                requires_double_confirm: false,
-                at_risk_items: Vec::new(),
-            },
-        };
+        let make_session =
+            |key: &str, waiting: bool, unread: bool, unread_error: bool| SessionSummary {
+                session_key: key.to_string(),
+                host_id: "local".to_string(),
+                remote_host_label: None,
+                session_id: key.to_string(),
+                project_path: "/tmp/p".to_string(),
+                project_name: "p".to_string(),
+                title: key.to_string(),
+                starred: false,
+                started_at: None,
+                last_active_at_ms: None,
+                last_user_prompt_at_ms: None,
+                latest_fyi: None,
+                harness_type: None,
+                lifecycle: SessionLifecycleState::Live,
+                activity: SessionActivitySummary {
+                    turn_in_flight: false,
+                    active_job_count: 0,
+                    active_service_count: 0,
+                    waiting_interrogative: waiting.then(|| WaitingInterrogativeSummary {
+                        id: "q1".to_string(),
+                        kind: InterrogativeKindTag::Permission,
+                        summary: None,
+                    }),
+                    unread_completion: unread,
+                    unread_error,
+                    discreet_error: unread_error.then(|| "Turn failed".to_string()),
+                    error_domains: pt_bridge::SessionErrorDomains::default(),
+                },
+                warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
+                archive_risk: ArchiveRiskSummary {
+                    requires_double_confirm: false,
+                    at_risk_items: Vec::new(),
+                },
+            };
 
         let mut viewed_error = make_session("local:viewed-err", false, false, false);
         viewed_error.activity.discreet_error = Some("Already viewed failure".to_string());
@@ -12737,6 +12768,7 @@ mod tests {
             starred: false,
             started_at: Some("2026-12-20T10:00:00Z".to_string()),
             last_active_at_ms: Some(1_797_760_800_000),
+            last_user_prompt_at_ms: None,
             latest_fyi: None,
             harness_type: None,
             lifecycle: SessionLifecycleState::Live,
@@ -12773,6 +12805,7 @@ mod tests {
             },
         });
         summary.activity = machine.summary(0, 0, None);
+        summary.last_user_prompt_at_ms = Some(500);
         summary.last_active_at_ms = Some(1_797_760_900_000);
         assert!(update_runtime_summary(&core.inner, "local:err-1", summary.clone()).await);
         core.inner.emit_sessions_updated().await;
@@ -12897,11 +12930,13 @@ mod tests {
         // Older last_active_at_ms does not regress the stored max timestamp.
         let mut older = second_failure;
         older.activity = machine.summary(0, 0, None);
+        older.last_user_prompt_at_ms = Some(100);
         older.last_active_at_ms = Some(1_797_760_100_000);
         assert!(!update_runtime_summary(&core.inner, "local:err-1", older).await);
         {
             let fleet = core.inner.fleet.lock().await;
             let rt = fleet.sessions.get("local:err-1").expect("runtime");
+            assert_eq!(rt.summary.last_user_prompt_at_ms, Some(500));
             assert_eq!(rt.summary.last_active_at_ms, Some(1_797_761_000_000));
         }
 
@@ -12949,6 +12984,7 @@ mod tests {
                 starred: false,
                 started_at: None,
                 last_active_at_ms: None,
+                last_user_prompt_at_ms: None,
                 latest_fyi: None,
                 harness_type: None,
                 lifecycle: SessionLifecycleState::Live,
@@ -12983,6 +13019,7 @@ mod tests {
                 starred: false,
                 started_at: None,
                 last_active_at_ms: None,
+                last_user_prompt_at_ms: None,
                 latest_fyi: None,
                 harness_type: None,
                 lifecycle: SessionLifecycleState::Live,
@@ -13589,6 +13626,7 @@ mod tests {
                 starred: false,
                 started_at: None,
                 last_active_at_ms: None,
+                last_user_prompt_at_ms: None,
                 latest_fyi: None,
                 harness_type: None,
                 lifecycle: SessionLifecycleState::Live,
@@ -14903,6 +14941,7 @@ mod tests {
                     project_name: "repo".to_string(),
                     started_at: None,
                     last_active_at_ms: None,
+                    last_user_prompt_at_ms: None,
                     harness_type: None,
                     lifecycle: SessionLifecycleState::Live,
                 },
@@ -18366,6 +18405,29 @@ mod tests {
             history_tail,
             last_active_at_ms,
         );
+    }
+
+    #[test]
+    fn history_scan_uses_prompt_time_and_ignores_later_outcomes() {
+        let mut tracker = BackgroundTracker::default();
+        let mut last_active = None;
+        let tail = make_history_tail(
+            vec![
+                user_history_item(0, "t1"),
+                outcome_history_item(1, "t1", "completed"),
+            ],
+            2,
+        );
+        poll_step(
+            &mut tracker,
+            &make_polled_sync("c1", None, 2),
+            &make_polled_state(false, Value::Null),
+            Some(Ok(&tail)),
+            &mut last_active,
+        );
+        let prompt = pt_client::parse_rfc3339_ms("2026-12-20T12:00:00Z").unwrap() as u64;
+        assert_eq!(tracker.last_user_prompt_at_ms, Some(prompt));
+        assert_eq!(last_active, Some(prompt + 2000));
     }
 
     #[test]
@@ -22626,6 +22688,7 @@ mod tests {
             starred: false,
             started_at: None,
             last_active_at_ms: None,
+            last_user_prompt_at_ms: None,
             latest_fyi: None,
             harness_type: None,
             lifecycle: SessionLifecycleState::Live,

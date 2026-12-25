@@ -1353,15 +1353,22 @@ impl ClientStore {
         if let Some(recent_projects) = partial.recent_projects {
             preferences.recent_projects = recent_projects;
         }
-        if let Some(pinned_projects) = partial.pinned_projects {
+        for (incoming, target) in [
+            (partial.pinned_projects, &mut preferences.pinned_projects),
+            (
+                partial.pinned_session_order,
+                &mut preferences.pinned_session_order,
+            ),
+        ] {
+            let Some(ids) = incoming else { continue };
             let mut cleaned = Vec::new();
-            for project in pinned_projects {
-                let trimmed = project.trim();
+            for id in ids {
+                let trimmed = id.trim();
                 if !trimmed.is_empty() && !cleaned.iter().any(|existing| existing == trimmed) {
                     cleaned.push(trimmed.to_string());
                 }
             }
-            preferences.pinned_projects = cleaned;
+            *target = cleaned;
         }
         if let Some(font_size_px) = partial.font_size_px {
             preferences.font_size_px = Some(font_size_px.clamp(12, 24));
@@ -1925,7 +1932,7 @@ mod tests {
     }
 
     #[test]
-    fn client_store_persists_pinned_projects_and_loads_legacy_without_field() {
+    fn client_store_persists_pin_orders_and_loads_legacy_without_fields() {
         let dir = std::env::temp_dir().join(format!(
             "pt-store-pinned-{}",
             uuid::Uuid::new_v4().simple()
@@ -1945,9 +1952,11 @@ mod tests {
 
         let mut store = ClientStore::load(&dir).expect("load legacy store without pinned_projects");
         assert!(store.snapshot().preferences.pinned_projects.is_empty());
+        assert!(store.snapshot().preferences.pinned_session_order.is_empty());
 
         store
             .save_preferences(PartialClientPreferences {
+                pinned_session_order: Some(vec![" b ".into(), "".into(), "a".into(), "b".into()]),
                 pinned_projects: Some(vec![
                     "local:/tmp/beta".to_string(),
                     " local:/tmp/alpha ".to_string(),
@@ -1960,6 +1969,10 @@ mod tests {
 
         let reloaded = ClientStore::load(&dir).expect("reload store with pinned_projects");
         assert_eq!(
+            reloaded.snapshot().preferences.pinned_session_order,
+            ["b", "a"]
+        );
+        assert_eq!(
             reloaded.snapshot().preferences.pinned_projects,
             vec!["local:/tmp/beta", "local:/tmp/alpha"]
         );
@@ -1967,12 +1980,18 @@ mod tests {
         let mut store2 = reloaded;
         store2
             .save_preferences(PartialClientPreferences {
+                pinned_session_order: Some(vec![]),
                 pinned_projects: Some(vec![]),
                 ..PartialClientPreferences::default()
             })
             .expect("clear pinned_projects");
         let cleared = ClientStore::load(&dir).expect("reload cleared store");
         assert!(cleared.snapshot().preferences.pinned_projects.is_empty());
+        assert!(cleared
+            .snapshot()
+            .preferences
+            .pinned_session_order
+            .is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

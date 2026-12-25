@@ -125,6 +125,7 @@ export interface SessionSummary {
   title: string;
   starred: boolean;
   started_at?: string | null;
+  last_user_prompt_at_ms?: number | null;
   last_active_at_ms?: number | null;
   latest_fyi?: string | null;
   harness_type?: string | null;
@@ -765,6 +766,7 @@ export interface ClientStoreSnapshot {
     }>;
     project_roots?: string[];
     recent_projects?: RecentProjectEntry[];
+    pinned_session_order?: string[];
     pinned_projects?: string[];
     font_size_px?: number;
     notifications_turn_mode?: NotificationTurnMode;

@@ -94,6 +94,9 @@ export function demo(): Client {
   const [starredIds, setStarredIds] = createSignal(
     local<string[]>("demo-starred", []),
   );
+  const [sessionOrder, setSessionOrder] = createSignal(
+    local<string[]>("demo-pinned-session-order", []),
+  );
   const [pinnedProjects, setPinnedProjectsSignal] = createSignal(
     local<string[]>("demo-pinned-projects", []),
   );
@@ -119,6 +122,11 @@ export function demo(): Client {
       rows()
         .filter((x) => !hidden().includes(x.id))
         .map((x) => ({ ...x, starred: starredIds().includes(x.id) })),
+    pinnedSessionOrder: sessionOrder,
+    setPinnedSessionOrder: async (ids) => {
+      setSessionOrder(ids);
+      persist("demo-pinned-session-order", ids);
+    },
     pinnedProjects: () => pinnedProjects(),
     setPinnedProjects: async (projects) => {
       setPinnedProjectsSignal(projects);

@@ -153,7 +153,7 @@ test("switch session via fuzzy search and persist shortcut", async ({
   page: p,
 }) => {
   await p.keyboard.press("Meta+KeyK");
-  await p.getByRole("combobox", { name: "Search" }).fill("rcvy");
+  await p.getByRole("combobox", { name: "Search" }).fill("ssnrcvy");
   await p.keyboard.press("Enter");
   await expect(p.locator(".session.chosen")).toContainText("Session recovery");
   await p.getByTitle("Settings").click();
@@ -765,6 +765,8 @@ test("Alt+ArrowLeft/Right route through back/forward command handlers and respec
 
   await p.keyboard.press("Alt+ArrowLeft");
   await expect(p.locator(".session.chosen")).not.toContainText("Linux runner");
+  // Switching sessions can refocus the composer. Exercise Forward outside it too.
+  await p.locator(".session.chosen button.fill").focus();
   await p.keyboard.press("Alt+ArrowRight");
   await expect(p.locator(".session.chosen")).toContainText("Linux runner");
 });
@@ -1283,6 +1285,7 @@ test("Round-3: 2-column Settings (swatches, pill Switch, Shortcuts search/unbind
   const sessionMenu = p.locator("[data-session-context-menu]");
   await expect(sessionMenu).toBeVisible();
   await expect(sessionMenu.locator("[data-ctx-archive]")).toHaveClass(/danger/);
+  await expect(sessionMenu.locator('[role="menuitem"]:focus')).toHaveCount(1);
   await p.keyboard.press("End");
   await expect(sessionMenu.locator("[data-ctx-archive]")).toBeFocused();
   await p.keyboard.press("Home");
@@ -1390,6 +1393,7 @@ test("boot skeleton, session skeleton, upgraded 0-session fallback, and single h
               sessions,
               archived_recent: [],
               slash_commands: [],
+              client_store: { preferences: { ssh_hosts: [{ alias: "mini" }] } },
               hosts,
             },
           },

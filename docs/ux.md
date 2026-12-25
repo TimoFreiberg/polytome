@@ -34,7 +34,11 @@ Back and Forward traverse visit history. Previous and next use stable sidebar or
 
 ## Sidebar and archive
 
-Group by project with remote host labels where useful. Support pinning projects and conversations, and temporary activity filters (`Waiting`, `Running`, `Unread`, `Failed`). Keep rows stable as activity changes. Indicate waiting, running, unread completion, failure, and disconnection without relying on color alone.
+Group by project and label remote hosts. Keep pinned projects at the top in drag order, even when empty. List the remaining projects alphabetically while they have active, unsnoozed conversations. Open an empty project from the project chooser (⌘P).
+
+Within a project, keep starred conversations first. New stars go to the top. Drag stars to reorder them within that project. Show drafts next, newest first, then sort conversations by **Last prompt**, newest first. Use the session start time until the first prompt. Sending a prompt moves the conversation up. Viewing, renaming, and agent replies leave it in place.
+
+Support temporary activity filters (`Waiting`, `Running`, `Unread`, `Failed`). Keep rows stable as activity changes. Indicate waiting, running, unread completion, failure, and disconnection without relying on color alone.
 
 Archive stops the daemon (and terminates any session-owned local terminals) and removes the session from the working set. Retain history and drafts. No hide-and-keep-running action. Bind a shortcut to the active session and provide a sidebar row action on hover or keyboard focus. Keep Archive separate from session navigation.
 - For an idle session with no jobs or services, stop immediately. For an active turn, interview, job, or service, show a brief inline warning naming the work at risk. Repeat the same shortcut or click the confirmation before it expires. Enforce a short minimum interval before accepting a second click or shortcut press. Require a separate press, ignore autorepeat, and disarm on Escape, session change, or loss of focus.
