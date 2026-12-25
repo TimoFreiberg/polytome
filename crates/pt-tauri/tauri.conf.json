@@ -41,7 +41,7 @@
       "endpoints": [
         "https://github.com/TimoFreiberg/polytome/releases/latest/download/latest.json"
       ],
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IHBvbHl0b21lIHBsYWNlaG9sZGVyIHB1YmtleQpSV1FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY3NTE3QzlFMkRFMEJBNDUKUldSRnV1QXRubnhSOXp2YkFVaFJJLzVuU0pvTmgrVExhMzUraW52eUNvTHhPa0RiQjBzOCtZQ0YK",
       "requireSignedVersion": true
     }
   }

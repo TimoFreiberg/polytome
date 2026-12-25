@@ -1,18 +1,26 @@
 # Releasing Polytome for macOS
 
-Polytome ships deliberate macOS arm64 releases via GitHub Actions (`.github/workflows/release.yml`) with an in-app Rust-only updater (`tauri-plugin-updater`).
+Polytome ships deliberate macOS arm64 releases via GitHub Actions (`.github/workflows/release.yml`) with an in-app Rust-only updater (`tauri-plugin-updater`) plus a mandatory post-quantum FIPS 204 **ML-DSA-65** co-signature verified by `pt-tauri` before any update bundle is staged or installed.
 
 ## One-time setup
 
-### 1. Generate the Ed25519 updater signing keypair
+### 1. Generate the updater signing keypairs (ML-DSA-65 + Tauri minisign)
+
+Generate the FIPS 204 ML-DSA-65 keypair (required co-signature verified before install):
+
+```bash
+cargo run --release -p pt-tauri --bin pt-mldsa-signer -- keygen ~/.polytome-mldsa65.seed crates/pt-tauri/ml-dsa-65.pub
+```
+
+Generate the Tauri minisign keypair (required by `tauri-plugin-updater` for manifest/archive transport):
 
 ```bash
 npx --yes @tauri-apps/cli@2 signer generate -w ~/.polytome-updater.key
 ```
 
 1. Enter a strong passphrase when prompted.
-2. Back up `~/.polytome-updater.key` and its passphrase in 1Password, then remove the local private key file once stored in GitHub Actions secrets.
-3. Copy the contents of `~/.polytome-updater.key.pub` into `plugins.updater.pubkey` in `crates/pt-tauri/tauri.conf.json` and commit the public key.
+2. Back up `~/.polytome-mldsa65.seed`, `~/.polytome-updater.key`, and its passphrase in 1Password, then remove the local private key files once stored in GitHub Actions secrets.
+3. Commit `crates/pt-tauri/ml-dsa-65.pub` and copy `~/.polytome-updater.key.pub` into `plugins.updater.pubkey` in `crates/pt-tauri/tauri.conf.json`.
 
 ### 2. Create and trust a self-signed macOS code-signing certificate
 
@@ -42,7 +50,9 @@ In GitHub → **Settings** → **Environments**, create an environment named `re
 | `APPLE_SIGNING_IDENTITY` | Common name of the certificate (e.g. `Polytome Local Signing`) |
 | `TAURI_SIGNING_PRIVATE_KEY` | Contents of `~/.polytome-updater.key` |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Passphrase for the updater private key |
+| `POLYTOME_MLDSA65_SEED_BASE64` | Contents of `~/.polytome-mldsa65.seed` (base64 32-byte FIPS 204 seed) |
 | `TAURI_UPDATER_PUBKEY` *(optional)* | Contents of `~/.polytome-updater.key.pub` to inject at build time instead of relying solely on `crates/pt-tauri/tauri.conf.json` |
+| `POLYTOME_MLDSA65_PUBKEY` *(optional)* | Contents of `crates/pt-tauri/ml-dsa-65.pub` to inject at build time |
 
 ### Release key verification gate
 

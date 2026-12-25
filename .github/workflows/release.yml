@@ -119,9 +119,11 @@ jobs:
           rm -f "$CERT_PATH"
           echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
 
-      - name: Validate updater public key
+      - name: Validate updater public keys (minisign + ML-DSA-65)
         env:
           TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+          POLYTOME_MLDSA65_PUBKEY: ${{ secrets.POLYTOME_MLDSA65_PUBKEY }}
+          POLYTOME_MLDSA65_SEED_BASE64: ${{ secrets.POLYTOME_MLDSA65_SEED_BASE64 }}
         run: |
           python3 - <<'PY'
           import base64, json, os, sys
@@ -163,14 +165,43 @@ jobs:
           if all(b == 0 for b in raw[10:]):
               sys.exit(f"Refusing to release with an all-zero updater public key from {source}.")
 
+          mldsa_override = os.environ.get("POLYTOME_MLDSA65_PUBKEY", "").strip()
+          if mldsa_override:
+              mldsa_pub_b64 = mldsa_override
+              mldsa_source = "POLYTOME_MLDSA65_PUBKEY secret"
+          else:
+              with open("crates/pt-tauri/ml-dsa-65.pub", "r", encoding="utf-8") as f:
+                  mldsa_pub_b64 = f.read().strip()
+              mldsa_source = "crates/pt-tauri/ml-dsa-65.pub"
+
+          if not mldsa_pub_b64:
+              sys.exit(f"ML-DSA-65 public key is empty ({mldsa_source}).")
+          try:
+              mldsa_raw = base64.b64decode(mldsa_pub_b64, validate=True)
+          except Exception as exc:
+              sys.exit(f"ML-DSA-65 public key ({mldsa_source}) is not valid base64: {exc}")
+          if len(mldsa_raw) != 1952 or all(b == 0 for b in mldsa_raw):
+              sys.exit(f"ML-DSA-65 public key ({mldsa_source}) must be a non-zero 1952-byte FIPS 204 verifying key.")
+
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
               env_file.write(f"EFFECTIVE_UPDATER_PUBKEY={pubkey_b64}\n")
+              env_file.write(f"EFFECTIVE_MLDSA65_PUBKEY={mldsa_pub_b64}\n")
               if override:
                   tauri_cfg = json.dumps({"plugins": {"updater": {"pubkey": pubkey_b64}}})
                   env_file.write(f"TAURI_CONFIG={tauri_cfg}\n")
+              if mldsa_override:
+                  env_file.write(f"POLYTOME_MLDSA65_PUBKEY={mldsa_pub_b64}\n")
 
-          print(f"Validated updater public key from {source} (key id: {raw[2:10].hex()}).")
+          print(f"Validated minisign updater public key from {source} (key id: {raw[2:10].hex()}).")
+          print(f"Validated ML-DSA-65 updater public key from {mldsa_source} ({len(mldsa_raw)} bytes).")
           PY
+
+          cargo build --release -p pt-tauri --bin pt-mldsa-signer
+          DERIVED_MLDSA_PUB="$(target/release/pt-mldsa-signer pubkey-from-seed)"
+          if [[ "$DERIVED_MLDSA_PUB" != "$EFFECTIVE_MLDSA65_PUBKEY" ]]; then
+            echo "ERROR: POLYTOME_MLDSA65_SEED_BASE64 does not match the effective ML-DSA-65 public key." >&2
+            exit 1
+          fi
 
       - name: Build and sign Polytome.app
         env:
@@ -181,7 +212,11 @@ jobs:
           ./scripts/build-macos-app.sh
           codesign --verify --deep --strict target/release/bundle/macos/Polytome.app
           if ! grep -Fq "$EFFECTIVE_UPDATER_PUBKEY" target/release/bundle/macos/Polytome.app/Contents/MacOS/pt-tauri; then
-            echo "ERROR: Built Polytome.app binary does not contain the expected updater public key." >&2
+            echo "ERROR: Built Polytome.app binary does not contain the expected minisign updater public key." >&2
+            exit 1
+          fi
+          if ! grep -Fq "$EFFECTIVE_MLDSA65_PUBKEY" target/release/bundle/macos/Polytome.app/Contents/MacOS/pt-tauri; then
+            echo "ERROR: Built Polytome.app binary does not contain the expected ML-DSA-65 public key." >&2
             exit 1
           fi
 
@@ -191,6 +226,7 @@ jobs:
           SHORT_SHA: ${{ steps.version.outputs.short_sha }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          POLYTOME_MLDSA65_SEED_BASE64: ${{ secrets.POLYTOME_MLDSA65_SEED_BASE64 }}
         run: |
           DIST_DIR="$RUNNER_TEMP/release-dist"
           mkdir -p "$DIST_DIR"
@@ -288,14 +324,26 @@ jobs:
           );
           NODE
 
+          target/release/pt-mldsa-signer sign \
+            "$VERSION" \
+            "$DIST_DIR/Polytome.app.tar.gz" \
+            "$DIST_DIR/Polytome.app.tar.gz.mldsa65.sig"
+          target/release/pt-mldsa-signer verify \
+            "$EFFECTIVE_MLDSA65_PUBKEY" \
+            "$VERSION" \
+            "$DIST_DIR/Polytome.app.tar.gz" \
+            "$DIST_DIR/Polytome.app.tar.gz.mldsa65.sig"
+          echo "Verified ML-DSA-65 signature for v$VERSION."
+
           SIG="$(cat "$DIST_DIR/Polytome.app.tar.gz.sig")"
+          MLDSA_SIG="$(cat "$DIST_DIR/Polytome.app.tar.gz.mldsa65.sig")"
           PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/Polytome.app.tar.gz"
 
-          python3 - "$DIST_DIR/latest.json" "$VERSION" "$SHORT_SHA" "$PUB_DATE" "$SIG" "$DOWNLOAD_URL" <<'PY'
+          python3 - "$DIST_DIR/latest.json" "$VERSION" "$SHORT_SHA" "$PUB_DATE" "$SIG" "$MLDSA_SIG" "$DOWNLOAD_URL" <<'PY'
           import json, sys
 
-          out_path, version, sha, pub_date, sig, url = sys.argv[1:7]
+          out_path, version, sha, pub_date, sig, mldsa_sig, url = sys.argv[1:8]
           payload = {
               "version": version,
               "notes": f"Polytome v{version} (commit {sha})",
@@ -303,6 +351,7 @@ jobs:
               "platforms": {
                   "darwin-aarch64": {
                       "signature": sig.strip(),
+                      "ml_dsa_65_signature": mldsa_sig.strip(),
                       "url": url,
                   }
               },
@@ -327,6 +376,7 @@ jobs:
             --notes "Polytome $TAG (commit \`$SHORT_SHA\`)" \
             "$DIST_DIR/Polytome.app.tar.gz" \
             "$DIST_DIR/Polytome.app.tar.gz.sig" \
+            "$DIST_DIR/Polytome.app.tar.gz.mldsa65.sig" \
             "$DIST_DIR/latest.json"
 
           gh release edit "$TAG" --draft=false

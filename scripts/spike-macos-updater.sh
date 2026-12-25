@@ -36,11 +36,19 @@ if [[ "$SIGNING_IDENTITY" == "-" ]]; then
   echo "NOTE: Using ad-hoc codesign (-). Set SPIKE_SIGNING_IDENTITY=\"Polytome Local Signing\" to test TCC survival across a trusted self-signed certificate."
 fi
 
-echo "==> Generating throwaway Ed25519 minisign keypair..."
+echo "==> Generating throwaway Ed25519 minisign + ML-DSA-65 keypairs..."
 KEY_PATH="$WORK_DIR/spike.key"
 npx --yes @tauri-apps/cli@2 signer generate --ci --force -w "$KEY_PATH" >/dev/null
 PUBKEY="$(cat "${KEY_PATH}.pub")"
 PRIVKEY="$(cat "$KEY_PATH")"
+
+CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release -p pt-tauri --bin pt-mldsa-signer >/dev/null
+MLDSA_SIGNER="$TARGET_DIR/release/pt-mldsa-signer"
+MLDSA_SEED_PATH="$WORK_DIR/spike-mldsa65.seed"
+MLDSA_PUB_PATH="$WORK_DIR/spike-mldsa65.pub"
+"$MLDSA_SIGNER" keygen "$MLDSA_SEED_PATH" "$MLDSA_PUB_PATH"
+MLDSA_SEED="$(cat "$MLDSA_SEED_PATH")"
+MLDSA_PUBKEY="$(cat "$MLDSA_PUB_PATH")"
 
 SPIKE_TAURI_CONFIG="$(python3 - "$BUNDLE_ID" "$PORT" "$PUBKEY" <<'PY'
 import json, sys
@@ -69,6 +77,7 @@ APP_BUNDLE_ID="$BUNDLE_ID" \
 APPLE_SIGNING_IDENTITY="$SIGNING_IDENTITY" \
 BUNDLE_OUTPUT_DIR="$V1_OUT" \
 TAURI_CONFIG="$SPIKE_TAURI_CONFIG" \
+POLYTOME_MLDSA65_PUBKEY="$MLDSA_PUBKEY" \
 CARGO_TARGET_DIR="$TARGET_DIR" \
   "$ROOT/scripts/build-macos-app.sh"
 
@@ -83,12 +92,19 @@ TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" \
     --app-version "0.1.1" \
     "$SERVE_DIR/${APP_NAME}.tar.gz" >/dev/null
 
+POLYTOME_MLDSA65_SEED_BASE64="$MLDSA_SEED" \
+  "$MLDSA_SIGNER" sign \
+    "0.1.1" \
+    "$SERVE_DIR/${APP_NAME}.tar.gz" \
+    "$SERVE_DIR/${APP_NAME}.tar.gz.mldsa65.sig"
+
 SIG="$(cat "$SERVE_DIR/${APP_NAME}.tar.gz.sig")"
+MLDSA_SIG="$(cat "$SERVE_DIR/${APP_NAME}.tar.gz.mldsa65.sig")"
 PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-python3 - "$SERVE_DIR/latest.json" "$PUB_DATE" "$SIG" "$PORT" "$APP_NAME" <<'PY'
+python3 - "$SERVE_DIR/latest.json" "$PUB_DATE" "$SIG" "$MLDSA_SIG" "$PORT" "$APP_NAME" <<'PY'
 import json, sys
 
-out_path, pub_date, sig, port, app_name = sys.argv[1:6]
+out_path, pub_date, sig, mldsa_sig, port, app_name = sys.argv[1:7]
 payload = {
     "version": "0.1.1",
     "notes": "Polytome updater local spike v0.1.1",
@@ -96,6 +112,7 @@ payload = {
     "platforms": {
         "darwin-aarch64": {
             "signature": sig.strip(),
+            "ml_dsa_65_signature": mldsa_sig.strip(),
             "url": f"http://127.0.0.1:{port}/{app_name}.tar.gz",
         }
     },
@@ -115,6 +132,7 @@ APP_BUNDLE_ID="$BUNDLE_ID" \
 APPLE_SIGNING_IDENTITY="$SIGNING_IDENTITY" \
 BUNDLE_OUTPUT_DIR="$V0_OUT" \
 TAURI_CONFIG="$SPIKE_TAURI_CONFIG" \
+POLYTOME_MLDSA65_PUBKEY="$MLDSA_PUBKEY" \
 CARGO_TARGET_DIR="$TARGET_DIR" \
   "$ROOT/scripts/build-macos-app.sh"
 

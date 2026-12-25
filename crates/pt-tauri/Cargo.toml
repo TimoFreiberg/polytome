@@ -3,12 +3,24 @@ name="pt-tauri"
 version="0.1.0"
 edition="2021"
 publish=false
+
+[[bin]]
+name="pt-tauri"
+path="src/main.rs"
+
+[[bin]]
+name="pt-mldsa-signer"
+path="src/bin/pt-mldsa-signer.rs"
+
 [dependencies]
 tauri={version="2"}
 tauri-plugin-updater={version="2.14"}
 pt-core={path="../pt-core"}
 serde_json="1"
 tokio={version="1",features=["sync","time"]}
+ml-dsa="0.1.3"
+base64="0.22"
+sha2="0.11"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2="0.6"

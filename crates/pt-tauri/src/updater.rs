@@ -797,6 +797,26 @@ impl<R: tauri::Runtime> UpdaterService<R> {
             }
         };
 
+        // Defense-in-depth post-quantum co-signature check (FIPS 204 ML-DSA-65) over the
+        // exact version and downloaded archive bytes before staging or installing.
+        if let Err(err) = crate::mldsa::verify_update_manifest_and_bytes(
+            crate::mldsa::embedded_mldsa_pubkey_b64(),
+            &update.raw_json,
+            &update.target,
+            &update.version,
+            &bytes,
+        ) {
+            let snap = {
+                let mut guard = self.inner.lock().expect("updater state lock poisoned");
+                guard.pending_update = Some(update);
+                guard
+                    .machine
+                    .fail_install(format!("ML-DSA-65 signature verification failed: {err}"))
+            };
+            (self.emit_state)(snap);
+            return;
+        }
+
         // Stage the downloaded update and notify the renderer so it can block further edits and
         // run a final persistence drain before committing the bundle swap + restart.
         let ready_snap = {

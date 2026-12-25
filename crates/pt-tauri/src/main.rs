@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "macos")]
 mod macos_notifications;
+mod mldsa;
 mod updater;
 
 use pt_core::{
