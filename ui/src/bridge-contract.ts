@@ -330,6 +330,12 @@ export interface UserPromptAttachment {
   text_fallback?: string | null;
 }
 
+export type SystemNoticeKind =
+  | "system_reminder"
+  | "session_lifecycle"
+  | "history_warning"
+  | "unknown_lifecycle";
+
 export type TranscriptItem =
     | {
       kind: "turn";
@@ -363,6 +369,7 @@ export type TranscriptItem =
         | "session_rewound"
         | "goal_update"
         | "system_notice";
+      notice_kind?: SystemNoticeKind | null;
       rewind_target_id?: string | null;
       label: string;
       detail?: unknown;

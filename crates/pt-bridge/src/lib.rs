@@ -777,10 +777,21 @@ pub enum LifecycleMarkerType {
     SystemNotice,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemNoticeKind {
+    SystemReminder,
+    SessionLifecycle,
+    HistoryWarning,
+    UnknownLifecycle,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LifecycleMarkerItem {
     pub id: String,
     pub marker_type: LifecycleMarkerType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_kind: Option<SystemNoticeKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewind_target_id: Option<String>,
     pub label: String,

@@ -16,8 +16,22 @@ const HISTORY_LOSS_NOTICE_KINDS = new Set([
   "history_truncated",
 ]);
 
+/**
+ * Known routine `SessionLifecycleKind` values per Polytoken v0.10.5+ OpenAPI.
+ * Any other `SessionLifecycle.kind` is treated as unknown and surfaced as an
+ * inspectable error in the transcript.
+ */
+const ROUTINE_SESSION_LIFECYCLE_KINDS = new Set(["created"]);
+
 export function singleLine(raw: string): string {
   return raw.replace(/\s*\n+\s*/g, " ⏎ ");
+}
+
+function asPlainRecord(value: unknown): Record<string, unknown> | null {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return null;
 }
 
 /**
@@ -25,13 +39,11 @@ export function singleLine(raw: string): string {
  * `marker_type: "system_notice"` that must stay visible in the main transcript.
  */
 export function isHistoryLossNotice(item: LifecycleMarker): boolean {
+  if (item.notice_kind === "history_warning") return true;
   if (HISTORY_LOSS_NOTICE_IDS.has(item.id)) return true;
-  if (
-    item.detail &&
-    typeof item.detail === "object" &&
-    !Array.isArray(item.detail)
-  ) {
-    const kind = (item.detail as Record<string, unknown>).kind;
+  const rec = asPlainRecord(item.detail);
+  if (rec) {
+    const kind = rec.kind;
     if (typeof kind === "string" && HISTORY_LOSS_NOTICE_KINDS.has(kind)) {
       return true;
     }
@@ -39,19 +51,116 @@ export function isHistoryLossNotice(item: LifecycleMarker): boolean {
   return false;
 }
 
+function isKnownRoutineSessionLifecycle(item: LifecycleMarker): boolean {
+  if (item.notice_kind != null && item.notice_kind !== "session_lifecycle") {
+    return false;
+  }
+  const rec = asPlainRecord(item.detail);
+  if (!rec) return false;
+  if (
+    typeof rec.kind !== "string" ||
+    !ROUTINE_SESSION_LIFECYCLE_KINDS.has(rec.kind)
+  ) {
+    return false;
+  }
+  if (
+    rec.text !== undefined &&
+    rec.text !== null &&
+    typeof rec.text !== "string"
+  ) {
+    return false;
+  }
+  if (
+    rec.session_id !== undefined &&
+    rec.session_id !== null &&
+    typeof rec.session_id !== "string"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isKnownRoutineSystemReminder(item: LifecycleMarker): boolean {
+  if (item.notice_kind != null && item.notice_kind !== "system_reminder") {
+    return false;
+  }
+  const rec = asPlainRecord(item.detail);
+  if (!rec) return false;
+  if (rec.kind !== undefined) return false;
+  if (typeof rec.reason !== "string" || rec.reason.trim().length === 0) {
+    return false;
+  }
+  if (typeof rec.body !== "string") {
+    return false;
+  }
+  if (
+    rec.slug !== undefined &&
+    rec.slug !== null &&
+    typeof rec.slug !== "string"
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /**
- * Routine harness-injected `system_notice` markers (`SystemReminder` and
- * `SessionLifecycle`) that are surfaced in Session Info instead of the main
- * transcript.
+ * Positively allowlists known routine harness-injected `system_notice` markers
+ * (`SystemReminder` and known `SessionLifecycle` kinds) that can be relocated
+ * from the main transcript into Session Info.
+ *
+ * Unknown lifecycle kinds and malformed notice payloads return `false` so they
+ * remain visible in the transcript as inspectable errors.
  */
-export function isRoutineSystemNotice(
+export function isRoutineSystemNotice(item: TranscriptItem): boolean {
+  if (
+    item.kind !== "lifecycle_marker" ||
+    item.marker_type !== "system_notice"
+  ) {
+    return false;
+  }
+  if (isHistoryLossNotice(item)) return false;
+  if (item.notice_kind === "unknown_lifecycle") return false;
+  return (
+    isKnownRoutineSessionLifecycle(item) || isKnownRoutineSystemReminder(item)
+  );
+}
+
+/**
+ * Unrecognized lifecycle kinds or malformed `system_notice` markers that are
+ * neither routine harness notices nor known history-loss warnings.
+ */
+export function isUnexpectedSystemNotice(
   item: TranscriptItem,
-): boolean {
+): item is LifecycleMarker {
   return (
     item.kind === "lifecycle_marker" &&
     item.marker_type === "system_notice" &&
-    !isHistoryLossNotice(item)
+    !isHistoryLossNotice(item) &&
+    !isRoutineSystemNotice(item)
   );
+}
+
+export function formatUnexpectedSystemNoticeLabel(
+  item: LifecycleMarker,
+): string {
+  const trimmed = item.label.trim();
+  if (/^(?:Unrecognized|Malformed|Unexpected)\b/i.test(trimmed)) {
+    return trimmed;
+  }
+  const rec = asPlainRecord(item.detail);
+  if (
+    item.notice_kind === "unknown_lifecycle" ||
+    (rec && typeof rec.kind === "string" && rec.kind.trim().length > 0)
+  ) {
+    const suffix =
+      trimmed || (rec && typeof rec.kind === "string" ? rec.kind.trim() : "");
+    return suffix
+      ? `Unrecognized session lifecycle notice: ${suffix}`
+      : "Unrecognized session lifecycle notice";
+  }
+  return trimmed
+    ? `Malformed system notice: ${trimmed}`
+    : "Malformed system notice";
 }
 
 export interface InjectedContextGroup {

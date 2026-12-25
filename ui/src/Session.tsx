@@ -775,6 +775,7 @@ export function SessionPane(p: {
               <Transcript
                 sessionKey={session_key}
                 items={v().transcript}
+                relocateRoutineNotices
                 subscriptionReady={
                   session_key.startsWith("new:")
                     ? true

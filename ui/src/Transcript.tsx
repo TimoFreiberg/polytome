@@ -70,7 +70,11 @@ import {
 } from "./links";
 import { decorateFencedCodeBlocks, highlightCodeElement } from "./codeHighlight";
 import { mountMermaidBlock } from "./mermaidBlock";
-import { isRoutineSystemNotice } from "./contextNotices";
+import {
+  formatUnexpectedSystemNoticeLabel,
+  isRoutineSystemNotice,
+  isUnexpectedSystemNotice,
+} from "./contextNotices";
 import { NoticeDetail } from "./NoticeDetail";
 import { copyTextWithNotice, formatRelativeTime, writeClipboard } from "./model";
 import {
@@ -3256,6 +3260,13 @@ export function Transcript(p: {
     turnScope?: TurnDiffScope;
   }) => void;
   rewind?: (id: string) => Promise<void>;
+  /**
+   * When true, routine harness-injected `system_notice` markers are omitted
+   * from this transcript because they are surfaced in Session Info. Defaults to
+   * false so standalone transcripts (such as subagent tabs) keep child notices
+   * inspectable.
+   */
+  relocateRoutineNotices?: boolean;
   children?: JSX.Element;
 }) {
   let el!: HTMLDivElement,
@@ -3776,7 +3787,7 @@ export function Transcript(p: {
         map.set(k, { kind: "turn", turn: item, turnIndex });
         fallbackTurnIndex = turnIndex + 1;
       } else if (item.kind === "lifecycle_marker") {
-        if (isRoutineSystemNotice(item)) {
+        if (p.relocateRoutineNotices && isRoutineSystemNotice(item)) {
           // Routine harness-injected system_notice markers are surfaced in
           // Session Info rather than the main transcript.
           continue;
@@ -5267,13 +5278,29 @@ export function Transcript(p: {
 function MarkerEntry(p: { marker: () => Marker; findOpen: () => boolean }) {
   let detailsEl: HTMLDetailsElement | undefined;
   useTemporaryDetailsOpen(() => detailsEl, p.findOpen);
+  const isError = () => isUnexpectedSystemNotice(p.marker());
   return (
-    <details ref={detailsEl}>
+    <details
+      ref={detailsEl}
+      classList={{ "unknown-wire-card": isError(), error: isError() }}
+      data-system-notice-error={isError() ? "true" : undefined}
+    >
       <summary class="tool-summary">
         <ChevronRight class="disclosure" />
-        <span class="summary-text">{p.marker().label}</span>
+        <span class="summary-text">
+          {isError()
+            ? formatUnexpectedSystemNoticeLabel(p.marker())
+            : p.marker().label}
+        </span>
       </summary>
-      <NoticeDetail detail={p.marker().detail} label={p.marker().label} />
+      <Show
+        when={isError()}
+        fallback={
+          <NoticeDetail detail={p.marker().detail} label={p.marker().label} />
+        }
+      >
+        <Json value={p.marker()} />
+      </Show>
     </details>
   );
 }

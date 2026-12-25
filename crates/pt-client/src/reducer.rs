@@ -16,7 +16,7 @@ use pt_bridge::{
     QueuedInputPreview, SessionActivitySummary, SessionAttachedState, SessionCatalogState,
     SessionErrorDomain, SessionHeaderState, SessionKey, SessionLifecycleState,
     SessionReloadStatus, SessionSummary,
-    SessionViewSnapshot, SnapshotReplaceReason, TodoEntry, ToolInvocationDetail,
+    SessionViewSnapshot, SnapshotReplaceReason, SystemNoticeKind, TodoEntry, ToolInvocationDetail,
     ToolInvocationStatus, TranscriptItem, TranscriptTurn, TurnCompletionState,
     TurnContentOrderItem, TurnKindTag, UnknownWireDiagnostic, UserPromptAttachment,
     UserPromptSummary, WaitingInterrogativeSummary, WarmCacheStatus,
@@ -4828,6 +4828,7 @@ impl SessionReducer {
                 let marker = LifecycleMarkerItem {
                     id: format!("marker-{}", item.raw_index),
                     marker_type: LifecycleMarkerType::FacetSwitch,
+                    notice_kind: None,
                     rewind_target_id: item.prompt_id.clone(),
                     label: format!("Facet: {} -> {}", body.from, body.to),
                     detail: Some(serde_json::to_value(body).unwrap_or(serde_json::Value::Null)),
@@ -4838,6 +4839,7 @@ impl SessionReducer {
                 let marker = LifecycleMarkerItem {
                     id: format!("marker-{}", item.raw_index),
                     marker_type: LifecycleMarkerType::ModelSwitch,
+                    notice_kind: None,
                     rewind_target_id: item.prompt_id.clone(),
                     label: format!("Model: {} -> {}", body.from_model, body.to_model),
                     detail: Some(serde_json::to_value(body).unwrap_or(serde_json::Value::Null)),
@@ -4848,6 +4850,7 @@ impl SessionReducer {
                 let marker = LifecycleMarkerItem {
                     id: format!("marker-{}", item.raw_index),
                     marker_type: LifecycleMarkerType::Compaction,
+                    notice_kind: None,
                     rewind_target_id: item.prompt_id.clone(),
                     label: "Context compacted".to_string(),
                     detail: Some(serde_json::json!({
@@ -4861,6 +4864,7 @@ impl SessionReducer {
                 let marker = LifecycleMarkerItem {
                     id: format!("marker-{}", item.raw_index),
                     marker_type: LifecycleMarkerType::ContextCleared,
+                    notice_kind: None,
                     rewind_target_id: item.prompt_id.clone(),
                     label: "Context cleared".to_string(),
                     detail: Some(serde_json::to_value(body).unwrap_or(serde_json::Value::Null)),
@@ -4871,6 +4875,7 @@ impl SessionReducer {
                 let marker = LifecycleMarkerItem {
                     id: format!("marker-{}", item.raw_index),
                     marker_type: LifecycleMarkerType::SystemNotice,
+                    notice_kind: Some(SystemNoticeKind::SystemReminder),
                     rewind_target_id: item.prompt_id.clone(),
                     label: if body.display_name.is_empty() {
                         body.reason.clone()
@@ -4886,15 +4891,29 @@ impl SessionReducer {
                 self.add_marker(marker.id.clone(), marker, emit)
             }
             PublicHistoryBodyV1::SessionLifecycle(body) => {
+                let is_known_routine = is_known_routine_session_lifecycle_kind(&body.kind);
+                let raw_label = body
+                    .text
+                    .clone()
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| body.kind.clone());
+                let label = if is_known_routine {
+                    raw_label
+                } else if raw_label.is_empty() {
+                    "Unrecognized session lifecycle notice".to_string()
+                } else {
+                    format!("Unrecognized session lifecycle notice: {raw_label}")
+                };
                 let marker = LifecycleMarkerItem {
                     id: format!("marker-{}", item.raw_index),
                     marker_type: LifecycleMarkerType::SystemNotice,
+                    notice_kind: Some(if is_known_routine {
+                        SystemNoticeKind::SessionLifecycle
+                    } else {
+                        SystemNoticeKind::UnknownLifecycle
+                    }),
                     rewind_target_id: None,
-                    label: body
-                        .text
-                        .clone()
-                        .filter(|text| !text.is_empty())
-                        .unwrap_or_else(|| body.kind.clone()),
+                    label,
                     detail: Some(serde_json::to_value(body).unwrap_or(serde_json::Value::Null)),
                 };
                 self.add_marker(marker.id.clone(), marker, emit)
@@ -5874,6 +5893,7 @@ impl SessionReducer {
                     let marker = LifecycleMarkerItem {
                         id: format!("rewound-{}-{sequence}", event.rewound_to_index),
                         marker_type: LifecycleMarkerType::SessionRewound,
+                        notice_kind: None,
                         rewind_target_id: event.rewound_to_prompt_id.clone(),
                         label: "Session rewound".to_string(),
                         detail: Some(serde_json::json!({
@@ -6360,6 +6380,15 @@ impl SessionReducer {
     }
 }
 
+/// Known routine `SessionLifecycleKind` values in Polytoken v0.10.5+.
+/// Any other `SessionLifecycle.kind` is flagged as `SystemNoticeKind::UnknownLifecycle`
+/// so the UI surfaces it as an inspectable error rather than hiding it as routine context.
+const KNOWN_ROUTINE_SESSION_LIFECYCLE_KINDS: &[&str] = &["created"];
+
+fn is_known_routine_session_lifecycle_kind(kind: &str) -> bool {
+    KNOWN_ROUTINE_SESSION_LIFECYCLE_KINDS.contains(&kind)
+}
+
 fn build_history_evicted_marker(
     evicted_turns: usize,
     max_retained_turns: usize,
@@ -6368,6 +6397,7 @@ fn build_history_evicted_marker(
     LifecycleMarkerItem {
         id: "history-evicted".to_string(),
         marker_type: LifecycleMarkerType::SystemNotice,
+        notice_kind: Some(SystemNoticeKind::HistoryWarning),
         rewind_target_id: None,
         label: format!(
             "Older history evicted ({evicted_turns} turn{plural} omitted to stay within memory limit of {max_retained_turns})"
@@ -6394,6 +6424,7 @@ fn build_history_truncated_marker(trunc: &BaselineHistoryTruncation) -> Lifecycl
     LifecycleMarkerItem {
         id: "history-truncated".to_string(),
         marker_type: LifecycleMarkerType::SystemNotice,
+        notice_kind: Some(SystemNoticeKind::HistoryWarning),
         rewind_target_id: None,
         label,
         detail: Some(serde_json::json!({
@@ -11701,5 +11732,110 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_notice_markers_classify_known_routine_vs_unknown_lifecycle_and_history_warnings() {
+        let mut reducer = SessionReducer::new(SessionMetadata::local("notice-cls", "/tmp/proj"));
+        let mut baseline = make_idle_baseline(0, serde_json::Value::Null);
+        baseline.history_items = vec![
+            PublicHistoryItemV1 {
+                raw_index: 0,
+                lineage: "main".to_string(),
+                prompt_id: None,
+                emitted_at: None,
+                attribution: subagent_attribution("system"),
+                body: PublicHistoryBodyV1::SessionLifecycle(
+                    pt_wire::PublicSessionLifecycleBodyV1 {
+                        kind: "created".to_string(),
+                        text: None,
+                        session_id: Some("notice-cls".to_string()),
+                        unknown_fields: BTreeMap::new(),
+                    },
+                ),
+                unknown_fields: BTreeMap::new(),
+            },
+            PublicHistoryItemV1 {
+                raw_index: 1,
+                lineage: "main".to_string(),
+                prompt_id: None,
+                emitted_at: None,
+                attribution: subagent_attribution("system"),
+                body: PublicHistoryBodyV1::SystemReminder(
+                    pt_wire::PublicSystemReminderBodyV1 {
+                        slug: Some("git-status".to_string()),
+                        reason: "git_status".to_string(),
+                        display_name: "Repository status".to_string(),
+                        body: pt_wire::PublicBoundedTextV1 {
+                            text: "Branch: main".to_string(),
+                            truncated: false,
+                            handle: None,
+                            unknown_fields: BTreeMap::new(),
+                        },
+                        unknown_fields: BTreeMap::new(),
+                    },
+                ),
+                unknown_fields: BTreeMap::new(),
+            },
+            PublicHistoryItemV1 {
+                raw_index: 2,
+                lineage: "main".to_string(),
+                prompt_id: None,
+                emitted_at: None,
+                attribution: subagent_attribution("system"),
+                body: PublicHistoryBodyV1::SessionLifecycle(
+                    pt_wire::PublicSessionLifecycleBodyV1 {
+                        kind: "migrated_v2".to_string(),
+                        text: Some("Session migrated".to_string()),
+                        session_id: Some("notice-cls".to_string()),
+                        unknown_fields: BTreeMap::new(),
+                    },
+                ),
+                unknown_fields: BTreeMap::new(),
+            },
+        ];
+        baseline.history_truncation = Some(BaselineHistoryTruncation {
+            loaded_items: 3,
+            total_items: Some(10),
+            max_pages: 1,
+            continuation_token: "tok-1".to_string(),
+        });
+        reducer.replace_baseline(baseline, SnapshotReplaceReason::Initial);
+
+        let snap = reducer.snapshot();
+        let markers: Vec<&LifecycleMarkerItem> = snap
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::LifecycleMarker(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+
+        let created = markers.iter().find(|m| m.id == "marker-0").expect("created");
+        assert_eq!(created.marker_type, LifecycleMarkerType::SystemNotice);
+        assert_eq!(created.notice_kind, Some(SystemNoticeKind::SessionLifecycle));
+        assert_eq!(created.label, "created");
+
+        let reminder = markers.iter().find(|m| m.id == "marker-1").expect("reminder");
+        assert_eq!(reminder.marker_type, LifecycleMarkerType::SystemNotice);
+        assert_eq!(reminder.notice_kind, Some(SystemNoticeKind::SystemReminder));
+        assert_eq!(reminder.label, "Repository status");
+
+        let unknown = markers.iter().find(|m| m.id == "marker-2").expect("unknown");
+        assert_eq!(unknown.marker_type, LifecycleMarkerType::SystemNotice);
+        assert_eq!(unknown.notice_kind, Some(SystemNoticeKind::UnknownLifecycle));
+        assert!(unknown.label.contains("Unrecognized session lifecycle notice"));
+        assert!(unknown.label.contains("Session migrated"));
+        let detail = unknown.detail.as_ref().expect("unknown detail");
+        assert_eq!(detail["kind"], "migrated_v2");
+        assert_eq!(detail["text"], "Session migrated");
+
+        let truncated = markers
+            .iter()
+            .find(|m| m.id == "history-truncated")
+            .expect("truncated");
+        assert_eq!(truncated.marker_type, LifecycleMarkerType::SystemNotice);
+        assert_eq!(truncated.notice_kind, Some(SystemNoticeKind::HistoryWarning));
     }
 }

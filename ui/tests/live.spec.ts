@@ -443,6 +443,21 @@ test("routine system_notice markers move out of transcript into Session Info whi
     },
     {
       kind: "lifecycle_marker",
+      id: "m-unknown-lifecycle",
+      marker_type: "system_notice",
+      notice_kind: "unknown_lifecycle",
+      label: "Unrecognized session lifecycle notice: migrated_v2",
+      detail: { kind: "migrated_v2", text: "Session migrated", origin: "future-daemon" },
+    },
+    {
+      kind: "lifecycle_marker",
+      id: "m-malformed-notice",
+      marker_type: "system_notice",
+      label: "Broken reminder",
+      detail: { unexpected_payload: "keep-visible" },
+    },
+    {
+      kind: "lifecycle_marker",
       id: "m-compact",
       marker_type: "compaction",
       label: "Context compacted",
@@ -473,6 +488,23 @@ test("routine system_notice markers move out of transcript into Session Info whi
   await expect(p.getByText(/Older history evicted/)).toBeVisible();
   await expect(p.getByText(/History truncated after 100 of 140/)).toBeVisible();
 
+  // Unrecognized lifecycle kinds and malformed notice details remain visible as inspectable error cards.
+  const errorCards = p.locator('[data-system-notice-error="true"]');
+  await expect(errorCards).toHaveCount(2);
+  const unknownLifecycleCard = errorCards.filter({
+    hasText: "Unrecognized session lifecycle notice: migrated_v2",
+  });
+  await expect(unknownLifecycleCard).toBeVisible();
+  await unknownLifecycleCard.locator("> summary").click();
+  await expect(unknownLifecycleCard).toContainText('"origin": "future-daemon"');
+
+  const malformedNoticeCard = errorCards.filter({
+    hasText: "Malformed system notice: Broken reminder",
+  });
+  await expect(malformedNoticeCard).toBeVisible();
+  await malformedNoticeCard.locator("> summary").click();
+  await expect(malformedNoticeCard).toContainText('"unexpected_payload": "keep-visible"');
+
   // Routine system_notice markers do not appear in the transcript.
   await expect(p.getByText("Resumed from a different directory")).toHaveCount(0);
   await expect(p.getByText("File reference: bin/update")).toHaveCount(0);
@@ -499,7 +531,7 @@ test("routine system_notice markers move out of transcript into Session Info whi
   await expect(infoPane).toBeVisible();
   const injectedSection = infoPane.locator('[data-si-section="injected-context"]');
   await expect(injectedSection).toBeVisible();
-  // Collapsed by default with count badge matching only routine notices (4, excluding history-evicted/truncated).
+  // Collapsed by default with count badge matching only routine notices (4, excluding history-evicted/truncated and error notices).
   await expect(injectedSection).not.toHaveAttribute("open", "");
   await expect(
     injectedSection.locator("[data-si-injected-context-count]"),
@@ -544,6 +576,102 @@ test("routine system_notice markers move out of transcript into Session Info whi
       hasText: "Session project root: /Users/timo/dotfiles",
     }),
   ).toBeVisible();
+});
+
+test("subagent pane keeps child-only routine notices inspectable while parent transcript relocates its own", async ({
+  page: p,
+}) => {
+  const subagentJob = {
+    handle: "sub-ctx",
+    job_kind: "subagent",
+    status: "completed",
+    label: "Child worker",
+    command_or_model: "claude-sonnet",
+  };
+  const parentView = {
+    ...view,
+    transcript: [
+      {
+        kind: "lifecycle_marker",
+        id: "parent-created",
+        marker_type: "system_notice",
+        notice_kind: "session_lifecycle",
+        label: "created",
+        detail: { kind: "created", session_id: "parent-a" },
+      },
+      turn,
+    ],
+    attached: {
+      ...view.attached,
+      jobs: [subagentJob],
+    },
+  };
+  const childItems = [
+    {
+      kind: "lifecycle_marker",
+      id: "child-created",
+      marker_type: "system_notice",
+      notice_kind: "session_lifecycle",
+      label: "Child session created",
+      detail: { kind: "created", session_id: "sub-ctx-session" },
+    },
+    {
+      kind: "turn",
+      turn_id: "sub-t1",
+      turn_index: 0,
+      user_prompt: { text: "Inspect child work" },
+      pre_answer_prose: [],
+      activity_groups: [],
+      final_answer_markdown: "Child task complete.",
+      completion: { state: "completed_collapsed", duration_ms: 400 },
+    },
+  ];
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [session],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        };
+      } else if (req.type === "subscribe_session") {
+        data = parentView;
+      } else if (req.type === "get_subagent_history") {
+        data = {
+          handle: req.handle,
+          status: "completed",
+          offset: 0,
+          message_count: childItems.length,
+          truncated: false,
+          cumulative: false,
+          unchanged: false,
+          items: childItems,
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  // Parent transcript relocates its own routine notice.
+  await expect(p.locator(".session-main").getByText("created", { exact: true })).toHaveCount(0);
+
+  // Open the subagent pane from the Overview popover's Finished jobs section.
+  await p.getByText("Finished (1)").click();
+  await p.getByRole("button", { name: /Child worker/ }).click();
+  const subPane = p.locator('[data-job-pane="sub-ctx"]');
+  await expect(subPane).toBeVisible();
+  await expect(subPane).toContainText("Child task complete.");
+
+  // Child-only routine notice stays visible and expandable inside the subagent pane.
+  const childNotice = subPane.locator("details", { hasText: "Child session created" });
+  await expect(childNotice).toBeVisible();
+  await childNotice.locator("> summary").click();
+  await expect(childNotice).toContainText("sub-ctx-session");
 });
 
 test("composer omits cancel checkbox, Escape cancels active turn, and ArrowUp/ArrowDown cycles prompt history without clobbering persisted draft", async ({
