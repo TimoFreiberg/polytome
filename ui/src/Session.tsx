@@ -968,6 +968,7 @@ export function SessionPane(p: {
                         <span
                           class="empty-session-host"
                           data-remote={landingMeta().isRemote ? "true" : undefined}
+                          title={landingMeta().hostLabel}
                         >
                           {landingMeta().hostLabel}
                         </span>

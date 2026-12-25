@@ -3729,6 +3729,11 @@ test("OverviewPopover shifts .empty-session-landing into the left column without
     "/Users/timo/src/polytome/.workspaces/very-long-unbroken-workspace-identifier-for-empty-landing-overview-shift-regression-test/crates/pt-bridge";
   const longProjectName =
     "very-long-unbroken-project-name-for-empty-landing-overview-shift-regression-test";
+  const remoteProjectName =
+    "verylongunbrokenprojectidentifierwithoutspacesorhyphensforemptylandingtest";
+  const remoteProjectPath = `/srv/workspaces/${remoteProjectName}`;
+  const remoteHostLabel =
+    "verylongunbrokenremotehostnameforemptylandingoverviewshift.internal.example.com";
 
   const session = {
     session_key: "local:empty-landing-overview-shift",
@@ -3744,6 +3749,20 @@ test("OverviewPopover shifts .empty-session-landing into the left column without
     archive_risk: { requires_double_confirm: false, at_risk_items: [] },
     warm_cache: { state: "unknown_or_cold" },
   };
+  const remoteSession = {
+    session_key: "ssh:long-remote:empty-landing-remote",
+    host_id: "ssh:long-remote",
+    remote_host_label: remoteHostLabel,
+    session_id: "empty-landing-remote",
+    title: "Empty Landing Remote",
+    project_path: remoteProjectPath,
+    project_name: remoteProjectName,
+    starred: false,
+    lifecycle: "live",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+  };
 
   await p.routeWebSocket("**/api/bridge*", (ws) => {
     ws.onMessage((raw) => {
@@ -3753,7 +3772,7 @@ test("OverviewPopover shifts .empty-session-landing into the left column without
       let data: unknown = { applied: true };
       if (req.type === "get_bootstrap") {
         data = {
-          sessions: [session],
+          sessions: [session, remoteSession],
           archived_recent: [],
           slash_commands: [],
           hosts: [],
@@ -3767,17 +3786,18 @@ test("OverviewPopover shifts .empty-session-landing into the left column without
           },
         };
       } else if (req.type === "subscribe_session") {
+        const isRemote = req.session_key === remoteSession.session_key;
         data = {
           session_key: req.session_key,
           daemon_epoch: "epoch-1",
           cursor: "1",
           has_older_history: false,
           header: {
-            title: "Empty Landing Shift",
+            title: isRemote ? remoteSession.title : session.title,
             title_is_manual: false,
             starred: false,
-            cwd: longProjectPath,
-            project_cwd: longProjectPath,
+            cwd: isRemote ? remoteProjectPath : longProjectPath,
+            project_cwd: isRemote ? remoteProjectPath : longProjectPath,
             active_facet: "execute",
             active_model: "Model",
             model_options: {},
@@ -3904,6 +3924,73 @@ test("OverviewPopover shifts .empty-session-landing into the left column without
   expect(landingAt880!.x + landingAt880!.width).toBeLessThanOrEqual(overviewAt880!.x);
   expect(badgeAt880!.x + badgeAt880!.width).toBeLessThanOrEqual(overviewAt880!.x);
   expect(pathAt880!.x + pathAt880!.width).toBeLessThanOrEqual(overviewAt880!.x);
+
+  // Switch to a non-draft remote session with both a long SSH host label and a
+  // genuinely unbroken project name (no hyphens/spaces) at the 880px boundary.
+  await p.locator(".session", { hasText: "Empty Landing Remote" }).click();
+  const projectEl = landing.locator(".empty-session-project");
+  const hostEl = landing.locator(".empty-session-host");
+  await expect(projectEl).toHaveText(remoteProjectName);
+  await expect(hostEl).toBeVisible();
+  await expect(hostEl).toHaveAttribute("data-remote", "true");
+  await expect(hostEl).toHaveAttribute("title", `SSH · ${remoteHostLabel}`);
+
+  if (!(await popover.isVisible())) {
+    await p.locator("[data-overview-trigger]").click();
+  }
+  await expect(popover).toBeVisible();
+  await expect(stage).toHaveClass(/has-overview-open/);
+  await expect
+    .poll(async () => Math.round((await stage.boundingBox())?.width ?? 0))
+    .toBe(880);
+
+  const remoteOverview = await popover.boundingBox();
+  const remoteLanding = await landing.boundingBox();
+  const remoteBadge = await badge.boundingBox();
+  const remoteProject = await projectEl.boundingBox();
+  const remoteHost = await hostEl.boundingBox();
+  const remotePath = await pathEl.boundingBox();
+
+  expect(remoteOverview).not.toBeNull();
+  expect(remoteLanding).not.toBeNull();
+  expect(remoteBadge).not.toBeNull();
+  expect(remoteProject).not.toBeNull();
+  expect(remoteHost).not.toBeNull();
+  expect(remotePath).not.toBeNull();
+
+  const remoteOverflow = await p.evaluate(() => {
+    const landingEl = document.querySelector("[data-empty-session-landing]") as HTMLElement;
+    const badgeEl = landingEl.querySelector(".empty-session-badge") as HTMLElement;
+    const projectNode = landingEl.querySelector(".empty-session-project") as HTMLElement;
+    return {
+      landingOverflow: landingEl.scrollWidth - landingEl.clientWidth,
+      badgeOverflow: badgeEl.scrollWidth - badgeEl.clientWidth,
+      projectOverflow: projectNode.scrollWidth - projectNode.clientWidth,
+    };
+  });
+
+  expect(remoteOverflow.landingOverflow).toBeLessThanOrEqual(1);
+  expect(remoteOverflow.badgeOverflow).toBeLessThanOrEqual(1);
+  expect(remoteOverflow.projectOverflow).toBeLessThanOrEqual(1);
+
+  const landingLeft = remoteLanding!.x;
+  const landingRight = remoteLanding!.x + remoteLanding!.width;
+  expect(remoteBadge!.x).toBeGreaterThanOrEqual(landingLeft - 1);
+  expect(remoteBadge!.x + remoteBadge!.width).toBeLessThanOrEqual(landingRight + 1);
+  expect(remoteProject!.x).toBeGreaterThanOrEqual(landingLeft - 1);
+  expect(remoteProject!.x + remoteProject!.width).toBeLessThanOrEqual(landingRight + 1);
+  expect(remoteHost!.x).toBeGreaterThanOrEqual(landingLeft - 1);
+  expect(remoteHost!.x + remoteHost!.width).toBeLessThanOrEqual(landingRight + 1);
+
+  // Project keeps readable horizontal room instead of being squeezed by the host pill.
+  expect(remoteProject!.width).toBeGreaterThanOrEqual(150);
+
+  // Zero overlap against .overview-popover.
+  expect(landingRight).toBeLessThanOrEqual(remoteOverview!.x);
+  expect(remoteBadge!.x + remoteBadge!.width).toBeLessThanOrEqual(remoteOverview!.x);
+  expect(remoteProject!.x + remoteProject!.width).toBeLessThanOrEqual(remoteOverview!.x);
+  expect(remoteHost!.x + remoteHost!.width).toBeLessThanOrEqual(remoteOverview!.x);
+  expect(remotePath!.x + remotePath!.width).toBeLessThanOrEqual(remoteOverview!.x);
 
   expect(pageErrors).toEqual([]);
 });

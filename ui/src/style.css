@@ -10120,9 +10120,11 @@ button.danger-ghost:hover:not(:disabled) {
   gap: 6px;
 }
 .empty-session-badge {
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  justify-content: center;
   gap: 8px;
+  width: 100%;
   max-width: 100%;
   min-width: 0;
   font-size: calc(18px * var(--pt-font-scale, 1));
@@ -10136,6 +10138,7 @@ button.danger-ghost:hover:not(:disabled) {
   color: var(--accent);
 }
 .empty-session-project {
+  flex: 0 1 auto;
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -10169,7 +10172,12 @@ button.danger-ghost:hover:not(:disabled) {
   color: var(--mut);
 }
 .empty-session-host {
-  flex: none;
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: calc(11px * var(--pt-font-scale, 1));
   font-weight: 500;
   padding: 2px 8px;
