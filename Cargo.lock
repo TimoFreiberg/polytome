@@ -3204,6 +3204,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pt-ssh-helper"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "pt-fleet",
+ "pt-host",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "pt-tauri"
 version = "0.1.0"
 dependencies = [

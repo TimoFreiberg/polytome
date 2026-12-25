@@ -1,0 +1,431 @@
+//! End-to-end child-process integration tests spawning the real `pt-ssh-helper` binary.
+
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use pt_fleet::sha256_hex;
+use pt_host::{
+    format_ready_marker, read_frame, ControlRequest, ControlResponse, FrameKind, HelperClient,
+    HelperClientConfig, HelperClientError, HelperWireError, ProtocolError, BULK_CHUNK_BYTES,
+    DEFAULT_STREAM_WINDOW_BYTES, HELPER_PROTOCOL_VERSION, MAX_FRAME_BYTES,
+};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+fn helper_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_pt-ssh-helper")
+}
+
+async fn spawn_helper_stdio() -> (tokio::process::Child, HelperClient) {
+    let mut child = Command::new(helper_bin())
+        .arg("--stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn pt-ssh-helper --stdio");
+
+    let stdin = child.stdin.take().expect("helper stdin");
+    let stdout = child.stdout.take().expect("helper stdout");
+    let client = HelperClient::connect(stdout, stdin)
+        .await
+        .expect("connect to pt-ssh-helper");
+    (child, client)
+}
+
+#[tokio::test]
+async fn protocol_version_cli_flag_matches_constant() {
+    let output = Command::new(helper_bin())
+        .arg("--protocol-version")
+        .output()
+        .await
+        .expect("run --protocol-version");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.trim(), HELPER_PROTOCOL_VERSION.to_string());
+}
+
+#[tokio::test]
+async fn handshake_tolerates_bounded_login_banner_and_rejects_oversized_or_mismatch() {
+    // 1. Prepend realistic SSH login-banner noise before the real helper's stdout.
+    let mut child = Command::new(helper_bin())
+        .arg("--stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn pt-ssh-helper --stdio");
+
+    let stdin = child.stdin.take().expect("helper stdin");
+    let stdout = child.stdout.take().expect("helper stdout");
+    let banner = b"Last login: Fri Dec 25 2026 from 10.0.0.1\r\nWelcome to remote devbox!\n";
+    let prefixed_stdout = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(&banner[..]), stdout);
+
+    let client = HelperClient::connect(prefixed_stdout, stdin)
+        .await
+        .expect("handshake should skip bounded login banner");
+
+    let hello = client.hello(None).await.expect("hello rpc");
+    match hello {
+        ControlResponse::Hello {
+            protocol_version,
+            pid,
+            os,
+            arch,
+            ..
+        } => {
+            assert_eq!(protocol_version, HELPER_PROTOCOL_VERSION);
+            assert_eq!(pid, child.id().expect("child pid"));
+            assert!(!os.is_empty());
+            assert!(!arch.is_empty());
+        }
+        other => panic!("unexpected hello response: {other:?}"),
+    }
+    assert_eq!(client.ping(12345).await.expect("ping"), 12345);
+
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .expect("helper exit timeout")
+        .expect("wait helper");
+    assert!(status.success(), "helper should exit 0 on stdin EOF");
+
+    // 2. Reject oversized garbage banner cleanly.
+    let garbage = vec![b'Z'; 4096];
+    let (_tx_sink, rx_sink) = tokio::io::duplex(64);
+    let err = HelperClient::connect_with_config(
+        std::io::Cursor::new(garbage),
+        rx_sink,
+        HelperClientConfig {
+            max_banner_bytes: 512,
+            ..Default::default()
+        },
+    )
+    .await
+    .err()
+    .expect("oversized garbage banner must fail");
+    assert!(
+        matches!(
+            err,
+            HelperClientError::Protocol(ProtocolError::BannerTooLarge { max_bytes: 512 })
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // 3. Reject protocol version mismatch cleanly with typed ProtocolMismatch.
+    let bad_marker = format_ready_marker(HELPER_PROTOCOL_VERSION + 7);
+    let (_tx_sink2, rx_sink2) = tokio::io::duplex(64);
+    let err = HelperClient::connect(std::io::Cursor::new(bad_marker.into_bytes()), rx_sink2)
+        .await
+        .err()
+        .expect("mismatched protocol version must fail");
+    assert!(
+        matches!(
+            err,
+            HelperClientError::ProtocolMismatch {
+                expected: HELPER_PROTOCOL_VERSION,
+                actual,
+            } if actual == HELPER_PROTOCOL_VERSION + 7
+        ),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_multiplexed_requests_and_cancellation() {
+    let (mut child, client) = spawn_helper_stdio().await;
+
+    // Start a long sleep that we will cancel while concurrent requests proceed.
+    let slow = client
+        .start_request(ControlRequest::Sleep { delay_ms: 15_000 })
+        .await
+        .expect("start slow sleep");
+
+    // Fire 16 concurrent Echo/Ping requests while the slow request is in flight.
+    let mut handles = Vec::new();
+    for i in 0..16u64 {
+        let c = client.clone();
+        handles.push(tokio::spawn(async move {
+            let pong = c.ping(i * 10 + 1).await.expect("ping");
+            assert_eq!(pong, i * 10 + 1);
+            let resp = c
+                .request(ControlRequest::Echo {
+                    payload: format!("msg-{i}"),
+                })
+                .await
+                .expect("echo");
+            match resp {
+                ControlResponse::Echo { payload } => assert_eq!(payload, format!("msg-{i}")),
+                other => panic!("unexpected echo response: {other:?}"),
+            }
+        }));
+    }
+    for h in handles {
+        h.await.expect("concurrent rpc task");
+    }
+
+    // Cancel the long sleep and verify it returns Cancelled promptly.
+    let cancel_start = Instant::now();
+    slow.cancel().await.expect("send cancel");
+    let cancel_res = tokio::time::timeout(Duration::from_secs(2), slow.wait())
+        .await
+        .expect("cancelled request should resolve promptly");
+    assert!(
+        matches!(
+            cancel_res,
+            Err(HelperClientError::Remote(HelperWireError::Cancelled { .. }))
+        ),
+        "expected Cancelled error, got: {cancel_res:?}"
+    );
+    assert!(
+        cancel_start.elapsed() < Duration::from_secs(2),
+        "cancellation took too long: {:?}",
+        cancel_start.elapsed()
+    );
+
+    // Connection remains healthy after cancellation.
+    assert_eq!(client.ping(999).await.expect("post-cancel ping"), 999);
+
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .expect("helper exit timeout")
+        .expect("wait helper");
+    assert!(status.success());
+}
+
+#[tokio::test]
+async fn oversized_frame_is_rejected_cleanly() {
+    let mut child = Command::new(helper_bin())
+        .arg("--stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn pt-ssh-helper --stdio");
+
+    let mut stdin = child.stdin.take().expect("helper stdin");
+    let stdout = child.stdout.take().expect("helper stdout");
+    let mut reader = tokio::io::BufReader::new(stdout);
+
+    // Consume ready marker first.
+    let version = pt_host::read_ready_marker(&mut reader, pt_host::MAX_BANNER_BYTES)
+        .await
+        .expect("ready marker");
+    assert_eq!(version, HELPER_PROTOCOL_VERSION);
+
+    // Send a 13-byte header claiming payload length = MAX_FRAME_BYTES + 1.
+    let oversized_len: u32 = (MAX_FRAME_BYTES as u32) + 1;
+    let mut header = [0u8; pt_host::FRAME_HEADER_LEN];
+    header[0..4].copy_from_slice(&oversized_len.to_be_bytes());
+    header[4] = FrameKind::ControlRequest as u8;
+    header[5..13].copy_from_slice(&77u64.to_be_bytes());
+    stdin.write_all(&header).await.expect("write oversized header");
+    stdin.flush().await.expect("flush oversized header");
+
+    // Helper should reply with a ProtocolError ControlError frame and exit cleanly.
+    let err_frame = tokio::time::timeout(Duration::from_secs(3), read_frame(&mut reader, MAX_FRAME_BYTES))
+        .await
+        .expect("read error frame timeout")
+        .expect("read error frame")
+        .expect("error frame present");
+    assert_eq!(err_frame.kind, FrameKind::ControlError);
+    let wire_err: HelperWireError =
+        serde_json::from_slice(&err_frame.payload).expect("decode wire error");
+    assert!(
+        matches!(wire_err, HelperWireError::ProtocolError { .. }),
+        "expected ProtocolError, got: {wire_err:?}"
+    );
+
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .expect("helper exit timeout")
+        .expect("wait helper");
+    assert!(status.success(), "helper should exit cleanly on oversized frame");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdin_eof_kills_spawned_ptys_and_exits_cleanly_with_zero_orphans() {
+    let dir = std::env::temp_dir().join(format!(
+        "pt-ssh-helper-pty-eof-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let (mut child, client) = spawn_helper_stdio().await;
+
+    let spawned = client
+        .request(ControlRequest::PtySpawn {
+            session_key: "test-session".to_string(),
+            project_root: dir.to_string_lossy().into_owned(),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .expect("spawn pty");
+
+    let pty_pid = match spawned {
+        ControlResponse::PtySpawned { pid: Some(pid), .. } => pid as i32,
+        other => panic!("expected PtySpawned with pid, got: {other:?}"),
+    };
+
+    // Confirm PTY child process is running.
+    assert_eq!(
+        unsafe { libc::kill(pty_pid, 0) },
+        0,
+        "spawned PTY pid {pty_pid} should be alive"
+    );
+
+    // Close stdin by dropping the client; helper must kill the PTY and exit 0.
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("helper exit timeout")
+        .expect("wait helper");
+    assert!(status.success(), "helper should exit 0 on stdin EOF, got {status:?}");
+
+    // Verify zero orphan PTY process remains.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let alive = unsafe { libc::kill(pty_pid, 0) } == 0;
+        if !alive {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "PTY child pid {pty_pid} leaked as an orphan after helper stdin EOF"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn interactive_rpc_latency_stays_low_during_25mb_bulk_download_and_upload() {
+    const TOTAL_BYTES: u64 = 25 * 1024 * 1024;
+    let (mut child, client) = spawn_helper_stdio().await;
+
+    // --- 1. 25 MB Bulk Download (helper -> client) with concurrent interactive Pings ---
+    let dl_stream_id = client.allocate_stream_id();
+    let mut inbound = client.register_inbound_stream(dl_stream_id);
+    let resp = client
+        .request(ControlRequest::BulkDownloadStart {
+            stream_id: dl_stream_id,
+            total_bytes: TOTAL_BYTES,
+            chunk_bytes: Some(BULK_CHUNK_BYTES as u32),
+            pattern_byte: Some(0x5A),
+        })
+        .await
+        .expect("start bulk download");
+    assert!(matches!(
+        resp,
+        ControlResponse::StreamStarted { stream_id, .. } if stream_id == dl_stream_id
+    ));
+
+    let ping_client = client.clone();
+    let dl_ping_task = tokio::spawn(async move {
+        let mut max_latency = Duration::ZERO;
+        let mut pings = 0usize;
+        for nonce in 1..=25u64 {
+            let start = Instant::now();
+            let got = ping_client.ping(nonce).await.expect("interactive ping during download");
+            assert_eq!(got, nonce);
+            max_latency = max_latency.max(start.elapsed());
+            pings += 1;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        (pings, max_latency)
+    });
+
+    let mut received: u64 = 0;
+    while let Some(chunk) = inbound.next_chunk().await.expect("read download chunk") {
+        assert!(chunk.iter().all(|&b| b == 0x5A), "corrupted download byte");
+        received += chunk.len() as u64;
+    }
+    assert_eq!(received, TOTAL_BYTES);
+    drop(inbound);
+
+    let (dl_pings, dl_max_latency) = dl_ping_task.await.expect("dl ping task");
+    assert_eq!(dl_pings, 25);
+    assert!(
+        dl_max_latency < Duration::from_millis(500),
+        "interactive ping during 25 MB download was starved: max latency = {dl_max_latency:?}"
+    );
+
+    // --- 2. 25 MB Bulk Upload (client -> helper) with concurrent interactive Pings ---
+    let ul_stream_id = client.allocate_stream_id();
+    let upload_req = client
+        .start_request(ControlRequest::BulkUploadStart {
+            stream_id: ul_stream_id,
+            expected_bytes: Some(TOTAL_BYTES),
+        })
+        .await
+        .expect("start bulk upload");
+
+    let mut outbound = client
+        .open_outbound_stream(ul_stream_id, DEFAULT_STREAM_WINDOW_BYTES, BULK_CHUNK_BYTES)
+        .expect("open outbound upload stream");
+
+    let ping_client = client.clone();
+    let ul_ping_task = tokio::spawn(async move {
+        let mut max_latency = Duration::ZERO;
+        let mut pings = 0usize;
+        for nonce in 101..=125u64 {
+            let start = Instant::now();
+            let got = ping_client.ping(nonce).await.expect("interactive ping during upload");
+            assert_eq!(got, nonce);
+            max_latency = max_latency.max(start.elapsed());
+            pings += 1;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        (pings, max_latency)
+    });
+
+    let chunk = vec![0xC3u8; BULK_CHUNK_BYTES];
+    let mut remaining = TOTAL_BYTES;
+    while remaining > 0 {
+        let take = remaining.min(BULK_CHUNK_BYTES as u64) as usize;
+        outbound
+            .send_bytes(&chunk[..take])
+            .await
+            .expect("send upload chunk");
+        remaining -= take as u64;
+    }
+    outbound.finish(Vec::new()).expect("finish upload");
+
+    let upload_resp = upload_req.wait().await.expect("upload response");
+    let expected_sha = sha256_hex(&vec![0xC3u8; TOTAL_BYTES as usize]);
+    match upload_resp {
+        ControlResponse::BulkUploadComplete {
+            stream_id,
+            bytes_received,
+            sha256,
+        } => {
+            assert_eq!(stream_id, ul_stream_id);
+            assert_eq!(bytes_received, TOTAL_BYTES);
+            assert_eq!(sha256, expected_sha);
+        }
+        other => panic!("unexpected upload response: {other:?}"),
+    }
+
+    let (ul_pings, ul_max_latency) = ul_ping_task.await.expect("ul ping task");
+    assert_eq!(ul_pings, 25);
+    assert!(
+        ul_max_latency < Duration::from_millis(500),
+        "interactive ping during 25 MB upload was starved: max latency = {ul_max_latency:?}"
+    );
+
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .expect("helper exit timeout")
+        .expect("wait helper");
+    assert!(status.success());
+}

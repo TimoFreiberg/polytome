@@ -55,8 +55,9 @@ pub use shell_env::{
     DEFAULT_SHELL_PROBE_TIMEOUT, ENV_PROBE_ARG,
 };
 pub use ssh::{
-    BoxFuture, LocalTunnel, MockRemoteSession, MockSshRunner, SshDiscoveredSession, SshHostProvider,
-    SshOutput, SshRunner, SystemSshRunner, TunnelStream,
+    BoxFuture, LocalTunnel, MockRemoteSession, MockSshRunner, SshDiscoveredSession, SshExecReader,
+    SshExecStderr, SshExecStream, SshExecWriter, SshHostProvider, SshOutput, SshRunner,
+    SystemSshRunner, TunnelStream,
 };
 
 fn is_valid_output_token_char(ch: char) -> bool {

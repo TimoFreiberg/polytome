@@ -59,6 +59,151 @@ pub trait TunnelStream: AsyncRead + AsyncWrite + Send + Unpin {}
 
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> TunnelStream for T {}
 
+/// Shared handle to bounded stderr captured from a duplex [`SshExecStream`].
+#[derive(Debug, Clone)]
+pub struct SshExecStderr {
+    buf: Arc<Mutex<Vec<u8>>>,
+}
+
+impl SshExecStderr {
+    pub fn snapshot(&self) -> String {
+        let bytes = self
+            .buf
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+struct SshExecTeardown {
+    _stderr_task: Option<AbortOnDrop<()>>,
+    _child_guard: Option<Arc<ChildGuard>>,
+}
+
+/// Read half of a split [`SshExecStream`].
+pub struct SshExecReader {
+    inner: Box<dyn AsyncRead + Send + Unpin>,
+    _teardown: Arc<SshExecTeardown>,
+}
+
+impl AsyncRead for SshExecReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+/// Write half of a split [`SshExecStream`].
+pub struct SshExecWriter {
+    inner: Box<dyn AsyncWrite + Send + Unpin>,
+    _teardown: Arc<SshExecTeardown>,
+}
+
+impl AsyncWrite for SshExecWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Duplex stdio stream attached to a remote command spawned via `ssh -T ... /bin/sh -s`.
+///
+/// The initial bootstrap script (for example `exec <helper> --stdio`) is written
+/// without closing stdin so the spawned remote process inherits an open duplex stdio pair.
+/// Dropping the stream (or both split halves) aborts stderr capture and terminates/reaps the
+/// underlying `ssh` child process.
+pub struct SshExecStream {
+    reader: Box<dyn AsyncRead + Send + Unpin>,
+    writer: Box<dyn AsyncWrite + Send + Unpin>,
+    stderr: SshExecStderr,
+    teardown: Arc<SshExecTeardown>,
+}
+
+impl SshExecStream {
+    /// Wrap arbitrary async reader/writer halves (for tests or custom transports).
+    pub fn from_parts(
+        reader: Box<dyn AsyncRead + Send + Unpin>,
+        writer: Box<dyn AsyncWrite + Send + Unpin>,
+    ) -> Self {
+        Self {
+            reader,
+            writer,
+            stderr: SshExecStderr {
+                buf: Arc::new(Mutex::new(Vec::new())),
+            },
+            teardown: Arc::new(SshExecTeardown {
+                _stderr_task: None,
+                _child_guard: None,
+            }),
+        }
+    }
+
+    /// Snapshot bounded stderr bytes captured so far from the SSH process.
+    pub fn stderr_snapshot(&self) -> String {
+        self.stderr.snapshot()
+    }
+
+    /// Clone a handle for inspecting bounded stderr after splitting the stream.
+    pub fn stderr_handle(&self) -> SshExecStderr {
+        self.stderr.clone()
+    }
+
+    /// Split into independent read and write halves plus a bounded stderr handle.
+    pub fn into_split(self) -> (SshExecReader, SshExecWriter, SshExecStderr) {
+        let reader = SshExecReader {
+            inner: self.reader,
+            _teardown: Arc::clone(&self.teardown),
+        };
+        let writer = SshExecWriter {
+            inner: self.writer,
+            _teardown: self.teardown,
+        };
+        (reader, writer, self.stderr)
+    }
+}
+
+impl AsyncRead for SshExecStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.reader).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for SshExecStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.writer).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.writer).poll_shutdown(cx)
+    }
+}
+
 /// Abstract command and tunnel execution used by [`SshHostProvider`].
 pub trait SshRunner: Send + Sync {
     fn run_command<'a>(
@@ -94,6 +239,22 @@ pub trait SshRunner: Send + Sync {
         alias: &'a str,
         remote_port: u16,
     ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>>;
+
+    /// Spawn a remote process via `ssh -T ... /bin/sh -s`, write `script` (e.g.
+    /// `exec <helper> --stdio`), and keep stdin/stdout open as a duplex stream.
+    fn spawn_exec_stream<'a>(
+        &'a self,
+        alias: &'a str,
+        script: &'a str,
+    ) -> BoxFuture<'a, Result<SshExecStream, FleetError>> {
+        let alias = alias.to_string();
+        let _ = script;
+        Box::pin(async move {
+            Err(FleetError::Ssh(format!(
+                "duplex exec stream not supported by this ssh runner ({alias})"
+            )))
+        })
+    }
 }
 
 fn validate_ssh_alias(alias: &str) -> Result<(), FleetError> {
@@ -455,6 +616,86 @@ pub(crate) async fn run_ssh_command_stream(
     })
 }
 
+pub(crate) async fn spawn_ssh_exec_stream(
+    ssh_bin: &std::ffi::OsStr,
+    alias: &str,
+    script: &str,
+) -> Result<SshExecStream, FleetError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    validate_ssh_alias(alias)?;
+    let script_bytes = format_sh_stdin(script)?;
+    let supports_stdin_null = ssh_supports_stdin_null(ssh_bin).await?;
+    let mut cmd = tokio::process::Command::new(ssh_bin);
+    apply_augmented_path(&mut cmd);
+    cmd.args(ssh_exec_args(alias, supports_stdin_null))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| FleetError::Spawn(format!("ssh exec stream: {error}")))?;
+    let mut stdin_pipe = child
+        .stdin
+        .take()
+        .ok_or_else(|| FleetError::Spawn("ssh exec stream: stdin pipe unavailable".to_string()))?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| FleetError::Spawn("ssh exec stream: stdout pipe unavailable".to_string()))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| FleetError::Spawn("ssh exec stream: stderr pipe unavailable".to_string()))?;
+
+    let child_guard = Arc::new(ChildGuard::new(child));
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_buf_writer = Arc::clone(&stderr_buf);
+    let stderr_task = AbortOnDrop::new(tokio::spawn(async move {
+        let mut chunk = vec![0u8; 8192];
+        loop {
+            match stderr_pipe.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut guard = stderr_buf_writer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if guard.len() < MAX_SSH_STREAM_STDERR_BYTES {
+                        let remaining = MAX_SSH_STREAM_STDERR_BYTES - guard.len();
+                        guard.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }));
+
+    // Write the initial shell script (e.g. `exec <helper> --stdio\n`) and flush
+    // without closing stdin so the exec'd helper keeps receiving framed bytes.
+    if let Err(err) = stdin_pipe.write_all(&script_bytes).await {
+        drop(stderr_task);
+        drop(child_guard);
+        return Err(err.into());
+    }
+    if let Err(err) = stdin_pipe.flush().await {
+        drop(stderr_task);
+        drop(child_guard);
+        return Err(err.into());
+    }
+
+    Ok(SshExecStream {
+        reader: Box::new(stdout_pipe),
+        writer: Box::new(stdin_pipe),
+        stderr: SshExecStderr { buf: stderr_buf },
+        teardown: Arc::new(SshExecTeardown {
+            _stderr_task: Some(stderr_task),
+            _child_guard: Some(child_guard),
+        }),
+    })
+}
+
 /// Default runner that spawns the system `ssh` client in `BatchMode=yes`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemSshRunner;
@@ -485,6 +726,16 @@ impl SshRunner for SystemSshRunner {
         command: &'a str,
     ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
         Box::pin(async move { run_ssh_diff(std::ffi::OsStr::new("ssh"), alias, command).await })
+    }
+
+    fn spawn_exec_stream<'a>(
+        &'a self,
+        alias: &'a str,
+        script: &'a str,
+    ) -> BoxFuture<'a, Result<SshExecStream, FleetError>> {
+        Box::pin(async move {
+            spawn_ssh_exec_stream(std::ffi::OsStr::new("ssh"), alias, script).await
+        })
     }
 
     fn open_tunnel<'a>(
@@ -2461,6 +2712,134 @@ mod tests {
         assert_eq!(recovered.status, Some(0));
         assert_eq!(recovered.stdout, "spawn-ok\n");
         assert_eq!(std::fs::read_to_string(&argv_log).unwrap(), expected_argv);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_ssh_exec_stream_duplex_bounded_stderr_and_teardown() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = std::env::temp_dir().join(format!(
+            "pt-fleet-ssh-exec-stream-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let argv_log = dir.join("ssh.argv");
+        let pid_file = dir.join("child.pid");
+        let fake_ssh = dir.join("fake-ssh");
+        let fake_ssh_script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "if [ \"$1\" = \"-G\" ]; then\n",
+                "  exit 0\n",
+                "fi\n",
+                ": > '{argv_log}'\n",
+                "for arg in \"$@\"; do\n",
+                "  printf '%s\\n' \"$arg\" >> '{argv_log}'\n",
+                "done\n",
+                "exec /bin/sh -s\n",
+            ),
+            argv_log = argv_log.display(),
+        );
+        std::fs::write(&fake_ssh, &fake_ssh_script).expect("write fake ssh");
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake ssh");
+
+        // Pre-spawn NUL rejection and alias validation.
+        let nul_err = spawn_ssh_exec_stream(fake_ssh.as_os_str(), "demo", "echo hi\0there")
+            .await
+            .err()
+            .expect("NUL byte in script must be rejected");
+        assert!(matches!(nul_err, FleetError::InvalidArgument(_)));
+
+        let alias_err = spawn_ssh_exec_stream(fake_ssh.as_os_str(), "-bad", "true")
+            .await
+            .err()
+            .expect("leading dash alias must be rejected");
+        assert!(matches!(alias_err, FleetError::InvalidArgument(_)));
+
+        // Spawn an interactive helper script via `exec` that writes its PID, emits bounded
+        // stderr noise (> MAX_SSH_STREAM_STDERR_BYTES), echoes stdin lines, and stays alive.
+        let echo_helper = dir.join("echo-helper.sh");
+        let echo_helper_script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "echo $$ > '{pid_file}'\n",
+                "head -c 100000 /dev/zero | tr '\\0' 'E' >&2\n",
+                "printf 'READY\\n'\n",
+                "while IFS= read -r line; do\n",
+                "  printf 'ECHO:%s\\n' \"$line\"\n",
+                "done\n",
+            ),
+            pid_file = pid_file.display(),
+        );
+        std::fs::write(&echo_helper, &echo_helper_script).expect("write echo helper");
+        std::fs::set_permissions(&echo_helper, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod echo helper");
+
+        let stream = spawn_ssh_exec_stream(
+            fake_ssh.as_os_str(),
+            "demo-host",
+            &format!("exec '{}'", echo_helper.display()),
+        )
+        .await
+        .expect("spawn duplex exec stream");
+
+        let (reader, mut writer, stderr_handle) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+
+        let ready = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("ready line timeout")
+            .expect("read ready line")
+            .expect("ready line present");
+        assert_eq!(ready, "READY");
+
+        writer.write_all(b"hello-duplex\n").await.expect("write");
+        writer.flush().await.expect("flush");
+        let echoed = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("echo line timeout")
+            .expect("read echo line")
+            .expect("echo line present");
+        assert_eq!(echoed, "ECHO:hello-duplex");
+
+        // Verify ssh argv matched the `-T -o BatchMode=yes -o StdinNull=no <alias> /bin/sh -s` contract.
+        assert_eq!(
+            std::fs::read_to_string(&argv_log).unwrap(),
+            "-T\n-o\nBatchMode=yes\n-o\nStdinNull=no\ndemo-host\n/bin/sh\n-s\n"
+        );
+
+        // Give stderr task a moment to drain and verify stderr is capped at MAX_SSH_STREAM_STDERR_BYTES.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stderr_snap = stderr_handle.snapshot();
+        assert_eq!(stderr_snap.len(), MAX_SSH_STREAM_STDERR_BYTES);
+
+        let child_pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("read child pid")
+            .trim()
+            .parse()
+            .expect("parse child pid");
+
+        // Dropping both halves must terminate the child cleanly.
+        drop(writer);
+        drop(lines);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let alive = unsafe { libc::kill(child_pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "child pid {child_pid} still alive after dropping SshExecStream"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -7,7 +7,9 @@
 pub mod artifact_policy;
 pub mod config_watch;
 pub mod file_links;
+pub mod helper_client;
 pub mod prompt_history;
+pub mod protocol;
 pub mod pty;
 pub mod stream_hub;
 pub mod watcher;
@@ -18,7 +20,18 @@ pub use artifact_policy::{
     ArtifactResolutionRequest, ResolvedArtifact, SubassetError, MAX_ARTIFACT_BYTES,
 };
 pub use config_watch::{ConfigWatcherHandle, DEFAULT_CONFIG_WATCH_DEBOUNCE};
+pub use helper_client::{
+    HelperClient, HelperClientConfig, HelperClientError, InFlightRequest, InboundStream,
+};
 pub use prompt_history::PromptHistoryStore;
+pub use protocol::{
+    format_ready_marker, read_frame, read_ready_marker, write_frame, write_ready_marker,
+    ControlRequest, ControlResponse, Frame, FrameKind, FrameWriter, HelperEvent, HelperWireError,
+    OutboundStreamSender, ProtocolError, WriteQueueError, BULK_CHUNK_BYTES,
+    DEFAULT_STREAM_WINDOW_BYTES, FRAME_HEADER_LEN, HELPER_PROTOCOL_VERSION,
+    HELPER_READY_MARKER_PREFIX, MAX_BANNER_BYTES, MAX_FRAME_BYTES, MAX_IN_FLIGHT_REQUESTS,
+    STREAM_WINDOW_LOW_WATER,
+};
 pub use pty::{ArchivedPtyTerminals, PtyError, PtyManager};
 pub use stream_hub::{PushStats, StreamHub, StreamSubscription, DEFAULT_STREAM_CAPACITY};
 pub use watcher::{FsWatcherManager, WatcherError};
