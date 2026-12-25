@@ -689,14 +689,24 @@ export function SessionFooter(p: {
       if (kind === "model") {
         const list = filteredModels();
         if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-          const delta = e.key === "ArrowDown" ? 1 : -1;
           if (!list.length) return;
           e.preventDefault();
           e.stopPropagation();
-          const next = (activeModelIdx() + delta + list.length) % list.length;
+          const inFilter = document.activeElement === modelFilterEl;
+          const clampedCur = Math.max(
+            0,
+            Math.min(list.length - 1, activeModelIdx()),
+          );
+          const next =
+            inFilter && e.key === "ArrowDown"
+              ? clampedCur
+              : (clampedCur + (e.key === "ArrowDown" ? 1 : -1) + list.length) %
+                list.length;
           modelHover.reset();
-          setActiveModelIdx(next);
-          setActiveEffortIdx(null);
+          if (next !== activeModelIdx()) {
+            setActiveModelIdx(next);
+            setActiveEffortIdx(null);
+          }
           const row = popEl.querySelector<HTMLElement>(
             `[data-model-idx="${next}"]`,
           );

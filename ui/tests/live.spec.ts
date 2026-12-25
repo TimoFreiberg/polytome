@@ -2712,7 +2712,7 @@ test("diff +/- colors, single pinned FYI banner, external browser links, Option+
   await expect(p.locator('[data-popup-trigger="facet"]')).toHaveText("plan");
   await expect(composer).toBeFocused();
 
-  // Model via Meta+Shift+M -> ArrowRight focuses inline "low" effort -> Enter selects "low" -> re-open -> ArrowDown + Enter selects "openai/gpt-5.4" and returns focus to [data-composer].
+  // Model via Meta+Shift+M -> ArrowRight focuses inline "low" effort -> Enter selects "low" -> re-open -> ArrowDown (focus row 0) + ArrowDown (row 1) + Enter selects "openai/gpt-5.4" and returns focus to [data-composer].
   await p.keyboard.press("Meta+Shift+KeyM");
   await expect(p.locator('[data-session-popup="model"]')).toBeVisible();
   await p.keyboard.press("ArrowRight");
@@ -2720,6 +2720,7 @@ test("diff +/- colors, single pinned FYI banner, external browser links, Option+
   await expect(p.locator('[data-popup-trigger="model"]')).toContainText("low");
   await p.keyboard.press("Meta+Shift+KeyM");
   await expect(p.locator('[data-session-popup="model"]')).toBeVisible();
+  await p.keyboard.press("ArrowDown");
   await p.keyboard.press("ArrowDown");
   await p.keyboard.press("Enter");
   await expect(p.locator('[data-popup-trigger="model"]')).toContainText(

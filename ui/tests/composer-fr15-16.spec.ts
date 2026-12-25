@@ -24,13 +24,24 @@ function makeActiveSession() {
   };
 }
 
-async function setupComposerMock(page: Page) {
+async function setupComposerMock(
+  page: Page,
+  opts?: {
+    models?: Array<{
+      locator: string;
+      provider: string;
+      family: string;
+      reasoning_efforts: string[];
+      default_reasoning?: string;
+    }>;
+  },
+) {
   const rpcCalls: Array<Record<string, unknown>> = [];
   let activeModel = "anthropic/claude-4";
   let activeEffort: string | null = "medium";
   let currentGoal: { lifecycle: string; text: string } | null = null;
 
-  const models = [
+  const models = opts?.models ?? [
     {
       locator: "anthropic/claude-4",
       provider: "anthropic",
@@ -563,9 +574,10 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     expect(setModelCall?.reasoning_effort).toBe("high");
     await expect(modelBtn).toContainText("high");
 
-    // Keyboard ArrowDown -> ArrowRight -> Enter switches to openai/gpt-5.4 + max.
+    // Keyboard ArrowDown (focus row 0) -> ArrowDown (row 1) -> ArrowRight -> Enter switches to openai/gpt-5.4 + max.
     await modelBtn.click();
     await expect(modelPop).toBeVisible();
+    await page.keyboard.press("ArrowDown");
     await page.keyboard.press("ArrowDown");
     const gptRow = modelPop.locator('[data-model-locator="openai/gpt-5.4"]');
     const gptStrip = gptRow.locator("[data-effort-strip]");
@@ -729,10 +741,17 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     expect(tabCommit?.model).toBe("openai/gpt-5.4");
     expect(tabCommit?.reasoning_effort).toBe("medium");
 
-    // Reopen, type a query matching multiple rows, press ArrowDown to move focus to row 1's .model-row-main, step effort, and commit.
+    // Reopen, type a query matching multiple rows, press ArrowDown to focus row 0 without advancing,
+    // then press ArrowDown again to advance to row 1's .model-row-main, step effort, and commit.
     await modelBtn.click();
     await expect(filterInput).toBeFocused();
     await page.keyboard.type("/");
+    await page.keyboard.press("ArrowDown");
+    await expect(
+      modelPop.locator(
+        '[data-model-locator="anthropic/claude-4"] .model-row-main',
+      ),
+    ).toBeFocused();
     await page.keyboard.press("ArrowDown");
     const gptRow2 = modelPop.locator('[data-model-locator="openai/gpt-5.4"]');
     await expect(gptRow2.locator(".model-row-main")).toBeFocused();
@@ -745,6 +764,95 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     const downCommit = rpcCalls.filter((c) => c.type === "set_model").at(-1);
     expect(downCommit?.model).toBe("openai/gpt-5.4");
     expect(downCommit?.reasoning_effort).toBe("low");
+  });
+
+  test("typing a filter query then ArrowDown keeps focus on the first matching model for effort adjustment, and a second ArrowDown advances", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const { rpcCalls } = await setupComposerMock(page, {
+      models: [
+        {
+          locator: "anthropic/claude-4",
+          provider: "anthropic",
+          family: "claude-4",
+          reasoning_efforts: ["low", "medium", "high"],
+          default_reasoning: "medium",
+        },
+        {
+          locator: "astra",
+          provider: "google",
+          family: "astra",
+          reasoning_efforts: ["low", "medium", "high"],
+          default_reasoning: "medium",
+        },
+        {
+          locator: "astra-bedrock",
+          provider: "bedrock",
+          family: "astra-bedrock",
+          reasoning_efforts: ["low", "medium", "high"],
+          default_reasoning: "medium",
+        },
+      ],
+    });
+    await page.goto("/?pt_token=test");
+
+    const modelBtn = page.locator('[data-popup-trigger="model"]');
+    const modelPop = page.locator('[data-session-popup="model"]');
+    const filterInput = modelPop.getByLabel("Filter models");
+
+    // 1. Type "astra" matching "astra" (idx 0) and "astra-bedrock" (idx 1).
+    // First ArrowDown moves focus from the filter input to "astra" without advancing to "astra-bedrock".
+    await modelBtn.click();
+    await expect(filterInput).toBeFocused();
+    await page.keyboard.type("astra");
+
+    const astraRow = modelPop.locator('[data-model-locator="astra"]');
+    const bedrockRow = modelPop.locator('[data-model-locator="astra-bedrock"]');
+    await expect(astraRow).toHaveClass(/kbd-active/);
+    await expect(bedrockRow).not.toHaveClass(/kbd-active/);
+
+    await page.keyboard.press("ArrowDown");
+    await expect(astraRow).toHaveClass(/kbd-active/);
+    await expect(astraRow.locator(".model-row-main")).toBeFocused();
+    await expect(bedrockRow).not.toHaveClass(/kbd-active/);
+
+    // ArrowRight immediately steps "astra" effort from default "medium" to "high", Enter commits "astra" + "high".
+    await page.keyboard.press("ArrowRight");
+    await expect(
+      astraRow.locator('[data-effort-option="high"]'),
+    ).toHaveClass(/chosen/);
+    await page.keyboard.press("Enter");
+    await expect(modelPop).toHaveCount(0);
+
+    const firstCommit = rpcCalls.filter((c) => c.type === "set_model").at(-1);
+    expect(firstCommit?.model).toBe("astra");
+    expect(firstCommit?.reasoning_effort).toBe("high");
+
+    // 2. Reopen, filter "astra" again: first ArrowDown focuses "astra", second ArrowDown advances to "astra-bedrock".
+    await modelBtn.click();
+    await expect(filterInput).toBeFocused();
+    await page.keyboard.type("astra");
+
+    await page.keyboard.press("ArrowDown");
+    await expect(astraRow.locator(".model-row-main")).toBeFocused();
+    await page.keyboard.press("ArrowDown");
+    await expect(bedrockRow).toHaveClass(/kbd-active/);
+    await expect(bedrockRow.locator(".model-row-main")).toBeFocused();
+
+    await page.keyboard.press("ArrowLeft");
+    await expect(
+      bedrockRow.locator('[data-effort-option="low"]'),
+    ).toHaveClass(/chosen/);
+    await page.keyboard.press("Enter");
+    await expect(modelPop).toHaveCount(0);
+
+    const secondCommit = rpcCalls.filter((c) => c.type === "set_model").at(-1);
+    expect(secondCommit?.model).toBe("astra-bedrock");
+    expect(secondCommit?.reasoning_effort).toBe("low");
   });
 
   test("keyboard ArrowDown from an inactive model with previewed effort keeps focus on the next model row and Enter commits", async ({
@@ -762,8 +870,9 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     const modelPop = page.locator('[data-session-popup="model"]');
     await expect(modelPop).toBeVisible();
 
-    // Active model is anthropic/claude-4 (idx 0). ArrowDown to inactive openai/gpt-5.4 (idx 1),
+    // Active model is anthropic/claude-4 (idx 0). First ArrowDown focuses idx 0, second advances to inactive openai/gpt-5.4 (idx 1),
     // ArrowRight previews "max" while keeping focus on .model-row-main, ArrowDown to google/gemini-flash (idx 2), Enter to commit.
+    await page.keyboard.press("ArrowDown");
     await page.keyboard.press("ArrowDown");
     const gptRow = modelPop.locator('[data-model-locator="openai/gpt-5.4"]');
     const gptStrip = gptRow.locator("[data-effort-strip]");
@@ -802,6 +911,7 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     await expect(modelPop).toBeVisible();
 
     // Keyboard-preview the "max" effort segment on inactive model openai/gpt-5.4 (idx 1).
+    await page.keyboard.press("ArrowDown");
     await page.keyboard.press("ArrowDown");
     const gptRow = modelPop.locator('[data-model-locator="openai/gpt-5.4"]');
     const gptStrip = gptRow.locator("[data-effort-strip]");
@@ -855,7 +965,8 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     const modelPop = page.locator('[data-session-popup="model"]');
     await expect(modelPop).toBeVisible();
 
-    // ArrowDown focuses openai/gpt-5.4 (idx 1) before any effort preview is active.
+    // ArrowDown enters list at idx 0, second ArrowDown focuses openai/gpt-5.4 (idx 1) before any effort preview is active.
+    await page.keyboard.press("ArrowDown");
     await page.keyboard.press("ArrowDown");
     const gptRow = modelPop.locator('[data-model-locator="openai/gpt-5.4"]');
     await expect(gptRow).toHaveClass(/kbd-active/);
@@ -900,9 +1011,10 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     const modelBtn = page.locator('[data-popup-trigger="model"]');
     const modelPop = page.locator('[data-session-popup="model"]');
 
-    // 1. ArrowDown to openai/gpt-5.4 (default "high"), ArrowRight to preview "max", then press Space.
+    // 1. ArrowDown into list then ArrowDown to openai/gpt-5.4 (default "high"), ArrowRight to preview "max", then press Space.
     await modelBtn.click();
     await expect(modelPop).toBeVisible();
+    await page.keyboard.press("ArrowDown");
     await page.keyboard.press("ArrowDown");
     const gptRow = modelPop.locator('[data-model-locator="openai/gpt-5.4"]');
     await expect(gptRow.locator(".model-row-main")).toBeFocused();

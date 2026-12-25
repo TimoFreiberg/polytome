@@ -214,7 +214,10 @@ test("model picker ignores stationary cursor on open and after arrow navigation 
 
   await expect(row2).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
 
-  // ArrowDown moves highlight to row 1; stationary pointer over row 2 still must NOT hijack it.
+  // First ArrowDown moves focus from filter input onto row 0; second ArrowDown moves highlight to row 1;
+  // stationary pointer over row 2 still must NOT hijack it.
+  await page.keyboard.press("ArrowDown");
+  await expect(pop.locator('[data-model-idx="0"]')).toHaveClass(/kbd-active/);
   await page.keyboard.press("ArrowDown");
   await expect(pop.locator('[data-model-idx="1"]')).toHaveClass(/kbd-active/);
   await expect(pop.locator('[data-model-idx="2"]')).not.toHaveClass(
