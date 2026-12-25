@@ -688,29 +688,11 @@ export function SessionFooter(p: {
 
       if (kind === "model") {
         const list = filteredModels();
-        const targetRow = popEl.querySelector<HTMLElement>(
-          `[data-model-idx="${activeModelIdx()}"]`,
-        );
-        const effortButtons = targetRow
-          ? Array.from(
-              targetRow.querySelectorAll<HTMLButtonElement>(
-                "[data-effort-option]:not([disabled])",
-              ),
-            )
-          : [];
-        const focusedEffortIdx =
-          document.activeElement instanceof HTMLButtonElement
-            ? effortButtons.indexOf(document.activeElement)
-            : -1;
         if (e.key === "ArrowDown" || e.key === "ArrowUp") {
           const delta = e.key === "ArrowDown" ? 1 : -1;
           if (!list.length) return;
           e.preventDefault();
           e.stopPropagation();
-          const wasOnModelControl =
-            document.activeElement instanceof HTMLButtonElement &&
-            (document.activeElement.classList.contains("model-row-main") ||
-              focusedEffortIdx >= 0);
           const next = (activeModelIdx() + delta + list.length) % list.length;
           modelHover.reset();
           setActiveModelIdx(next);
@@ -719,48 +701,46 @@ export function SessionFooter(p: {
             `[data-model-idx="${next}"]`,
           );
           row?.scrollIntoView({ block: "nearest" });
-          if (wasOnModelControl) {
-            row?.querySelector<HTMLButtonElement>(".model-row-main")?.focus();
-          }
+          row?.querySelector<HTMLButtonElement>(".model-row-main")?.focus();
           return;
         }
         if (
           (e.key === "ArrowRight" || e.key === "ArrowLeft") &&
-          effortButtons.length > 0
+          !e.altKey &&
+          !e.metaKey &&
+          !e.ctrlKey
         ) {
-          if (focusedEffortIdx >= 0) {
-            e.preventDefault();
-            e.stopPropagation();
-            const delta = e.key === "ArrowRight" ? 1 : -1;
-            const next =
-              (focusedEffortIdx + delta + effortButtons.length) %
-              effortButtons.length;
-            setActiveEffortIdx(next);
-            effortButtons[next]?.focus();
-            return;
-          }
-          if (
-            e.altKey ||
-            document.activeElement !== modelFilterEl ||
-            modelQuery().length === 0
-          ) {
+          const inFilter = document.activeElement === modelFilterEl;
+          if (!inFilter || modelQuery().length === 0) {
             const target = list[activeModelIdx()];
             const efforts = target?.reasoning_efforts ?? [];
             if (target && efforts.length > 0) {
               e.preventDefault();
               e.stopPropagation();
-              const activeEff = isModelActive(target)
-                ? resolvedEffort()
-                : modelDefaultEffort(target);
-              const matchedIdx = activeEff ? efforts.indexOf(activeEff) : -1;
-              const startIdx =
-                matchedIdx >= 0
-                  ? matchedIdx
-                  : e.key === "ArrowRight"
-                    ? 0
-                    : efforts.length - 1;
-              setActiveEffortIdx(startIdx);
-              effortButtons[startIdx]?.focus();
+              const delta = e.key === "ArrowRight" ? 1 : -1;
+              const prevIdx = activeEffortIdx();
+              let nextIdx: number;
+              if (prevIdx !== null) {
+                nextIdx = Math.max(
+                  0,
+                  Math.min(efforts.length - 1, prevIdx + delta),
+                );
+              } else {
+                const activeEff = isModelActive(target)
+                  ? resolvedEffort()
+                  : modelDefaultEffort(target);
+                const matchedIdx = activeEff ? efforts.indexOf(activeEff) : -1;
+                nextIdx =
+                  matchedIdx >= 0
+                    ? Math.max(
+                        0,
+                        Math.min(efforts.length - 1, matchedIdx + delta),
+                      )
+                    : delta > 0
+                      ? 0
+                      : efforts.length - 1;
+              }
+              setActiveEffortIdx(nextIdx);
               return;
             }
           }
@@ -768,7 +748,8 @@ export function SessionFooter(p: {
         if (e.key === "Enter") {
           if (
             document.activeElement instanceof HTMLButtonElement &&
-            popEl.contains(document.activeElement)
+            popEl.contains(document.activeElement) &&
+            !document.activeElement.classList.contains("model-row-main")
           ) {
             e.preventDefault();
             e.stopPropagation();
@@ -792,7 +773,17 @@ export function SessionFooter(p: {
         if (e.key === "Tab") {
           e.preventDefault();
           e.stopPropagation();
-          cyclePopupFocus(popEl, e.shiftKey ? -1 : 1);
+          if (document.activeElement === modelFilterEl) {
+            const rowBtn = popEl.querySelector<HTMLButtonElement>(
+              `[data-model-idx="${activeModelIdx()}"] .model-row-main:not([disabled])`,
+            );
+            if (rowBtn) {
+              rowBtn.scrollIntoView({ block: "nearest" });
+              rowBtn.focus();
+            }
+          } else {
+            modelFilterEl?.focus();
+          }
           return;
         }
       }
@@ -1188,14 +1179,6 @@ export function SessionFooter(p: {
                       setActiveEffortIdx(null);
                     }
                   };
-                  const hasFocusedEffortSegment = () => {
-                    const active = document.activeElement;
-                    return (
-                      active instanceof HTMLElement &&
-                      !!modelPopEl?.contains(active) &&
-                      active.hasAttribute("data-effort-option")
-                    );
-                  };
                   return (
                     <div
                       class="pop-item model-row"
@@ -1206,7 +1189,7 @@ export function SessionFooter(p: {
                         "kbd-active": isTargeted(),
                       }}
                       onMouseMove={(e) => {
-                        if (hasFocusedEffortSegment()) return;
+                        if (activeEffortIdx() !== null) return;
                         modelHover.onMove(e, activateRow);
                       }}
                     >
@@ -1264,33 +1247,36 @@ export function SessionFooter(p: {
                             >
                               <For each={efforts()}>
                                 {(level, oidx) => {
+                                  const isPreviewing = () =>
+                                    isTargeted() && activeEffortIdx() !== null;
+                                  const isKbdSeg = () =>
+                                    isPreviewing() &&
+                                    activeEffortIdx() === oidx();
                                   const isCurrent = () =>
                                     isActive() && resolvedEffort() === level;
+                                  const isChosen = () =>
+                                    isPreviewing() ? isKbdSeg() : isCurrent();
                                   const isDefaultHint = () =>
-                                    !isActive() && defaultEff() === level;
-                                  const isKbdSeg = () =>
-                                    isTargeted() &&
-                                    activeEffortIdx() === oidx();
+                                    !isPreviewing() &&
+                                    !isActive() &&
+                                    defaultEff() === level;
                                   return (
                                     <button
                                       type="button"
                                       class="effort-seg"
+                                      tabIndex={-1}
                                       role="radio"
-                                      aria-checked={isCurrent()}
+                                      aria-checked={isChosen()}
                                       aria-label={level}
                                       title={level}
                                       data-effort-idx={oidx()}
                                       data-effort-option={level}
                                       classList={{
-                                        chosen: isCurrent(),
+                                        chosen: isChosen(),
                                         "default-hint": isDefaultHint(),
                                         "kbd-seg": isKbdSeg(),
                                       }}
                                       disabled={off()}
-                                      onFocus={() => {
-                                        setActiveModelIdx(idx());
-                                        setActiveEffortIdx(oidx());
-                                      }}
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         selectModelEffort(m, level);

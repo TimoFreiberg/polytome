@@ -4455,6 +4455,9 @@ article img {
 .model-row-main:hover {
   background: transparent;
 }
+.model-row-main:focus-visible {
+  outline: none;
+}
 .model-row-check {
   width: 13px;
   height: 13px;

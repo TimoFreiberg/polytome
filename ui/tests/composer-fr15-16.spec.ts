@@ -522,7 +522,7 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     expect(metrics.barBottom).toBeLessThanOrEqual(metrics.flBottom + 1);
   });
 
-  test("keyboard ArrowRight -> ArrowRight -> Enter selects the focused inline effort pill and compose-bar stays single-row in narrow panes", async ({
+  test("keyboard ArrowRight steps inline effort slider directly without moving focus and compose-bar stays single-row in narrow panes", async ({
     page,
   }) => {
     page.on("pageerror", (err) => {
@@ -535,19 +535,25 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     const modelBtn = page.locator('[data-popup-trigger="model"]');
     await modelBtn.click();
     const modelPop = page.locator('[data-session-popup="model"]');
+    const filterInput = modelPop.getByLabel("Filter models");
     const claudeStrip = modelPop.locator(
       '[data-model-locator="anthropic/claude-4"] [data-effort-strip]',
     );
     await expect(modelPop).toBeVisible();
     await expect(claudeStrip).toBeVisible();
+    await expect(filterInput).toBeFocused();
 
     // Active model is anthropic/claude-4 with effort "medium".
-    // ArrowRight focuses "medium", ArrowRight advances focus to "high", Enter submits "high".
+    // Single ArrowRight immediately previews "high" while focus stays in the empty filter input.
     await page.keyboard.press("ArrowRight");
-    await expect(claudeStrip.locator('[data-effort-option="medium"]')).toBeFocused();
+    await expect(filterInput).toBeFocused();
+    await expect(claudeStrip.locator('[data-effort-option="high"]')).toHaveClass(/chosen/);
+    await expect(claudeStrip.locator('[data-effort-option="high"]')).toHaveClass(/kbd-seg/);
+    await expect(claudeStrip.locator('[data-effort-option="medium"]')).not.toHaveClass(/chosen/);
 
+    // Additional ArrowRight clamps at the top end ("high") instead of wrapping to "low".
     await page.keyboard.press("ArrowRight");
-    await expect(claudeStrip.locator('[data-effort-option="high"]')).toBeFocused();
+    await expect(claudeStrip.locator('[data-effort-option="high"]')).toHaveClass(/chosen/);
 
     await page.keyboard.press("Enter");
     await expect(modelPop).toHaveCount(0);
@@ -557,18 +563,20 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     expect(setModelCall?.reasoning_effort).toBe("high");
     await expect(modelBtn).toContainText("high");
 
-    // Keyboard ArrowDown -> ArrowRight -> ArrowRight -> Enter switches to openai/gpt-5.4 + max.
+    // Keyboard ArrowDown -> ArrowRight -> Enter switches to openai/gpt-5.4 + max.
     await modelBtn.click();
     await expect(modelPop).toBeVisible();
     await page.keyboard.press("ArrowDown");
-    const gptStrip = modelPop.locator(
-      '[data-model-locator="openai/gpt-5.4"] [data-effort-strip]',
-    );
+    const gptRow = modelPop.locator('[data-model-locator="openai/gpt-5.4"]');
+    const gptStrip = gptRow.locator("[data-effort-strip]");
     await expect(gptStrip).toBeVisible();
+    await expect(gptRow.locator(".model-row-main")).toBeFocused();
+
     await page.keyboard.press("ArrowRight");
-    await expect(gptStrip.locator('[data-effort-option="high"]')).toBeFocused();
-    await page.keyboard.press("ArrowRight");
-    await expect(gptStrip.locator('[data-effort-option="max"]')).toBeFocused();
+    await expect(gptRow.locator(".model-row-main")).toBeFocused();
+    await expect(gptStrip.locator('[data-effort-option="max"]')).toHaveClass(/chosen/);
+    await expect(gptStrip.locator('[data-effort-option="high"]')).not.toHaveClass(/default-hint/);
+
     await page.keyboard.press("Enter");
     await expect(modelPop).toHaveCount(0);
     const kbdSwitchCall = rpcCalls.filter((c) => c.type === "set_model").at(-1);
@@ -606,7 +614,140 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     expect(effBox.x + effBox.width).toBeLessThanOrEqual(popBox.x + popBox.width + 1);
   });
 
-  test("keyboard ArrowDown from an inactive model's effort segment keeps focus on the next model row and Enter commits", async ({
+  test("empty filter ArrowLeft steps down one effort level, clamps at index 0 without wrapping, and Enter commits", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const { rpcCalls } = await setupComposerMock(page);
+    await page.goto("/?pt_token=test");
+
+    const modelBtn = page.locator('[data-popup-trigger="model"]');
+    await modelBtn.click();
+    const modelPop = page.locator('[data-session-popup="model"]');
+    const filterInput = modelPop.getByLabel("Filter models");
+    const claudeStrip = modelPop.locator(
+      '[data-model-locator="anthropic/claude-4"] [data-effort-strip]',
+    );
+    await expect(filterInput).toBeFocused();
+    await expect(claudeStrip.locator('[data-effort-option="low"]')).toHaveAttribute(
+      "tabindex",
+      "-1",
+    );
+
+    // Active effort is "medium" (idx 1). One ArrowLeft steps down to "low" (idx 0) without focusing .effort-seg.
+    await page.keyboard.press("ArrowLeft");
+    await expect(filterInput).toBeFocused();
+    await expect(claudeStrip.locator('[data-effort-option="low"]')).toHaveClass(/chosen/);
+    await expect(claudeStrip.locator('[data-effort-option="low"]')).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    await expect(claudeStrip.locator('[data-effort-option="medium"]')).not.toHaveClass(/chosen/);
+
+    // Another ArrowLeft clamps at index 0 ("low"), never wrapping to "high".
+    await page.keyboard.press("ArrowLeft");
+    await expect(filterInput).toBeFocused();
+    await expect(claudeStrip.locator('[data-effort-option="low"]')).toHaveClass(/chosen/);
+    await expect(claudeStrip.locator('[data-effort-option="high"]')).not.toHaveClass(/chosen/);
+
+    // Enter commits the stepped effort ("low").
+    await page.keyboard.press("Enter");
+    await expect(modelPop).toHaveCount(0);
+    const setModelCall = rpcCalls.filter((c) => c.type === "set_model").at(-1);
+    expect(setModelCall?.model).toBe("anthropic/claude-4");
+    expect(setModelCall?.reasoning_effort).toBe("low");
+  });
+
+  test("filter query preserves caret and Alt+Arrow editing, Tab/Shift+Tab cycle between filter and row, and ArrowDown+ArrowLeft commits stepped effort", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const { rpcCalls } = await setupComposerMock(page);
+    await page.goto("/?pt_token=test");
+
+    const modelBtn = page.locator('[data-popup-trigger="model"]');
+    await modelBtn.click();
+    const modelPop = page.locator('[data-session-popup="model"]');
+    const filterInput = modelPop.getByLabel("Filter models");
+    await expect(filterInput).toBeFocused();
+
+    // Typing a query keeps standard ArrowLeft/ArrowRight and Alt+ArrowLeft caret editing intact.
+    await page.keyboard.type("gpt-5");
+    const gptRow = modelPop.locator('[data-model-locator="openai/gpt-5.4"]');
+    const gptStrip = gptRow.locator("[data-effort-strip]");
+    await expect(gptRow).toBeVisible();
+    await expect(gptRow).toHaveClass(/kbd-active/);
+    await expect(gptStrip.locator('[data-effort-option="high"]')).toHaveClass(/default-hint/);
+
+    const getCaret = () =>
+      filterInput.evaluate((el) => (el as HTMLInputElement).selectionStart);
+    expect(await getCaret()).toBe(5);
+
+    await page.keyboard.press("ArrowLeft");
+    expect(await getCaret()).toBe(4);
+    await expect(gptStrip.locator('[data-effort-option="high"]')).toHaveClass(/default-hint/);
+    await expect(gptStrip.locator(".chosen")).toHaveCount(0);
+
+    await page.keyboard.press("ArrowRight");
+    expect(await getCaret()).toBe(5);
+
+    await page.keyboard.press("Alt+ArrowLeft");
+    expect(await getCaret()).toBeLessThan(5);
+    await expect(gptStrip.locator(".chosen")).toHaveCount(0);
+
+    // Tab moves focus directly to the highlighted row's .model-row-main without changing activeModelIdx.
+    await page.keyboard.press("Tab");
+    const gptMain = gptRow.locator(".model-row-main");
+    await expect(gptMain).toBeFocused();
+    await expect(gptRow).toHaveClass(/kbd-active/);
+
+    // ArrowLeft on the focused row steps effort from default "high" to "medium".
+    await page.keyboard.press("ArrowLeft");
+    await expect(gptMain).toBeFocused();
+    await expect(gptStrip.locator('[data-effort-option="medium"]')).toHaveClass(/chosen/);
+
+    // Shift+Tab returns focus cleanly to the filter input; Tab returns to the row without hitting .effort-seg.
+    await page.keyboard.press("Shift+Tab");
+    await expect(filterInput).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(gptMain).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(filterInput).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(gptMain).toBeFocused();
+
+    // Enter commits the stepped effort ("medium"), not the model default ("high").
+    await page.keyboard.press("Enter");
+    await expect(modelPop).toHaveCount(0);
+    const tabCommit = rpcCalls.filter((c) => c.type === "set_model").at(-1);
+    expect(tabCommit?.model).toBe("openai/gpt-5.4");
+    expect(tabCommit?.reasoning_effort).toBe("medium");
+
+    // Reopen, type a query matching multiple rows, press ArrowDown to move focus to row 1's .model-row-main, step effort, and commit.
+    await modelBtn.click();
+    await expect(filterInput).toBeFocused();
+    await page.keyboard.type("/");
+    await page.keyboard.press("ArrowDown");
+    const gptRow2 = modelPop.locator('[data-model-locator="openai/gpt-5.4"]');
+    await expect(gptRow2.locator(".model-row-main")).toBeFocused();
+    await page.keyboard.press("ArrowLeft");
+    await expect(
+      gptRow2.locator('[data-effort-option="low"]'),
+    ).toHaveClass(/chosen/);
+    await page.keyboard.press("Enter");
+    await expect(modelPop).toHaveCount(0);
+    const downCommit = rpcCalls.filter((c) => c.type === "set_model").at(-1);
+    expect(downCommit?.model).toBe("openai/gpt-5.4");
+    expect(downCommit?.reasoning_effort).toBe("low");
+  });
+
+  test("keyboard ArrowDown from an inactive model with previewed effort keeps focus on the next model row and Enter commits", async ({
     page,
   }) => {
     page.on("pageerror", (err) => {
@@ -622,14 +763,15 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     await expect(modelPop).toBeVisible();
 
     // Active model is anthropic/claude-4 (idx 0). ArrowDown to inactive openai/gpt-5.4 (idx 1),
-    // ArrowRight onto its effort segment ("high"), ArrowDown to google/gemini-flash (idx 2), Enter to commit.
+    // ArrowRight previews "max" while keeping focus on .model-row-main, ArrowDown to google/gemini-flash (idx 2), Enter to commit.
     await page.keyboard.press("ArrowDown");
-    const gptStrip = modelPop.locator(
-      '[data-model-locator="openai/gpt-5.4"] [data-effort-strip]',
-    );
+    const gptRow = modelPop.locator('[data-model-locator="openai/gpt-5.4"]');
+    const gptStrip = gptRow.locator("[data-effort-strip]");
     await expect(gptStrip).toBeVisible();
+    await expect(gptRow.locator(".model-row-main")).toBeFocused();
     await page.keyboard.press("ArrowRight");
-    await expect(gptStrip.locator('[data-effort-option="high"]')).toBeFocused();
+    await expect(gptRow.locator(".model-row-main")).toBeFocused();
+    await expect(gptStrip.locator('[data-effort-option="max"]')).toHaveClass(/chosen/);
 
     await page.keyboard.press("ArrowDown");
     await expect(
@@ -644,7 +786,7 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     expect(setModelCall?.model).toBe("google/gemini-flash");
   });
 
-  test("pointer movement across another row while an inactive model's effort segment is focused does not hijack Enter", async ({
+  test("pointer movement across another row while an inactive model's effort is keyboard-previewed does not hijack Enter", async ({
     page,
   }) => {
     page.on("pageerror", (err) => {
@@ -659,16 +801,15 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     const modelPop = page.locator('[data-session-popup="model"]');
     await expect(modelPop).toBeVisible();
 
-    // Keyboard-focus the "max" effort segment on inactive model openai/gpt-5.4 (idx 1).
+    // Keyboard-preview the "max" effort segment on inactive model openai/gpt-5.4 (idx 1).
     await page.keyboard.press("ArrowDown");
     const gptRow = modelPop.locator('[data-model-locator="openai/gpt-5.4"]');
     const gptStrip = gptRow.locator("[data-effort-strip]");
     await expect(gptStrip).toBeVisible();
     await page.keyboard.press("ArrowRight");
-    await expect(gptStrip.locator('[data-effort-option="high"]')).toBeFocused();
-    await page.keyboard.press("ArrowRight");
     const maxSeg = gptStrip.locator('[data-effort-option="max"]');
-    await expect(maxSeg).toBeFocused();
+    await expect(maxSeg).toHaveClass(/chosen/);
+    await expect(gptRow.locator(".model-row-main")).toBeFocused();
 
     // Move the pointer across another row (google/gemini-flash, idx 2) without clicking.
     const geminiRow = modelPop.locator(
@@ -685,10 +826,11 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
       { steps: 6 },
     );
 
-    // The focused effort strip and keyboard choice must stay intact.
+    // The previewed effort strip and keyboard choice must stay intact.
     await expect(gptRow).toHaveClass(/kbd-active/);
     await expect(geminiRow).not.toHaveClass(/kbd-active/);
-    await expect(maxSeg).toBeFocused();
+    await expect(maxSeg).toHaveClass(/chosen/);
+    await expect(gptRow.locator(".model-row-main")).toBeFocused();
 
     // Pressing Enter must commit the keyboard-selected model + effort, not the hovered row.
     await page.keyboard.press("Enter");
