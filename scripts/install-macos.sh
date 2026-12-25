@@ -287,10 +287,10 @@ def verify_minisign(pubkey_b64, archive_bytes, sig_b64, expected_version):
         raise ValueError("Minisign trusted comment global signature verification failed")
 
     trusted_fields = trusted_comment.strip().split()
-    version_fields = [field for field in trusted_fields if field.startswith("app_version:")]
-    if len(version_fields) != 1 or version_fields[0] != f"app_version:{expected_version}":
+    version_fields = [field for field in trusted_fields if field.startswith("version:")]
+    if len(version_fields) != 1 or version_fields[0] != f"version:{expected_version}":
         raise ValueError(
-            f"Minisign trusted comment must contain exact app_version:{expected_version} "
+            f"Minisign trusted comment must contain exact version:{expected_version} "
             f"(got: {trusted_comment!r})"
         )
 

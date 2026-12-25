@@ -16,12 +16,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import time
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INSTALL_SCRIPT = REPO_ROOT / "scripts" / "install-macos.sh"
+RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
 TAURI_CONF = REPO_ROOT / "crates" / "pt-tauri" / "tauri.conf.json"
 MLDSA_PUB = REPO_ROOT / "crates" / "pt-tauri" / "ml-dsa-65.pub"
 
@@ -31,6 +33,36 @@ def _extract_shell_var(script_text: str, name: str) -> str:
     if not m:
         raise AssertionError(f"Could not find {name} in {INSTALL_SCRIPT}")
     return m.group(1)
+
+
+def _extract_verify_python_block() -> str:
+    script_text = INSTALL_SCRIPT.read_text(encoding="utf-8")
+    m = re.search(
+        r'python3 - "\$MANIFEST_PATH" "\$ARCHIVE_PATH" "\$PINNED_UPDATER_PUBKEY" "\$PINNED_MLDSA65_PUBKEY" "\$REQUESTED_VERSION" <<\'PY\'\n(.*?)\nPY\n',
+        script_text,
+        re.DOTALL,
+    )
+    if not m:
+        raise AssertionError(f"Could not extract verify Python block from {INSTALL_SCRIPT}")
+    return m.group(1)
+
+
+def _load_verify_module() -> dict:
+    ns: dict = {"__name__": "install_macos_verify"}
+    exec(_extract_verify_python_block(), ns)
+    return ns
+
+
+def _extract_release_workflow_node_verifier() -> str:
+    workflow_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+    m = re.search(
+        r'node - "\$EFFECTIVE_UPDATER_PUBKEY" "\$DIST_DIR/Polytome\.app\.tar\.gz" "\$DIST_DIR/Polytome\.app\.tar\.gz\.sig" "\$VERSION" <<\'NODE\'\n(.*?)\n[ \t]*NODE\n',
+        workflow_text,
+        re.DOTALL,
+    )
+    if not m:
+        raise AssertionError(f"Could not extract Node minisign verifier from {RELEASE_WORKFLOW}")
+    return textwrap.dedent(m.group(1))
 
 
 def _extract_install_python_block() -> str:
@@ -63,14 +95,17 @@ def _find_or_build_mldsa_signer() -> Path:
 
 
 def _generate_minisign_keypair_and_sign(
-    archive_path: Path, version: str, alg: str = "ED"
+    archive_path: Path,
+    version: str,
+    alg: str = "ED",
+    trusted_comment: str | None = None,
 ) -> tuple[str, str]:
     """Use Node's OpenSSL Ed25519 to produce an authentic Tauri/minisign pubkey + sig."""
     node_code = r"""
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 
-const [archivePath, version, alg] = process.argv.slice(1);
+const [archivePath, version, alg, customTrustedComment] = process.argv.slice(1);
 const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
 const spki = publicKey.export({ type: "spki", format: "der" });
 const pubRaw32 = spki.subarray(spki.length - 32);
@@ -88,7 +123,8 @@ const toSign = alg === "ED"
   : archiveBytes;
 const sigBytes = crypto.sign(null, toSign, privateKey);
 const sigPayload = Buffer.concat([Buffer.from(alg, "ascii"), keyId, sigBytes]);
-const trustedComment = `timestamp:1700000000\tfile:Polytome.app.tar.gz\tapp_version:${version}`;
+const trustedComment =
+  customTrustedComment || `timestamp:1700000000\tfile:Polytome.app.tar.gz\tversion:${version}`;
 const globalSig = crypto.sign(
   null,
   Buffer.concat([sigBytes, Buffer.from(trustedComment, "utf8")]),
@@ -104,7 +140,7 @@ const sigB64 = Buffer.from(sigText, "utf8").toString("base64");
 process.stdout.write(JSON.stringify({ pubB64, sigB64 }));
 """
     proc = subprocess.run(
-        ["node", "-e", node_code, str(archive_path), version, alg],
+        ["node", "-e", node_code, str(archive_path), version, alg, trusted_comment or ""],
         capture_output=True,
         text=True,
         check=True,
@@ -374,11 +410,11 @@ class TestInstallMacos(unittest.TestCase):
             self.assertIn("https://", res.stderr.lower())
             self.assertFalse((Path(f["install_dir"]) / "Polytome.app").exists())
 
-    def test_rejects_wrong_signed_app_version_in_trusted_comment(self) -> None:
+    def test_rejects_wrong_signed_version_in_trusted_comment(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             f = self._prepare_fixture(tmp / "case", version="0.2.0")
-            # Re-sign minisign with a mismatched app_version in trusted comment
+            # Re-sign minisign with a mismatched version in trusted comment
             archive_path = Path(f["archive"])
             minisign_pub, minisign_sig = _generate_minisign_keypair_and_sign(
                 archive_path, "0.1.9", alg="ED"
@@ -397,8 +433,64 @@ class TestInstallMacos(unittest.TestCase):
 
             res = self._run_installer(f)
             self.assertNotEqual(res.returncode, 0)
-            self.assertIn("app_version:0.2.0", res.stderr)
+            self.assertIn("version:0.2.0", res.stderr)
             self.assertFalse((Path(f["install_dir"]) / "Polytome.app").exists())
+
+    def test_minisign_trusted_comment_parity_with_release_workflow(self) -> None:
+        verify_mod = _load_verify_module()
+        verify_minisign = verify_mod["verify_minisign"]
+        node_verifier = _extract_release_workflow_node_verifier()
+
+        def run_release_verifier(
+            pub_b64: str, archive_path: Path, sig_path: Path, expected_version: str
+        ) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                ["node", "-", pub_b64, str(archive_path), str(sig_path), expected_version],
+                input=node_verifier,
+                capture_output=True,
+                text=True,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            archive_path = tmp / "Polytome.app.tar.gz"
+            _make_app_tarball(archive_path, "v0.2.0")
+            archive_bytes = archive_path.read_bytes()
+            sig_path = tmp / "Polytome.app.tar.gz.sig"
+
+            # Valid signature with exact version:<ver> passes both installer and CI verifier.
+            pub_ok, sig_ok = _generate_minisign_keypair_and_sign(archive_path, "0.2.0", alg="ED")
+            sig_path.write_text(sig_ok + "\n", encoding="utf-8")
+            verify_minisign(pub_ok, archive_bytes, sig_ok, "0.2.0")
+            ci_ok = run_release_verifier(pub_ok, archive_path, sig_path, "0.2.0")
+            self.assertEqual(ci_ok.returncode, 0, msg=ci_ok.stderr + ci_ok.stdout)
+
+            # Wrong version, missing version, legacy app_version, and duplicate version fields
+            # must all be rejected by both installer and CI verifier.
+            invalid_cases = [
+                ("wrong_version", "timestamp:1700000000\tfile:Polytome.app.tar.gz\tversion:0.1.9"),
+                ("missing_version", "timestamp:1700000000\tfile:Polytome.app.tar.gz"),
+                ("legacy_app_version", "timestamp:1700000000\tfile:Polytome.app.tar.gz\tapp_version:0.2.0"),
+                (
+                    "duplicate_same_version",
+                    "timestamp:1700000000\tfile:Polytome.app.tar.gz\tversion:0.2.0\tversion:0.2.0",
+                ),
+                (
+                    "duplicate_mixed_version",
+                    "timestamp:1700000000\tfile:Polytome.app.tar.gz\tversion:0.2.0\tversion:0.1.9",
+                ),
+            ]
+            for label, comment in invalid_cases:
+                with self.subTest(case=label):
+                    pub_bad, sig_bad = _generate_minisign_keypair_and_sign(
+                        archive_path, "0.2.0", alg="ED", trusted_comment=comment
+                    )
+                    sig_path.write_text(sig_bad + "\n", encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, r"exact version:0\.2\.0"):
+                        verify_minisign(pub_bad, archive_bytes, sig_bad, "0.2.0")
+                    ci_bad = run_release_verifier(pub_bad, archive_path, sig_path, "0.2.0")
+                    self.assertNotEqual(ci_bad.returncode, 0, msg=f"CI accepted {label}: {ci_bad.stdout}")
+                    self.assertIn("exact version:0.2.0", ci_bad.stderr)
 
     def test_rollback_uses_rename_excl_when_target_disappears(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
