@@ -584,4 +584,163 @@ test.describe("FR #12, #13, #14, #26: Selection comment popup & composer scroll"
     expect(fullText).toContain("second trailing line");
     expect(fullText.endsWith("X")).toBe(false);
   });
+
+  test("Shift-clicking blank space below chips extends existing selection through the end", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await setupMock(page);
+    await page.goto("/");
+
+    const composer = page.locator("[data-composer]");
+    await expect(composer).toBeVisible();
+
+    // Type prefix text, insert a chip, then type trailing text.
+    await composer.click();
+    await page.keyboard.type("prefix text ");
+
+    await selectParagraphText(page, 0);
+    const pin = page.locator(".pin");
+    await expect(pin).toBeVisible();
+    await pin.getByRole("button", { name: "Comment" }).click();
+    const textarea = pin.getByLabel("Reference comment");
+    await expect(textarea).toBeFocused();
+    await textarea.fill("Reference chip");
+    await pin.getByRole("button", { name: "Add to draft" }).click();
+    await expect(pin).toHaveCount(0);
+    await expect(composer.locator(".chip")).toHaveCount(1);
+
+    await composer.click();
+    await page.keyboard.press("End");
+    await page.keyboard.type("trailing words");
+
+    // 1. Place caret partway through trailing text after the chip, then Shift-click below.
+    const trailingAnchor = await composer.evaluate((el) => {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let node: Node | null;
+      while ((node = walker.nextNode())) {
+        const text = node.textContent || "";
+        const idx = text.indexOf("trailing words");
+        if (idx !== -1) {
+          const offset = idx + "trail".length;
+          const r = document.createRange();
+          r.setStart(node, offset);
+          r.collapse(true);
+          const sel = getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(r);
+          (el as HTMLElement).focus();
+          const composerRect = el.getBoundingClientRect();
+          const lastChip = el.querySelector<HTMLElement>(".chip")!;
+          const lastChipRect = lastChip.getBoundingClientRect();
+          const tailRange = document.createRange();
+          tailRange.selectNodeContents(node);
+          const tailRect = tailRange.getBoundingClientRect();
+          const bottom = Math.max(lastChipRect.bottom, tailRect.bottom);
+          return {
+            anchorOffset: offset,
+            clickX: composerRect.left + 20,
+            clickY: Math.min(composerRect.bottom - 4, bottom + 12),
+          };
+        }
+      }
+      return null;
+    });
+    expect(trailingAnchor).not.toBeNull();
+
+    await page.keyboard.down("Shift");
+    await page.mouse.click(trailingAnchor!.clickX, trailingAnchor!.clickY);
+    await page.keyboard.up("Shift");
+
+    const trailingSel = await composer.evaluate((el) => {
+      const sel = getSelection();
+      return {
+        isCollapsed: sel?.isCollapsed ?? true,
+        anchorText: sel?.anchorNode?.textContent ?? "",
+        anchorOffset: sel?.anchorOffset ?? -1,
+        selectedText: sel?.toString() ?? "",
+        focusInsideComposer:
+          sel?.focusNode === el ||
+          (sel?.focusNode != null && el.contains(sel.focusNode)),
+      };
+    });
+    expect(trailingSel.isCollapsed).toBe(false);
+    expect(trailingSel.anchorText).toContain("trailing words");
+    expect(trailingSel.anchorOffset).toBe(trailingAnchor!.anchorOffset);
+    expect(trailingSel.selectedText).toBe("ing words");
+    expect(trailingSel.focusInsideComposer).toBe(true);
+
+    // Typing replaces the selected tail rather than appending at the end.
+    await page.keyboard.type("ED");
+    const afterTrailingReplace = await composer.evaluate((el) => {
+      const chip = el.querySelector<HTMLElement>(".chip")!;
+      let trailing = "";
+      let node = chip.nextSibling;
+      while (node) {
+        trailing += node.textContent || "";
+        node = node.nextSibling;
+      }
+      return trailing;
+    });
+    expect(afterTrailingReplace).toBe("trailED");
+    await expect(composer.locator(".chip")).toHaveCount(1);
+
+    // 2. Place caret partway through text before the chip, then Shift-click below.
+    const prefixAnchor = await composer.evaluate((el) => {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let node: Node | null;
+      while ((node = walker.nextNode())) {
+        const text = node.textContent || "";
+        const idx = text.indexOf("prefix text");
+        if (idx !== -1) {
+          const offset = idx + "pre".length;
+          const r = document.createRange();
+          r.setStart(node, offset);
+          r.collapse(true);
+          const sel = getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(r);
+          (el as HTMLElement).focus();
+          const composerRect = el.getBoundingClientRect();
+          const lastChip = el.querySelector<HTMLElement>(".chip")!;
+          const lastChipRect = lastChip.getBoundingClientRect();
+          return {
+            anchorOffset: offset,
+            clickX: composerRect.left + 20,
+            clickY: Math.min(composerRect.bottom - 4, lastChipRect.bottom + 12),
+          };
+        }
+      }
+      return null;
+    });
+    expect(prefixAnchor).not.toBeNull();
+
+    await page.keyboard.down("Shift");
+    await page.mouse.click(prefixAnchor!.clickX, prefixAnchor!.clickY);
+    await page.keyboard.up("Shift");
+
+    const prefixSel = await composer.evaluate((el) => {
+      const sel = getSelection();
+      return {
+        isCollapsed: sel?.isCollapsed ?? true,
+        anchorText: sel?.anchorNode?.textContent ?? "",
+        anchorOffset: sel?.anchorOffset ?? -1,
+        focusNodeIsEl: sel?.focusNode === el,
+        focusOffset: sel?.focusOffset ?? -1,
+        childCount: el.childNodes.length,
+      };
+    });
+    expect(prefixSel.isCollapsed).toBe(false);
+    expect(prefixSel.anchorText).toContain("prefix text");
+    expect(prefixSel.anchorOffset).toBe(prefixAnchor!.anchorOffset);
+    expect(prefixSel.focusNodeIsEl).toBe(true);
+    expect(prefixSel.focusOffset).toBe(prefixSel.childCount);
+
+    // Typing replaces everything from the original anchor through the chip and trailing text.
+    await page.keyboard.type("REPLACED");
+    await expect(composer.locator(".chip")).toHaveCount(0);
+    await expect(composer).toHaveText("preREPLACED");
+  });
 });

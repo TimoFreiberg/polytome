@@ -5292,7 +5292,15 @@ export function Composer(p: {
           }
         }}
         onMouseDown={(e) => {
-          if (e.button !== 0 || e.target !== el) return;
+          if (
+            e.button !== 0 ||
+            e.target !== el ||
+            e.metaKey ||
+            e.ctrlKey ||
+            e.altKey
+          ) {
+            return;
+          }
           const blocks = el.querySelectorAll<HTMLElement>(
             "[data-composer-code-block]",
           );
@@ -5363,11 +5371,29 @@ export function Composer(p: {
             cur = cur.parentNode;
           }
           e.preventDefault();
+          const sel = getSelection();
+          if (
+            e.shiftKey &&
+            sel &&
+            sel.anchorNode &&
+            el.contains(sel.anchorNode)
+          ) {
+            if (document.activeElement !== el) {
+              const anchorNode = sel.anchorNode;
+              const anchorOffset = sel.anchorOffset;
+              el.focus({ preventScroll: true });
+              sel.collapse(anchorNode, anchorOffset);
+            }
+            sel.extend(el, el.childNodes.length);
+            if (sel.rangeCount > 0) {
+              range = sel.getRangeAt(0).cloneRange();
+            }
+            return;
+          }
           const r = document.createRange();
           r.selectNodeContents(el);
           r.collapse(false);
           el.focus({ preventScroll: true });
-          const sel = getSelection();
           sel?.removeAllRanges();
           sel?.addRange(r);
           range = r.cloneRange();
