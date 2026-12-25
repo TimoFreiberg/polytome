@@ -1094,6 +1094,7 @@ async fn req006_permission_monitor_and_autodrain_hydrate_on_attach_and_reconnect
         let (m_seq0, a_seq0) = reducer.setting_event_seqs();
         let _ = reducer.replace_baseline(
             pt_client::BaselineInput {
+                post_history_sync: Some(sync.value.clone()),
                 sync: sync.clone(),
                 state: state.clone(),
                 daemon_state: daemon_state.clone(),
@@ -1131,6 +1132,7 @@ async fn req006_permission_monitor_and_autodrain_hydrate_on_attach_and_reconnect
         let (m_seq1, a_seq1) = reducer.setting_event_seqs();
         let _ = reducer.replace_baseline(
             pt_client::BaselineInput {
+                post_history_sync: Some(sync.value.clone()),
                 sync,
                 state,
                 daemon_state,
@@ -1590,6 +1592,7 @@ async fn history_replay_timestamps_use_emitted_at_or_uuidv7_and_never_transmissi
 
     let _ = reducer.replace_baseline(
         pt_client::BaselineInput {
+            post_history_sync: Some(sync.value.clone()),
             sync,
             state,
             daemon_state,
@@ -1648,6 +1651,7 @@ async fn queue_item_removed_with_remaining_items_emits_updated_queued_inputs_and
     let (m_seq, a_seq) = reducer.setting_event_seqs();
     let _ = reducer.replace_baseline(
         pt_client::BaselineInput {
+            post_history_sync: Some(sync.value.clone()),
             sync,
             state,
             daemon_state,
@@ -1826,6 +1830,7 @@ async fn esc_drain_and_dequeue_daemon_events_clear_delivered_items_and_prevent_s
     let (m_seq, a_seq) = reducer.setting_event_seqs();
     let _ = reducer.replace_baseline(
         pt_client::BaselineInput {
+            post_history_sync: Some(sync.value.clone()),
             sync,
             state,
             daemon_state,
@@ -1974,6 +1979,7 @@ async fn queue_changed_size_zero_emits_session_queue_updated_without_turns() {
     let (m_seq, a_seq) = reducer.setting_event_seqs();
     let _ = reducer.replace_baseline(
         pt_client::BaselineInput {
+            post_history_sync: Some(sync.value.clone()),
             sync,
             state,
             daemon_state,
@@ -2036,6 +2042,7 @@ async fn queue_changed_nonzero_size_mismatch_requests_baseline_resync() {
     let (m_seq, a_seq) = reducer.setting_event_seqs();
     let _ = reducer.replace_baseline(
         pt_client::BaselineInput {
+            post_history_sync: Some(sync.value.clone()),
             sync,
             state,
             daemon_state,
@@ -2154,6 +2161,7 @@ async fn stale_pending_turn_input_queued_does_not_insert_after_newer_empty_queue
     let (m_seq, a_seq) = reducer.setting_event_seqs();
     let _ = reducer.replace_baseline(
         pt_client::BaselineInput {
+            post_history_sync: Some(sync.value.clone()),
             sync,
             state,
             daemon_state,
@@ -2235,6 +2243,7 @@ async fn newer_revision_enqueue_is_not_suppressed_by_earlier_removal_of_same_id(
     let (m_seq, a_seq) = reducer.setting_event_seqs();
     let _ = reducer.replace_baseline(
         pt_client::BaselineInput {
+            post_history_sync: Some(sync.value.clone()),
             sync,
             state,
             daemon_state,
@@ -4052,8 +4061,11 @@ async fn upstream_coalescing_reducer_updates_state_immediately_and_flushes_dirty
     let load_input = |m_seq: u64, a_seq: u64| {
         let client = client.clone();
         async move {
+            let sync = client.get_sync().await.expect("sync");
+            let post_history_sync = Some(sync.value.clone());
             pt_client::BaselineInput {
-                sync: client.get_sync().await.expect("sync"),
+                sync,
+                post_history_sync,
                 state: client.get_state().await.expect("state"),
                 daemon_state: client.get_daemon_state().await.expect("daemon_state"),
                 history_items: Vec::new(),

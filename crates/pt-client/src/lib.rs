@@ -28,7 +28,8 @@ pub use evidence::{
 pub use reducer::{
     archive_risk_from_activity, classify_tool_evidence_kind, extract_log_jsonl_timestamps,
     extract_log_jsonl_timestamps_from_path, extract_log_jsonl_timestamps_from_reader,
-    history_item_fingerprint, needs_log_timestamp_fallback, normalize_abs_path, now_ms,
+    history_item_fingerprint, idle_sync_confirmed_after_history, needs_log_timestamp_fallback,
+    normalize_abs_path, now_ms,
     parse_diff_preview_value, parse_rfc3339_ms, parse_uuid_v7_ms, project_subagent_history,
     project_subagent_page, scan_scratch_artifacts, BaselineHistoryTruncation, BaselineInput,
     HistoryTimestampFallbacks, LoadOlderHistoryError, ProjectedToolResultMeta, SessionMetadata,

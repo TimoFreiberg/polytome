@@ -3908,7 +3908,7 @@ fn reconcile_tracker_for_sync_boundary(
         if tracker.history_next_page.is_some()
             && tracker
                 .history_scan_sync_total_items
-                .is_some_and(|scan_sync_total| sync.history.total_items != scan_sync_total)
+                .is_some_and(|scan_sync_total| sync.history.total_items < scan_sync_total)
         {
             tracker.clear_history_continuation();
         }
@@ -3921,13 +3921,39 @@ fn reconcile_tracker_for_sync_boundary(
 ///
 /// - Feeds every intervening history item (`UserMessage` / `TurnOutcomeV1`) through the shared
 ///   activity state machine instead of inferring from a single snapshot or `notification_count`.
-/// - Infer a private outcome only after an idle snapshot and complete history agree.
+/// - Infer a private outcome only after a post-history `/sync` confirms the idle snapshot and
+///   complete history agree.
+#[cfg(test)]
 fn apply_polled_activity_snapshot(
     tracker: &mut BackgroundTracker,
     sync: &SessionSyncSnapshotV1,
     state: &SessionStateSnapshot,
     initial_offset: u64,
     continuation_invalidated: bool,
+    history_tail: Option<Result<&HistoryTail, &str>>,
+    last_active_at_ms: &mut Option<u64>,
+) {
+    apply_polled_activity_snapshot_checked(
+        tracker,
+        sync,
+        Some(sync),
+        state,
+        initial_offset,
+        continuation_invalidated,
+        false,
+        history_tail,
+        last_active_at_ms,
+    );
+}
+
+fn apply_polled_activity_snapshot_checked(
+    tracker: &mut BackgroundTracker,
+    sync: &SessionSyncSnapshotV1,
+    post_history_sync: Option<&SessionSyncSnapshotV1>,
+    state: &SessionStateSnapshot,
+    initial_offset: u64,
+    continuation_invalidated: bool,
+    rewind_observed_in_fetch: bool,
     history_tail: Option<Result<&HistoryTail, &str>>,
     last_active_at_ms: &mut Option<u64>,
 ) {
@@ -3938,6 +3964,8 @@ fn apply_polled_activity_snapshot(
             .unwrap_or_else(|| format!("turn-{}", t.generation))
     });
     let live_turn_in_flight = state.turn_in_flight || live_turn_state.is_some();
+    let idle_snapshot_unconfirmed = !live_turn_in_flight
+        && !pt_client::idle_sync_confirmed_after_history(sync, post_history_sync);
     let systemic_error = summarize_systemic_failure(&state.systemic_failure);
 
     let record_cancellation = |activity: &mut SessionActivityMachine| {
@@ -3981,7 +4009,7 @@ fn apply_polled_activity_snapshot(
         }
     }
 
-    let history_rewound_in_tail = matches!(
+    let tail_rewound_below_boundary = matches!(
         history_tail,
         Some(Ok(tail))
             if (initial_offset == 0 || tail.restarted_from_fresh)
@@ -3989,26 +4017,29 @@ fn apply_polled_activity_snapshot(
                     .total_items
                     .is_some_and(|total| total < tracker.rewind_boundary_items())
     );
-    if history_rewound_in_tail {
+    if tail_rewound_below_boundary {
         tracker.reset_history_progress();
-    } else if let Some(Ok(tail)) = history_tail {
-        let effective_offset = if tail.restarted_from_fresh {
-            0
-        } else {
-            initial_offset
-        };
-        if let Some(diverge_index) =
-            tracker.first_prefix_mismatch_index(effective_offset, tail.items())
-        {
-            tracker.reset_history_progress();
-            tracker.initial_baseline_total_items = Some(diverge_index);
-            tracker.last_daemon_epoch = Some(sync.daemon_epoch.clone());
-            if initial_offset > 0 && !tail.restarted_from_fresh {
-                tracker.history_tail_incomplete = true;
-                return;
+    } else if !rewind_observed_in_fetch {
+        if let Some(Ok(tail)) = history_tail {
+            let effective_offset = if tail.restarted_from_fresh {
+                0
+            } else {
+                initial_offset
+            };
+            if let Some(diverge_index) =
+                tracker.first_prefix_mismatch_index(effective_offset, tail.items())
+            {
+                tracker.reset_history_progress();
+                tracker.initial_baseline_total_items = Some(diverge_index);
+                tracker.last_daemon_epoch = Some(sync.daemon_epoch.clone());
+                if initial_offset > 0 && !tail.restarted_from_fresh {
+                    tracker.history_tail_incomplete = true;
+                    return;
+                }
             }
         }
     }
+    let history_rewound_in_tail = rewind_observed_in_fetch || tail_rewound_below_boundary;
 
     if !tracker.initialized {
         match history_tail {
@@ -4065,7 +4096,7 @@ fn apply_polled_activity_snapshot(
                 tracker.last_raw_index = max_raw;
                 tracker.record_processed_high_water(next_offset);
                 tracker.last_daemon_epoch = Some(sync.daemon_epoch.clone());
-                if !history_rewound_in_tail {
+                if !history_rewound_in_tail && !idle_snapshot_unconfirmed {
                     tracker.record_sync_history_high_water(sync.history.total_items);
                 }
 
@@ -4078,6 +4109,7 @@ fn apply_polled_activity_snapshot(
                     && tail.is_complete()
                     && !continuation_invalidated
                     && !checkpoint_behind_current
+                    && !idle_snapshot_unconfirmed
                 {
                     let live_turn_already_finalized = live_turn_id.as_deref().is_some_and(|id| {
                         outcome_turn_ids.contains(id) || tracker.activity.is_turn_finalized(id)
@@ -4134,9 +4166,14 @@ fn apply_polled_activity_snapshot(
                     systemic_error,
                 });
 
-                if !baseline_complete {
+                if !baseline_complete || (!has_post_baseline_history && idle_snapshot_unconfirmed) {
                     tracker.history_tail_incomplete = true;
-                    if !tail.is_complete() && !continuation_invalidated {
+                    if !tail.is_complete()
+                        && !continuation_invalidated
+                        && (!history_rewound_in_tail
+                            || tail.restarted_from_fresh
+                            || initial_offset == 0)
+                    {
                         tracker.history_next_page = tail.next_page.clone();
                         tracker.history_scan_offset = next_offset;
                         tracker.history_scan_epoch = Some(sync.daemon_epoch.clone());
@@ -4188,12 +4225,14 @@ fn apply_polled_activity_snapshot(
                     || continuation_invalidated
                     || checkpoint_behind_current
                     || history_rewound_in_tail
+                    || idle_snapshot_unconfirmed
                 {
                     tracker.history_tail_incomplete = true;
                     if !tail.is_complete()
                         && !continuation_invalidated
-                        && !checkpoint_behind_current
-                        && !history_rewound_in_tail
+                        && (!history_rewound_in_tail
+                            || tail.restarted_from_fresh
+                            || initial_offset == 0)
                     {
                         tracker.history_next_page = tail.next_page.clone();
                         tracker.history_scan_offset = next_offset;
@@ -4306,7 +4345,9 @@ fn apply_polled_activity_snapshot(
                 }
             }
             tracker.last_daemon_epoch = Some(sync.daemon_epoch.clone());
-            tracker.record_sync_history_high_water(sync.history.total_items);
+            if !history_rewound_in_tail && !idle_snapshot_unconfirmed {
+                tracker.record_sync_history_high_water(sync.history.total_items);
+            }
 
             let resuming_continuation = !tail.restarted_from_fresh && initial_offset > 0;
             let checkpoint_behind_current = resuming_continuation
@@ -4314,10 +4355,17 @@ fn apply_polled_activity_snapshot(
                     .history_scan_sync_total_items
                     .is_some_and(|scan_sync_total| sync.history.total_items > scan_sync_total);
 
-            if !tail.is_complete() || continuation_invalidated || checkpoint_behind_current {
-                // More history pages remain, continuation was rejected, or the resumed
-                // continuation predates newer `/sync` activity: defer final live-snapshot
-                // reconciliation and `last_cursor` advancement until a fresh scan catches up.
+            if !tail.is_complete()
+                || continuation_invalidated
+                || checkpoint_behind_current
+                || history_rewound_in_tail
+                || idle_snapshot_unconfirmed
+            {
+                // More history pages remain, continuation was rejected, the resumed
+                // continuation predates newer `/sync` activity, a rewind occurred, or the
+                // pre-history idle snapshot was not confirmed post-history: defer final
+                // live-snapshot reconciliation and `last_cursor` advancement until a fresh
+                // scan catches up. Preserve valid continuations across append-only growth.
                 tracker.history_offset = next_offset;
                 tracker.last_raw_index = next_raw;
                 for item in tail.items() {
@@ -4327,7 +4375,12 @@ fn apply_polled_activity_snapshot(
                 }
                 tracker.record_processed_high_water(next_offset);
                 tracker.history_tail_incomplete = true;
-                if !tail.is_complete() && !continuation_invalidated && !checkpoint_behind_current {
+                if !tail.is_complete()
+                    && !continuation_invalidated
+                    && (!history_rewound_in_tail
+                        || tail.restarted_from_fresh
+                        || initial_offset == 0)
+                {
                     tracker.history_next_page = tail.next_page.clone();
                     tracker.history_scan_offset = next_offset;
                     tracker.history_scan_epoch = Some(sync.daemon_epoch.clone());
@@ -4391,13 +4444,16 @@ struct PolledHistoryFetch {
 }
 
 impl PolledHistoryFetch {
+    /// Apply the fetched history tail to `tracker`, returning `true` if a history
+    /// rewind was observed during this fetch.
     fn apply_to(
         &self,
         tracker: &mut BackgroundTracker,
         sync: &SessionSyncSnapshotV1,
+        post_history_sync: Option<&SessionSyncSnapshotV1>,
         state: &SessionStateSnapshot,
         last_active_at_ms: &mut Option<u64>,
-    ) {
+    ) -> bool {
         if self.invalidate_continuation {
             tracker.clear_history_continuation();
         }
@@ -4409,6 +4465,15 @@ impl PolledHistoryFetch {
             && tracker.initial_baseline_total_items.is_none()
             && rewind_boundary == 0
             && self.observed_rewind;
+        let scan_total_rewound = self.min_observed_total_items.is_some_and(|min_total| {
+            tracker
+                .history_scan_total_items
+                .is_some_and(|scan_total| min_total < scan_total)
+        });
+        let rewind_observed = observed_below_boundary
+            || unanchored_rewind
+            || self.observed_rewind
+            || scan_total_rewound;
         if observed_below_boundary || unanchored_rewind {
             // A shorter checkpoint was observed below the tracker's processed/baseline
             // boundary (or during an unanchored initial scan like 100 -> 98 -> 102): reset
@@ -4420,13 +4485,7 @@ impl PolledHistoryFetch {
                 tracker.last_daemon_epoch = Some(sync.daemon_epoch.clone());
             }
         } else {
-            if self.observed_rewind
-                || self.min_observed_total_items.is_some_and(|min_total| {
-                    tracker
-                        .history_scan_total_items
-                        .is_some_and(|scan_total| min_total < scan_total)
-                })
-            {
+            if self.observed_rewind || scan_total_rewound {
                 // The rewind only affected unseen tail items above the processed/baseline
                 // boundary: discard any stale continuation from a longer scan, but preserve
                 // incremental progress and unread activity.
@@ -4442,17 +4501,20 @@ impl PolledHistoryFetch {
                 }
             }
         }
-        apply_polled_activity_snapshot(
+        apply_polled_activity_snapshot_checked(
             tracker,
             sync,
+            post_history_sync,
             state,
             self.effective_initial_offset,
             self.invalidate_continuation,
+            rewind_observed,
             self.result
                 .as_ref()
                 .map(|res| res.as_ref().map_err(String::as_str)),
             last_active_at_ms,
         );
+        rewind_observed
     }
 }
 
@@ -4829,9 +4891,24 @@ async fn poll_single_unsubscribed_session(
             invalidate_continuation: false,
         }
     };
-    fetched.apply_to(
+    let post_history_sync = if !live_turn_in_flight
+        && fetched
+            .result
+            .as_ref()
+            .is_some_and(|res| res.as_ref().is_ok_and(|tail| tail.is_complete()))
+    {
+        tokio::time::timeout(Duration::from_millis(800), client.get_sync())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|f| f.value)
+    } else {
+        None
+    };
+    let rewind_observed = fetched.apply_to(
         &mut tracker,
         &sync.value,
+        post_history_sync.as_ref(),
         &state.value,
         &mut last_active_at_ms,
     );
@@ -4849,6 +4926,7 @@ async fn poll_single_unsubscribed_session(
     let turn_in_flight = activity.turn_in_flight;
 
     let tail_incomplete = tracker.history_tail_incomplete
+        || rewind_observed
         || fetched.invalidate_continuation
         || fetched
             .result
@@ -23166,6 +23244,7 @@ mod tests {
             fetched.apply_to(
                 &mut tracker,
                 &sync,
+                Some(&sync),
                 &make_polled_state(false, Value::Null),
                 &mut None,
             );
@@ -23637,7 +23716,7 @@ mod tests {
         sync_ep1.history.total_items = 100;
 
         let mut tracker = BackgroundTracker::default();
-        fetched.apply_to(&mut tracker, &sync_ep1, &state, &mut None);
+        fetched.apply_to(&mut tracker, &sync_ep1, Some(&sync_ep1), &state, &mut None);
         assert!(!tracker.initialized);
         assert_eq!(tracker.initial_baseline_total_items, Some(100));
         assert_eq!(
@@ -23826,7 +23905,7 @@ mod tests {
             sync.history.total_items = final_total;
 
             let mut tracker = BackgroundTracker::default();
-            fetched.apply_to(&mut tracker, &sync, &state, &mut None);
+            fetched.apply_to(&mut tracker, &sync, Some(&sync), &state, &mut None);
             assert!(tracker.initialized);
             assert_eq!(tracker.initial_baseline_total_items, None);
             assert_eq!(tracker.last_raw_index, Some(final_total - 1));
@@ -24249,7 +24328,13 @@ mod tests {
             effective_initial_offset: 0,
             invalidate_continuation: false,
         };
-        equal_boundary_fetch.apply_to(&mut equal_boundary_tracker, &sync_100, &state, &mut None);
+        equal_boundary_fetch.apply_to(
+            &mut equal_boundary_tracker,
+            &sync_100,
+            Some(&sync_100),
+            &state,
+            &mut None,
+        );
         assert!(equal_boundary_tracker.initialized);
         assert_eq!(equal_boundary_tracker.initial_baseline_total_items, None);
         assert!(
@@ -24259,7 +24344,7 @@ mod tests {
 
         // Case 2b: Rewind 110 -> 108 (above processed boundary) must reconcile unseen outcomes
         // at indices 100..108 instead of installing 108 as a fresh baseline.
-        fetched.apply_to(&mut tracker, &sync_108, &state, &mut None);
+        fetched.apply_to(&mut tracker, &sync_108, Some(&sync_108), &state, &mut None);
         assert!(tracker.initialized);
         assert_eq!(tracker.initial_baseline_total_items, None);
         assert_eq!(tracker.last_raw_index, Some(107));
@@ -24280,7 +24365,7 @@ mod tests {
         let mut baseline_tracker = BackgroundTracker::default();
         baseline_tracker.initial_baseline_total_items = Some(100);
         baseline_tracker.last_daemon_epoch = Some("ep-1".to_string());
-        fetched.apply_to(&mut baseline_tracker, &sync_108, &state, &mut None);
+        fetched.apply_to(&mut baseline_tracker, &sync_108, Some(&sync_108), &state, &mut None);
         assert!(baseline_tracker.initialized);
         assert_eq!(baseline_tracker.initial_baseline_total_items, None);
         assert!(
@@ -24670,6 +24755,433 @@ mod tests {
         assert!(page_rewound.history_tail_incomplete);
         assert_eq!(page_rewound.history_offset, 1);
         assert_eq!(page_rewound.last_raw_index, Some(0));
+    }
+
+    #[test]
+    fn polled_history_prompt_between_idle_sync_and_history_does_not_infer_false_unread_completion()
+    {
+        let make_sync = |cursor: &str, sync_total: u64, turn: Option<(&str, u64, &str)>| {
+            let mut sync = make_polled_sync(cursor, turn, 0);
+            sync.daemon_epoch = "ep-1".to_string();
+            sync.history.total_items = sync_total;
+            sync
+        };
+        let idle_state = make_polled_state(false, Value::Null);
+        let mut last_active = None;
+
+        // Build 5 completed turns (10 public items) with 2 private records inflating
+        // sync.history.total_items to 12.
+        let mut base_items = Vec::new();
+        for i in 0..5u64 {
+            let tid = format!("old-{i}");
+            base_items.push(user_history_item(i * 2, &tid));
+            base_items.push(outcome_history_item(i * 2 + 1, &tid, "completed"));
+        }
+
+        // Case A: Initialized background tracker — prompt arrives after idle /sync + /state
+        // but before /history. Post-history /sync has advanced.
+        let mut tracker = BackgroundTracker::default();
+        let init_sync = make_sync("c1", 12, None);
+        let init_tail = make_history_tail(base_items.clone(), 10);
+        apply_polled_activity_snapshot_checked(
+            &mut tracker,
+            &init_sync,
+            Some(&init_sync),
+            &idle_state,
+            0,
+            false,
+            false,
+            Some(Ok(&init_tail)),
+            &mut last_active,
+        );
+        assert!(tracker.initialized);
+        assert_eq!(tracker.last_cursor, "c1");
+        assert!(!tracker.activity.unread_completion());
+
+        let mut raced_items = base_items.clone();
+        raced_items.push(user_history_item(12, "t-running"));
+        let raced_tail = make_history_tail(raced_items.clone(), 11);
+        let post_sync_running = make_sync("c2", 13, Some(("t-running", 6, "streaming")));
+        apply_polled_activity_snapshot_checked(
+            &mut tracker,
+            &init_sync,
+            Some(&post_sync_running),
+            &idle_state,
+            0,
+            false,
+            false,
+            Some(Ok(&raced_tail)),
+            &mut last_active,
+        );
+        assert!(
+            tracker.activity.turn_in_flight(),
+            "prompt arriving between idle /sync and /history must stay in flight"
+        );
+        assert!(
+            !tracker.activity.unread_completion(),
+            "stale idle snapshot must NOT infer unread completion for a running turn"
+        );
+        assert!(!tracker.activity.is_turn_finalized("t-running"));
+        assert!(tracker.history_tail_incomplete);
+        assert_eq!(tracker.last_cursor, "c1");
+
+        // Next poll after t-running actually finishes (idle confirmed post-history):
+        let finished_sync = make_sync("c3", 14, None);
+        let mut finished_items = raced_items.clone();
+        finished_items.push(outcome_history_item(13, "t-running", "completed"));
+        let finished_tail = make_history_tail(finished_items, 12);
+        apply_polled_activity_snapshot_checked(
+            &mut tracker,
+            &finished_sync,
+            Some(&finished_sync),
+            &idle_state,
+            0,
+            false,
+            false,
+            Some(Ok(&finished_tail)),
+            &mut last_active,
+        );
+        assert!(!tracker.activity.turn_in_flight());
+        assert!(tracker.activity.unread_completion());
+        assert!(tracker.activity.is_turn_finalized("t-running"));
+        assert!(!tracker.history_tail_incomplete);
+        assert_eq!(tracker.last_cursor, "c3");
+
+        // Case B: Uninitialized tracker — prompt arriving between idle /sync and /history must
+        // NOT be seeded as finalized when post-history /sync disagrees.
+        let mut uninit = BackgroundTracker::default();
+        apply_polled_activity_snapshot_checked(
+            &mut uninit,
+            &init_sync,
+            Some(&post_sync_running),
+            &idle_state,
+            0,
+            false,
+            false,
+            Some(Ok(&raced_tail)),
+            &mut last_active,
+        );
+        assert!(!uninit.initialized);
+        assert!(uninit.history_tail_incomplete);
+        assert!(!uninit.activity.is_turn_finalized("t-running"));
+        assert!(!uninit.activity.unread_completion());
+
+        // Next poll sees t-running active in /sync and initializes cleanly without finalizing it.
+        let running_state = make_polled_state(true, Value::Null);
+        apply_polled_activity_snapshot_checked(
+            &mut uninit,
+            &post_sync_running,
+            None,
+            &running_state,
+            0,
+            false,
+            false,
+            Some(Ok(&raced_tail)),
+            &mut last_active,
+        );
+        assert!(uninit.initialized);
+        assert!(uninit.activity.turn_in_flight());
+        assert!(!uninit.activity.is_turn_finalized("t-running"));
+    }
+
+    #[test]
+    fn polled_history_apply_to_rewind_between_sync_and_history_defers_sync_watermarks() {
+        let make_sync = |cursor: &str, sync_total: u64| {
+            let mut sync = make_polled_sync(cursor, None, 0);
+            sync.daemon_epoch = "ep-1".to_string();
+            sync.history.total_items = sync_total;
+            sync
+        };
+        let state = make_polled_state(false, Value::Null);
+        let mut last_active = None;
+
+        // Initialize tracker at 100 items (sync = 100, history = 100).
+        let initial_items: Vec<_> = (0..50u64)
+            .flat_map(|i| {
+                let tid = format!("old-{i}");
+                [
+                    user_history_item(i * 2, &tid),
+                    outcome_history_item(i * 2 + 1, &tid, "completed"),
+                ]
+            })
+            .collect();
+        let mut tracker = BackgroundTracker::default();
+        let sync_100 = make_sync("c100", 100);
+        let init_fetch = PolledHistoryFetch {
+            result: Some(Ok(make_history_tail(initial_items, 100))),
+            first_observed_total_items: Some(100),
+            min_observed_total_items: Some(100),
+            observed_rewind: false,
+            effective_initial_offset: 0,
+            invalidate_continuation: false,
+        };
+        assert!(!init_fetch.apply_to(
+            &mut tracker,
+            &sync_100,
+            Some(&sync_100),
+            &state,
+            &mut last_active,
+        ));
+        assert!(tracker.initialized);
+        assert_eq!(tracker.sync_history_high_water_items, Some(100));
+        assert_eq!(tracker.last_sync_history_total_items, Some(100));
+
+        // Poll 1: /sync still reports pre-rewind total = 100, then history rewinds to 20
+        // before /history is fetched.
+        let rewound_items: Vec<_> = (0..10u64)
+            .flat_map(|i| {
+                let tid = format!("rewound-{i}");
+                [
+                    user_history_item(i * 2, &tid),
+                    outcome_history_item(i * 2 + 1, &tid, "completed"),
+                ]
+            })
+            .collect();
+        let rewind_fetch = PolledHistoryFetch {
+            result: Some(Ok(make_history_tail(rewound_items.clone(), 20))),
+            first_observed_total_items: Some(20),
+            min_observed_total_items: Some(20),
+            observed_rewind: false,
+            effective_initial_offset: 0,
+            invalidate_continuation: false,
+        };
+        assert!(!reconcile_tracker_for_sync_boundary(&mut tracker, &sync_100));
+        let post_rewind_sync_20 = make_sync("c20", 20);
+        let rewind_observed = rewind_fetch.apply_to(
+            &mut tracker,
+            &sync_100,
+            Some(&post_rewind_sync_20),
+            &state,
+            &mut last_active,
+        );
+        assert!(
+            rewind_observed,
+            "PolledHistoryFetch::apply_to must report the rewind"
+        );
+        assert_eq!(
+            tracker.sync_history_high_water_items, None,
+            "pre-rewind sync high-water mark (100) must NOT be committed"
+        );
+        assert_eq!(tracker.last_sync_history_total_items, None);
+        assert!(tracker.last_cursor.is_empty());
+        assert!(tracker.history_tail_incomplete);
+
+        // Poll 2: A new turn completes on the rewound history at 24 < 100.
+        let sync_24 = make_sync("c24", 24);
+        assert!(
+            !reconcile_tracker_for_sync_boundary(&mut tracker, &sync_24),
+            "post-rewind sync (24 < 100) must NOT falsely reset tracker again"
+        );
+        let mut post_items = rewound_items;
+        post_items.push(user_history_item(20, "new-turn-1"));
+        post_items.push(outcome_history_item(21, "new-turn-1", "completed"));
+        post_items.push(user_history_item(22, "new-turn-2"));
+        post_items.push(outcome_history_item(23, "new-turn-2", "completed"));
+        let next_fetch = PolledHistoryFetch {
+            result: Some(Ok(make_history_tail(post_items, 24))),
+            first_observed_total_items: Some(24),
+            min_observed_total_items: Some(24),
+            observed_rewind: false,
+            effective_initial_offset: 0,
+            invalidate_continuation: false,
+        };
+        assert!(!next_fetch.apply_to(
+            &mut tracker,
+            &sync_24,
+            Some(&sync_24),
+            &state,
+            &mut last_active,
+        ));
+        assert!(tracker.initialized);
+        assert!(!tracker.history_tail_incomplete);
+        assert_eq!(tracker.sync_history_high_water_items, Some(24));
+        assert_eq!(tracker.last_sync_history_total_items, Some(24));
+        assert_eq!(tracker.last_cursor, "c24");
+        assert!(tracker.activity.is_turn_finalized("new-turn-2"));
+        assert!(
+            tracker.activity.unread_completion(),
+            "completion at 24 (< pre-rewind 100) must record unread completion"
+        );
+    }
+
+    #[test]
+    fn polled_history_continuation_completes_under_continuous_append_traffic() {
+        let make_sync = |cursor: &str, sync_total: u64, epoch: &str| {
+            let mut sync = make_polled_sync(cursor, None, 0);
+            sync.daemon_epoch = epoch.to_string();
+            sync.history.total_items = sync_total;
+            sync
+        };
+        let make_page_tail = |items: Vec<Value>, total_items: u64, next: Option<&str>| {
+            let mut tail = make_history_tail(items, total_items);
+            tail.pages[0].value.next_page = next.map(str::to_string);
+            tail.next_page = next.map(str::to_string);
+            tail
+        };
+        let state = make_polled_state(false, Value::Null);
+        let mut last_active = None;
+
+        // Initialize tracker at 10 items.
+        let init_items: Vec<_> = (0..5u64)
+            .flat_map(|i| {
+                let tid = format!("init-{i}");
+                [
+                    user_history_item(i * 2, &tid),
+                    outcome_history_item(i * 2 + 1, &tid, "completed"),
+                ]
+            })
+            .collect();
+        let mut tracker = BackgroundTracker::default();
+        let sync_10 = make_sync("c0", 10, "ep-1");
+        apply_polled_activity_snapshot_checked(
+            &mut tracker,
+            &sync_10,
+            Some(&sync_10),
+            &state,
+            0,
+            false,
+            false,
+            Some(Ok(&make_history_tail(init_items.clone(), 10))),
+            &mut last_active,
+        );
+        assert!(tracker.initialized);
+        assert_eq!(tracker.last_cursor, "c0");
+
+        // Build checkpoint C1 with 30 items (pages of 10: [0..10], [10..20], [20..30]).
+        let mut cp1_items = init_items;
+        for i in 5..15u64 {
+            let tid = format!("cp1-{i}");
+            cp1_items.push(user_history_item(i * 2, &tid));
+            cp1_items.push(outcome_history_item(i * 2 + 1, &tid, "completed"));
+        }
+
+        // Poll 1: sync = 30, fetch page 1 of C1 (0..10), budget exhausted with next_page = "tok-p2".
+        let sync_30 = make_sync("c1", 30, "ep-1");
+        assert!(!reconcile_tracker_for_sync_boundary(&mut tracker, &sync_30));
+        let page1 = make_page_tail(cp1_items[0..10].to_vec(), 30, Some("tok-p2"));
+        apply_polled_activity_snapshot_checked(
+            &mut tracker,
+            &sync_30,
+            None,
+            &state,
+            0,
+            false,
+            false,
+            Some(Ok(&page1)),
+            &mut last_active,
+        );
+        assert_eq!(tracker.history_next_page.as_deref(), Some("tok-p2"));
+        assert_eq!(tracker.history_scan_offset, 10);
+        assert_eq!(tracker.history_scan_sync_total_items, Some(30));
+        assert_eq!(tracker.last_cursor, "c0");
+
+        // Poll 2: Append traffic raises sync.history.total_items to 34 (same epoch).
+        // Continuation MUST be preserved instead of restarting from offset 0!
+        let sync_34 = make_sync("c2", 34, "ep-1");
+        assert!(!reconcile_tracker_for_sync_boundary(&mut tracker, &sync_34));
+        assert_eq!(
+            tracker.history_next_page.as_deref(),
+            Some("tok-p2"),
+            "append-only growth must preserve active continuation token"
+        );
+        let page2 = make_page_tail(cp1_items[10..20].to_vec(), 30, Some("tok-p3"));
+        let scan_offset = tracker.history_scan_offset;
+        apply_polled_activity_snapshot_checked(
+            &mut tracker,
+            &sync_34,
+            None,
+            &state,
+            scan_offset,
+            false,
+            false,
+            Some(Ok(&page2)),
+            &mut last_active,
+        );
+        assert_eq!(
+            tracker.history_next_page.as_deref(),
+            Some("tok-p3"),
+            "multi-poll continuation must keep advancing across polls under append traffic"
+        );
+        assert_eq!(tracker.history_scan_offset, 20);
+        assert_eq!(tracker.history_scan_sync_total_items, Some(30));
+        assert_eq!(tracker.last_cursor, "c0");
+        assert!(tracker.history_tail_incomplete);
+
+        // Poll 3: More append traffic raises sync.history.total_items to 36 (same epoch).
+        // Page 3 finishes draining checkpoint C1; completions are recorded, continuation is
+        // cleared, and a fresh catch-up scan is scheduled without advancing last_cursor yet.
+        let sync_36 = make_sync("c3", 36, "ep-1");
+        assert!(!reconcile_tracker_for_sync_boundary(&mut tracker, &sync_36));
+        assert_eq!(tracker.history_next_page.as_deref(), Some("tok-p3"));
+        let page3 = make_page_tail(cp1_items[20..30].to_vec(), 30, None);
+        let scan_offset = tracker.history_scan_offset;
+        apply_polled_activity_snapshot_checked(
+            &mut tracker,
+            &sync_36,
+            Some(&sync_36),
+            &state,
+            scan_offset,
+            false,
+            false,
+            Some(Ok(&page3)),
+            &mut last_active,
+        );
+        assert!(
+            tracker.activity.is_turn_finalized("cp1-14"),
+            "completions in final page of checkpoint must be recorded"
+        );
+        assert!(tracker.activity.unread_completion());
+        assert_eq!(
+            tracker.history_next_page, None,
+            "completed checkpoint must clear continuation to trigger fresh catch-up scan"
+        );
+        assert!(tracker.history_tail_incomplete);
+        assert_eq!(
+            tracker.last_cursor, "c0",
+            "live cursor must not advance on a stale checkpoint"
+        );
+
+        // Poll 4: Fresh catch-up scan finishes the appended items (30..32 public + 4 private = 36).
+        let mut caught_up_items = cp1_items;
+        caught_up_items.push(user_history_item(30, "post-append-turn"));
+        caught_up_items.push(outcome_history_item(31, "post-append-turn", "completed"));
+        let fresh_tail = make_history_tail(caught_up_items, 32);
+        assert!(!reconcile_tracker_for_sync_boundary(&mut tracker, &sync_36));
+        apply_polled_activity_snapshot_checked(
+            &mut tracker,
+            &sync_36,
+            Some(&sync_36),
+            &state,
+            0,
+            false,
+            false,
+            Some(Ok(&fresh_tail)),
+            &mut last_active,
+        );
+        assert!(!tracker.history_tail_incomplete);
+        assert_eq!(tracker.last_cursor, "c3");
+        assert!(tracker.activity.is_turn_finalized("post-append-turn"));
+
+        // Verify rewind and daemon_epoch change STILL immediately invalidate continuations.
+        let mut with_cont = tracker.clone();
+        with_cont.history_next_page = Some("tok-live".into());
+        with_cont.history_scan_offset = 10;
+        with_cont.history_scan_epoch = Some("ep-1".into());
+        with_cont.history_scan_sync_total_items = Some(36);
+
+        let mut rewound = with_cont.clone();
+        assert!(reconcile_tracker_for_sync_boundary(
+            &mut rewound,
+            &make_sync("c4", 20, "ep-1")
+        ));
+        assert_eq!(rewound.history_next_page, None);
+
+        let mut new_epoch = with_cont;
+        assert!(reconcile_tracker_for_sync_boundary(
+            &mut new_epoch,
+            &make_sync("c4", 40, "ep-2")
+        ));
+        assert_eq!(new_epoch.history_next_page, None);
     }
 
     #[tokio::test]

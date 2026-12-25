@@ -297,10 +297,29 @@ pub struct BaselineHistoryTruncation {
     pub continuation_token: String,
 }
 
+/// Returns `true` only when a post-history `/sync` snapshot confirms the daemon is still idle
+/// at the exact same `(daemon_epoch, cursor, history.total_items)` as the pre-history `/sync`.
+pub fn idle_sync_confirmed_after_history(
+    pre_sync: &SessionSyncSnapshotV1,
+    post_sync: Option<&SessionSyncSnapshotV1>,
+) -> bool {
+    let Some(post) = post_sync else {
+        return false;
+    };
+    let post_live_turn = post.turn.as_ref().is_some_and(|t| t.phase != "idle");
+    !post_live_turn
+        && post.daemon_epoch == pre_sync.daemon_epoch
+        && post.cursor == pre_sync.cursor
+        && post.history.total_items == pre_sync.history.total_items
+}
+
 /// One full baseline fetch used to replace the reducer state.
 #[derive(Debug, Clone)]
 pub struct BaselineInput {
     pub sync: Fetched<SessionSyncSnapshotV1>,
+    /// Post-history `/sync` snapshot used to confirm an idle pre-history snapshot before
+    /// seeding unresolved turns as finalized or inferring idle turn completion.
+    pub post_history_sync: Option<SessionSyncSnapshotV1>,
     pub state: Fetched<SessionStateSnapshot>,
     pub daemon_state: Fetched<DaemonCatalogV1>,
     pub history_items: Vec<PublicHistoryItemV1>,
@@ -4064,6 +4083,7 @@ impl SessionReducer {
         let mut pre_events = self.flush_dirty_turns();
         let BaselineInput {
             sync,
+            post_history_sync,
             state,
             daemon_state,
             history_items,
@@ -4237,11 +4257,14 @@ impl SessionReducer {
         let anonymous_turn_in_flight =
             state_value.turn_in_flight && active_turn_id.is_none() && !active_turn_already_finalized;
         let systemic_error = summarize_systemic_failure(&state_value.systemic_failure);
+        let pre_idle = active_turn_state.is_none() && !state_value.turn_in_flight;
+        let idle_snapshot_confirmed = pre_idle
+            && idle_sync_confirmed_after_history(&sync_value, post_history_sync.as_ref());
         // History can race ahead of an idle /sync. A prompt appended after that snapshot
         // may still be waiting for its TurnStarted event to replay. Because non_public
-        // records can only inflate sync.history.total_items above the public count,
-        // history_items.len() > sync_value.history.total_items implies public history
-        // grew after /sync without comparing raw_index against sync counts.
+        // records can inflate sync.history.total_items above the public count, we validate
+        // idle snapshots against a post-history /sync before seeding unresolved turns as
+        // finalized or inferring idle completion.
         let protected_turn_id = active_turn_id.as_deref().or_else(|| {
             let item = history_items.last()?;
             let id = item.prompt_id.as_deref()?;
@@ -4250,16 +4273,19 @@ impl SessionReducer {
                 && !is_turn_already_finalized(id))
             .then_some(id)
         });
+        let allow_finalize_unresolved =
+            !anonymous_turn_in_flight && (!pre_idle || idle_snapshot_confirmed);
 
         // Reconciliation excludes turns still active or awaiting an outcome after replay.
-        // While an anonymous turn is in flight, any unresolved prompt could be that turn.
+        // While an anonymous turn is in flight, or when an idle snapshot was not confirmed
+        // against a post-history /sync, unresolved prompts must not be seeded as finalized.
         let finalized_turn_ids: Vec<String> = self
             .slots
             .iter()
             .filter_map(|slot| match slot {
                 TranscriptSlot::Turn(id)
                     if protected_turn_id != Some(id.as_str())
-                        && (!anonymous_turn_in_flight
+                        && (allow_finalize_unresolved
                             || is_turn_already_finalized(id.as_str())) =>
                 {
                     Some(id.clone())
@@ -4288,10 +4314,7 @@ impl SessionReducer {
         if let Some(turn) = sync_value.turn.as_ref().filter(|turn| turn.cancel_requested) {
             self.activity_machine.record_cancellation(turn.prompt_id.as_deref());
         }
-        if active_turn_state.is_none()
-            && !state_value.turn_in_flight
-            && history_truncation.is_none()
-        {
+        if idle_snapshot_confirmed && history_truncation.is_none() {
             let pending = self.activity_machine.pending_outcome_turn_id().map(str::to_owned);
             let inferred = self.activity_machine.finalize_idle_turn();
             if let (Some(turn_id), Some(outcome)) = (pending, inferred) {
@@ -8727,11 +8750,13 @@ mod tests {
             "catalog_revision": "1"
         }))
         .expect("catalog snapshot");
+        let post_history_sync = Some(sync.clone());
         BaselineInput {
             sync: Fetched {
                 value: sync,
                 diagnostics: Vec::new(),
             },
+            post_history_sync,
             state: Fetched {
                 value: state,
                 diagnostics: Vec::new(),
@@ -9548,11 +9573,13 @@ mod tests {
             "catalog_revision": "cat-1",
         }))
         .expect("catalog");
+        let post_history_sync = Some(sync.clone());
         BaselineInput {
             sync: Fetched {
                 value: sync,
                 diagnostics: Vec::new(),
             },
+            post_history_sync,
             state: Fetched {
                 value: state,
                 diagnostics: Vec::new(),
@@ -10147,6 +10174,7 @@ mod tests {
         let mut baseline = make_idle_baseline(0, serde_json::Value::Null);
         // Simulate non_public records making sync.history.total_items (4) > public history len (2).
         baseline.sync.value.history.total_items = 4;
+        baseline.post_history_sync = Some(baseline.sync.value.clone());
         baseline.history_items.push(make_user_history_item(0, "t1", "hi", vec![]));
         baseline.history_items.push(serde_json::from_value(serde_json::json!({
             "raw_index": 2, "lineage": "main", "prompt_id": "t1",
@@ -10189,6 +10217,7 @@ mod tests {
             }
             let mut baseline = make_idle_baseline(0, serde_json::Value::Null);
             baseline.sync.value.history.total_items = 1;
+            baseline.post_history_sync = Some(baseline.sync.value.clone());
             baseline.history_items.push(make_user_history_item(0, "t1", "hi", vec![]));
             r.replace_baseline(baseline, SnapshotReplaceReason::Resync);
             assert!(!r.activity().turn_in_flight);
@@ -10224,6 +10253,7 @@ mod tests {
         );
         let mut baseline = make_idle_baseline(0, serde_json::Value::Null);
         baseline.sync.value.history.total_items = 1;
+        baseline.post_history_sync = Some(baseline.sync.value.clone());
         baseline
             .history_items
             .push(make_user_history_item(0, "t1", "hi", vec![]));
@@ -10245,6 +10275,7 @@ mod tests {
         // Authoritative public TurnOutcomeV1 replaces the preserved outcome.
         let mut with_public_outcome = baseline.clone();
         with_public_outcome.sync.value.history.total_items = 2;
+        with_public_outcome.post_history_sync = Some(with_public_outcome.sync.value.clone());
         with_public_outcome
             .history_items
             .push(PublicHistoryItemV1 {
@@ -10293,6 +10324,7 @@ mod tests {
         );
         let mut b1 = make_idle_baseline(0, serde_json::Value::Null);
         b1.sync.value.history.total_items = 1;
+        b1.post_history_sync = Some(b1.sync.value.clone());
         b1.history_items
             .push(make_user_history_item(0, "t1", "first", vec![]));
         r2.replace_baseline(b1.clone(), SnapshotReplaceReason::Resync);
@@ -10313,6 +10345,7 @@ mod tests {
         );
         let mut b2 = b1.clone();
         b2.sync.value.history.total_items = 2;
+        b2.post_history_sync = Some(b2.sync.value.clone());
         b2.history_items
             .push(make_user_history_item(1, "t2", "second", vec![]));
         r2.replace_baseline(b2, SnapshotReplaceReason::Resync);
@@ -10354,6 +10387,7 @@ mod tests {
         );
         let mut cancel_baseline = make_idle_baseline(0, serde_json::Value::Null);
         cancel_baseline.sync.value.history.total_items = 1;
+        cancel_baseline.post_history_sync = Some(cancel_baseline.sync.value.clone());
         cancel_baseline
             .history_items
             .push(make_user_history_item(0, "t1", "cancel me", vec![]));
@@ -10401,6 +10435,7 @@ mod tests {
 
         let mut fail_baseline = make_idle_baseline(0, serde_json::Value::Null);
         fail_baseline.sync.value.history.total_items = 1;
+        fail_baseline.post_history_sync = Some(fail_baseline.sync.value.clone());
         fail_baseline
             .history_items
             .push(make_user_history_item(0, "t2", "fail me", vec![]));
@@ -10422,6 +10457,7 @@ mod tests {
         // Authoritative public TurnOutcomeV1 replaces the preserved failure and clears it on the machine.
         let mut public_completed = fail_baseline;
         public_completed.sync.value.history.total_items = 2;
+        public_completed.post_history_sync = Some(public_completed.sync.value.clone());
         public_completed
             .history_items
             .push(PublicHistoryItemV1 {
@@ -10505,6 +10541,7 @@ mod tests {
 
         let mut cancel_baseline = make_idle_baseline(0, serde_json::Value::Null);
         cancel_baseline.sync.value.history.total_items = 1;
+        cancel_baseline.post_history_sync = Some(cancel_baseline.sync.value.clone());
         cancel_baseline
             .history_items
             .push(make_user_history_item(0, "t1", "cancel me", vec![]));
@@ -10560,6 +10597,7 @@ mod tests {
 
         let mut fail_baseline = make_idle_baseline(0, serde_json::Value::Null);
         fail_baseline.sync.value.history.total_items = 1;
+        fail_baseline.post_history_sync = Some(fail_baseline.sync.value.clone());
         fail_baseline
             .history_items
             .push(make_user_history_item(0, "t2", "fail me", vec![]));
@@ -10591,6 +10629,7 @@ mod tests {
             send_sync_turn_started(&mut r, "2", 1, "t1");
             let mut baseline = make_idle_baseline(0, serde_json::Value::Null);
             baseline.sync.value.history.total_items = 1;
+            baseline.post_history_sync = Some(baseline.sync.value.clone());
             baseline
                 .history_items
                 .push(make_user_history_item(0, "t1", "hi", vec![]));
@@ -10685,6 +10724,7 @@ mod tests {
             }
             let mut baseline = make_idle_baseline(0, serde_json::Value::Null);
             baseline.sync.value.history.total_items = 1;
+            baseline.post_history_sync = Some(baseline.sync.value.clone());
             baseline
                 .history_items
                 .push(make_user_history_item(0, "t1", "hi", vec![]));
@@ -10715,6 +10755,7 @@ mod tests {
         r.seed_activity_machine(SessionActivityMachine::new());
         let mut baseline = make_idle_baseline(0, serde_json::Value::Null);
         baseline.sync.value.history.total_items = 2;
+        baseline.post_history_sync = Some(baseline.sync.value.clone());
         baseline.history_items = vec![
             make_user_history_item(0, "t1", "Hello", Vec::new()),
             serde_json::from_value(serde_json::json!({
@@ -12917,5 +12958,117 @@ mod tests {
             .is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn idle_baseline_with_inflated_sync_count_does_not_finalize_prompt_arriving_before_history() {
+        let make_outcome_item = |raw_index: u64, prompt_id: &str| PublicHistoryItemV1 {
+            raw_index,
+            lineage: "main".into(),
+            attribution: pt_wire::PublicAttributionV1 {
+                facet: None,
+                model: None,
+                provenance: "assistant".into(),
+                secret_coverage: "none".into(),
+                unknown_fields: BTreeMap::new(),
+            },
+            prompt_id: Some(prompt_id.into()),
+            emitted_at: Some("2026-12-20T12:00:05Z".into()),
+            body: PublicHistoryBodyV1::TurnOutcomeV1(pt_wire::PublicTurnOutcomeBodyV1 {
+                prompt_id: prompt_id.into(),
+                outcome: "completed".into(),
+                ended_at: "2026-12-20T12:00:05Z".into(),
+                superseded_by: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+            unknown_fields: BTreeMap::new(),
+        };
+
+        // Case 1: Post-history /sync advances (running turn or cursor/count bump) while
+        // pre-history /sync had inflated history.total_items = 12 for 10 public items.
+        // The 11th public item (new prompt "t-new") fails `len > 12`, so only post-history
+        // /sync validation prevents seeding it as finalized.
+        for reason in [SnapshotReplaceReason::Initial, SnapshotReplaceReason::Resync] {
+            let mut r = test_reducer();
+            if reason == SnapshotReplaceReason::Resync {
+                let mut init = make_idle_baseline(0, serde_json::Value::Null);
+                init.sync.value.history.total_items = 12;
+                init.post_history_sync = Some(init.sync.value.clone());
+                for i in 0..5u64 {
+                    let tid = format!("old-{i}");
+                    init.history_items
+                        .push(make_user_history_item(i * 2, &tid, "old", vec![]));
+                    init.history_items.push(make_outcome_item(i * 2 + 1, &tid));
+                }
+                r.replace_baseline(init, SnapshotReplaceReason::Initial);
+            }
+
+            let mut baseline = make_idle_baseline(0, serde_json::Value::Null);
+            baseline.sync.value.cursor = "10".into();
+            baseline.sync.value.history.total_items = 12;
+            for i in 0..5u64 {
+                let tid = format!("old-{i}");
+                baseline
+                    .history_items
+                    .push(make_user_history_item(i * 2, &tid, "old", vec![]));
+                baseline
+                    .history_items
+                    .push(make_outcome_item(i * 2 + 1, &tid));
+            }
+            // 11th public item arrives after idle /sync (11 <= 12!).
+            baseline
+                .history_items
+                .push(make_user_history_item(12, "t-new", "new prompt", vec![]));
+            assert!(
+                (baseline.history_items.len() as u64) <= baseline.sync.value.history.total_items
+            );
+
+            let mut post_sync = baseline.sync.value.clone();
+            post_sync.cursor = "11".into();
+            post_sync.history.total_items = 13;
+            post_sync.turn = Some(pt_wire::PublicTurnStateV1 {
+                generation: 6,
+                phase: "streaming".into(),
+                prompt_id: Some("t-new".into()),
+                cancel_requested: false,
+                retry: None,
+                unknown_fields: BTreeMap::new(),
+            });
+            baseline.post_history_sync = Some(post_sync);
+
+            r.replace_baseline(baseline, reason);
+            assert!(
+                !r.activity_machine().is_turn_finalized("t-new"),
+                "new prompt arriving between idle /sync and /history must not be finalized ({reason:?})"
+            );
+            assert!(
+                !r.activity().unread_completion,
+                "stale idle snapshot must not infer unread completion ({reason:?})"
+            );
+
+            // Replayed TurnStarted from sync cursor must be accepted, not ignored.
+            send_sync_turn_started(&mut r, "11", 6, "t-new");
+            assert!(r.activity().turn_in_flight);
+            assert_eq!(r.activity_machine().active_turn_id(), Some("t-new"));
+
+            // Subsequent completion produces a real unread completion.
+            send_daemon(&mut r, turn_outcome_ev("t-new", "completed"));
+            assert!(!r.activity().turn_in_flight);
+            assert!(r.activity().unread_completion);
+            assert!(r.activity_machine().is_turn_finalized("t-new"));
+        }
+
+        // Case 2: Missing post-history /sync (`None`) or epoch change also blocks premature
+        // finalization of an unresolved prompt or idle inference.
+        let mut r = test_reducer();
+        let mut baseline = make_idle_baseline(0, serde_json::Value::Null);
+        baseline.sync.value.history.total_items = 12;
+        baseline
+            .history_items
+            .push(make_user_history_item(12, "t-unverified", "prompt", vec![]));
+        baseline.post_history_sync = None;
+        r.replace_baseline(baseline, SnapshotReplaceReason::Initial);
+        assert!(!r.activity_machine().is_turn_finalized("t-unverified"));
+        assert!(!r.activity().unread_completion);
     }
 }

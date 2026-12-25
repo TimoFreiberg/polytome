@@ -18,10 +18,11 @@ use crate::activity::SessionActivityMachine;
 use crate::client::{fetch_history_tail, DaemonClient, Fetched};
 use crate::error::ClientError;
 use crate::reducer::{
-    extract_log_jsonl_timestamps_from_path, needs_log_timestamp_fallback, parse_diff_preview_value,
-    BaselineHistoryTruncation, BaselineInput, HistoryTimestampFallbacks, LoadOlderHistoryError,
-    ProjectedToolResultMeta, SessionMetadata, SessionReducer, DEFAULT_MAX_RETAINED_TURNS,
-    DEFAULT_OLDER_HISTORY_PAGE_TURNS, DEFAULT_SNAPSHOT_WINDOW_TURNS,
+    extract_log_jsonl_timestamps_from_path, idle_sync_confirmed_after_history,
+    needs_log_timestamp_fallback, parse_diff_preview_value, BaselineHistoryTruncation,
+    BaselineInput, HistoryTimestampFallbacks, LoadOlderHistoryError, ProjectedToolResultMeta,
+    SessionMetadata, SessionReducer, DEFAULT_MAX_RETAINED_TURNS, DEFAULT_OLDER_HISTORY_PAGE_TURNS,
+    DEFAULT_SNAPSHOT_WINDOW_TURNS,
 };
 use crate::sse::WireFrame;
 
@@ -462,85 +463,107 @@ impl SessionSubscriber {
         &self,
         reason: SnapshotReplaceReason,
     ) -> Result<Vec<BridgeEvent>, ClientError> {
-        // Record reducer event sequence numbers before fetching so concurrent live
-        // monitor/autodrain events arriving mid-fetch are never overwritten.
-        let (monitor_seq_before, autodrain_seq_before) = self.lock_reducer().setting_event_seqs();
-        // Read /sync first so any MonitorChanged / autodrain mutation committed AFTER
-        // our get_permission_monitor() / get_notification_autodrain() calls is guaranteed
-        // to have revision > sync.cursor and be replayed by open_sync_event_stream(&cursor).
-        let sync = self.client.get_sync().await?;
-        let (state_res, daemon_state_res, jobs_res, permission_monitor, notification_autodrain) = tokio::join!(
-            self.client.get_state(),
-            self.client.get_daemon_state(),
-            self.client.get_jobs_fetched(),
-            async { self.client.get_permission_monitor().await.ok() },
-            async {
-                self.client
-                    .get_notification_autodrain()
-                    .await
-                    .ok()
-                    .map(|r| r.notification_autodrain)
-            },
-        );
-        let state = state_res?;
-        let daemon_state = daemon_state_res?;
-        let Fetched {
-            value: jobs,
-            diagnostics: jobs_diagnostics,
-        } = jobs_res?;
+        const MAX_IDLE_VALIDATION_ATTEMPTS: usize = 2;
+        for attempt in 0..MAX_IDLE_VALIDATION_ATTEMPTS {
+            // Record reducer event sequence numbers before fetching so concurrent live
+            // monitor/autodrain events arriving mid-fetch are never overwritten.
+            let (monitor_seq_before, autodrain_seq_before) = self.lock_reducer().setting_event_seqs();
+            // Read /sync first so any MonitorChanged / autodrain mutation committed AFTER
+            // our get_permission_monitor() / get_notification_autodrain() calls is guaranteed
+            // to have revision > sync.cursor and be replayed by open_sync_event_stream(&cursor).
+            let sync = self.client.get_sync().await?;
+            let (state_res, daemon_state_res, jobs_res, permission_monitor, notification_autodrain) = tokio::join!(
+                self.client.get_state(),
+                self.client.get_daemon_state(),
+                self.client.get_jobs_fetched(),
+                async { self.client.get_permission_monitor().await.ok() },
+                async {
+                    self.client
+                        .get_notification_autodrain()
+                        .await
+                        .ok()
+                        .map(|r| r.notification_autodrain)
+                },
+            );
+            let state = state_res?;
+            let daemon_state = daemon_state_res?;
+            let Fetched {
+                value: jobs,
+                diagnostics: jobs_diagnostics,
+            } = jobs_res?;
 
-        // Follow `next_page` all the way to the true tail (retrying HTTP 410
-        // `checkpoint_expired` from `checkpoint=fresh` with bounded retries).
-        // Memory bounds are enforced on reduced turns in `SessionReducer` while
-        // preserving carried CWD and evidence state.
-        let tail = fetch_history_tail(&self.client, usize::MAX).await?;
-        if !tail.is_complete()
-            || tail.pages.last().is_some_and(|page| page.value.truncated)
-            || tail.total_items != Some(tail.item_count() as u64)
-        {
-            return Err(ClientError::Decode("incomplete baseline history".into()));
-        }
-        let mut history_items = Vec::with_capacity(tail.item_count());
-        let mut history_diagnostics = Vec::new();
-        for Fetched { value, diagnostics } in tail.pages {
-            history_diagnostics.extend(diagnostics);
-            history_items.extend(value.items);
-        }
-        let history_truncation = None;
-
-        let timestamp_fallbacks = match self.local_log_path.clone() {
-            Some(path) if needs_log_timestamp_fallback(&history_items) => {
-                tokio::task::spawn_blocking(move || extract_log_jsonl_timestamps_from_path(&path))
-                    .await
-                    .unwrap_or_default()
+            // Follow `next_page` all the way to the true tail (retrying HTTP 410
+            // `checkpoint_expired` from `checkpoint=fresh` with bounded retries).
+            // Memory bounds are enforced on reduced turns in `SessionReducer` while
+            // preserving carried CWD and evidence state.
+            let tail = fetch_history_tail(&self.client, usize::MAX).await?;
+            if !tail.is_complete()
+                || tail.pages.last().is_some_and(|page| page.value.truncated)
+                || tail.total_items != Some(tail.item_count() as u64)
+            {
+                return Err(ClientError::Decode("incomplete baseline history".into()));
             }
-            _ => HistoryTimestampFallbacks::default(),
-        };
+            let pre_idle = sync
+                .value
+                .turn
+                .as_ref()
+                .is_none_or(|t| t.phase == "idle")
+                && !state.value.turn_in_flight;
+            let post_history_sync = if pre_idle {
+                self.client.get_sync().await.ok().map(|f| f.value)
+            } else {
+                None
+            };
+            if pre_idle
+                && attempt + 1 < MAX_IDLE_VALIDATION_ATTEMPTS
+                && !idle_sync_confirmed_after_history(&sync.value, post_history_sync.as_ref())
+            {
+                continue;
+            }
+            let mut history_items = Vec::with_capacity(tail.item_count());
+            let mut history_diagnostics = Vec::new();
+            for Fetched { value, diagnostics } in tail.pages {
+                history_diagnostics.extend(diagnostics);
+                history_items.extend(value.items);
+            }
+            let history_truncation = None;
 
-        let (projected_tool_meta, projected_history_cursor) =
-            self.fetch_projected_tool_meta_from(0).await;
+            let timestamp_fallbacks = match self.local_log_path.clone() {
+                Some(path) if needs_log_timestamp_fallback(&history_items) => {
+                    tokio::task::spawn_blocking(move || extract_log_jsonl_timestamps_from_path(&path))
+                        .await
+                        .unwrap_or_default()
+                }
+                _ => HistoryTimestampFallbacks::default(),
+            };
 
-        self.client.set_correlation_from_sync(&sync.value);
-        let input = BaselineInput {
-            sync,
-            state,
-            daemon_state,
-            history_items,
-            history_diagnostics,
-            history_truncation,
-            projected_tool_meta,
-            jobs,
-            jobs_diagnostics,
-            permission_monitor,
-            notification_autodrain,
-            monitor_seq_before,
-            autodrain_seq_before,
-        };
-        let mut reducer = self.lock_reducer();
-        reducer.set_timestamp_fallbacks(timestamp_fallbacks);
-        let events = reducer.replace_baseline(input, reason);
-        reducer.set_projected_history_cursor(projected_history_cursor);
-        Ok(events)
+            let (projected_tool_meta, projected_history_cursor) =
+                self.fetch_projected_tool_meta_from(0).await;
+
+            self.client.set_correlation_from_sync(&sync.value);
+            let input = BaselineInput {
+                sync,
+                post_history_sync,
+                state,
+                daemon_state,
+                history_items,
+                history_diagnostics,
+                history_truncation,
+                projected_tool_meta,
+                jobs,
+                jobs_diagnostics,
+                permission_monitor,
+                notification_autodrain,
+                monitor_seq_before,
+                autodrain_seq_before,
+            };
+            let mut reducer = self.lock_reducer();
+            reducer.set_timestamp_fallbacks(timestamp_fallbacks);
+            let events = reducer.replace_baseline(input, reason);
+            reducer.set_projected_history_cursor(projected_history_cursor);
+            return Ok(events);
+        }
+        unreachable!("MAX_IDLE_VALIDATION_ATTEMPTS >= 1")
     }
 
     pub async fn resync(&self, reason: SnapshotReplaceReason) -> Result<Vec<BridgeEvent>, ClientError> {
@@ -2680,8 +2703,10 @@ mod tests {
                     )
                 };
                 use_b = !use_b;
+                let post_history_sync = Some(sync.value.clone());
                 let input = BaselineInput {
                     sync,
+                    post_history_sync,
                     state,
                     daemon_state,
                     history_items: items,
@@ -2850,5 +2875,238 @@ mod tests {
             .is_turn_finalized(&turn_res.prompt_id));
 
         sim.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn load_baseline_validates_idle_sync_after_history_when_prompt_arrives_mid_fetch() {
+        use serde_json::json;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Build 5 completed turns (10 public items) plus a newly arrived 11th public prompt
+        // ("t-new") while pre-history /sync reports 12 items due to 2 non_public records.
+        let mut history_items = Vec::new();
+        for i in 0..5u64 {
+            let tid = format!("old-{i}");
+            history_items.push(json!({
+                "raw_index": i * 2,
+                "lineage": "main",
+                "prompt_id": tid,
+                "emitted_at": "2026-12-20T12:00:00Z",
+                "attribution": { "provenance": "user", "secret_coverage": "none" },
+                "body": {
+                    "type": "user_message",
+                    "content": { "text": "old", "truncated": false },
+                    "attachments": []
+                }
+            }));
+            history_items.push(json!({
+                "raw_index": i * 2 + 1,
+                "lineage": "main",
+                "prompt_id": tid,
+                "emitted_at": "2026-12-20T12:00:05Z",
+                "attribution": { "provenance": "assistant", "secret_coverage": "none" },
+                "body": {
+                    "type": "turn_outcome_v1",
+                    "prompt_id": tid,
+                    "outcome": "completed",
+                    "ended_at": "2026-12-20T12:00:05Z"
+                }
+            }));
+        }
+        history_items.push(json!({
+            "raw_index": 12,
+            "lineage": "main",
+            "prompt_id": "t-new",
+            "emitted_at": "2026-12-20T12:01:00Z",
+            "attribution": { "provenance": "user", "secret_coverage": "none" },
+            "body": {
+                "type": "user_message",
+                "content": { "text": "new running prompt", "truncated": false },
+                "attachments": []
+            }
+        }));
+        let history_page = json!({
+            "checkpoint_id": "cp-1",
+            "expires_at": "2099-01-01T00:00:00Z",
+            "total_items": 11,
+            "truncated": false,
+            "items": history_items,
+            "next_page": null,
+        })
+        .to_string();
+
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls_srv = Arc::clone(&sync_calls);
+        let state_calls = Arc::new(AtomicUsize::new(0));
+        let state_calls_srv = Arc::clone(&state_calls);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock daemon");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let sync_calls = Arc::clone(&sync_calls_srv);
+                let state_calls = Arc::clone(&state_calls_srv);
+                let history_page = history_page.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let path_only = path.split('?').next().unwrap_or(path);
+                    let (status, body) = match path_only {
+                        "/sync" => {
+                            let call = sync_calls.fetch_add(1, Ordering::SeqCst);
+                            let json_body = if call == 0 {
+                                json!({
+                                    "version": 1,
+                                    "daemon_epoch": "ep-1",
+                                    "cursor": "10",
+                                    "catalog_revision": "1",
+                                    "actions": {
+                                        "can_submit_prompt": true,
+                                        "can_cancel_turn": false,
+                                        "can_queue_input": true,
+                                        "can_dequeue_newest": false,
+                                        "can_switch_selection": true,
+                                        "can_compact": true
+                                    },
+                                    "active_blocks": [],
+                                    "queue": { "revision": "0", "items": [] },
+                                    "interrogatives": [],
+                                    "selections": { "facet": "default", "model": "test-model" },
+                                    "context": {},
+                                    "notification_count": 0,
+                                    "history": {
+                                        "checkpoint_id": "cp-0",
+                                        "lineage": "main",
+                                        "total_items": 12,
+                                        "expires_at": "2099-01-01T00:00:00Z"
+                                    }
+                                })
+                            } else {
+                                json!({
+                                    "version": 1,
+                                    "daemon_epoch": "ep-1",
+                                    "cursor": "11",
+                                    "catalog_revision": "1",
+                                    "actions": {
+                                        "can_submit_prompt": false,
+                                        "can_cancel_turn": true,
+                                        "can_queue_input": true,
+                                        "can_dequeue_newest": false,
+                                        "can_switch_selection": false,
+                                        "can_compact": false
+                                    },
+                                    "turn": {
+                                        "generation": 6,
+                                        "phase": "streaming",
+                                        "prompt_id": "t-new",
+                                        "cancel_requested": false
+                                    },
+                                    "active_blocks": [],
+                                    "queue": { "revision": "0", "items": [] },
+                                    "interrogatives": [],
+                                    "selections": { "facet": "default", "model": "test-model" },
+                                    "context": {},
+                                    "notification_count": 0,
+                                    "history": {
+                                        "checkpoint_id": "cp-1",
+                                        "lineage": "main",
+                                        "total_items": 13,
+                                        "expires_at": "2099-01-01T00:00:00Z"
+                                    }
+                                })
+                            };
+                            ("200 OK", json_body.to_string())
+                        }
+                        "/state" => {
+                            let call = state_calls.fetch_add(1, Ordering::SeqCst);
+                            (
+                                "200 OK",
+                                json!({
+                                    "session_id": "sess-race",
+                                    "active_facet": "default",
+                                    "active_model": "test-model",
+                                    "session_title": "Race",
+                                    "turn_in_flight": call > 0,
+                                    "pending_interrogatives": [],
+                                    "queued_inputs": [],
+                                    "todos": [],
+                                })
+                                .to_string(),
+                            )
+                        }
+                        "/daemon-state" => (
+                            "200 OK",
+                            json!({
+                                "version": 1,
+                                "daemon_epoch": "ep-1",
+                                "catalog_revision": "1",
+                            })
+                            .to_string(),
+                        ),
+                        "/jobs" => ("200 OK", json!({ "jobs": [] }).to_string()),
+                        "/history" => ("200 OK", history_page),
+                        "/history/projected" => (
+                            "200 OK",
+                            json!({
+                                "items": [],
+                                "offset": 0,
+                                "total_projected_items": 0
+                            })
+                            .to_string(),
+                        ),
+                        _ => ("404 Not Found", json!({"error": "not_found"}).to_string()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = Arc::new(DaemonClient::new(
+            format!("http://{addr}"),
+            crate::ZeroizingToken::new("test-token"),
+        ));
+        let subscriber = SessionSubscriber::new(
+            client,
+            SessionMetadata::local("sess-race", "/tmp/sess-race"),
+        );
+        subscriber
+            .load_baseline(SnapshotReplaceReason::Initial)
+            .await
+            .expect("load_baseline");
+
+        // Must have performed post-history /sync validation and retried cleanly.
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 3);
+        let summary = subscriber.summary();
+        assert!(
+            summary.activity.turn_in_flight,
+            "newly started prompt must remain in-flight after baseline validation"
+        );
+        assert!(
+            !summary.activity.unread_completion,
+            "running prompt must not produce a false unread completion"
+        );
+        let handoff = subscriber.handoff_snapshot();
+        assert!(!handoff.activity_machine.is_turn_finalized("t-new"));
+        assert_eq!(handoff.activity_machine.active_turn_id(), Some("t-new"));
+
+        server.abort();
     }
 }
