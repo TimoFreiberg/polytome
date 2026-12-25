@@ -79,6 +79,7 @@ interface SessionTerminalEntry {
   setClipboardNotice: Setter<string>;
   clipboardTimer: ReturnType<typeof setTimeout> | null;
   streamSub: StreamSubscription | null;
+  streamName: string | null;
   ptyGen: number;
   streamGen: number;
   reattachPromise: Promise<void> | null;
@@ -353,6 +354,7 @@ function getOrCreateEntry(client: Live, sessionKey: string): SessionTerminalEntr
       overflowDropped, setOverflowDropped, clipboardNotice, setClipboardNotice,
       clipboardTimer: null,
       streamSub: null,
+      streamName: null,
       ptyGen: 0,
       streamGen: 0,
       reattachPromise: null,
@@ -508,6 +510,91 @@ function handleTerminalExit(
   notifyTerminalExited(sessionKey, client);
 }
 
+function resyncTerminalOnOverflow(
+  entry: SessionTerminalEntry,
+  expectedTerminalId: string,
+  expectedPtyGen: number,
+  expectedStreamGen: number,
+) {
+  if (
+    sessionTerminals.get(entry.sessionKey) !== entry ||
+    entry.ptyGen !== expectedPtyGen ||
+    entry.streamGen !== expectedStreamGen ||
+    entry.terminalId() !== expectedTerminalId ||
+    entry.status() !== "running" ||
+    entry.exitHandled
+  ) {
+    return;
+  }
+  const reattachStreamGen = ++entry.streamGen;
+  const streamName = entry.streamName ?? `terminal:${expectedTerminalId}`;
+  entry.streamSub?.unsubscribe();
+  entry.streamSub = null;
+  const runResync = async () => {
+    try {
+      const res = await attachTerminalStream(
+        entry,
+        { terminal_id: expectedTerminalId, stream_name: streamName },
+        expectedPtyGen,
+        reattachStreamGen,
+        { focus: false },
+      );
+      if (res.status === "attached" || res.status === "stale") return;
+      if (
+        sessionTerminals.get(entry.sessionKey) !== entry ||
+        entry.ptyGen !== expectedPtyGen ||
+        entry.streamGen !== reattachStreamGen
+      ) {
+        return;
+      }
+      entry.handle.clear();
+      if (res.scrollbackBase64) {
+        entry.handle.write(decodeStreamBytes(res.scrollbackBase64));
+      }
+      entry.setTerminalId(res.terminal.terminal_id);
+      entry.setResolvedCwd(res.terminal.cwd);
+      entry.setCols(res.terminal.cols);
+      entry.setRows(res.terminal.rows);
+      handleTerminalExit(
+        entry,
+        res.terminal.terminal_id,
+        expectedPtyGen,
+        res.closedReason,
+      );
+    } catch (attachErr) {
+      if (
+        sessionTerminals.get(entry.sessionKey) !== entry ||
+        entry.ptyGen !== expectedPtyGen ||
+        entry.streamGen !== reattachStreamGen
+      ) {
+        return;
+      }
+      if (!isAuthoritativeTerminalGoneError(attachErr)) {
+        entry.pendingReattach = true;
+        entry.pendingReattachTerminalId = expectedTerminalId;
+        entry.setTerminalId(null);
+        entry.setStatus("error");
+        entry.setErrorDetail(formatError(attachErr));
+        return;
+      }
+      if (hasTerminalErrorCode(attachErr, "session_archived")) {
+        const client = entry.client;
+        disposeSessionTerminal(entry.sessionKey);
+        notifyTerminalExited(entry.sessionKey, client);
+        return;
+      }
+      handleTerminalExit(entry, expectedTerminalId, expectedPtyGen);
+    }
+  };
+  const reattachPromise = runResync();
+  entry.reattachPromise = reattachPromise;
+  void reattachPromise.finally(() => {
+    if (entry.reattachPromise === reattachPromise) {
+      entry.reattachPromise = null;
+    }
+  });
+}
+
 function applyTerminalFrame(
   entry: SessionTerminalEntry,
   expectedTerminalId: string,
@@ -527,6 +614,7 @@ function applyTerminalFrame(
     entry.handle.write(decodeStreamBytes(frame.data_base64));
   } else if (frame.kind === "overflow") {
     entry.setOverflowDropped((prev) => prev + frame.dropped);
+    resyncTerminalOnOverflow(entry, expectedTerminalId, ptyGen, streamGen);
   } else if (frame.kind === "closed") {
     handleTerminalExit(entry, expectedTerminalId, ptyGen, frame.reason);
   }
@@ -738,6 +826,7 @@ async function attachTerminalStream(
     throw new StreamSubscribeError(err);
   }
   entry.streamSub = sub;
+  entry.streamName = target.stream_name;
   try {
     if (sub.ready) {
       try {

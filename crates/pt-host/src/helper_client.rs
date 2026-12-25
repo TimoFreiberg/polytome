@@ -294,11 +294,23 @@ impl InFlightRequest {
     }
 
     /// Await the helper's response for this request.
-    pub async fn wait(self) -> Result<ControlResponse, HelperClientError> {
-        match self.rx.await {
+    pub async fn wait(mut self) -> Result<ControlResponse, HelperClientError> {
+        let rx = (&mut self.rx).await;
+        match rx {
             Ok(res) => res,
             Err(_) => Err(HelperClientError::Disconnected),
         }
+    }
+}
+
+impl Drop for InFlightRequest {
+    fn drop(&mut self) {
+        self.client
+            .inner()
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.id);
     }
 }
 
@@ -529,6 +541,9 @@ impl HelperClient {
     }
 
     /// Start an in-flight control request and return a handle supporting explicit cancellation.
+    ///
+    /// Writer queue capacity is reserved before inserting into `pending`, so cancelling or
+    /// timing out while awaiting queue space never leaks a pending request entry.
     pub async fn start_request(
         &self,
         req: ControlRequest,
@@ -540,8 +555,32 @@ impl HelperClient {
         let id = self.inner().next_request_id.fetch_add(1, Ordering::Relaxed);
         let associated_stream_id = req.associated_stream_id();
         let frame = Frame::json(FrameKind::ControlRequest, id, &req)?;
-        let (tx, rx) = oneshot::channel();
+        let max_frame_bytes = self.inner().writer.max_frame_bytes();
+        if frame.payload.len() > max_frame_bytes {
+            return Err(WriteQueueError::Protocol(ProtocolError::FrameTooLarge {
+                length: u32::try_from(frame.payload.len()).unwrap_or(u32::MAX),
+                max_bytes: max_frame_bytes,
+            })
+            .into());
+        }
+        {
+            let pending = self
+                .inner()
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.is_closed() {
+                return Err(HelperClientError::Disconnected);
+            }
+            if pending.len() >= self.inner().config.max_in_flight {
+                return Err(HelperClientError::TooManyInFlight {
+                    max_in_flight: self.inner().config.max_in_flight,
+                });
+            }
+        }
 
+        let permit = self.inner().writer.reserve_high().await?;
+        let (tx, rx) = oneshot::channel();
         {
             let mut pending = self
                 .inner()
@@ -564,15 +603,7 @@ impl HelperClient {
                 },
             );
         }
-
-        if let Err(err) = self.inner().writer.send_high(frame).await {
-            self.inner()
-                .pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&id);
-            return Err(err.into());
-        }
+        permit.send(frame);
 
         Ok(InFlightRequest {
             id,
@@ -580,6 +611,23 @@ impl HelperClient {
             rx,
             client: self.clone(),
         })
+    }
+
+    /// Start an in-flight control request with a timeout covering writer-queue enqueue.
+    ///
+    /// Unlike [`Self::request_with_timeout`], this does not close the transport on timeout.
+    pub async fn start_request_with_timeout(
+        &self,
+        req: ControlRequest,
+        timeout: Duration,
+    ) -> Result<InFlightRequest, HelperClientError> {
+        match tokio::time::timeout(timeout, self.start_request(req)).await {
+            Ok(res) => res,
+            Err(_) => Err(HelperClientError::Timeout {
+                operation: "control_request",
+                timeout,
+            }),
+        }
     }
 
     /// Send a control RPC request and await its response using the configured RPC timeout.
@@ -1269,6 +1317,88 @@ mod tests {
         assert!(
             matches!(chunk_res, Err(HelperClientError::Cancelled)),
             "expected Cancelled, got: {chunk_res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_full_writer_queue_times_out_promptly_with_zero_leaked_pending_requests() {
+        let (client_read, mut server_write) = tokio::io::duplex(4096);
+        // Tiny outbound pipe that is never drained so the writer task stalls on write_all.
+        let (_server_read, client_write) = tokio::io::duplex(64);
+
+        write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION)
+            .await
+            .expect("write ready marker");
+
+        let client = HelperClient::connect(client_read, client_write)
+            .await
+            .expect("connect client");
+
+        // Fill the pipe and the bounded high-priority queue until try_send_high rejects.
+        let payload = vec![b'x'; 256];
+        let mut enqueued = 0usize;
+        loop {
+            let frame = Frame::new(FrameKind::ControlRequest, 0, payload.clone());
+            if client.inner().writer.try_send_high(frame).is_err() {
+                break;
+            }
+            enqueued += 1;
+            if enqueued == 1 {
+                // Give the writer task a moment to pick up the first frame and stall on the full pipe.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(enqueued < 4096, "writer queue should be bounded");
+        }
+        assert_eq!(client.inner().pending.lock().unwrap().len(), 0);
+
+        // 1. start_request_with_timeout must time out promptly without closing the client or leaking pending.
+        let err = match tokio::time::timeout(
+            Duration::from_secs(2),
+            client.start_request_with_timeout(
+                ControlRequest::Ping { nonce: 1 },
+                Duration::from_millis(40),
+            ),
+        )
+        .await
+        .expect("start_request_with_timeout must not hang on full writer queue")
+        {
+            Err(err) => err,
+            Ok(_) => panic!("expected timeout"),
+        };
+        assert!(
+            matches!(err, HelperClientError::Timeout { .. }),
+            "expected Timeout, got {err:?}"
+        );
+        assert!(
+            !client.is_closed(),
+            "start_request_with_timeout must not close the transport"
+        );
+        assert_eq!(
+            client.inner().pending.lock().unwrap().len(),
+            0,
+            "enqueue timeout must leave zero leaked pending requests"
+        );
+
+        // 2. request_with_timeout must also time out promptly, close the transport, and leave zero leaked pending.
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.request_with_timeout(
+                ControlRequest::Ping { nonce: 2 },
+                Some(Duration::from_millis(40)),
+            ),
+        )
+        .await
+        .expect("request_with_timeout must not hang on full writer queue")
+        .expect_err("expected timeout");
+        assert!(
+            matches!(err, HelperClientError::Timeout { .. }),
+            "expected Timeout, got {err:?}"
+        );
+        assert!(client.is_closed());
+        assert_eq!(
+            client.inner().pending.lock().unwrap().len(),
+            0,
+            "request_with_timeout must leave zero leaked pending requests"
         );
     }
 }

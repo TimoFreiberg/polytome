@@ -1062,6 +1062,31 @@ pub struct FrameWriter {
     max_frame_bytes: usize,
 }
 
+/// Reserved slot in [`FrameWriter`]'s high-priority queue.
+///
+/// Dropping without calling [`Self::send`] releases the slot cleanly.
+pub struct HighPriorityPermit<'a> {
+    permit: mpsc::Permit<'a, (u64, Frame)>,
+    fw: &'a FrameWriter,
+}
+
+impl HighPriorityPermit<'_> {
+    /// Enqueue a high-priority frame synchronously using the reserved slot.
+    pub fn send(self, frame: Frame) {
+        {
+            let mut guard = self
+                .fw
+                .stream_cancels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.high_enqueued += 1;
+            let seq = guard.high_enqueued;
+            self.permit.send((seq, frame));
+        }
+        self.fw.wake.notify_one();
+    }
+}
+
 /// Producer handle for sending raw binary data on one flow-controlled outbound stream.
 pub struct OutboundStreamSender {
     stream_id: u64,
@@ -1110,6 +1135,18 @@ impl FrameWriter {
         self.max_frame_bytes
     }
 
+    /// Reserve capacity in the high-priority outbound queue before registering request state.
+    ///
+    /// Dropping the returned permit releases capacity without enqueuing a frame.
+    pub async fn reserve_high(&self) -> Result<HighPriorityPermit<'_>, WriteQueueError> {
+        let permit = self
+            .high_tx
+            .reserve()
+            .await
+            .map_err(|_| WriteQueueError::Closed)?;
+        Ok(HighPriorityPermit { permit, fw: self })
+    }
+
     /// Enqueue a high-priority frame (control RPC, cancel, window update, or event).
     pub async fn send_high(&self, frame: Frame) -> Result<(), WriteQueueError> {
         if frame.payload.len() > self.max_frame_bytes {
@@ -1118,21 +1155,8 @@ impl FrameWriter {
                 max_bytes: self.max_frame_bytes,
             }));
         }
-        let permit = self
-            .high_tx
-            .reserve()
-            .await
-            .map_err(|_| WriteQueueError::Closed)?;
-        {
-            let mut guard = self
-                .stream_cancels
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.high_enqueued += 1;
-            let seq = guard.high_enqueued;
-            permit.send((seq, frame));
-        }
-        self.wake.notify_one();
+        let permit = self.reserve_high().await?;
+        permit.send(frame);
         Ok(())
     }
 
