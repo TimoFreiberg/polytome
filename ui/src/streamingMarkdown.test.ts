@@ -43,7 +43,7 @@ it.each([
   "`some code` *alpha beta* _gamma delta_ ~~old text~~ **bold** [label](url)\n\n",
   "Title\n===\n",
   "Title\n---\n",
-  "A | B\n--- | ---\nx | y\n\n",
+  "| A | B |\n| --- | --- |\n| x | y |\n\n",
   "```ts\nconst x = 1;\n```\n",
   "~~~~\n~~~\n~~~~\n",
   '<agent-embed src="file.html" />\n\n',
@@ -103,4 +103,113 @@ it("paces decorated nodes atomically and appends to the same Text", () => {
     expect(p.querySelector('[data-file-link="foo.ts"]')).toBeNull();
   }
   expect(p.innerHTML).toBe(html);
+});
+
+it.each([
+  "unfinished",
+  "👩‍",
+  "e\u0301",
+  "foo.ts",
+  "/Users/me/a/file.rs:12:",
+  "https://example.org/a",
+  "`open code",
+  "*open em",
+  "_open em",
+  "**open strong",
+  "~~open strike",
+  "[label](https://exam",
+  '<agent-embed src="incomplete',
+])("streams the prefix before %s without waiting for a newline", (suffix) => {
+  const { tail, tokens } = new StreamingMarkdown().update(
+    "Live prose " + suffix,
+    false,
+  );
+  expect(tokens).toEqual([]);
+  expect(tail?.raw).toBe("Live prose");
+});
+
+it.each([
+  ["**two words**", "<strong>two words</strong>"],
+  ["_two words_", "<em>two words</em>"],
+  ["~~two words~~", "<del>two words</del>"],
+  ["`two words`", "<code>two words</code>"],
+  ["[two words](url)", '<a href="url">two words</a>'],
+  ['<agent-embed src="demo.html" />', '<agent-embed src="demo.html" />'],
+])("releases closed %s atomically", (source, html) => {
+  const stream = new StreamingMarkdown();
+  let painted = "";
+  for (let n = 0; n <= source.length; n++) {
+    const { tail } = stream.update("Ready " + source.slice(0, n), false);
+    if (tail) painted = marked.parser([tail]);
+    expect(painted).toBe(
+      n < source.length ? "<p>Ready</p>\n" : "<p>Ready " + html + "</p>\n",
+    );
+  }
+});
+
+it("keeps live paragraph styling when a later underline arrives", () => {
+  const stream = new StreamingMarkdown();
+  expect(stream.update("Already visible ", false).tail?.raw).toBe(
+    "Already visible",
+  );
+  expect(stream.update("Already visible \n===\n", true).tokens[0].type).toBe(
+    "paragraph",
+  );
+});
+
+it.each([
+  "A | B ",
+  "A | B\n--- | --",
+  "-",
+  "=",
+  "#",
+  ">",
+  "```ts\nlet a = 1; ",
+])("keeps ambiguous block %s unpublished", (source) => {
+  expect(new StreamingMarkdown().update(source, false).tail).toBeUndefined();
+});
+
+it("streams completed and current list items before returning to prose", () => {
+  const stream = new StreamingMarkdown();
+  const source = "- first words\n- second **bold words";
+  const first = stream.update(source, false).tail!;
+  expect(marked.parser([first])).toBe(
+    "<ul>\n<li>first words</li>\n<li>second</li>\n</ul>\n",
+  );
+  const next = source + "** and more ";
+  expect(marked.parser([stream.update(next, false).tail!])).toContain(
+    "<strong>bold words</strong> and more",
+  );
+  const settled = stream.update(next + "\n\nAnother paragraph grows", false);
+  expect(settled.tokens[0].type).toBe("list");
+  expect(settled.tail?.raw).toBe("Another paragraph");
+});
+
+it("commits a table without a leading pipe when the header is buffered", () => {
+  const stream = new StreamingMarkdown();
+  expect(stream.update("A | B\n", false).tail).toBeUndefined();
+  expect(
+    stream.update("A | B\n--- | ---\nx | y\n\n", false).tokens[0].type,
+  ).toBe("table");
+});
+
+it("queues overlapping render snapshots once even before the next frame", () => {
+  const target = document.createElement("p");
+  const cursor = { target, through: 0 };
+  const queue = [
+    "One two",
+    "One two <strong>three four</strong>",
+    "One two <strong>three four</strong> more",
+  ].flatMap((html) => {
+    const next = document.createElement("p");
+    next.innerHTML = html;
+    return paragraphUnits(next, cursor, true);
+  });
+  publishFrame(queue, false);
+  const first = target.firstChild;
+  expect(target.textContent).toBe("One");
+  publishFrame(queue, true);
+  expect(target.firstChild).toBe(first);
+  expect(target.textContent).toBe("One two three four more");
+  expect(target.querySelectorAll("strong")).toHaveLength(1);
 });

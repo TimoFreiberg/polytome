@@ -209,7 +209,9 @@ test("H5: incremental block Markdown, selection stability, hidden-doc committed 
       el.textContent?.includes("Tail alpha"),
     );
     if (!p || !p.firstChild) throw new Error("missing tail paragraph");
-    const tn = p.firstChild as Text;
+    const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode() && !walker.currentNode.textContent?.includes("alpha")) {}
+    const tn = walker.currentNode as Text;
     const idx = tn.data.indexOf("alpha");
     const r = document.createRange();
     r.setStart(tn, idx);
@@ -532,7 +534,7 @@ test("streaming Markdown keeps published words on their lines through EOF", asyn
   page,
 }) => {
   await page.setViewportSize({ width: 1080, height: 640 });
-  let source = "Stable opening.\n\n";
+  let source = "Stable opening. ";
   const live = makeTurn("geometry", "Stream prose", source, true);
   const mock = await setupH5Mock(page, {
     turns: [
@@ -574,7 +576,7 @@ test("streaming Markdown keeps published words on their lines through EOF", asyn
       const offset = thread.scrollTop - thread.getBoundingClientRect().top;
       if (thread.scrollTop < previous - 1) errors.add("scroll reversed");
       previous = thread.scrollTop;
-      for (const block of el.querySelectorAll(".md-block"))
+      for (const block of el.querySelectorAll(".md-block, .md-stream-chunk"))
         if (getComputedStyle(block).transform !== "none")
           errors.add("transform");
       if (el.querySelector('[data-file-link="foo.ts"]'))
@@ -631,17 +633,46 @@ test("streaming Markdown keeps published words on their lines through EOF", asyn
     await frame();
   }
   await send("Simple prose near the edge of a line foo.ts");
+  await expect(md).toContainText("Simple prose near the edge of a line");
+  await expect(md.locator("p")).toHaveCount(1);
   await expect(md).not.toContainText("foo.ts");
+  await expect(md.locator(".md-stream-chunk").last()).toHaveCSS(
+    "animation-name",
+    "md-block-fade-in",
+  );
+  await md
+    .locator(".md-stream-chunk")
+    .filter({ hasText: "Simple" })
+    .first()
+    .evaluate((span) => {
+      const range = document.createRange();
+      range.selectNodeContents(span);
+      getSelection()?.removeAllRanges();
+      getSelection()?.addRange(range);
+    });
   await send("( middle of a wor");
   await send("d " + "and more prose ".repeat(9) + "\n\n");
   await expect(md).toContainText("foo.ts(");
   await send("See /Users/developer/projects/really/long/path/file.rs");
   await send(":128:9 and `inline");
+  await expect(md).not.toContainText("inline");
   await send(" code` then **strong");
+  await expect(md.locator("code")).toHaveText("inline code");
+  await expect(md).not.toContainText("strong");
   await send(" words** and [read more](https://exam");
-  await send("ple.org) followed by ordinary words.\n\nEOF_suf");
+  await send("ple.org) followed by ordinary words. ");
+  await expect(md).toContainText("ordinary words.");
+  await send("\n\n- first item is grow");
+  await expect(md.locator("li")).toHaveText("first item is");
+  await send("ing now\n- second **bold item** and more ");
+  await expect(md.locator("li")).toHaveText([
+    "first item is growing now",
+    "second bold item and more",
+  ]);
+  await send("\n\nClosing words EOF_suf");
+  await expect(md).toContainText("Closing words");
   await expect(md.locator(".file-link-copy")).toHaveCount(1);
-  await expect(md.locator("strong")).toHaveText("strong words");
+  await expect(md.locator("p strong")).toHaveText("strong words");
   await expect(md.locator("code")).toHaveText("inline code");
   await expect(md.locator('a[href="https://example.org"]')).toHaveText(
     "read more",
@@ -653,6 +684,9 @@ test("streaming Markdown keeps published words on their lines through EOF", asyn
   await frame();
   const result = await monitor.evaluate((stop) => stop());
   expect(result.errors).toEqual([]);
+  expect(await page.evaluate(() => getSelection()?.toString().trim())).toBe(
+    "Simple",
+  );
   expect(result.sizes).toBeGreaterThan(5);
   expect(result.growth).toBeGreaterThan(100);
   expect(result.gap).toBeLessThanOrEqual(1);
@@ -667,7 +701,34 @@ test("streaming Markdown keeps published words on their lines through EOF", asyn
   );
   await expect(snapshot).toContainText("EOF_suffix");
   await expect(md.locator("[onclick]")).toHaveCount(0);
-  const blocks = (el: Element) =>
-    Array.from(el.children, (block) => block.innerHTML);
+  const blocks = (el: Element) => {
+    const copy = el.cloneNode(true) as Element;
+    for (const span of copy.querySelectorAll(".md-stream-chunk"))
+      span.replaceWith(...span.childNodes);
+    return Array.from(copy.children, (block) => block.innerHTML);
+  };
   expect(await md.evaluate(blocks)).toEqual(await snapshot.evaluate(blocks));
+});
+
+test("reduced motion publishes live words without fading", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const turn = makeTurn("motion", "Prose", "Initial words ", true);
+  const mock = await setupH5Mock(page, { turns: [turn], turnInFlight: true });
+  await page.goto("/?pt_token=test");
+  const md = page.locator('[data-turn="motion"] .markdown');
+  await expect(md).toHaveText("Initial words");
+  mock.emit({
+    type: "session_turn_delta",
+    session_key: "local:h5",
+    fyi_updates: [],
+    queued_inputs: [],
+    turn: {
+      ...turn,
+      final_answer_markdown: "Initial words and **bold words** unfinished",
+    },
+  });
+  await expect(md).toHaveText("Initial words and bold words");
+  expect(
+    await md.evaluate((el) => el.getAnimations({ subtree: true }).length),
+  ).toBe(0);
 });

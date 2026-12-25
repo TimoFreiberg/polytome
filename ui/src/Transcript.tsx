@@ -30,7 +30,7 @@ import {
 } from "lucide-solid";
 import DOMPurify from "dompurify";
 import { marked, type Token } from "marked";
-import { StreamingMarkdown, paragraphUnits, publishFrame, type RenderUnit } from "./streamingMarkdown";
+import { StreamingMarkdown, paragraphUnits, publishFrame, type RenderUnit, type InlineCursor } from "./streamingMarkdown";
 import type {
   ArtifactSandboxTicket,
   DiffPreviewSummary,
@@ -834,9 +834,13 @@ export function Markdown(p: {
   const disposers: (() => void)[] = [];
   let initial = true;
   let frame = 0;
-  let started = 0;
+
+  let liveEmbed = false;
+  let active: { container: HTMLElement; rows: InlineCursor[] } | undefined;
 
   function clear() {
+    active = undefined;
+    liveEmbed = false;
     cancelAnimationFrame(frame);
     frame = 0;
     queue.length = 0;
@@ -849,16 +853,21 @@ export function Markdown(p: {
     publishFrame(queue, true);
   }
 
-  function step(now: number) {
+  function step() {
     frame = 0;
-    publishFrame(queue, now - started >= SMOOTH_BURST_CEILING_MS);
+    publishFrame(queue, prefersReducedMotion());
     if (queue.length) frame = requestAnimationFrame(step);
   }
 
-  function enqueue(next: MarkdownBlock, animate: boolean) {
+  function enqueue(next: MarkdownBlock, animate: boolean, growing = false) {
     const blockEl = document.createElement("div");
     blockEl.className = animate ? "md-block md-block-enter" : "md-block";
     if (next.kind === "embed") {
+      if (liveEmbed) {
+        liveEmbed = growing;
+        return;
+      }
+      liveEmbed = growing;
       queue.push(() => {
         blockEl.classList.add("md-embed-block");
         root.append(blockEl);
@@ -883,13 +892,75 @@ export function Markdown(p: {
 
     blockEl.append(next.fragment);
     const paragraph = blockEl.firstElementChild;
+    if (
+      (growing || active) &&
+      paragraph instanceof HTMLElement &&
+      paragraph.matches("p,ul,ol")
+    ) {
+      if (p.onOpenFileLink) linkifyTranscriptElement(blockEl);
+      const list = paragraph.tagName !== "P";
+      const mounting = !active;
+      if (!active) {
+        const container = paragraph.cloneNode(false) as HTMLElement;
+        active = { container, rows: [] };
+        paragraph.replaceWith(container);
+        blockEl.className = "md-block";
+      }
+      const { container, rows } = active;
+      const children = list ? Array.from(paragraph.children) : [paragraph];
+      children.forEach((child, index) => {
+        if (!(child instanceof HTMLElement)) return;
+        const newItem = !rows[index] && list;
+        if (!rows[index]) {
+          const target = list
+            ? (child.cloneNode(false) as HTMLElement)
+            : container;
+          rows.push({ target, through: 0 });
+        }
+        const row = rows[index];
+        // A later blank line can make a tight list loose. Keep existing
+        // items tight instead of wrapping already published text in a p.
+        if (list && child.firstElementChild?.tagName === "P") {
+          const first = child.firstElementChild;
+          first.replaceWith(...first.childNodes);
+        }
+        const units = paragraphUnits(
+          child,
+          row,
+          animate && !child.querySelector("img,ul,ol,pre,p"),
+        );
+        if ((mounting && index === 0) || newItem) {
+          const first = units.shift();
+          queue.push(() => {
+            first?.();
+            if (newItem) {
+              if (!container.childNodes.length) container.append("\n");
+              container.append(row.target, "\n");
+            }
+            if (mounting && index === 0) root.append(blockEl);
+          });
+        }
+        for (const unit of units) queue.push(unit);
+      });
+      if (!growing) {
+        queue.push(() =>
+          decorateMarkdownBlock(container, {
+            enableFileLinks: false,
+            loadLocalImage: p.loadLocalImage,
+            onExpandTable: p.onExpandTable,
+          }),
+        );
+        active = undefined;
+      }
+      return;
+    }
     const pace =
       animate &&
       paragraph instanceof HTMLParagraphElement &&
       blockEl.childElementCount === 1 &&
       !blockEl.querySelector("img");
     if (pace && p.onOpenFileLink) linkifyTranscriptElement(blockEl);
-    const units = pace ? paragraphUnits(paragraph) : [];
+    const units = pace ? paragraphUnits(paragraph, undefined, true) : [];
     const first = units.shift();
     queue.push(() => {
       first?.();
@@ -915,7 +986,7 @@ export function Markdown(p: {
   };
   createEffect(() => {
     const live = !!p.streaming;
-    const { reset, tokens } = buffer.update(p.text, !live);
+    const { reset, tokens, tail } = buffer.update(p.text, !live);
     if (reset) {
       clear();
       // Leave DOM removal on unmount to Solid. Clearing early would clamp
@@ -931,9 +1002,12 @@ export function Markdown(p: {
     initial = false;
     for (const block of renderMarkdownBlocks(tokens, !!p.openArtifactTicket))
       enqueue(block, animate);
+    if (tail) {
+      for (const partial of renderMarkdownBlocks([tail], !!p.openArtifactTicket))
+        enqueue(partial, animate, true);
+    }
     if (!animate) flush();
     else if (!frame && queue.length) {
-      started = performance.now();
       frame = requestAnimationFrame(step);
     }
   });
@@ -1065,8 +1139,6 @@ function prefersReducedMotion(): boolean {
     return false;
   }
 }
-
-const SMOOTH_BURST_CEILING_MS = 150;
 
 function isDocumentHidden(): boolean {
   return typeof document !== "undefined" && !!document.hidden;

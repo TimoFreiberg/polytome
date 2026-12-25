@@ -2324,6 +2324,9 @@ iframe {
 .markdown p :is(code, .file-link-group, .file-link) {
   line-height: 1.2;
 }
+.md-stream-chunk {
+  animation: md-block-fade-in 140ms ease-out;
+}
 .md-block-enter {
   animation: md-block-fade-in 180ms ease-out both;
 }
@@ -7979,6 +7982,7 @@ article.turn-minimap-flash {
 }
 article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--accent) 75%, transparent); outline-offset: 6px; border-radius: 8px; background: color-mix(in srgb, var(--accent) 9%, transparent); transition: background 0.35s ease, outline-color 0.35s ease; }
 @media (prefers-reduced-motion: reduce) {
+  .md-stream-chunk,
   .md-block-enter,
   .activity,
   article.turn-minimap-flash {
