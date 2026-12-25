@@ -2,7 +2,10 @@ import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import { ChevronDown, ChevronUp, X } from "lucide-solid";
-import type { SessionViewSnapshot } from "./bridge-contract";
+import type {
+  ResolvedTranscriptPath,
+  SessionViewSnapshot,
+} from "./bridge-contract";
 import type { Live } from "./live";
 import { fsTarget } from "./FileTree";
 import { decorateFencedCodeBlocks } from "./codeHighlight";
@@ -12,6 +15,29 @@ import { hasOpenModal } from "./Modal";
 import { isImeEvent } from "./keys";
 import { registerInteractionScope } from "./interactionScope";
 import { registerPaneHandle } from "./paneRouter";
+import {
+  dirOf,
+  isAbsolutePath,
+  normalizeAbsolutePath,
+  normalizeRepoPath,
+  parseRelativeLinkHref,
+  resolveAndOpenMarkdownLink,
+  resolveMarkdownTarget,
+  type MarkdownTargetResolution,
+  type ParsedLinkTarget,
+} from "./markdownPaths";
+
+export {
+  dirOf,
+  isAbsolutePath,
+  normalizeAbsolutePath,
+  normalizeRepoPath,
+  parseRelativeLinkHref,
+  resolveAndOpenMarkdownLink,
+  resolveMarkdownTarget,
+  type MarkdownTargetResolution,
+  type ParsedLinkTarget,
+};
 
 export type MarkdownViewProps = {
   content: string;
@@ -20,7 +46,14 @@ export type MarkdownViewProps = {
   view: SessionViewSnapshot;
   active?: boolean;
   paneId?: string;
-  onOpenFile?: (relPath: string, opts?: { line?: number; pin?: boolean }) => void;
+  onOpenFile?: (
+    relPath: string,
+    opts?: {
+      line?: number;
+      pin?: boolean;
+      resolution?: ResolvedTranscriptPath | null;
+    },
+  ) => void;
   onScrollerReady?: (el: HTMLElement | undefined) => void;
 };
 
@@ -167,71 +200,6 @@ function splitYamlFrontmatter(raw: string): { frontmatter: string | null; body: 
   if (match) return { frontmatter: match[1], body: raw.slice(match[0].length) };
   const empty = raw.match(/^---[ \t]*\r?\n---[ \t]*(?:\r?\n|$)/);
   return empty ? { frontmatter: "", body: raw.slice(empty[0].length) } : { frontmatter: null, body: raw };
-}
-
-export function dirOf(relPath: string): string {
-  const idx = relPath.lastIndexOf("/");
-  return idx >= 0 ? relPath.slice(0, idx) : "";
-}
-
-export function normalizeRepoPath(baseDir: string, target: string): string | null {
-  const parts: string[] = [];
-  if (!target.startsWith("/") && baseDir) {
-    for (const seg of baseDir.split("/")) if (seg) parts.push(seg);
-  }
-  const clean = target.startsWith("/") ? target.slice(1) : target;
-  for (const seg of clean.split("/")) {
-    if (!seg || seg === ".") continue;
-    if (seg === "..") {
-      if (parts.length === 0) return null;
-      parts.pop();
-    } else parts.push(seg);
-  }
-  return parts.length > 0 ? parts.join("/") : null;
-}
-
-type ParsedLinkTarget = {
-  rawPath: string;
-  line?: number;
-  explicitRelative: boolean;
-  explicitRoot: boolean;
-};
-
-export function parseRelativeLinkHref(href: string): ParsedLinkTarget | null {
-  const trimmed = href.trim();
-  if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) return null;
-  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^[^/\\:]+:\d+(?::\d+)?(?:#.*)?$/.test(trimmed)) {
-    return null;
-  }
-  let pathPart = trimmed;
-  let line: number | undefined;
-  const hashIdx = pathPart.indexOf("#");
-  if (hashIdx >= 0) {
-    const lineMatch = pathPart.slice(hashIdx + 1).match(/^L(\d+)(?:-L?\d+)?$/i);
-    pathPart = pathPart.slice(0, hashIdx);
-    if (lineMatch) {
-      const n = Number(lineMatch[1]);
-      if (Number.isFinite(n) && n >= 1) line = n;
-    }
-  }
-  const queryIdx = pathPart.indexOf("?");
-  if (queryIdx >= 0) pathPart = pathPart.slice(0, queryIdx);
-  const colonMatch = pathPart.match(/^(.*?):([1-9]\d*)(?::([1-9]\d*))?$/);
-  if (colonMatch) {
-    pathPart = colonMatch[1];
-    if (line === undefined) {
-      const n = Number(colonMatch[2]);
-      if (Number.isFinite(n) && n >= 1) line = n;
-    }
-  }
-  try { pathPart = decodeURIComponent(pathPart); } catch { /* keep raw */ }
-  if (!pathPart) return null;
-  return {
-    rawPath: pathPart,
-    line,
-    explicitRelative: pathPart.startsWith("./") || pathPart.startsWith("../"),
-    explicitRoot: pathPart.startsWith("/"),
-  };
 }
 
 function enhanceCallouts(fragment: DocumentFragment) {
@@ -589,7 +557,6 @@ export function MarkdownView(p: MarkdownViewProps) {
     enhanceCallouts(fragment);
 
     // Strip raw image src before DOM attachment to block external fetches & tracking.
-    const baseDir = dirOf(relPath);
     const pendingImages: Array<{ img: HTMLImageElement; primaryPath: string; fallbackPath: string | null }> = [];
     for (const img of Array.from(fragment.querySelectorAll("img"))) {
       const rawSrc = (img.getAttribute("src") ?? "").trim();
@@ -606,17 +573,13 @@ export function MarkdownView(p: MarkdownViewProps) {
       }
       const parsedSrc = parseRelativeLinkHref(rawSrc);
       if (!parsedSrc) { img.remove(); continue; }
-      const primary = normalizeRepoPath(baseDir, parsedSrc.rawPath);
-      const fallback = !parsedSrc.explicitRelative && !parsedSrc.explicitRoot && baseDir
-        ? normalizeRepoPath("", parsedSrc.rawPath)
-        : null;
-      if (!primary && !fallback) { img.remove(); continue; }
-      const chosenPrimary = primary ?? fallback!;
-      img.setAttribute("data-md-image", chosenPrimary);
+      const resolved = resolveMarkdownTarget(relPath, parsedSrc);
+      if (!resolved) { img.remove(); continue; }
+      img.setAttribute("data-md-image", resolved.primary);
       pendingImages.push({
         img,
-        primaryPath: chosenPrimary,
-        fallbackPath: primary && fallback && fallback !== primary ? fallback : null,
+        primaryPath: resolved.primary,
+        fallbackPath: resolved.fallback,
       });
     }
 
@@ -663,26 +626,21 @@ export function MarkdownView(p: MarkdownViewProps) {
   });
 
   async function handleRelativeLinkClick(href: string) {
-    const parsedLink = parseRelativeLinkHref(href);
-    if (!parsedLink || !p.onOpenFile) return;
-    const baseDir = dirOf(p.relPath);
-    const primary = normalizeRepoPath(baseDir, parsedLink.rawPath);
-    const fallback = !parsedLink.explicitRelative && !parsedLink.explicitRoot && baseDir
-      ? normalizeRepoPath("", parsedLink.rawPath)
-      : null;
-    if (!primary && !fallback) return;
-    if (!fallback || primary === fallback) {
-      p.onOpenFile(primary ?? fallback!, { line: parsedLink.line });
-      return;
-    }
-    try {
-      const list = await p.client.call({ type: "fs_list", ...fsTarget(p.client, p.view), rel_path: dirOf(primary!) });
-      if (list.entries.some((entry) => entry.rel_path === primary)) {
-        p.onOpenFile(primary!, { line: parsedLink.line });
-        return;
-      }
-    } catch { /* fall back to repo root */ }
-    p.onOpenFile(fallback, { line: parsedLink.line });
+    if (!p.onOpenFile) return;
+    await resolveAndOpenMarkdownLink({
+      docPath: p.relPath,
+      rawHref: href,
+      client: p.client,
+      target: fsTarget(p.client, p.view),
+      openFile: p.onOpenFile,
+      onNotFound: (targetPath) => {
+        window.dispatchEvent(
+          new CustomEvent("pt-toast", {
+            detail: { message: `File not found: ${targetPath}` },
+          }),
+        );
+      },
+    });
   }
 
   return (

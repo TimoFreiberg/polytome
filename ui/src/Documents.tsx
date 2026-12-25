@@ -57,10 +57,10 @@ import { CodeEditor, type CodeEditorHandle } from "./CodeEditor";
 import { languageKeyForPath, languageLabelForKey } from "./syntaxLanguages";
 import {
   MarkdownView,
-  dirOf,
   isMarkdownRelPath,
-  normalizeRepoPath,
   parseRelativeLinkHref,
+  resolveAndOpenMarkdownLink,
+  resolveMarkdownTarget,
 } from "./MarkdownView";
 import {
   ImageViewer,
@@ -2782,7 +2782,11 @@ function FileViewer(
 
   function openLinkedFile(
     relPath: string,
-    opts?: { line?: number; pin?: boolean },
+    opts?: {
+      line?: number;
+      pin?: boolean;
+      resolution?: ResolvedTranscriptPath | null;
+    },
   ) {
     if (p.api) {
       p.api().openFile(relPath, opts);
@@ -2794,6 +2798,7 @@ function FileViewer(
             rel_path: relPath,
             line: opts?.line,
             pin: opts?.pin,
+            resolution: opts?.resolution,
           },
         }),
       );
@@ -2801,33 +2806,20 @@ function FileViewer(
   }
 
   async function openMarkdownRelativeLink(rawHref: string) {
-    const parsed = parseRelativeLinkHref(rawHref);
-    if (!parsed) return;
-    const baseDir = dirOf(p.relPath);
-    const primary = normalizeRepoPath(baseDir, parsed.rawPath);
-    const fallback =
-      !parsed.explicitRelative && !parsed.explicitRoot && baseDir
-        ? normalizeRepoPath("", parsed.rawPath)
-        : null;
-    if (!primary && !fallback) return;
-    if (!fallback || primary === fallback) {
-      openLinkedFile(primary ?? fallback!, { line: parsed.line });
-      return;
-    }
-    try {
-      const list = await p.client.call({
-        type: "fs_list",
-        ...fsTarget(p.client, p.view),
-        rel_path: dirOf(primary!),
-      });
-      if (list.entries.some((entry) => entry.rel_path === primary)) {
-        openLinkedFile(primary!, { line: parsed.line });
-        return;
-      }
-    } catch {
-      // Fall back to repo root.
-    }
-    openLinkedFile(fallback, { line: parsed.line });
+    await resolveAndOpenMarkdownLink({
+      docPath: p.relPath,
+      rawHref,
+      client: p.client,
+      target: fsTarget(p.client, p.view),
+      openFile: openLinkedFile,
+      onNotFound: (targetPath) => {
+        window.dispatchEvent(
+          new CustomEvent("pt-toast", {
+            detail: { message: `File not found: ${targetPath}` },
+          }),
+        );
+      },
+    });
   }
 
   async function loadMarkdownImage(
@@ -2835,15 +2827,12 @@ function FileViewer(
   ): Promise<{ dataUrl: string; resolvedPath: string } | null> {
     const parsed = parseRelativeLinkHref(rawSrc);
     if (!parsed) return null;
-    const baseDir = dirOf(p.relPath);
-    const primary = normalizeRepoPath(baseDir, parsed.rawPath);
-    const fallback =
-      !parsed.explicitRelative && !parsed.explicitRoot && baseDir
-        ? normalizeRepoPath("", parsed.rawPath)
-        : null;
-    const paths = [primary, fallback].filter(
-      (x, i, a): x is string => !!x && a.indexOf(x) === i,
-    );
+    const resolved = resolveMarkdownTarget(p.relPath, parsed);
+    if (!resolved) return null;
+    const paths =
+      resolved.fallback && resolved.fallback !== resolved.primary
+        ? [resolved.primary, resolved.fallback]
+        : [resolved.primary];
     const target = fsTarget(p.client, p.view);
     for (const candidate of paths) {
       try {

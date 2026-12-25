@@ -4500,8 +4500,14 @@ export function Shell(p: {
     window.addEventListener("contextmenu", onGlobalContextMenu);
     window.addEventListener("mousedown", onMouseNavDown);
     window.addEventListener("auxclick", onMouseNavAux);
+    const onToastEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ message?: string; ms?: number }>)
+        .detail;
+      if (detail?.message) note(detail.message, detail.ms);
+    };
     window.addEventListener("pt-open-project-picker", openPickerEvent);
     window.addEventListener("pt-ui-command", onUiCommand);
+    window.addEventListener("pt-toast", onToastEvent);
     onCleanup(() => {
       quitCoordinator.dispose();
       disposeCommands();
@@ -4517,6 +4523,7 @@ export function Shell(p: {
       window.removeEventListener("auxclick", onMouseNavAux);
       window.removeEventListener("pt-open-project-picker", openPickerEvent);
       window.removeEventListener("pt-ui-command", onUiCommand);
+      window.removeEventListener("pt-toast", onToastEvent);
     });
   });
   onCleanup(() => {
