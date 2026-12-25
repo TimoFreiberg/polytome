@@ -2925,6 +2925,7 @@ function FileViewer(
                       class="file-crumb-dir"
                       data-file-crumb-dir={dir.path}
                       data-tooltip-ignore
+                      title=""
                       aria-label={`Reveal ${dir.path} in file tree`}
                       onClick={() => openBreadcrumbDir(dir.path)}
                     >

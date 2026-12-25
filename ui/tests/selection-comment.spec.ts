@@ -743,4 +743,104 @@ test.describe("FR #12, #13, #14, #26: Selection comment popup & composer scroll"
     await expect(composer.locator(".chip")).toHaveCount(0);
     await expect(composer).toHaveText("preREPLACED");
   });
+
+  test("Shift-clicking blank space below trailing code block extends selection from text before chip", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await setupMock(page);
+    await page.goto("/");
+
+    const composer = page.locator("[data-composer]");
+    await expect(composer).toBeVisible();
+
+    // Type prefix text, insert a chip, then append a trailing code block.
+    await composer.click();
+    await page.keyboard.type("prefix text ");
+
+    await selectParagraphText(page, 0);
+    const pin = page.locator(".pin");
+    await expect(pin).toBeVisible();
+    await pin.getByRole("button", { name: "Comment" }).click();
+    const textarea = pin.getByLabel("Reference comment");
+    await expect(textarea).toBeFocused();
+    await textarea.fill("Reference chip");
+    await pin.getByRole("button", { name: "Add to draft" }).click();
+    await expect(pin).toHaveCount(0);
+    await expect(composer.locator(".chip")).toHaveCount(1);
+
+    await composer.click();
+    await page.keyboard.press("End");
+    await page.keyboard.type("```ts");
+    await page.keyboard.press("Enter");
+
+    const codeBlock = composer.locator("[data-composer-code-block]");
+    await expect(codeBlock).toBeVisible();
+    await page.keyboard.type("const x = 1;");
+
+    // Give the composer extra height below the code block so there is blank composer space to click.
+    await composer.evaluate((el) => {
+      (el as HTMLElement).style.minHeight = `${el.scrollHeight + 48}px`;
+    });
+
+    // Place caret partway through prefix text before the chip, then Shift-click blank space below the code block.
+    const anchor = await composer.evaluate((el) => {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let node: Node | null;
+      while ((node = walker.nextNode())) {
+        const text = node.textContent || "";
+        const idx = text.indexOf("prefix text");
+        if (idx !== -1) {
+          const offset = idx + "pre".length;
+          const r = document.createRange();
+          r.setStart(node, offset);
+          r.collapse(true);
+          const sel = getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(r);
+          (el as HTMLElement).focus();
+          const composerRect = el.getBoundingClientRect();
+          const lastBlock = el.querySelector<HTMLElement>(
+            "[data-composer-code-block]",
+          )!;
+          const blockRect = lastBlock.getBoundingClientRect();
+          return {
+            anchorOffset: offset,
+            clickX: composerRect.left + 20,
+            clickY: Math.min(composerRect.bottom - 4, blockRect.bottom + 16),
+          };
+        }
+      }
+      return null;
+    });
+    expect(anchor).not.toBeNull();
+
+    await page.keyboard.down("Shift");
+    await page.mouse.click(anchor!.clickX, anchor!.clickY);
+    await page.keyboard.up("Shift");
+
+    const extendedSel = await composer.evaluate((el) => {
+      const sel = getSelection();
+      return {
+        isCollapsed: sel?.isCollapsed ?? true,
+        anchorText: sel?.anchorNode?.textContent ?? "",
+        anchorOffset: sel?.anchorOffset ?? -1,
+        focusInsideComposer:
+          sel?.focusNode === el ||
+          (sel?.focusNode != null && el.contains(sel.focusNode)),
+      };
+    });
+    expect(extendedSel.isCollapsed).toBe(false);
+    expect(extendedSel.anchorText).toContain("prefix text");
+    expect(extendedSel.anchorOffset).toBe(anchor!.anchorOffset);
+    expect(extendedSel.focusInsideComposer).toBe(true);
+
+    // Typing replaces the selected tail (including the chip and trailing code block).
+    await page.keyboard.type("REPLACED");
+    await expect(composer.locator(".chip")).toHaveCount(0);
+    await expect(composer.locator("[data-composer-code-block]")).toHaveCount(0);
+    await expect(composer).toHaveText("preREPLACED");
+  });
 });

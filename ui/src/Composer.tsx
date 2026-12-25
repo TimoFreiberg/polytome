@@ -1033,7 +1033,48 @@ export function Composer(p: {
     pasteUndoStack.push({ before, after });
     if (pasteUndoStack.length > 25) pasteUndoStack.shift();
   }
-  function exitCodeBlock(blockEl: HTMLElement, side: "before" | "after") {
+  function placeComposerSelection(
+    focusNode: Node,
+    focusOffset: number,
+    extend: boolean,
+  ) {
+    if (!el) return;
+    const sel = getSelection();
+    const anchorNode = sel?.anchorNode ?? null;
+    const anchorEl =
+      anchorNode instanceof Element ? anchorNode : anchorNode?.parentElement;
+    if (
+      extend &&
+      sel &&
+      anchorNode &&
+      anchorNode.isConnected &&
+      el.contains(anchorNode) &&
+      !anchorEl?.closest("[data-composer-code-block]")
+    ) {
+      if (document.activeElement !== el) {
+        const anchorOffset = sel.anchorOffset;
+        el.focus({ preventScroll: true });
+        sel.collapse(anchorNode, anchorOffset);
+      }
+      sel.extend(focusNode, focusOffset);
+      if (sel.rangeCount > 0) {
+        range = sel.getRangeAt(0).cloneRange();
+      }
+      return;
+    }
+    const r = document.createRange();
+    r.setStart(focusNode, focusOffset);
+    r.collapse(true);
+    el.focus({ preventScroll: true });
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+    range = r.cloneRange();
+  }
+  function exitCodeBlock(
+    blockEl: HTMLElement,
+    side: "before" | "after",
+    extend = false,
+  ) {
     if (!el || !blockEl.isConnected) return;
     const isNonEditable = (node: HTMLElement) =>
       node.contentEditable === "false" || !node.isContentEditable;
@@ -1102,12 +1143,7 @@ export function Composer(p: {
         r.setStartBefore(blockEl);
       }
     }
-    r.collapse(true);
-    el.focus({ preventScroll: true });
-    const sel = getSelection();
-    sel?.removeAllRanges();
-    sel?.addRange(r);
-    range = r.cloneRange();
+    placeComposerSelection(r.startContainer, r.startOffset, extend);
   }
   function removeCodeBlock(blockEl: HTMLElement) {
     if (!el || !blockEl.isConnected) return;
@@ -5337,7 +5373,7 @@ export function Composer(p: {
               }
               if (!hasTrailingAfterBlock) {
                 e.preventDefault();
-                exitCodeBlock(lastBlock, "after");
+                exitCodeBlock(lastBlock, "after", e.shiftKey);
                 return;
               }
             }
@@ -5371,32 +5407,7 @@ export function Composer(p: {
             cur = cur.parentNode;
           }
           e.preventDefault();
-          const sel = getSelection();
-          if (
-            e.shiftKey &&
-            sel &&
-            sel.anchorNode &&
-            el.contains(sel.anchorNode)
-          ) {
-            if (document.activeElement !== el) {
-              const anchorNode = sel.anchorNode;
-              const anchorOffset = sel.anchorOffset;
-              el.focus({ preventScroll: true });
-              sel.collapse(anchorNode, anchorOffset);
-            }
-            sel.extend(el, el.childNodes.length);
-            if (sel.rangeCount > 0) {
-              range = sel.getRangeAt(0).cloneRange();
-            }
-            return;
-          }
-          const r = document.createRange();
-          r.selectNodeContents(el);
-          r.collapse(false);
-          el.focus({ preventScroll: true });
-          sel?.removeAllRanges();
-          sel?.addRange(r);
-          range = r.cloneRange();
+          placeComposerSelection(el, el.childNodes.length, e.shiftKey);
         }}
         onKeyDown={(e) => {
           if (e.defaultPrevented || isImeEvent(e) || composing()) return;

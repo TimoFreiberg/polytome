@@ -414,14 +414,20 @@ test.describe("Round-2 audit: FileTree, FileViewer/CodeEditor, MarkdownView & Li
     const deepCrumb = viewer.locator('[data-file-crumb-dir="src/deep"]');
     await expect(deepCrumb).toHaveText("deep");
     await expect(deepCrumb).toHaveAttribute("aria-label", "Reveal src/deep in file tree");
-    await expect(deepCrumb).not.toHaveAttribute("title");
+    // Empty title="" blocks native browser title inheritance from enclosing nav[title]
+    await expect(deepCrumb).toHaveAttribute("title", "");
+    await expect(viewer.locator("[data-file-breadcrumbs]")).toHaveAttribute(
+      "title",
+      "src/deep/nested/app.ts",
+    );
     await expect(viewer.locator('[data-file-crumb-dir="src/deep/nested"]')).toHaveText("nested");
     await expect(viewer.locator("[data-file-crumb-name]")).toHaveText("app.ts");
 
-    // Hovering a directory breadcrumb shows no tooltip popup (and does not inherit nav[title])
+    // Hovering a directory breadcrumb shows no custom tooltip popup and keeps native title blocked
     await deepCrumb.hover();
     await page.waitForTimeout(450);
     await expect(page.locator(".pt-tooltip, [data-pt-tooltip]")).toHaveCount(0);
+    await expect(deepCrumb).toHaveAttribute("title", "");
 
     // Word wrap toggle reconfigures CM6 lineWrapping
     const wrapBtn = viewer.locator("[data-file-word-wrap]");
