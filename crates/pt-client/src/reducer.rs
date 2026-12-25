@@ -297,6 +297,18 @@ pub struct BaselineHistoryTruncation {
     pub continuation_token: String,
 }
 
+fn active_turn_id_from_sync(sync: &SessionSyncSnapshotV1) -> Option<String> {
+    sync.turn
+        .as_ref()
+        .filter(|t| t.phase != "idle")
+        .map(|turn_state| {
+            turn_state
+                .prompt_id
+                .clone()
+                .unwrap_or_else(|| format!("turn-{}", turn_state.generation))
+        })
+}
+
 /// Returns `true` only when a post-history `/sync` snapshot confirms the daemon is still idle
 /// at the exact same `(daemon_epoch, cursor, history.total_items)` as the pre-history `/sync`.
 pub fn idle_sync_confirmed_after_history(
@@ -311,6 +323,24 @@ pub fn idle_sync_confirmed_after_history(
         && post.daemon_epoch == pre_sync.daemon_epoch
         && post.cursor == pre_sync.cursor
         && post.history.total_items == pre_sync.history.total_items
+}
+
+/// Returns `true` only when a post-history `/sync` snapshot confirms the daemon is still
+/// in the same epoch with the same active turn as the pre-history `/sync`.
+pub fn active_sync_confirmed_after_history(
+    pre_sync: &SessionSyncSnapshotV1,
+    post_sync: Option<&SessionSyncSnapshotV1>,
+) -> bool {
+    let Some(post) = post_sync else {
+        return false;
+    };
+    let Some(pre_turn_id) = active_turn_id_from_sync(pre_sync) else {
+        return false;
+    };
+    let Some(post_turn_id) = active_turn_id_from_sync(post) else {
+        return false;
+    };
+    post.daemon_epoch == pre_sync.daemon_epoch && post_turn_id == pre_turn_id
 }
 
 /// One full baseline fetch used to replace the reducer state.
@@ -4260,11 +4290,14 @@ impl SessionReducer {
         let pre_idle = active_turn_state.is_none() && !state_value.turn_in_flight;
         let idle_snapshot_confirmed = pre_idle
             && idle_sync_confirmed_after_history(&sync_value, post_history_sync.as_ref());
-        // History can race ahead of an idle /sync. A prompt appended after that snapshot
-        // may still be waiting for its TurnStarted event to replay. Because non_public
-        // records can inflate sync.history.total_items above the public count, we validate
-        // idle snapshots against a post-history /sync before seeding unresolved turns as
-        // finalized or inferring idle completion.
+        let active_snapshot_confirmed = !pre_idle
+            && !active_turn_already_finalized
+            && active_sync_confirmed_after_history(&sync_value, post_history_sync.as_ref());
+        // History can race ahead of /sync: a prompt appended after an idle snapshot, or a
+        // queued turn started after an active turn finished, may still be waiting for its
+        // TurnStarted event to replay. Because non_public records can inflate
+        // sync.history.total_items above the public count, we validate both idle and active
+        // snapshots against a post-history /sync before seeding unresolved turns as finalized.
         let protected_turn_id = active_turn_id.as_deref().or_else(|| {
             let item = history_items.last()?;
             let id = item.prompt_id.as_deref()?;
@@ -4274,7 +4307,7 @@ impl SessionReducer {
             .then_some(id)
         });
         let allow_finalize_unresolved =
-            !anonymous_turn_in_flight && (!pre_idle || idle_snapshot_confirmed);
+            !anonymous_turn_in_flight && (idle_snapshot_confirmed || active_snapshot_confirmed);
 
         // Reconciliation excludes turns still active or awaiting an outcome after replay.
         // While an anonymous turn is in flight, or when an idle snapshot was not confirmed

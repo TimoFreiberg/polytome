@@ -4032,23 +4032,21 @@ fn apply_polled_activity_snapshot_checked(
     );
     if tail_rewound_below_boundary {
         tracker.reset_history_progress();
-    } else if !rewind_observed_in_fetch {
-        if let Some(Ok(tail)) = history_tail {
-            let effective_offset = if tail.restarted_from_fresh {
-                0
-            } else {
-                initial_offset
-            };
-            if let Some(diverge_index) =
-                tracker.first_prefix_mismatch_index(effective_offset, tail.items())
-            {
-                tracker.reset_history_progress();
-                tracker.initial_baseline_total_items = Some(diverge_index);
-                tracker.last_daemon_epoch = Some(sync.daemon_epoch.clone());
-                if initial_offset > 0 && !tail.restarted_from_fresh {
-                    tracker.history_tail_incomplete = true;
-                    return;
-                }
+    } else if let Some(Ok(tail)) = history_tail {
+        let effective_offset = if tail.restarted_from_fresh {
+            0
+        } else {
+            initial_offset
+        };
+        if let Some(diverge_index) =
+            tracker.first_prefix_mismatch_index(effective_offset, tail.items())
+        {
+            tracker.reset_history_progress();
+            tracker.initial_baseline_total_items = Some(diverge_index);
+            tracker.last_daemon_epoch = Some(sync.daemon_epoch.clone());
+            if initial_offset > 0 && !tail.restarted_from_fresh {
+                tracker.history_tail_incomplete = true;
+                return;
             }
         }
     }
@@ -4137,7 +4135,7 @@ fn apply_polled_activity_snapshot_checked(
                         && !live_turn_already_finalized;
                     finalized_turn_ids.retain(|id| {
                         effective_live_turn_id.as_deref() != Some(id.as_str())
-                            && (!anonymous_turn_in_flight
+                            && ((!anonymous_turn_in_flight && !live_turn_already_finalized)
                                 || outcome_turn_ids.contains(id.as_str())
                                 || tracker.activity.is_turn_finalized(id.as_str()))
                     });
@@ -25015,6 +25013,121 @@ mod tests {
             tracker.activity.unread_completion(),
             "completion at 24 (< pre-rewind 100) must record unread completion"
         );
+    }
+
+    #[test]
+    fn polled_history_rewind_and_regrowth_above_processed_boundary_detects_replacement_completion()
+    {
+        let make_sync = |cursor: &str, sync_total: u64| {
+            let mut sync = make_polled_sync(cursor, None, 0);
+            sync.daemon_epoch = "ep-1".to_string();
+            sync.history.total_items = sync_total;
+            sync
+        };
+        let state = make_polled_state(false, Value::Null);
+        let mut last_active = None;
+
+        // Initialize tracker with 10 processed items (old-0..old-4 at raw indices 0..=9).
+        let initial_items: Vec<_> = (0..5u64)
+            .flat_map(|i| {
+                let tid = format!("old-{i}");
+                [
+                    user_history_item(i * 2, &tid),
+                    outcome_history_item(i * 2 + 1, &tid, "completed"),
+                ]
+            })
+            .collect();
+        let mut tracker = BackgroundTracker::default();
+        let sync_10 = make_sync("c10", 10);
+        let init_fetch = PolledHistoryFetch {
+            result: Some(Ok(make_history_tail(initial_items.clone(), 10))),
+            first_observed_total_items: Some(10),
+            min_observed_total_items: Some(10),
+            observed_rewind: false,
+            effective_initial_offset: 0,
+            invalidate_continuation: false,
+        };
+        assert!(!init_fetch.apply_to(
+            &mut tracker,
+            &sync_10,
+            Some(&sync_10),
+            &state,
+            &mut last_active,
+        ));
+        assert!(tracker.initialized);
+        assert_eq!(tracker.processed_boundary_items(), 10);
+        assert_eq!(tracker.last_raw_index, Some(9));
+        assert!(!tracker.activity.unread_completion());
+
+        // Poll 1: /sync observes 20 items, initial scan observes 20, checkpoint expires, and
+        // fresh retry observes 12 after a rewind below 10 + regrowth to 12 that replaced
+        // items 8-9 with a completed turn ("replacement-turn") while items 10-11 are a
+        // follow-up prompt without an outcome. Because min_observed_total_items (12) > 10,
+        // apply_to preserves progress and sets rewind_observed = true; prefix fingerprint
+        // checking must still run so the replacement completion at 8-9 is not hidden.
+        let mut replaced_items: Vec<_> = initial_items[..8].to_vec();
+        replaced_items.push(user_history_item(8, "replacement-turn"));
+        replaced_items.push(outcome_history_item(9, "replacement-turn", "completed"));
+        replaced_items.push(user_history_item(10, "followup-prompt"));
+        replaced_items.push(user_history_item(11, "followup-prompt"));
+        let mut retry_tail = make_history_tail(replaced_items.clone(), 12);
+        retry_tail.restarted_from_fresh = true;
+
+        let sync_20 = make_sync("c20", 20);
+        let sync_12 = make_sync("c12", 12);
+        let retry_fetch = PolledHistoryFetch {
+            result: Some(Ok(retry_tail)),
+            first_observed_total_items: Some(20),
+            min_observed_total_items: Some(12),
+            observed_rewind: true,
+            effective_initial_offset: 0,
+            invalidate_continuation: true,
+        };
+        let rewind_observed = retry_fetch.apply_to(
+            &mut tracker,
+            &sync_20,
+            Some(&sync_12),
+            &state,
+            &mut last_active,
+        );
+        assert!(rewind_observed);
+        assert!(
+            tracker.activity.is_turn_finalized("replacement-turn"),
+            "replacement turn at reused indices 8-9 must be reconciled"
+        );
+        assert!(
+            tracker.activity.unread_completion(),
+            "replacement completion at reused indices 8-9 must be marked unread"
+        );
+        assert_eq!(
+            tracker.sync_history_high_water_items, None,
+            "pre-rewind sync watermark (20) must not be committed"
+        );
+        assert!(tracker.last_cursor.is_empty());
+        assert!(tracker.history_tail_incomplete);
+
+        // Poll 2: Post-rewind /sync catches up cleanly while keeping the unread completion.
+        assert!(!reconcile_tracker_for_sync_boundary(&mut tracker, &sync_12));
+        let catchup_fetch = PolledHistoryFetch {
+            result: Some(Ok(make_history_tail(replaced_items, 12))),
+            first_observed_total_items: Some(12),
+            min_observed_total_items: Some(12),
+            observed_rewind: false,
+            effective_initial_offset: 0,
+            invalidate_continuation: false,
+        };
+        assert!(!catchup_fetch.apply_to(
+            &mut tracker,
+            &sync_12,
+            Some(&sync_12),
+            &state,
+            &mut last_active,
+        ));
+        assert!(tracker.initialized);
+        assert!(!tracker.history_tail_incomplete);
+        assert_eq!(tracker.last_cursor, "c12");
+        assert_eq!(tracker.sync_history_high_water_items, Some(12));
+        assert!(tracker.activity.unread_completion());
     }
 
     #[test]

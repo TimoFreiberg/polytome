@@ -18,11 +18,11 @@ use crate::activity::SessionActivityMachine;
 use crate::client::{fetch_history_tail, DaemonClient, Fetched};
 use crate::error::ClientError;
 use crate::reducer::{
-    extract_log_jsonl_timestamps_from_path, idle_sync_confirmed_after_history,
-    needs_log_timestamp_fallback, parse_diff_preview_value, BaselineHistoryTruncation,
-    BaselineInput, HistoryTimestampFallbacks, LoadOlderHistoryError, ProjectedToolResultMeta,
-    SessionMetadata, SessionReducer, DEFAULT_MAX_RETAINED_TURNS, DEFAULT_OLDER_HISTORY_PAGE_TURNS,
-    DEFAULT_SNAPSHOT_WINDOW_TURNS,
+    active_sync_confirmed_after_history, extract_log_jsonl_timestamps_from_path,
+    idle_sync_confirmed_after_history, needs_log_timestamp_fallback, parse_diff_preview_value,
+    BaselineHistoryTruncation, BaselineInput, HistoryTimestampFallbacks, LoadOlderHistoryError,
+    ProjectedToolResultMeta, SessionMetadata, SessionReducer, DEFAULT_MAX_RETAINED_TURNS,
+    DEFAULT_OLDER_HISTORY_PAGE_TURNS, DEFAULT_SNAPSHOT_WINDOW_TURNS,
 };
 use crate::sse::WireFrame;
 
@@ -463,8 +463,8 @@ impl SessionSubscriber {
         &self,
         reason: SnapshotReplaceReason,
     ) -> Result<Vec<BridgeEvent>, ClientError> {
-        const MAX_IDLE_VALIDATION_ATTEMPTS: usize = 2;
-        for attempt in 0..MAX_IDLE_VALIDATION_ATTEMPTS {
+        const MAX_BASELINE_VALIDATION_ATTEMPTS: usize = 2;
+        for attempt in 0..MAX_BASELINE_VALIDATION_ATTEMPTS {
             // Record reducer event sequence numbers before fetching so concurrent live
             // monitor/autodrain events arriving mid-fetch are never overwritten.
             let (monitor_seq_before, autodrain_seq_before) = self.lock_reducer().setting_event_seqs();
@@ -509,15 +509,13 @@ impl SessionSubscriber {
                 .as_ref()
                 .is_none_or(|t| t.phase == "idle")
                 && !state.value.turn_in_flight;
-            let post_history_sync = if pre_idle {
-                self.client.get_sync().await.ok().map(|f| f.value)
+            let post_history_sync = self.client.get_sync().await.ok().map(|f| f.value);
+            let sync_confirmed = if pre_idle {
+                idle_sync_confirmed_after_history(&sync.value, post_history_sync.as_ref())
             } else {
-                None
+                active_sync_confirmed_after_history(&sync.value, post_history_sync.as_ref())
             };
-            if pre_idle
-                && attempt + 1 < MAX_IDLE_VALIDATION_ATTEMPTS
-                && !idle_sync_confirmed_after_history(&sync.value, post_history_sync.as_ref())
-            {
+            if attempt + 1 < MAX_BASELINE_VALIDATION_ATTEMPTS && !sync_confirmed {
                 continue;
             }
             let mut history_items = Vec::with_capacity(tail.item_count());
@@ -563,7 +561,7 @@ impl SessionSubscriber {
             reducer.set_projected_history_cursor(projected_history_cursor);
             return Ok(events);
         }
-        unreachable!("MAX_IDLE_VALIDATION_ATTEMPTS >= 1")
+        unreachable!("MAX_BASELINE_VALIDATION_ATTEMPTS >= 1")
     }
 
     pub async fn resync(&self, reason: SnapshotReplaceReason) -> Result<Vec<BridgeEvent>, ClientError> {
@@ -3092,8 +3090,8 @@ mod tests {
             .await
             .expect("load_baseline");
 
-        // Must have performed post-history /sync validation and retried cleanly.
-        assert_eq!(sync_calls.load(Ordering::SeqCst), 3);
+        // Must have performed post-history /sync validation on both attempts and retried cleanly.
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 4);
         let summary = subscriber.summary();
         assert!(
             summary.activity.turn_in_flight,
@@ -3106,6 +3104,383 @@ mod tests {
         let handoff = subscriber.handoff_snapshot();
         assert!(!handoff.activity_machine.is_turn_finalized("t-new"));
         assert_eq!(handoff.activity_machine.active_turn_id(), Some("t-new"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn load_baseline_active_retry_does_not_finalize_queued_turn_started_before_history() {
+        use serde_json::json;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 5 old completed turns (10 public items).
+        let mut base_items = Vec::new();
+        for i in 0..5u64 {
+            let tid = format!("old-{i}");
+            base_items.push(json!({
+                "raw_index": i * 2,
+                "lineage": "main",
+                "prompt_id": tid,
+                "emitted_at": "2026-12-20T12:00:00Z",
+                "attribution": { "provenance": "user", "secret_coverage": "none" },
+                "body": {
+                    "type": "user_message",
+                    "content": { "text": "old", "truncated": false },
+                    "attachments": []
+                }
+            }));
+            base_items.push(json!({
+                "raw_index": i * 2 + 1,
+                "lineage": "main",
+                "prompt_id": tid,
+                "emitted_at": "2026-12-20T12:00:05Z",
+                "attribution": { "provenance": "assistant", "secret_coverage": "none" },
+                "body": {
+                    "type": "turn_outcome_v1",
+                    "prompt_id": tid,
+                    "outcome": "completed",
+                    "ended_at": "2026-12-20T12:00:05Z"
+                }
+            }));
+        }
+
+        // Attempt 0 history: turn-A prompt arrived after idle pre-sync.
+        let mut attempt0_items = base_items.clone();
+        attempt0_items.push(json!({
+            "raw_index": 12,
+            "lineage": "main",
+            "prompt_id": "turn-A",
+            "emitted_at": "2026-12-20T12:01:00Z",
+            "attribution": { "provenance": "user", "secret_coverage": "none" },
+            "body": {
+                "type": "user_message",
+                "content": { "text": "turn A", "truncated": false },
+                "attachments": []
+            }
+        }));
+        let attempt0_history = json!({
+            "checkpoint_id": "cp-1",
+            "expires_at": "2099-01-01T00:00:00Z",
+            "total_items": attempt0_items.len(),
+            "truncated": false,
+            "items": attempt0_items,
+            "next_page": null,
+        })
+        .to_string();
+
+        // Attempt 1 history: turn-A finished and queued turn-B started before /history.
+        // Public count is 13 <= 15 (inflated sync.history.total_items due to private records).
+        let mut attempt1_items = base_items;
+        attempt1_items.push(json!({
+            "raw_index": 12,
+            "lineage": "main",
+            "prompt_id": "turn-A",
+            "emitted_at": "2026-12-20T12:01:00Z",
+            "attribution": { "provenance": "user", "secret_coverage": "none" },
+            "body": {
+                "type": "user_message",
+                "content": { "text": "turn A", "truncated": false },
+                "attachments": []
+            }
+        }));
+        attempt1_items.push(json!({
+            "raw_index": 13,
+            "lineage": "main",
+            "prompt_id": "turn-A",
+            "emitted_at": "2026-12-20T12:01:05Z",
+            "attribution": { "provenance": "assistant", "secret_coverage": "none" },
+            "body": {
+                "type": "turn_outcome_v1",
+                "prompt_id": "turn-A",
+                "outcome": "completed",
+                "ended_at": "2026-12-20T12:01:05Z"
+            }
+        }));
+        attempt1_items.push(json!({
+            "raw_index": 14,
+            "lineage": "main",
+            "prompt_id": "turn-B",
+            "emitted_at": "2026-12-20T12:01:06Z",
+            "attribution": { "provenance": "user", "secret_coverage": "none" },
+            "body": {
+                "type": "user_message",
+                "content": { "text": "turn B", "truncated": false },
+                "attachments": []
+            }
+        }));
+        let attempt1_history = json!({
+            "checkpoint_id": "cp-2",
+            "expires_at": "2099-01-01T00:00:00Z",
+            "total_items": attempt1_items.len(),
+            "truncated": false,
+            "items": attempt1_items,
+            "next_page": null,
+        })
+        .to_string();
+
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls_srv = Arc::clone(&sync_calls);
+        let history_calls = Arc::new(AtomicUsize::new(0));
+        let history_calls_srv = Arc::clone(&history_calls);
+        let state_calls = Arc::new(AtomicUsize::new(0));
+        let state_calls_srv = Arc::clone(&state_calls);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock daemon");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let sync_calls = Arc::clone(&sync_calls_srv);
+                let history_calls = Arc::clone(&history_calls_srv);
+                let state_calls = Arc::clone(&state_calls_srv);
+                let attempt0_history = attempt0_history.clone();
+                let attempt1_history = attempt1_history.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let path_only = path.split('?').next().unwrap_or(path);
+                    let (status, body) = match path_only {
+                        "/sync" => {
+                            let call = sync_calls.fetch_add(1, Ordering::SeqCst);
+                            let json_body = match call {
+                                // Attempt 0 pre-sync: idle (inflated total_items = 14)
+                                0 => json!({
+                                    "version": 1,
+                                    "daemon_epoch": "ep-1",
+                                    "cursor": "10",
+                                    "catalog_revision": "1",
+                                    "actions": {
+                                        "can_submit_prompt": true,
+                                        "can_cancel_turn": false,
+                                        "can_queue_input": true,
+                                        "can_dequeue_newest": false,
+                                        "can_switch_selection": true,
+                                        "can_compact": true
+                                    },
+                                    "active_blocks": [],
+                                    "queue": { "revision": "0", "items": [] },
+                                    "interrogatives": [],
+                                    "selections": { "facet": "default", "model": "test-model" },
+                                    "context": {},
+                                    "notification_count": 0,
+                                    "history": {
+                                        "checkpoint_id": "cp-0",
+                                        "lineage": "main",
+                                        "total_items": 14,
+                                        "expires_at": "2099-01-01T00:00:00Z"
+                                    }
+                                }),
+                                // Attempt 0 post-sync & Attempt 1 pre-sync: turn-A active,
+                                // with inflated total_items = 15 (>= 13 public items).
+                                1 | 2 => json!({
+                                    "version": 1,
+                                    "daemon_epoch": "ep-1",
+                                    "cursor": "11",
+                                    "catalog_revision": "1",
+                                    "actions": {
+                                        "can_submit_prompt": false,
+                                        "can_cancel_turn": true,
+                                        "can_queue_input": true,
+                                        "can_dequeue_newest": false,
+                                        "can_switch_selection": false,
+                                        "can_compact": false
+                                    },
+                                    "turn": {
+                                        "generation": 6,
+                                        "phase": "streaming",
+                                        "prompt_id": "turn-A",
+                                        "cancel_requested": false
+                                    },
+                                    "active_blocks": [],
+                                    "queue": { "revision": "1", "items": [] },
+                                    "interrogatives": [],
+                                    "selections": { "facet": "default", "model": "test-model" },
+                                    "context": {},
+                                    "notification_count": 0,
+                                    "history": {
+                                        "checkpoint_id": "cp-1",
+                                        "lineage": "main",
+                                        "total_items": 15,
+                                        "expires_at": "2099-01-01T00:00:00Z"
+                                    }
+                                }),
+                                // Attempt 1 post-sync: turn-A finished, turn-B now active.
+                                _ => json!({
+                                    "version": 1,
+                                    "daemon_epoch": "ep-1",
+                                    "cursor": "13",
+                                    "catalog_revision": "1",
+                                    "actions": {
+                                        "can_submit_prompt": false,
+                                        "can_cancel_turn": true,
+                                        "can_queue_input": true,
+                                        "can_dequeue_newest": false,
+                                        "can_switch_selection": false,
+                                        "can_compact": false
+                                    },
+                                    "turn": {
+                                        "generation": 7,
+                                        "phase": "streaming",
+                                        "prompt_id": "turn-B",
+                                        "cancel_requested": false
+                                    },
+                                    "active_blocks": [],
+                                    "queue": { "revision": "2", "items": [] },
+                                    "interrogatives": [],
+                                    "selections": { "facet": "default", "model": "test-model" },
+                                    "context": {},
+                                    "notification_count": 0,
+                                    "history": {
+                                        "checkpoint_id": "cp-2",
+                                        "lineage": "main",
+                                        "total_items": 17,
+                                        "expires_at": "2099-01-01T00:00:00Z"
+                                    }
+                                }),
+                            };
+                            ("200 OK", json_body.to_string())
+                        }
+                        "/state" => {
+                            let call = state_calls.fetch_add(1, Ordering::SeqCst);
+                            (
+                                "200 OK",
+                                json!({
+                                    "session_id": "sess-two-turn-race",
+                                    "active_facet": "default",
+                                    "active_model": "test-model",
+                                    "session_title": "Two Turn Race",
+                                    "turn_in_flight": call > 0,
+                                    "pending_interrogatives": [],
+                                    "queued_inputs": [],
+                                    "todos": [],
+                                })
+                                .to_string(),
+                            )
+                        }
+                        "/daemon-state" => (
+                            "200 OK",
+                            json!({
+                                "version": 1,
+                                "daemon_epoch": "ep-1",
+                                "catalog_revision": "1",
+                            })
+                            .to_string(),
+                        ),
+                        "/jobs" => ("200 OK", json!({ "jobs": [] }).to_string()),
+                        "/history" => {
+                            let call = history_calls.fetch_add(1, Ordering::SeqCst);
+                            if call == 0 {
+                                ("200 OK", attempt0_history)
+                            } else {
+                                ("200 OK", attempt1_history)
+                            }
+                        }
+                        "/history/projected" => (
+                            "200 OK",
+                            json!({
+                                "items": [],
+                                "offset": 0,
+                                "total_projected_items": 0
+                            })
+                            .to_string(),
+                        ),
+                        _ => ("404 Not Found", json!({"error": "not_found"}).to_string()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = Arc::new(DaemonClient::new(
+            format!("http://{addr}"),
+            crate::ZeroizingToken::new("test-token"),
+        ));
+        let subscriber = SessionSubscriber::new(
+            client,
+            SessionMetadata::local("sess-two-turn-race", "/tmp/sess-two-turn-race"),
+        );
+        subscriber
+            .load_baseline(SnapshotReplaceReason::Initial)
+            .await
+            .expect("load_baseline");
+
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 4);
+        let handoff = subscriber.handoff_snapshot();
+        assert!(
+            handoff.activity_machine.is_turn_finalized("turn-A"),
+            "turn-A has a confirmed TurnOutcomeV1 in history and should be finalized"
+        );
+        assert!(
+            !handoff.activity_machine.is_turn_finalized("turn-B"),
+            "turn-B started after pre-sync must NOT be seeded as finalized"
+        );
+
+        // Replaying TurnStarted for turn-B from the pre-history sync cursor must be accepted.
+        let turn_b_started: pt_wire::SyncRecordV1 = serde_json::from_value(json!({
+            "revision": "13",
+            "lineage": "main",
+            "emitted_at": "2026-12-20T12:01:06Z",
+            "record": {
+                "type": "turn_started",
+                "generation": 7,
+                "prompt_id": "turn-B",
+            }
+        }))
+        .expect("turn_b_started sync record");
+        {
+            let mut reducer = subscriber.lock_reducer();
+            let _ = reducer.apply_sync_record(&turn_b_started, &[]);
+        }
+        let summary = subscriber.summary();
+        assert!(
+            summary.activity.turn_in_flight,
+            "replayed TurnStarted for turn-B must not be ignored"
+        );
+        assert_eq!(
+            subscriber.handoff_snapshot().activity_machine.active_turn_id(),
+            Some("turn-B")
+        );
+
+        // Completing turn-B records a real unread completion.
+        let turn_b_done: pt_wire::SyncRecordV1 = serde_json::from_value(json!({
+            "revision": "14",
+            "lineage": "main",
+            "emitted_at": "2026-12-20T12:01:10Z",
+            "record": {
+                "type": "turn_completed",
+                "generation": 7,
+                "prompt_id": "turn-B",
+            }
+        }))
+        .expect("turn_b_done sync record");
+        {
+            let mut reducer = subscriber.lock_reducer();
+            let _ = reducer.apply_sync_record(&turn_b_done, &[]);
+        }
+        let summary = subscriber.summary();
+        assert!(!summary.activity.turn_in_flight);
+        assert!(summary.activity.unread_completion);
+        assert!(subscriber
+            .handoff_snapshot()
+            .activity_machine
+            .is_turn_finalized("turn-B"));
 
         server.abort();
     }
