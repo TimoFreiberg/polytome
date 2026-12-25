@@ -3246,3 +3246,33 @@ test("Cmd+K Actions tab falls back to fuzzy matching even when a hidden file has
   ).toBeVisible();
   await expect(palette.locator(".palette-empty")).toHaveCount(0);
 });
+
+test("Cmd+K Backspace on focused category tab deletes full Unicode grapheme without leaving lone surrogate", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?demo");
+  await expect(p.locator(".operator")).toContainText("startup");
+
+  await p.keyboard.press("Meta+KeyK");
+  const palette = p.locator("[data-command-palette]");
+  await expect(palette).toBeVisible();
+
+  const input = palette.getByRole("combobox", { name: "Search" });
+  const tablist = palette.getByRole("tablist", { name: "Search categories" });
+  const allTab = tablist.getByRole("tab", { name: "All" });
+
+  await input.fill("fix😀");
+  await expect(input).toHaveValue("fix😀");
+
+  await p.keyboard.press("Shift+Tab");
+  await expect(allTab).toBeFocused();
+
+  await p.keyboard.press("Backspace");
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue("fix");
+  expect(await input.inputValue()).not.toBe("fix\ud83d");
+});

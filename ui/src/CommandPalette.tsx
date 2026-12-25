@@ -49,6 +49,23 @@ import {
   type Session,
 } from "./model";
 
+const graphemeSegmenter =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+
+function deleteLastGrapheme(text: string): string {
+  if (!text) return "";
+  if (graphemeSegmenter) {
+    let lastIndex = 0;
+    for (const { index } of graphemeSegmenter.segment(text)) {
+      lastIndex = index;
+    }
+    return text.slice(0, lastIndex);
+  }
+  return Array.from(text).slice(0, -1).join("");
+}
+
 export type PaletteSectionId = "sessions" | "actions" | "files" | "text";
 export type PaletteTabId = "all" | PaletteSectionId;
 
@@ -1332,7 +1349,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         e.preventDefault();
         e.stopPropagation();
         const nextQuery =
-          e.key === "Backspace" ? query().slice(0, -1) : query() + e.key;
+          e.key === "Backspace" ? deleteLastGrapheme(query()) : query() + e.key;
         handleInput(nextQuery);
         inputEl?.focus();
         inputEl?.setSelectionRange(nextQuery.length, nextQuery.length);
