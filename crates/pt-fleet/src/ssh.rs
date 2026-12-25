@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::process::Stdio;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -178,19 +178,54 @@ impl AsyncWrite for SystemTunnel {
     }
 }
 
-fn ssh_exec_args(alias: &str) -> [&str; 10] {
-    [
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "IgnoreUnknown=StdinNull",
-        "-o",
-        "StdinNull=no",
-        alias,
-        "/bin/sh",
-        "-s",
-    ]
+const SSH_CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+static SSH_STDIN_NULL_CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+
+async fn ssh_supports_stdin_null(ssh_bin: &std::ffi::OsStr) -> bool {
+    let key = PathBuf::from(ssh_bin);
+    let cache = SSH_STDIN_NULL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&supported) = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+    {
+        return supported;
+    }
+
+    let null_config = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut cmd = tokio::process::Command::new(ssh_bin);
+    apply_augmented_path(&mut cmd);
+    cmd.args(["-G", "-F", null_config, "-o", "StdinNull=no", "localhost"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let Ok(Ok(status)) = tokio::time::timeout(SSH_CAPABILITY_PROBE_TIMEOUT, child.wait()).await
+    else {
+        return false;
+    };
+
+    let supported = status.success();
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, supported);
+    supported
+}
+
+fn ssh_exec_args(alias: &str, supports_stdin_null: bool) -> Vec<&str> {
+    let mut args = Vec::with_capacity(if supports_stdin_null { 8 } else { 6 });
+    args.extend(["-T", "-o", "BatchMode=yes"]);
+    if supports_stdin_null {
+        args.extend(["-o", "StdinNull=no"]);
+    }
+    args.extend([alias, "/bin/sh", "-s"]);
+    args
 }
 
 fn format_sh_stdin(command: &str) -> Result<Vec<u8>, FleetError> {
@@ -234,9 +269,10 @@ async fn run_ssh_command(
 
     validate_ssh_alias(alias)?;
     let script = format_sh_stdin(command)?;
+    let supports_stdin_null = ssh_supports_stdin_null(ssh_bin).await;
     let mut cmd = tokio::process::Command::new(ssh_bin);
     apply_augmented_path(&mut cmd);
-    cmd.args(ssh_exec_args(alias))
+    cmd.args(ssh_exec_args(alias, supports_stdin_null))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -288,9 +324,10 @@ async fn run_ssh_diff(
 ) -> Result<SshOutput, FleetError> {
     validate_ssh_alias(alias)?;
     let script = format_sh_stdin(command)?;
+    let supports_stdin_null = ssh_supports_stdin_null(ssh_bin).await;
     let mut cmd = tokio::process::Command::new(ssh_bin);
     apply_augmented_path(&mut cmd);
-    cmd.args(ssh_exec_args(alias));
+    cmd.args(ssh_exec_args(alias, supports_stdin_null));
     let out = crate::jj::run_diff_with_stdin(&mut cmd, Some(script)).await?;
     Ok(SshOutput {
         status: out.status.code(),
@@ -331,9 +368,10 @@ pub(crate) async fn run_ssh_command_stream(
 
     validate_ssh_alias(alias)?;
     let script = format_sh_stdin(command)?;
+    let supports_stdin_null = ssh_supports_stdin_null(ssh_bin).await;
     let mut cmd = tokio::process::Command::new(ssh_bin);
     apply_augmented_path(&mut cmd);
-    cmd.args(ssh_exec_args(alias))
+    cmd.args(ssh_exec_args(alias, supports_stdin_null))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1666,7 +1704,7 @@ mod tests {
         let pidfile = dir.join("child.pid");
         let fake_ssh = dir.join("ssh");
         let script = format!(
-            "#!/bin/sh\necho $$ > '{tmp}'\nmv '{tmp}' '{pid}'\nexec sleep 60\n",
+            "#!/bin/sh\nif [ \"$1\" = \"-G\" ]; then exit 0; fi\necho $$ > '{tmp}'\nmv '{tmp}' '{pid}'\nexec sleep 60\n",
             tmp = dir.join("child.pid.tmp").display(),
             pid = pidfile.display(),
         );
@@ -1728,7 +1766,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let fake_ssh = dir.join("ssh");
         // Write 256 KiB to stderr (4x the 64 KiB cap) and a small payload to stdout.
-        let script = "#!/bin/sh\ndd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\\0' 'e' >&2\nprintf 'hello\\n'\nexit 1\n";
+        let script = "#!/bin/sh\nif [ \"$1\" = \"-G\" ]; then exit 0; fi\ndd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\\0' 'e' >&2\nprintf 'hello\\n'\nexit 1\n";
         std::fs::write(&fake_ssh, script).expect("write fake ssh");
         std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))
             .expect("chmod fake ssh");
@@ -1787,7 +1825,7 @@ mod tests {
         // is closed (EPIPE). Dropping `run_ssh_command_stream` kills the direct child, so the
         // stderr pipe only closes if the stderr reader task is aborted on drop.
         let script = format!(
-            "#!/bin/sh\n(\n  trap '' PIPE\n  echo $$ > '{gc_tmp}'\n  mv '{gc_tmp}' '{gc_pid}'\n  while printf 'x' >&2 2>/dev/null; do\n    sleep 0.02\n  done\n  echo closed > '{closed}'\n) </dev/null >/dev/null &\nprintf 'ready\\n'\nexec sleep 60\n",
+            "#!/bin/sh\nif [ \"$1\" = \"-G\" ]; then exit 0; fi\n(\n  trap '' PIPE\n  echo $$ > '{gc_tmp}'\n  mv '{gc_tmp}' '{gc_pid}'\n  while printf 'x' >&2 2>/dev/null; do\n    sleep 0.02\n  done\n  echo closed > '{closed}'\n) </dev/null >/dev/null &\nprintf 'ready\\n'\nexec sleep 60\n",
             gc_tmp = grandchild_pid_tmp.display(),
             gc_pid = grandchild_pid_file.display(),
             closed = closed_marker.display(),
@@ -1952,6 +1990,9 @@ mod tests {
         let fake_script = format!(
             concat!(
                 "#!/bin/sh\n",
+                "if [ \"$1\" = \"-G\" ]; then\n",
+                "  exit 0\n",
+                "fi\n",
                 ": > '{argv}'\n",
                 "for arg in \"$@\"; do\n",
                 "  printf '%s\\n' \"$arg\" >> '{argv}'\n",
@@ -1967,7 +2008,7 @@ mod tests {
             .expect("chmod fake ssh");
 
         let posix_script = r#"sessions_root='a'\''b\c'; printf 'ok:%s\n' "$sessions_root""#;
-        let expected_argv = "-T\n-o\nBatchMode=yes\n-o\nIgnoreUnknown=StdinNull\n-o\nStdinNull=no\nfish-host\n/bin/sh\n-s\n";
+        let expected_argv = "-T\n-o\nBatchMode=yes\n-o\nStdinNull=no\nfish-host\n/bin/sh\n-s\n";
         let expected_stdin = format!("{posix_script}\n");
 
         // 1. run_ssh_command
@@ -2133,7 +2174,157 @@ mod tests {
 
         assert!(
             !spawned_marker.exists(),
-            "ssh binary must not be spawned when command contains NUL"
+            "ssh binary must not be spawned (even for capability probe) when command contains NUL"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_stdin_null_probe_caches_supported_and_unsupported_binaries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pt-fleet-ssh-stdinnull-probe-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let make_fake_ssh = |name: &str, probe_exit: i32| {
+            let ssh_path = dir.join(name);
+            let probe_log = dir.join(format!("{name}.probes"));
+            let argv_log = dir.join(format!("{name}.argv"));
+            let script = format!(
+                concat!(
+                    "#!/bin/sh\n",
+                    "if [ \"$1\" = \"-G\" ]; then\n",
+                    "  printf '%s\\n' \"$*\" >> '{probe_log}'\n",
+                    "  exit {probe_exit}\n",
+                    "fi\n",
+                    ": > '{argv_log}'\n",
+                    "for arg in \"$@\"; do\n",
+                    "  printf '%s\\n' \"$arg\" >> '{argv_log}'\n",
+                    "done\n",
+                    "exec /bin/sh -s\n",
+                ),
+                probe_log = probe_log.display(),
+                probe_exit = probe_exit,
+                argv_log = argv_log.display(),
+            );
+            std::fs::write(&ssh_path, script).expect("write fake ssh");
+            std::fs::set_permissions(&ssh_path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake ssh");
+            (ssh_path, probe_log, argv_log)
+        };
+
+        // 1. Modern OpenSSH binary that supports StdinNull=no.
+        let (modern_ssh, modern_probes, modern_argv) = make_fake_ssh("ssh-modern", 0);
+        let expected_modern_argv =
+            "-T\n-o\nBatchMode=yes\n-o\nStdinNull=no\nmodern-host\n/bin/sh\n-s\n";
+
+        let out = run_ssh_command(modern_ssh.as_os_str(), "modern-host", "printf 'm1\\n'")
+            .await
+            .expect("modern run_ssh_command");
+        assert_eq!(out.status, Some(0));
+        assert_eq!(out.stdout, "m1\n");
+        assert_eq!(
+            std::fs::read_to_string(&modern_argv).unwrap(),
+            expected_modern_argv
+        );
+
+        let mut streamed = Vec::new();
+        let stream_status = run_ssh_command_stream(
+            modern_ssh.as_os_str(),
+            "modern-host",
+            "printf 'm2\\n'",
+            &mut |chunk| {
+                streamed.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .await
+        .expect("modern run_ssh_command_stream");
+        assert_eq!(stream_status.status, Some(0));
+        assert_eq!(streamed, b"m2\n");
+        assert_eq!(
+            std::fs::read_to_string(&modern_argv).unwrap(),
+            expected_modern_argv
+        );
+
+        let diff_out = run_ssh_diff(modern_ssh.as_os_str(), "modern-host", "printf 'm3\\n'")
+            .await
+            .expect("modern run_ssh_diff");
+        assert_eq!(diff_out.status, Some(0));
+        assert_eq!(diff_out.stdout, "m3\n");
+        assert_eq!(
+            std::fs::read_to_string(&modern_argv).unwrap(),
+            expected_modern_argv
+        );
+
+        let modern_probe_lines: Vec<String> = std::fs::read_to_string(&modern_probes)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            modern_probe_lines,
+            vec!["-G -F /dev/null -o StdinNull=no localhost".to_string()],
+            "probe must run exactly once per ssh_bin path"
+        );
+
+        // 2. Older OpenSSH binary that rejects StdinNull=no.
+        let (legacy_ssh, legacy_probes, legacy_argv) = make_fake_ssh("ssh-legacy", 255);
+        let expected_legacy_argv = "-T\n-o\nBatchMode=yes\nlegacy-host\n/bin/sh\n-s\n";
+
+        let out = run_ssh_command(legacy_ssh.as_os_str(), "legacy-host", "printf 'l1\\n'")
+            .await
+            .expect("legacy run_ssh_command");
+        assert_eq!(out.status, Some(0));
+        assert_eq!(out.stdout, "l1\n");
+        assert_eq!(
+            std::fs::read_to_string(&legacy_argv).unwrap(),
+            expected_legacy_argv
+        );
+
+        let mut streamed = Vec::new();
+        let stream_status = run_ssh_command_stream(
+            legacy_ssh.as_os_str(),
+            "legacy-host",
+            "printf 'l2\\n'",
+            &mut |chunk| {
+                streamed.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .await
+        .expect("legacy run_ssh_command_stream");
+        assert_eq!(stream_status.status, Some(0));
+        assert_eq!(streamed, b"l2\n");
+        assert_eq!(
+            std::fs::read_to_string(&legacy_argv).unwrap(),
+            expected_legacy_argv
+        );
+
+        let diff_out = run_ssh_diff(legacy_ssh.as_os_str(), "legacy-host", "printf 'l3\\n'")
+            .await
+            .expect("legacy run_ssh_diff");
+        assert_eq!(diff_out.status, Some(0));
+        assert_eq!(diff_out.stdout, "l3\n");
+        assert_eq!(
+            std::fs::read_to_string(&legacy_argv).unwrap(),
+            expected_legacy_argv
+        );
+
+        let legacy_probe_lines: Vec<String> = std::fs::read_to_string(&legacy_probes)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            legacy_probe_lines,
+            vec!["-G -F /dev/null -o StdinNull=no localhost".to_string()],
+            "probe must run exactly once per ssh_bin path even when unsupported"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
