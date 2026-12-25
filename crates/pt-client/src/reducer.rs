@@ -5030,11 +5030,11 @@ impl SessionReducer {
                     self.activity_machine
                         .clear_non_success_outcome(&body.prompt_id);
                     self.mark_warm(None, None, emitted_ms);
+                    self.activity_machine.apply(ActivityTransition::TurnOutcome {
+                        turn_id: body.prompt_id.clone(),
+                        outcome: TurnOutcomeClass::Completed,
+                    });
                 }
-                self.activity_machine.apply(ActivityTransition::TurnOutcome {
-                    turn_id: body.prompt_id.clone(),
-                    outcome: TurnOutcomeClass::Completed,
-                });
                 events.extend(self.turn_delta_events(&body.prompt_id));
             }
             SyncRecordKindV1::TurnFailed(body) => {
@@ -9630,6 +9630,118 @@ mod tests {
             SnapshotReplaceReason::Rewind,
         );
         assert_eq!(r3.activity_machine().non_success_turn_outcome("t1"), None);
+    }
+
+    #[test]
+    fn ignored_sync_completion_after_private_cancel_or_failure_preserves_handoff_outcome() {
+        // Case 1: DaemonEvent::TurnCancelled -> ignored sync TurnCompleted -> fresh reducer handoff
+        // without a public TurnOutcomeV1 must stay Cancelled.
+        let mut r1 = test_reducer();
+        r1.replace_baseline(
+            make_idle_baseline(0, serde_json::Value::Null),
+            SnapshotReplaceReason::Initial,
+        );
+        send_sync_turn_started(&mut r1, "2", 1, "t1");
+        send_daemon(
+            &mut r1,
+            DaemonEvent::TurnCancelled(pt_wire::TurnCancelledDaemonEvent {
+                prompt_id: "t1".into(),
+                reason: "user cancelled".into(),
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        send_sync_json(
+            &mut r1,
+            "3",
+            serde_json::json!({
+                "type": "turn_completed",
+                "generation": 1,
+                "prompt_id": "t1"
+            }),
+        );
+        assert!(matches!(
+            get_turn(&r1, "t1").completion,
+            TurnCompletionState::Cancelled { .. }
+        ));
+        assert_eq!(
+            r1.activity_machine().non_success_turn_outcome("t1"),
+            Some(&TurnOutcomeClass::Cancelled)
+        );
+
+        let mut cancel_baseline = make_idle_baseline(0, serde_json::Value::Null);
+        cancel_baseline.sync.value.history.total_items = 1;
+        cancel_baseline
+            .history_items
+            .push(make_user_history_item(0, "t1", "cancel me", vec![]));
+        let mut r1_reopened = test_reducer();
+        r1_reopened.seed_activity_machine(r1.activity_machine().clone());
+        r1_reopened.replace_baseline(cancel_baseline, SnapshotReplaceReason::Initial);
+        assert!(
+            matches!(
+                get_turn(&r1_reopened, "t1").completion,
+                TurnCompletionState::Cancelled { .. }
+            ),
+            "rebuilt turn after ignored sync completion must stay Cancelled, got {:?}",
+            get_turn(&r1_reopened, "t1").completion
+        );
+        assert!(!r1_reopened.activity().unread_completion);
+
+        // Case 2: DaemonEvent::HarnessError -> ignored sync TurnCompleted -> fresh reducer handoff
+        // without a public TurnOutcomeV1 must stay Failed.
+        let mut r2 = test_reducer();
+        r2.replace_baseline(
+            make_idle_baseline(0, serde_json::Value::Null),
+            SnapshotReplaceReason::Initial,
+        );
+        send_sync_turn_started(&mut r2, "2", 1, "t2");
+        send_daemon(
+            &mut r2,
+            DaemonEvent::HarnessError(pt_wire::HarnessErrorDaemonEvent {
+                prompt_id: "t2".into(),
+                reason: "daemon private crash".into(),
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        send_sync_json(
+            &mut r2,
+            "3",
+            serde_json::json!({
+                "type": "turn_completed",
+                "generation": 1,
+                "prompt_id": "t2"
+            }),
+        );
+        assert!(matches!(
+            get_turn(&r2, "t2").completion,
+            TurnCompletionState::Failed { ref error_message, .. } if error_message == "daemon private crash"
+        ));
+        assert_eq!(
+            r2.activity_machine().non_success_turn_outcome("t2"),
+            Some(&TurnOutcomeClass::Failed {
+                message: "daemon private crash".into(),
+            })
+        );
+
+        let mut fail_baseline = make_idle_baseline(0, serde_json::Value::Null);
+        fail_baseline.sync.value.history.total_items = 1;
+        fail_baseline
+            .history_items
+            .push(make_user_history_item(0, "t2", "fail me", vec![]));
+        let mut r2_reopened = test_reducer();
+        r2_reopened.seed_activity_machine(r2.activity_machine().clone());
+        r2_reopened.replace_baseline(fail_baseline, SnapshotReplaceReason::Initial);
+        assert!(
+            matches!(
+                get_turn(&r2_reopened, "t2").completion,
+                TurnCompletionState::Failed { ref error_message, .. } if error_message == "daemon private crash"
+            ),
+            "rebuilt turn after ignored sync completion must stay Failed, got {:?}",
+            get_turn(&r2_reopened, "t2").completion
+        );
+        assert!(r2_reopened.activity().unread_error);
+        assert!(!r2_reopened.activity().unread_completion);
     }
 
     #[test]

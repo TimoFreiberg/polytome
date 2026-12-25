@@ -654,9 +654,6 @@ pub fn apply_activity_transition(
             }
             // Ignore duplicate outcomes for already-finalized turns.
             if machine.finalized_turns.contains(&turn_id) {
-                if matches!(outcome, TurnOutcomeClass::Completed) {
-                    machine.non_success_turn_outcomes.remove(&turn_id);
-                }
                 return false;
             }
             // Ignore outcomes for strictly older turns.
@@ -1407,5 +1404,49 @@ mod tests {
             m.non_success_turn_outcome("t2"),
             Some(&TurnOutcomeClass::Cancelled)
         );
+    }
+
+    #[test]
+    fn duplicate_completed_outcome_does_not_clear_finalized_non_success_outcome() {
+        let mut m = SessionActivityMachine::new();
+
+        m.apply(ActivityTransition::TurnStarted { turn_id: "t1".into() });
+        assert!(m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t1".into(),
+            outcome: TurnOutcomeClass::Cancelled,
+        }));
+        assert_eq!(
+            m.non_success_turn_outcome("t1"),
+            Some(&TurnOutcomeClass::Cancelled)
+        );
+        assert!(!m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t1".into(),
+            outcome: TurnOutcomeClass::Completed,
+        }));
+        assert_eq!(
+            m.non_success_turn_outcome("t1"),
+            Some(&TurnOutcomeClass::Cancelled)
+        );
+        assert!(!m.unread_completion());
+
+        m.apply(ActivityTransition::TurnStarted { turn_id: "t2".into() });
+        assert!(m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t2".into(),
+            outcome: TurnOutcomeClass::Failed {
+                message: "boom".into(),
+            },
+        }));
+        assert!(!m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t2".into(),
+            outcome: TurnOutcomeClass::Completed,
+        }));
+        assert_eq!(
+            m.non_success_turn_outcome("t2"),
+            Some(&TurnOutcomeClass::Failed {
+                message: "boom".into(),
+            })
+        );
+        assert!(m.unread_error());
+        assert!(!m.unread_completion());
     }
 }
