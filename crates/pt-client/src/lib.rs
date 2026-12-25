@@ -20,7 +20,10 @@ pub use client::{
     MAX_HISTORY_CHECKPOINT_EXPIRED_RETRIES,
 };
 pub use error::ClientError;
-pub use evidence::{merge_reopened_evidence, truncate_evidence_for_turns};
+pub use evidence::{
+    filter_contained_evidence, merge_reopened_evidence, resolve_local_canonical_path,
+    truncate_evidence_for_turns, ProjectContainment,
+};
 pub use reducer::{
     archive_risk_from_activity, classify_tool_evidence_kind, history_item_fingerprint,
     normalize_abs_path, now_ms, parse_diff_preview_value, parse_rfc3339_ms, parse_uuid_v7_ms,

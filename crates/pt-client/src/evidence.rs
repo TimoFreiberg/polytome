@@ -1,8 +1,243 @@
 //! Per-session tool-touch evidence merging, rewind truncation, and helpers.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 
-use pt_bridge::EvidenceEntry;
+use pt_bridge::{EvidenceEntry, EvidenceKind};
+
+const MAX_SYMLINK_HOPS: usize = 32;
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(normalized.components().next_back(), Some(Component::Normal(_))) {
+                    normalized.pop();
+                } else if !normalized.is_absolute() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            Component::Normal(seg) => normalized.push(seg),
+        }
+    }
+    normalized
+}
+
+fn is_windows_drive_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Resolve an absolute local filesystem path by canonicalizing it directly when it exists,
+/// or canonicalizing its nearest existing ancestor when the leaf (or intermediate directories)
+/// do not exist, while following dangling symlinks up to a bounded hop limit.
+///
+/// Returns `None` if `abs_path` is not absolute or exceeds the symlink hop limit.
+pub fn resolve_local_canonical_path(abs_path: &Path) -> Option<PathBuf> {
+    if !abs_path.is_absolute() {
+        return None;
+    }
+    if let Ok(canon) = std::fs::canonicalize(abs_path) {
+        return Some(canon);
+    }
+
+    let mut current = normalize_lexical_path(abs_path);
+    for _ in 0..MAX_SYMLINK_HOPS {
+        if let Ok(canon) = std::fs::canonicalize(&current) {
+            return Some(canon);
+        }
+
+        let mut probe = current.clone();
+        let mut tail: Vec<OsString> = Vec::new();
+        let mut followed_dangling = false;
+
+        while probe.file_name().is_some() {
+            if let Ok(canon) = std::fs::canonicalize(&probe) {
+                let mut resolved = canon;
+                for part in tail.into_iter().rev() {
+                    resolved.push(part);
+                }
+                return Some(resolved);
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&probe) {
+                if meta.file_type().is_symlink() {
+                    let target = std::fs::read_link(&probe).ok()?;
+                    let base = if target.is_absolute() {
+                        target
+                    } else {
+                        let parent = probe.parent()?;
+                        let canon_parent =
+                            std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                        canon_parent.join(target)
+                    };
+                    let mut next = base;
+                    for part in tail.drain(..).rev() {
+                        next.push(part);
+                    }
+                    current = normalize_lexical_path(&next);
+                    followed_dangling = true;
+                    break;
+                }
+            }
+            if let Some(name) = probe.file_name() {
+                tail.push(name.to_os_string());
+            }
+            if !probe.pop() {
+                break;
+            }
+        }
+
+        if followed_dangling {
+            continue;
+        }
+
+        let mut resolved = std::fs::canonicalize(&probe).unwrap_or(probe);
+        for part in tail.into_iter().rev() {
+            resolved.push(part);
+        }
+        return Some(resolved);
+    }
+
+    None
+}
+
+/// Project-root containment checker for review/overview eligibility.
+///
+/// For local sessions (`host_id == "local"`) whose `project_path` exists on disk as a directory,
+/// resolves target paths via `std::fs::canonicalize` (falling back to the nearest existing
+/// ancestor for missing/deleted targets, and following dangling symlinks) so that files inside
+/// directory symlinks escaping the project root or symlinked files pointing outside the project
+/// root are excluded while legitimate deleted in-project files remain eligible.
+///
+/// For remote sessions (`host_id != "local"`) or when `project_path` does not exist on local
+/// disk (e.g. synthetic test paths), falls back to lexical containment against `project_path`.
+#[derive(Debug, Clone)]
+pub struct ProjectContainment {
+    lexical_root: Option<PathBuf>,
+    canonical_root: Option<PathBuf>,
+}
+
+impl ProjectContainment {
+    pub fn new(host_id: &str, project_path: &str) -> Self {
+        let trimmed = project_path.trim();
+        let lexical_root = if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
+            Some(normalize_lexical_path(Path::new(trimmed)))
+        } else {
+            None
+        };
+        let canonical_root = if host_id.trim() == "local" {
+            lexical_root
+                .as_ref()
+                .and_then(|root| std::fs::canonicalize(root).ok())
+                .filter(|canon| canon.is_dir())
+        } else {
+            None
+        };
+        Self {
+            lexical_root,
+            canonical_root,
+        }
+    }
+
+    /// Returns `true` if filesystem-backed containment is active for this session (i.e. local
+    /// session whose project root exists on disk as a directory).
+    pub fn has_local_root(&self) -> bool {
+        self.canonical_root.is_some()
+    }
+
+    /// Returns `true` iff `raw_path` should be retained by Rust-side containment filtering.
+    ///
+    /// Only enforces filesystem canonicalization containment when the session is local and the
+    /// project root exists on local disk. For remote sessions or synthetic/non-existent project
+    /// roots, returns `true` so lexical containment falls back to the UI without breaking
+    /// in-memory synthetic tests.
+    pub fn is_allowed_for_session(&self, raw_path: &str) -> bool {
+        if self.canonical_root.is_none() {
+            return true;
+        }
+        self.is_contained(raw_path)
+    }
+
+    /// Returns `true` iff `raw_path` stays strictly inside the project root.
+    pub fn is_contained(&self, raw_path: &str) -> bool {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || trimmed.starts_with('\\')
+            || is_windows_drive_path(trimmed)
+        {
+            return false;
+        }
+
+        let raw = Path::new(trimmed);
+        if !raw.is_absolute() {
+            let mut rel_segments = Vec::new();
+            for comp in raw.components() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        if rel_segments.pop().is_none() {
+                            return false;
+                        }
+                    }
+                    Component::Normal(seg) => rel_segments.push(seg),
+                    Component::RootDir | Component::Prefix(_) => return false,
+                }
+            }
+            if rel_segments.is_empty() {
+                return false;
+            }
+            if let Some(canon_root) = &self.canonical_root {
+                let candidate = canon_root.join(raw);
+                let Some(resolved) = resolve_local_canonical_path(&candidate) else {
+                    return false;
+                };
+                return resolved.starts_with(canon_root) && resolved != *canon_root;
+            }
+            return true;
+        }
+
+        let Some(lex_root) = &self.lexical_root else {
+            return false;
+        };
+        if let Some(canon_root) = &self.canonical_root {
+            let Some(resolved) = resolve_local_canonical_path(raw) else {
+                return false;
+            };
+            return resolved.starts_with(canon_root) && resolved != *canon_root;
+        }
+
+        let norm = normalize_lexical_path(raw);
+        norm.starts_with(lex_root) && norm != *lex_root
+    }
+}
+
+/// Filter review/overview evidence entries to those contained within the session's project root.
+///
+/// `EvidenceKind::Cwd` entries are preserved for working-directory tracking (they are never shown
+/// as review/overview items).
+pub fn filter_contained_evidence(
+    entries: &[EvidenceEntry],
+    host_id: &str,
+    project_path: &str,
+) -> Vec<EvidenceEntry> {
+    let containment = ProjectContainment::new(host_id, project_path);
+    if !containment.has_local_root() {
+        return entries.to_vec();
+    }
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.kind == EvidenceKind::Cwd || containment.is_contained(&entry.abs_path)
+        })
+        .cloned()
+        .collect()
+}
 
 /// Truncate an evidence log so only entries belonging to surviving logical turns remain.
 ///
@@ -199,5 +434,90 @@ mod tests {
             .filter_map(|e| e.call_id.as_deref())
             .collect();
         assert_eq!(merged_ids, vec!["sub-t0", "sub-t1-new", "main-t4"]);
+    }
+
+    #[test]
+    fn containment_falls_back_to_lexical_for_remote_and_synthetic_roots() {
+        let synthetic = ProjectContainment::new("local", "/nonexistent/synthetic/repo");
+        assert!(synthetic.is_contained("/nonexistent/synthetic/repo/src/lib.rs"));
+        assert!(synthetic.is_contained("src/lib.rs"));
+        assert!(!synthetic.is_contained("/nonexistent/synthetic/repo"));
+        assert!(!synthetic.is_contained("/nonexistent/synthetic/repo-other/lib.rs"));
+        assert!(!synthetic.is_contained("/etc/passwd"));
+        assert!(!synthetic.is_contained("../outside.rs"));
+
+        let remote = ProjectContainment::new("ssh:devbox", "/repo");
+        assert!(remote.is_contained("/repo/generated/report.html"));
+        assert!(remote.is_contained("generated/report.html"));
+        assert!(!remote.is_contained("/tmp/output/report.html"));
+        assert!(!remote.is_contained("../outside.html"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn containment_excludes_escaping_symlinks_and_keeps_deleted_in_project_files() {
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("pt-containment-test-{nonce}"));
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(repo.join("src")).expect("create repo/src");
+        std::fs::create_dir_all(&outside).expect("create outside");
+
+        // External directory symlink: /repo/generated -> /outside
+        symlink(&outside, repo.join("generated")).expect("symlink generated");
+        std::fs::write(outside.join("report.html"), "<h1>external</h1>").expect("write report");
+
+        // External file symlink: /repo/escape.html -> /outside/report.html
+        symlink(outside.join("report.html"), repo.join("escape.html")).expect("symlink escape");
+
+        // Dangling symlink pointing outside: /repo/dangling_out -> /outside/missing.html
+        symlink(outside.join("missing.html"), repo.join("dangling_out"))
+            .expect("symlink dangling_out");
+
+        // Internal directory symlink: /repo/alias -> /repo/src
+        symlink(repo.join("src"), repo.join("alias")).expect("symlink alias");
+        std::fs::write(repo.join("src/live.rs"), "fn live() {}\n").expect("write live.rs");
+
+        // Ordinary in-project file that is created and then deleted
+        let deleted = repo.join("src/deleted.rs");
+        std::fs::write(&deleted, "fn gone() {}\n").expect("write deleted.rs");
+        std::fs::remove_file(&deleted).expect("remove deleted.rs");
+
+        let repo_str = repo.to_string_lossy().to_string();
+        let containment = ProjectContainment::new("local", &repo_str);
+
+        // Escaping directory symlink (both existing and missing targets, abs and rel)
+        assert!(!containment.is_contained(&repo.join("generated/report.html").to_string_lossy()));
+        assert!(!containment.is_contained(&repo.join("generated/missing.html").to_string_lossy()));
+        assert!(!containment.is_contained("generated/report.html"));
+        assert!(!containment.is_contained("generated/missing.html"));
+
+        // Escaping file symlink and dangling escaping symlink
+        assert!(!containment.is_contained(&repo.join("escape.html").to_string_lossy()));
+        assert!(!containment.is_contained("escape.html"));
+        assert!(!containment.is_contained(&repo.join("dangling_out").to_string_lossy()));
+        assert!(!containment.is_contained("dangling_out"));
+
+        // Project root itself is excluded
+        assert!(!containment.is_contained(&repo_str));
+
+        // Legitimate live, internal-symlink, and deleted in-project files are included
+        assert!(containment.is_contained(&repo.join("src/live.rs").to_string_lossy()));
+        assert!(containment.is_contained(&repo.join("alias/live.rs").to_string_lossy()));
+        assert!(containment.is_contained(&deleted.to_string_lossy()));
+        assert!(containment.is_contained("src/deleted.rs"));
+        assert!(containment.is_contained(&repo.join("src/removed_dir/deep.rs").to_string_lossy()));
+
+        // Remote sessions do not consult the local filesystem symlink
+        let remote = ProjectContainment::new("ssh:remote-box", &repo_str);
+        assert!(remote.is_contained(&repo.join("generated/report.html").to_string_lossy()));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

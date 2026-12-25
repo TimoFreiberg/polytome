@@ -108,8 +108,8 @@ fn resolve_live_file(canon_root: &Path, candidate: &Path) -> Option<(String, Pat
 
 fn relative_under_root(canon_root: &Path, raw_root: &Path, abs_path: &str) -> Option<String> {
     let p = Path::new(abs_path);
-    if let Ok(canon) = std::fs::canonicalize(p) {
-        return canon.strip_prefix(canon_root).ok().map(rel_to_slash);
+    if let Some(resolved) = pt_client::resolve_local_canonical_path(p) {
+        return resolved.strip_prefix(canon_root).ok().map(rel_to_slash);
     }
     let norm = normalize_lexical(p);
     norm.strip_prefix(normalize_lexical(canon_root))

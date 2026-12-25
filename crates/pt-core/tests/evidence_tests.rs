@@ -844,3 +844,167 @@ async fn subagent_with_distinct_prompt_id_stamps_parent_survives_resync_and_drop
 
     sim.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_symlink_escape_excluded_while_deleted_in_project_file_remains_eligible() {
+    use std::os::unix::fs::symlink;
+
+    let state_dir = TempDir::new("symlink-state");
+    let data_dir = TempDir::new("symlink-data");
+    let sessions_v1 = data_dir.path().join("sessions-v1");
+    let project_dir = TempDir::new("symlink-repo");
+    let outside_dir = TempDir::new("symlink-outside");
+    std::fs::create_dir_all(&sessions_v1).expect("create sessions-v1");
+    std::fs::create_dir_all(project_dir.path().join("src")).expect("create src");
+
+    // 1. External directory symlink inside project root: /repo/generated -> /tmp/output
+    let generated_link = project_dir.path().join("generated");
+    symlink(outside_dir.path(), &generated_link).expect("create external dir symlink");
+    let external_report = outside_dir.path().join("report.html");
+    std::fs::write(&external_report, "<h1>Outside</h1>\n").expect("write external report");
+
+    // 2. Ordinary in-project file that is edited and then deleted on disk
+    let deleted_rs = project_dir.path().join("src/deleted.rs");
+    std::fs::write(&deleted_rs, "pub fn old() {}\n").expect("write deleted.rs");
+
+    let ext_write_preview =
+        ScriptedDiffPreview::new("Wrote generated/report.html (+1 -0)", "generated/report.html")
+            .with_lines(vec![ScriptedDiffPreviewLine::Added(
+                "<h1>Outside</h1>".to_string(),
+            )]);
+    let deleted_edit_preview =
+        ScriptedDiffPreview::new("Edited src/deleted.rs (+1 -1)", "src/deleted.rs")
+            .with_old_path("src/deleted.rs")
+            .with_lines(vec![
+                ScriptedDiffPreviewLine::Removed("pub fn old() {}".to_string()),
+                ScriptedDiffPreviewLine::Added("pub fn updated() {}".to_string()),
+            ]);
+
+    let turn0 = ScriptedTurn::new()
+        .with_tool_calls(vec![
+            ScriptedToolCall::new(
+                "file_read",
+                json!({ "path": "generated/report.html" }),
+                "<h1>Outside</h1>",
+            )
+            .with_id("call-ext-read"),
+            ScriptedToolCall::file_write(
+                "generated/report.html",
+                "<h1>Outside</h1>\n",
+                generated_link.join("report.html").to_string_lossy(),
+                ext_write_preview,
+            )
+            .with_id("call-ext-write"),
+            ScriptedToolCall::file_edit(
+                "src/deleted.rs",
+                "pub fn old() {}",
+                "pub fn updated() {}",
+                deleted_rs.to_string_lossy(),
+                deleted_edit_preview,
+            )
+            .with_id("call-in-project-edit"),
+        ])
+        .with_final_prose("done");
+
+    let sim = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0e1sym-test")
+            .with_project_path(project_dir.path().to_string_lossy()),
+    )
+    .await
+    .expect("start sim");
+    sim.controller().enqueue_scripted_turn(turn0);
+    sim.write_session_files(&sessions_v1).expect("write session files");
+
+    let session_key = format!("local:{}", sim.session_id());
+    let core = Core::with_options(core_options(state_dir.path(), data_dir.path()))
+        .await
+        .expect("core");
+    let mut events = core.subscribe();
+    let _ = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await);
+    let _ = expect_ok(
+        &core
+            .rpc(json!({ "type": "subscribe_session", "session_key": session_key }))
+            .await,
+    );
+
+    let sent = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "send_prompt",
+                "session_key": session_key,
+                "client_draft_id": "d-sym",
+                "text": "touch files"
+            }))
+            .await,
+    )
+    .clone();
+    let pid = sent["prompt_id"].as_str().expect("prompt_id").to_string();
+    let _ = recv_until(&mut events, |e| {
+        e["type"] == "session_turn_delta"
+            && e["turn"]["prompt_id"] == pid
+            && e["turn"]["completion"]["state"] == "completed_collapsed"
+    })
+    .await;
+
+    // Delete the ordinary in-project file after editing it.
+    std::fs::remove_file(&deleted_rs).expect("delete src/deleted.rs");
+    assert!(!deleted_rs.exists());
+
+    // Live session_evidence: external symlink read/write excluded; deleted in-project edit + preview retained.
+    let live = fetch_evidence(&core, &session_key).await;
+    assert_eq!(
+        live.entries.len(),
+        1,
+        "only in-project deleted.rs edit should remain eligible, got: {:?}",
+        live.entries
+    );
+    assert_eq!(live.entries[0].call_id.as_deref(), Some("call-in-project-edit"));
+    assert_eq!(live.entries[0].kind, EvidenceKind::Edit);
+    assert_eq!(live.entries[0].abs_path, deleted_rs.to_string_lossy());
+    assert_eq!(
+        live.entries[0].diff_preview.as_ref().map(|d| d.added_lines),
+        Some(1),
+        "retained diff_preview for deleted in-project file must remain available"
+    );
+
+    // Stopped/unsubscribed session reading persisted evidence (including a pre-existing stale
+    // external symlink entry injected into store): RPC still filters out the symlink escape
+    // and keeps the deleted in-project file.
+    drop(core);
+    let mut store = ClientStore::load(state_dir.path()).expect("load store");
+    let mut seeded = store.session_evidence(&session_key);
+    seeded.push(EvidenceEntry {
+        call_id: Some("call-stale-persisted-ext".to_string()),
+        prompt_id: Some(pid.clone()),
+        turn_index: 0,
+        kind: EvidenceKind::Read,
+        abs_path: generated_link.join("report.html").to_string_lossy().to_string(),
+        diff_preview: None,
+        subagent_id: None,
+    });
+    store
+        .set_session_evidence(&session_key, seeded)
+        .expect("persist stale external entry");
+
+    let reopened_core = Core::with_options(core_options(state_dir.path(), data_dir.path()))
+        .await
+        .expect("reopened core");
+    let _ = expect_ok(&reopened_core.rpc(json!({ "type": "get_bootstrap" })).await);
+    let stopped_evidence = fetch_evidence(&reopened_core, &session_key).await;
+    assert_eq!(
+        stopped_evidence.entries.len(),
+        1,
+        "stopped session_evidence must also exclude external symlink entry: {:?}",
+        stopped_evidence.entries
+    );
+    assert_eq!(
+        stopped_evidence.entries[0].call_id.as_deref(),
+        Some("call-in-project-edit")
+    );
+    assert!(stopped_evidence.entries[0].diff_preview.is_some());
+
+    drop(reopened_core);
+    sim.shutdown().await;
+}

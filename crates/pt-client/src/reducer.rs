@@ -34,7 +34,7 @@ use crate::activity::{
     TurnOutcomeClass,
 };
 use crate::client::Fetched;
-use crate::evidence::merge_reopened_evidence;
+use crate::evidence::{filter_contained_evidence, merge_reopened_evidence, ProjectContainment};
 use crate::reload::{
     parse_reload_response, redact_reload_decode_diagnostic, redact_reload_event_diagnostics,
     reload_status_from_error, reload_status_from_response, reload_status_from_unknown_event,
@@ -2465,15 +2465,36 @@ impl SessionReducer {
         self.evidence_revision
     }
 
+    fn effective_project_path(&self) -> &str {
+        self.state
+            .as_ref()
+            .and_then(|s| s.project_cwd.as_deref())
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or(self.metadata.project_path.as_str())
+    }
+
     pub fn seed_evidence(&mut self, entries: Vec<EvidenceEntry>) {
-        self.evidence = entries;
+        self.evidence = filter_contained_evidence(
+            &entries,
+            &self.metadata.host_id,
+            self.effective_project_path(),
+        );
     }
 
     pub fn set_evidence(&mut self, entries: Vec<EvidenceEntry>) {
-        if self.evidence != entries {
-            self.evidence = entries;
+        let filtered = filter_contained_evidence(
+            &entries,
+            &self.metadata.host_id,
+            self.effective_project_path(),
+        );
+        if self.evidence != filtered {
+            self.evidence = filtered;
             self.evidence_revision = self.evidence_revision.wrapping_add(1);
         }
+    }
+
+    fn project_containment(&self) -> ProjectContainment {
+        ProjectContainment::new(&self.metadata.host_id, self.effective_project_path())
     }
 
     pub fn merge_projected_tool_meta(
@@ -3168,11 +3189,13 @@ impl SessionReducer {
                     .collect();
             }
         }
+        let containment = self.project_containment();
         let flags = state
             .map(|state| {
                 state
                     .flags
                     .iter()
+                    .filter(|flag| containment.is_allowed_for_session(&flag.path))
                     .map(|flag| FlaggedFileEntry {
                         path: flag.path.clone(),
                         mode: Some(flag.mode.clone()),
@@ -3854,11 +3877,16 @@ impl SessionReducer {
 
         let surviving_turns = self.surviving_turns();
         let fresh_evidence = std::mem::take(&mut self.evidence);
-        self.evidence = merge_reopened_evidence(
+        let merged = merge_reopened_evidence(
             prior_evidence,
             fresh_evidence,
             &surviving_turns,
             reason == SnapshotReplaceReason::Rewind,
+        );
+        self.evidence = filter_contained_evidence(
+            &merged,
+            &self.metadata.host_id,
+            self.effective_project_path(),
         );
         self.evidence_revision = self.evidence_revision.wrapping_add(1);
 
@@ -5622,7 +5650,7 @@ impl SessionReducer {
         subagent_handle: Option<&str>,
     ) {
         let key = (subagent_handle.map(str::to_string), call_id.to_string());
-        if let Some(existing) = self.evidence.iter_mut().find(|e| {
+        if let Some(existing_idx) = self.evidence.iter().position(|e| {
             e.call_id.as_deref() == Some(call_id) && e.subagent_id.as_deref() == subagent_handle
         }) {
             self.pending_evidence_calls.remove(&key);
@@ -5634,14 +5662,24 @@ impl SessionReducer {
                 .and_then(|h| self.subagent_cwds.get(h).and_then(|s| s.last()))
                 .map(String::as_str)
                 .unwrap_or(self.tracked_cwd.as_str());
+            let mut remove_existing = false;
             if let Some(norm) = write_target.and_then(|p| normalize_abs_path(p, active_cwd)) {
-                if existing.abs_path != norm {
-                    existing.abs_path = norm;
+                if self.evidence[existing_idx].kind != EvidenceKind::Cwd
+                    && !self.project_containment().is_allowed_for_session(&norm)
+                {
+                    remove_existing = true;
+                } else if self.evidence[existing_idx].abs_path != norm {
+                    self.evidence[existing_idx].abs_path = norm;
                     changed = true;
                 }
             }
-            if existing.diff_preview.is_none() && diff_preview.is_some() {
-                existing.diff_preview = diff_preview;
+            if remove_existing {
+                self.evidence.remove(existing_idx);
+                self.evidence_revision = self.evidence_revision.wrapping_add(1);
+                return;
+            }
+            if self.evidence[existing_idx].diff_preview.is_none() && diff_preview.is_some() {
+                self.evidence[existing_idx].diff_preview = diff_preview;
                 changed = true;
             }
             if changed {
@@ -5702,6 +5740,11 @@ impl SessionReducer {
         let Some(abs_path) = abs_path else {
             return;
         };
+        if kind != EvidenceKind::Cwd
+            && !self.project_containment().is_allowed_for_session(&abs_path)
+        {
+            return;
+        }
         self.upsert_evidence_entry(EvidenceEntry {
             call_id: Some(pending.call_id),
             prompt_id: pending.prompt_id,
@@ -9918,5 +9961,48 @@ mod tests {
         assert_eq!(unchanged.model, expected.model);
         assert_eq!(unchanged.subagent_type, expected.subagent_type);
         assert_eq!(unchanged.status, expected.status);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attached_flags_exclude_escaping_symlinks_and_keep_deleted_in_project_files() {
+        use std::os::unix::fs::symlink;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("pt-flags-containment-{nonce}"));
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(repo.join("src")).expect("create repo/src");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        symlink(&outside, repo.join("generated")).expect("symlink generated");
+        std::fs::write(outside.join("report.html"), "<h1>ext</h1>").expect("write report");
+
+        let mut reducer = SessionReducer::new(SessionMetadata::local(
+            "flags-sym",
+            repo.to_string_lossy().to_string(),
+        ));
+        let abs_ext = repo.join("generated/report.html").to_string_lossy().to_string();
+        let abs_deleted = repo.join("src/deleted.rs").to_string_lossy().to_string();
+        let state: SessionStateSnapshot = serde_json::from_value(serde_json::json!({
+            "session_id": "flags-sym",
+            "active_facet": "default",
+            "flags": [
+                { "path": "generated/report.html", "mode": "read" },
+                { "path": abs_ext, "mode": "read" },
+                { "path": "src/deleted.rs", "mode": "read" },
+                { "path": abs_deleted, "mode": "read" }
+            ]
+        }))
+        .expect("parses SessionStateSnapshot with flags");
+        reducer.state = Some(state);
+
+        let attached = reducer.attached();
+        let paths: Vec<&str> = attached.flags.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["src/deleted.rs", abs_deleted.as_str()]);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -8333,11 +8333,21 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .lock()
                 .ok()
                 .and_then(|subs| subs.active_subscriber(&session_key));
-            let entries = if let Some(subscriber) = live_subscriber {
+            let mut entries = if let Some(subscriber) = live_subscriber {
                 subscriber.evidence()
             } else {
                 inner.store.session_evidence(&session_key)
             };
+            let session_scope = {
+                let fleet = inner.fleet.lock().await;
+                fleet
+                    .sessions
+                    .get(&session_key)
+                    .map(|rt| (rt.summary.host_id.clone(), rt.summary.project_path.clone()))
+            };
+            if let Some((host_id, project_path)) = session_scope {
+                entries = pt_client::filter_contained_evidence(&entries, &host_id, &project_path);
+            }
             encode(SessionEvidenceResponse {
                 session_key,
                 entries,
