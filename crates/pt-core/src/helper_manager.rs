@@ -1478,6 +1478,7 @@ impl HelperManager {
     // Remote Integrated Terminal (PTY) Operations (H7)
     // ========================================================================
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn pty_create(
         self: &Arc<Self>,
         host_id: &str,
@@ -3578,7 +3579,8 @@ mod tests {
         assert!(!c1_again.is_closed());
 
         // Modifying host config proactively disconnects c1 and forces a fresh connection.
-        mgr.sync_configured_hosts(&[cfg_v2.clone()]).await;
+        mgr.sync_configured_hosts(std::slice::from_ref(&cfg_v2))
+            .await;
         assert!(c1.is_closed(), "modifying host config must disconnect cached helper");
 
         let c2 = mgr
@@ -3764,13 +3766,14 @@ mod tests {
     >;
     type WatchUpdateHandler =
         Arc<dyn Fn(usize, &str, &[String]) -> Result<(), HelperWireError> + Send + Sync>;
+    type StartedScopes = Arc<StdMutex<Vec<(usize, String, Vec<String>)>>>;
 
     struct WatchMockRunner {
         spawn_count: Arc<AtomicUsize>,
         spawn_gate: Arc<StdMutex<Option<Arc<tokio::sync::Notify>>>>,
         disconnect_txs: Arc<StdMutex<Vec<tokio::sync::oneshot::Sender<()>>>>,
         active_watchers: Arc<StdMutex<HashSet<String>>>,
-        started_scopes: Arc<StdMutex<Vec<(usize, String, Vec<String>)>>>,
+        started_scopes: StartedScopes,
         on_start: WatchStartHandler,
         on_update: WatchUpdateHandler,
     }
@@ -3967,7 +3970,7 @@ mod tests {
             fast_watch_timeouts(),
         ));
         let cfg = host_cfg("devbox", None);
-        mgr.sync_configured_hosts(&[cfg.clone()]).await;
+        mgr.sync_configured_hosts(std::slice::from_ref(&cfg)).await;
 
         let watch = mgr
             .watch_start("ssh:devbox", Some(&cfg), "/proj", &["src".into()])
@@ -4006,7 +4009,8 @@ mod tests {
 
         // Also verify in-flight connect_fresh is rejected if host is removed mid-connect.
         let cfg2 = host_cfg("devbox2", None);
-        mgr.sync_configured_hosts(&[cfg2.clone()]).await;
+        mgr.sync_configured_hosts(std::slice::from_ref(&cfg2))
+            .await;
         let gate = Arc::new(tokio::sync::Notify::new());
         *runner.spawn_gate.lock().unwrap() = Some(Arc::clone(&gate));
 

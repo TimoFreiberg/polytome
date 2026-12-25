@@ -279,6 +279,7 @@ pub(crate) struct TicketState {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum TicketTarget {
     File {
         payload: FilePayload,
@@ -2016,18 +2017,18 @@ mod tests {
                     continue;
                 }
                 let req: ControlRequest = serde_json::from_slice(&frame.payload).unwrap();
-                match req {
-                    ControlRequest::ArtifactReadSubasset {
-                        stream_id,
-                        project_path,
-                        session_dir,
-                        session_id,
-                        data_path,
-                        artifact_path,
-                        subasset_rel_path,
-                        ..
-                    } => {
-                        rpc_calls_server.fetch_add(1, Ordering::SeqCst);
+                if let ControlRequest::ArtifactReadSubasset {
+                    stream_id,
+                    project_path,
+                    session_dir,
+                    session_id,
+                    data_path,
+                    artifact_path,
+                    subasset_rel_path,
+                    ..
+                } = req
+                {
+                    rpc_calls_server.fetch_add(1, Ordering::SeqCst);
                         let d_dir = PathBuf::from(data_path.unwrap());
                         let s_dir = PathBuf::from(session_dir.unwrap());
                         let res = resolve_artifact_policy(&ArtifactResolutionRequest {
@@ -2151,8 +2152,6 @@ mod tests {
                             .await;
                         sender.send_bytes(&bytes).await.unwrap();
                         sender.finish(Vec::new()).unwrap();
-                    }
-                    _ => {}
                 }
             }
         });

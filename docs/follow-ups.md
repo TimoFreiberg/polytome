@@ -13,7 +13,7 @@ Updated 20 December 2026 after the [UX polish pass](feature-requests.md) and rev
 | §3 | Done | The pinned Apple Silicon [Nix shell](workflow.md) supplies Node, pnpm and Python. Rust and system utilities stay on the host. |
 | §4 | Implemented | Local macOS launch resolves missing config exports at spawn for new, continue and export-session. Fake-shell fixtures cover all three paths. Finder smoke check remains below. |
 | §5A | Done | Settings and `/daemon-reload` share session status. Queued requests wait for completion. Failures, deferred work and unexpected fields remain inspectable. |
-| §5B | Planned | Watch config saves and schedule automatic reloads for eligible daemons. |
+| §5B | Done | Watches local and per-host SSH Polytoken configs (via `pt-ssh-helper`) and automatically reloads idle Polytome-managed daemons; externally managed daemons stay on manual reload. |
 | §5C | Deferred | Live credential rotation requires separate verification. |
 
 ## 1. TUI parity
@@ -30,23 +30,11 @@ Updated 20 December 2026 after the [UX polish pass](feature-requests.md) and rev
 
 ## 5. Live config and credential reload
 
-Manual reload uses the daemon’s existing environment. Saving config does not yet trigger a reload. For the watcher, reuse `pt_fleet::resolve_polytoken_config_root` and respect its isolation rules. A data override without a matching config override disables ambient lookup.
-
-### B. Watch and schedule
-
-1. Give pt-core a dedicated watcher independent of project tabs. Watch the resolved local parent directory, filter to config changes, follow symlink target replacements and rearm on rename or recreation. Coalesce save bursts (start at 300 ms). Surface watcher failure and keep manual refresh usable.
-2. Advance a generation for each settled change. Mark affected local daemon instances dirty once, even if multiple views share one. Auto-reload idle app-managed local daemons even when another client is attached. Leave externally managed and SSH daemons on manual reload. Keep scheduling independent of the mounted UI and stop tracking retired instances.
-3. Require fresh connected activity with no turn, jobs, services, waiting interrogative or pending reload. Recheck at dispatch. Unknown activity blocks automation. A long-running service can hold this indefinitely, so show the reason and retain manual controls. Never stop work to make a daemon idle.
-4. Serialize requests per daemon. Capture instance and generation at dispatch. Clear only the confirmed generation and schedule a newer edit when idle. Events lack request IDs. Treat unsolicited, ambiguous or stale completions as insufficient evidence, reconcile after disconnect or timeout and offer retry if uncertain. Failed, partial or deferred results stay visible until resolved. Avoid tight retry loops.
+Manual reload uses the daemon’s existing environment. Automatic reload (`§5B`) is implemented for both local and SSH Polytome-started/resumed daemons via per-host config watching (`pt-host` locally and `pt-ssh-helper` on SSH hosts, including reconnect fingerprinting). Externally managed daemons stay on manual reload.
 
 ### C. Deferred — live credential rotation
 
 Keep manual config reload accessible through `/daemon-reload` and Settings. Defer live rotation and restart orchestration. A shell-only change produces no config event. Reserve “Refresh credentials” for a mechanism that can verify adoption. Prefer an upstream operation that resolves credentials inside the daemon and reports success without returning secrets. If restart is chosen, first design ownership and other-client checks, explicit confirmation of lost shell state, idle revalidation, safe resume and recovery after failed startup. Define how a fresh value overrides a stale inherited one for this action. Until then explain the limitation and keep existing sessions running.
-
-### Verification
-
-- Reuse the existing immediate, queued, delayed, partial, deferred and failed reload fixtures in `pt-sim`. Test two daemons at different activity levels, manual/automatic overlap, an edit during reload, foreign completion, disconnect, stale generation, unknown fields, retry and SSH exclusion.
-- Exercise atomic saves, symlink changes, invalid config and repair under isolated roots. Confirm provider changes using existing fixture variables. For rotation require a fixture provider to accept the new test credential and reject the old one without exposing either value. A successful HTTP response alone is insufficient.
 
 ## Intermittent test to investigate
 

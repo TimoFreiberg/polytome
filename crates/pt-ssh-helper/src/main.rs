@@ -585,147 +585,140 @@ async fn handle_inbound_frame(state: &Arc<ServerState>, frame: Frame) {
             // 1. fast handlers cannot complete before `req_id` is inserted,
             // 2. inbound upload streams are registered before following StreamData frames arrive,
             // 3. outbound download streams are registered before any early CancelStream arrives.
-            let mut guard = state
-                .in_flight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.len() >= MAX_IN_FLIGHT_REQUESTS {
-                drop(guard);
-                send_control_error(
-                    &state.writer,
-                    req_id,
-                    HelperWireError::TooManyInFlight {
+            let enqueue_result: Result<(), HelperWireError> = {
+                let mut guard = state
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.len() >= MAX_IN_FLIGHT_REQUESTS {
+                    Err(HelperWireError::TooManyInFlight {
                         max_in_flight: MAX_IN_FLIGHT_REQUESTS,
                         message: "helper in-flight request limit reached".to_string(),
-                    },
-                )
-                .await;
-                return;
-            }
-
-            let pre_registered_rx = match &req {
-                ControlRequest::BulkUploadStart { stream_id, .. }
-                | ControlRequest::UploadAttachmentStart { stream_id, .. } => {
-                    Some((*stream_id, state.register_inbound_stream(*stream_id)))
-                }
-                _ => None,
-            };
-            let pre_opened_outbound = match &req {
-                ControlRequest::BulkDownloadStart {
-                    stream_id,
-                    chunk_bytes,
-                    ..
-                } => {
-                    let chunk_size = chunk_bytes
-                        .map(|c| c as usize)
-                        .unwrap_or(BULK_CHUNK_BYTES)
-                        .clamp(1, BULK_CHUNK_BYTES);
-                    match state.writer.open_outbound_stream(
-                        *stream_id,
-                        DEFAULT_STREAM_WINDOW_BYTES,
-                        chunk_size,
-                    ) {
-                        Ok(sender) => Some((*stream_id, sender)),
-                        Err(err) => {
-                            drop(guard);
-                            send_control_error(
-                                &state.writer,
-                                req_id,
-                                HelperWireError::Internal {
+                    })
+                } else {
+                    let pre_registered_rx = match &req {
+                        ControlRequest::BulkUploadStart { stream_id, .. }
+                        | ControlRequest::UploadAttachmentStart { stream_id, .. } => {
+                            Some((*stream_id, state.register_inbound_stream(*stream_id)))
+                        }
+                        _ => None,
+                    };
+                    let pre_opened_outbound = match &req {
+                        ControlRequest::BulkDownloadStart {
+                            stream_id,
+                            chunk_bytes,
+                            ..
+                        } => {
+                            let chunk_size = chunk_bytes
+                                .map(|c| c as usize)
+                                .unwrap_or(BULK_CHUNK_BYTES)
+                                .clamp(1, BULK_CHUNK_BYTES);
+                            state
+                                .writer
+                                .open_outbound_stream(
+                                    *stream_id,
+                                    DEFAULT_STREAM_WINDOW_BYTES,
+                                    chunk_size,
+                                )
+                                .map(|sender| Some((*stream_id, sender)))
+                                .map_err(|err| HelperWireError::Internal {
                                     message: err.to_string(),
-                                },
-                            )
-                            .await;
-                            return;
+                                })
                         }
-                    }
-                }
-                ControlRequest::ArtifactReadSubasset { stream_id, .. }
-                | ControlRequest::ExportSessionStart { stream_id, .. } => {
-                    match state.writer.open_outbound_stream(
-                        *stream_id,
-                        DEFAULT_STREAM_WINDOW_BYTES,
-                        BULK_CHUNK_BYTES,
-                    ) {
-                        Ok(sender) => Some((*stream_id, sender)),
-                        Err(err) => {
-                            drop(guard);
-                            send_control_error(
-                                &state.writer,
-                                req_id,
-                                HelperWireError::Internal {
-                                    message: err.to_string(),
-                                },
+                        ControlRequest::ArtifactReadSubasset { stream_id, .. }
+                        | ControlRequest::ExportSessionStart { stream_id, .. } => state
+                            .writer
+                            .open_outbound_stream(
+                                *stream_id,
+                                DEFAULT_STREAM_WINDOW_BYTES,
+                                BULK_CHUNK_BYTES,
                             )
-                            .await;
-                            return;
-                        }
-                    }
-                }
-                _ => None,
-            };
+                            .map(|sender| Some((*stream_id, sender)))
+                            .map_err(|err| HelperWireError::Internal {
+                                message: err.to_string(),
+                            }),
+                        _ => Ok(None),
+                    };
 
-            let cancel_flag = Arc::new(AtomicBool::new(false));
-            let task_cancel_flag = Arc::clone(&cancel_flag);
-            let state_clone = Arc::clone(state);
-            let handle = tokio::spawn(async move {
-                let mut result = dispatch_request(
-                    &state_clone,
-                    req_id,
-                    req,
-                    pre_registered_rx,
-                    pre_opened_outbound,
-                    task_cancel_flag,
-                )
-                .await;
-                // Atomically commit delivery vs. cancellation under the in_flight lock.
-                // Only disarm resource cleanup guards (e.g. newly spawned PTYs) if this
-                // request is still active and will actually be delivered to the client.
-                let still_active = {
-                    let mut in_flight = state_clone
-                        .in_flight
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let active = in_flight.remove(&req_id).is_some();
-                    if active {
-                        if let Ok(ref mut outcome) = result {
-                            outcome.disarm_cleanup();
-                        }
-                    }
-                    active
-                };
-                if still_active {
-                    match result {
-                        Ok(mut outcome) => {
-                            let watch_forwarder = outcome.watch_forwarder.take();
-                            let config_watcher = outcome.config_watcher.take();
-                            send_control_response(&state_clone.writer, req_id, &outcome.response)
+                    match pre_opened_outbound {
+                        Ok(pre_opened_outbound) => {
+                            let cancel_flag = Arc::new(AtomicBool::new(false));
+                            let task_cancel_flag = Arc::clone(&cancel_flag);
+                            let state_clone = Arc::clone(state);
+                            let handle = tokio::spawn(async move {
+                                let mut result = dispatch_request(
+                                    &state_clone,
+                                    req_id,
+                                    req,
+                                    pre_registered_rx,
+                                    pre_opened_outbound,
+                                    task_cancel_flag,
+                                )
                                 .await;
-                            // Spawn watch, config-watch, and PTY event forwarding strictly after
-                            // the control response is queued on the FIFO high-priority writer so
-                            // events always follow the start/spawn reply.
-                            if let Some(pending) = watch_forwarder {
-                                state_clone.spawn_watch_forwarder(pending);
-                            }
-                            if let Some(pending_cfg) = config_watcher {
-                                state_clone.install_config_watcher(pending_cfg);
-                            }
-                            if let Some((terminal_id, sub)) = outcome.pty_stream {
-                                state_clone.spawn_pty_forwarder(terminal_id, sub);
-                            }
+                                // Atomically commit delivery vs. cancellation under the in_flight lock.
+                                // Only disarm resource cleanup guards (e.g. newly spawned PTYs) if this
+                                // request is still active and will actually be delivered to the client.
+                                let still_active = {
+                                    let mut in_flight = state_clone
+                                        .in_flight
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    let active = in_flight.remove(&req_id).is_some();
+                                    if active {
+                                        if let Ok(ref mut outcome) = result {
+                                            outcome.disarm_cleanup();
+                                        }
+                                    }
+                                    active
+                                };
+                                if still_active {
+                                    match result {
+                                        Ok(mut outcome) => {
+                                            let watch_forwarder = outcome.watch_forwarder.take();
+                                            let config_watcher = outcome.config_watcher.take();
+                                            send_control_response(
+                                                &state_clone.writer,
+                                                req_id,
+                                                &outcome.response,
+                                            )
+                                            .await;
+                                            // Spawn watch, config-watch, and PTY event forwarding strictly after
+                                            // the control response is queued on the FIFO high-priority writer so
+                                            // events always follow the start/spawn reply.
+                                            if let Some(pending) = watch_forwarder {
+                                                state_clone.spawn_watch_forwarder(pending);
+                                            }
+                                            if let Some(pending_cfg) = config_watcher {
+                                                state_clone.install_config_watcher(pending_cfg);
+                                            }
+                                            if let Some((terminal_id, sub)) = outcome.pty_stream {
+                                                state_clone.spawn_pty_forwarder(terminal_id, sub);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            send_control_error(&state_clone.writer, req_id, err)
+                                                .await
+                                        }
+                                    }
+                                }
+                            });
+                            guard.insert(
+                                req_id,
+                                InFlightTask {
+                                    handle,
+                                    associated_stream_id,
+                                    cancel_flag,
+                                },
+                            );
+                            Ok(())
                         }
-                        Err(err) => send_control_error(&state_clone.writer, req_id, err).await,
+                        Err(err) => Err(err),
                     }
                 }
-            });
-            guard.insert(
-                req_id,
-                InFlightTask {
-                    handle,
-                    associated_stream_id,
-                    cancel_flag,
-                },
-            );
+            };
+            if let Err(err) = enqueue_result {
+                send_control_error(&state.writer, req_id, err).await;
+            }
         }
         FrameKind::CancelRequest => {
             let req_id = frame.id;

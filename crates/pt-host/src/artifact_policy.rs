@@ -141,6 +141,7 @@ pub fn normalize_artifact_path(raw: &str) -> Result<String, ArtifactPolicyError>
     Ok(trimmed)
 }
 
+#[allow(clippy::result_unit_err)]
 pub fn check_allowed(
     candidate: &Path,
     roots: &[PathBuf],

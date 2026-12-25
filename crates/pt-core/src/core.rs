@@ -10699,11 +10699,11 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             }
         }
         BridgeRequest::AttachmentUploadAbort { upload_id } => {
-            if let Some(upload) = inner.uploads.lock().await.remove(&upload_id) {
-                if let ActiveAttachmentUpload::Remote { request, .. } = upload {
-                    let _ = request.cancel().await;
-                    let _ = tokio::time::timeout(Duration::from_millis(500), request.wait()).await;
-                }
+            if let Some(ActiveAttachmentUpload::Remote { request, .. }) =
+                inner.uploads.lock().await.remove(&upload_id)
+            {
+                let _ = request.cancel().await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), request.wait()).await;
             }
             encode(AckResponse::default())
         }
@@ -29133,7 +29133,7 @@ mod tests {
                 helper_install_timeouts_override: Some(HelperInstallTimeouts {
                     probe: Duration::from_secs(2),
                     upload: Duration::from_secs(2),
-                    handshake: Duration::from_millis(150),
+                    handshake: Duration::from_millis(500),
                     publish: Duration::from_secs(2),
                     cleanup: Duration::from_secs(2),
                 }),

@@ -11,7 +11,7 @@ Synthesized from the council audit (`neon` + `opus`; `astra` exited twice on a h
 
 - **In scope (overnight):**
   - **Track 1 — Remaining P2 Local Slices:** `Z3` (Read-only Session Info tab), `Z4` (Agent Edits Across Earlier Turns in `DiffViewer`), `Z2b` (Shortcut search, category grouping & conflict naming), `D6` (Live Markdown table widgets, with 2-round escape hatch), and `Z9` (Final integrated release & signed bundle).
-  - **Track 2 — Full SSH Parity (`SSH-1` through `SSH-6`):** Persistent OpenSSH `ControlMaster` multiplexing + SFTP `HostFs` (file browser, CodeMirror editor with CAS save, image viewer), remote transcript file links, lightweight open-file `stat` polling watcher, and SSH integrated terminal (`ssh -tt` inside local `portable-pty`). Remote HTML artifacts and remote external editor launch remain `unsupported_remote`.
+  - **Track 2 — Full SSH Parity (`H1`–`H12`, landed):** Superseded the earlier `ControlMaster`/SFTP sketch with a bundled, pure-Rust remote helper (`pt-ssh-helper`) over SSH stdio. Slices `H1`–`H11` are landed (shared `pt-host` crate, framed multiplexed protocol, 4-target cross-OS bundling & signing, one-click Install/Update UI with graceful agentless fallback, `RemoteHostFs` + transcript links + `@`-search, remote `notify` watching, remote integrated terminals, remote `scratch/` artifacts + subassets + raw-binary export, unified chunked file attachments up to 25 MB, shared remote prompt history, and per-host config auto-reload). OS-local actions (Open in Editor, Open in Terminal, Reveal in Finder) intentionally remain `unsupported_remote`.
 - **Skipped / Dropped:**
   - `N7` (separate text/code font-family overrides) and `Z5` (native PDF preview).
   - In-app local web browser and linked PR inspection (likely won't do).
@@ -96,45 +96,24 @@ flowchart TD
 
 ---
 
-## 4. Track 2 · Full SSH Parity
+## 4. Track 2 · Full SSH Parity *(Implemented via `pt-ssh-helper`, `H1`–`H11` landed)*
 
-### Technical Design Choices
-- **Multiplexing (`ControlMaster`):** Extend `SystemSshRunner` (`crates/pt-fleet/src/ssh.rs`) with app-owned OpenSSH multiplexing (`-o ControlMaster=auto`, `-o ControlPersist=60s`, `-o ControlPath=<short hashed path under runtime/temp dir with 0700 perms>` to stay well under macOS's 104-byte Unix socket limit), with clean shutdown on app quit and automatic fallback to non-multiplexed `ssh` if socket creation fails.
-- **File operations (`SshHostFs`):** Primary transport is **SFTP (`ssh -s sftp`)** behind a Rust SFTP client over stdio (no remote tool/GNU-vs-BSD quoting fragility, respects `~/.ssh/config`, testable offline by spawning local `/usr/libexec/sftp-server`). Remote repo file catalog uses `jj file list` (falling back to `rg --files` / `find`) over the multiplexed SSH connection.
-  - **Escape hatch:** If async SFTP crate framing hits friction after 1 attempt, fall back to a minimal POSIX shell helper over `ControlMaster`-multiplexed `SystemSshRunner` (with `realpath` containment + remote `sha256sum`/`shasum` CAS).
-- **Terminal (`PtyTarget::Ssh`):** Spawn `ssh -tt -o BatchMode=yes <alias> "cd <quoted_cwd> && exec \"\${SHELL:-/bin/sh}\" -l"` inside local `portable-pty` (`PtyManager`). This reuses native `SIGWINCH` window-change forwarding, `StreamHub` coalescing, scrollback, and `XtermAdapter.tsx` with minimal UI changes.
+The initial OpenSSH `ControlMaster` + SFTP plan (`SSH-1`–`SSH-6`) was replaced by a bundled, pure-Rust remote helper (`pt-ssh-helper`, backed by the shared `pt-host` crate) running over SSH stdio. This reuses Polytome's native Rust primitives across local and SSH hosts without C cross-compilation dependencies, `ControlMaster` sockets, or SFTP.
 
-### Ordered SSH Slices
+### Landed Slices (`H1`–`H11`)
 
-1. **`SSH-1` · `ControlMaster` Multiplexing & SFTP Session Layer**
-   - Boundaries: `crates/pt-fleet/src/ssh.rs` (plus SFTP client module in `pt-fleet`), keeping `MockSshRunner` working for all existing tests.
-   - Verify: `R` (short `ControlPath` hashing, cleanup on drop, SFTP framing integration test against local `sftp-server` child — no `sshd` needed).
-
-2. **`SSH-2` · `SshHostFs` Read Operations & Catalog (`list`, `stat`, `read_text`, `read_image`, `catalog`)**
-   - Boundaries: `crates/pt-fleet/src/host_fs.rs`, `crates/pt-core/src/core.rs` (`resolve_fs_target`), `ui/src/FileTree.tsx`, `ui/src/Documents.tsx`, `ui/src/ImageViewer.tsx` (lift `"Not available over SSH yet"` guard for connected SSH hosts).
-   - Enforce canonical root containment, symlink escape rejection, binary/size limits, and existing image magic-byte/dimension validation. Include `.workspaces/*` in catalog.
-   - Verify: `R` + `F` (parity suite matching `LocalHostFs` against temp dir via local `sftp-server` / mock runner) + `U` + `W`.
-
-3. **`SSH-3` · `SshHostFs` Compare-and-Swap Writes (`write_text_cas`)**
-   - Boundaries: `crates/pt-fleet/src/host_fs.rs`, `crates/pt-core/src/core.rs`.
-   - Read current remote bytes + compute SHA-256 → refuse with CAS conflict on mismatch → write temp file in same directory preserving file mode → atomic rename. Refuse on any uncertainty and preserve unsaved UI buffer.
-   - Verify: `R` + `F` (clean save, concurrent external modification conflict → `Reload · Compare · Overwrite`, `.git`/`.jj` metadata rejection) + `U` + `W`.
-
-4. **`SSH-4` · Remote Transcript File Links**
-   - Boundaries: `crates/pt-core/src/file_links.rs` (remove the `host_id != "local"` short-circuit; resolve via async `HostFs::catalog` + `HostFs::stat` for both local and SSH hosts).
-   - Keep remote HTML artifacts and remote external editor returning explicit `unsupported_remote`.
-   - Verify: `R` + `U` + `W` (SSH session fixture: relative path, `path:line`, bare filename, ambiguity chooser, deleted-workspace fallback).
-
-5. **`SSH-5` · Lightweight Remote Open-File Polling Watcher**
-   - Boundaries: `crates/pt-core/src/watcher.rs`.
-   - Add a `RemotePollWatch` mode polling SFTP `stat` (mtime + size) with backoff **only** for currently open files (and optionally expanded folders on focus), emitting standard `FsWatchEvent` frames over `StreamHub` so existing clean-reload and dirty-conflict banners work identically. Immediately stop on tab close or session archive.
-   - Escape hatch: If polling contends with interactive SSH latency, switch to poll-on-focus + manual Refresh button.
-   - Verify: `R` + `W` (simulated remote modification triggers reload on clean buffer and conflict banner on dirty buffer).
-
-6. **`SSH-6` · SSH Integrated Terminal (`PtyTarget::Ssh`)**
-   - Boundaries: `crates/pt-core/src/pty.rs`, `crates/pt-core/src/core.rs` (`resolve_terminal_target`), `ui/src/TerminalPane.tsx`.
-   - Spawn `ssh -tt` inside `portable-pty`, wire resize, and guarantee clean `ssh` child teardown on tab close, session archive, and app quit (zero orphan `ssh` processes).
-   - Verify: `R` (mock/local PTY spawn, resize, archive teardown PID check) + `U` + `W` + `V`.
+- **`H1` · Extract `pt-host`:** Moved `watcher`, `pty`, `stream_hub`, `prompt_history`, `file_links`, config-watch core, and shared artifact path policy into pure-Rust `pt-host`.
+- **`H2` · Protocol & `pt-ssh-helper`:** Length-prefixed binary framing, per-stream flow control, cancellation, handshake, `SshRunner` duplex exec stream, and `pt-ssh-helper --stdio`.
+- **`H3` · Cross-OS Build & `.app` Bundle:** 4-target build script (`x86_64`/`aarch64` Linux musl + macOS) with manifest, CI target + zero-C-deps check (`scripts/check-ssh-helper-deps.sh`), `CoreOptions.helper_dir`, and explicit macOS helper codesigning.
+- **`H4` · Install & Update UI:** Remote probe, atomic upload/verify/rename under `~/.local/lib/polytome/`, one-click Install/Update banner, and graceful agentless fallback for session discovery, chat (`ssh -W`), create/resume, JJ diffs, and single-file artifact preview.
+- **`H5` · Files & Transcript Links:** `RemoteHostFs` (reads, catalog, CAS writes), remote draft `@`-file search, remote `file_links`, and lifting `unsupported_remote` guards while keeping Open in Editor, Open in Terminal, and Reveal in Finder as `unsupported_remote`.
+- **`H6` · File Watching:** Remote `notify` watches for open files and folders with overflow and reconnect rescanning.
+- **`H7` · Integrated Terminal:** Remote `PtyManager` sessions over `pt-ssh-helper` with resize and clean teardown on archive, disconnect, and EOF.
+- **`H8` · Artifacts & Export:** Remote `scratch/` scanning/watching (disabling local `reducer.rs` scans for remote sessions), remote `sandbox::FilePayload` HTML subassets, and raw-binary remote `polytoken export-session` streaming to local `exports/`.
+- **`H9` · Unified Chunked Attachments:** Chunked uploads to `scratch/uploads/` (up to 25 MB, excluded from Overview artifacts) with `@` path insertion and safe create→upload→send first-send flow for both local and SSH sessions.
+- **`H10` · Prompt History:** Shared remote read/append via native `PromptHistoryStore` file locking under the remote Polytoken config root.
+- **`H11` · Per-Host Config Auto-Reload:** Per-host config watching, reconnect fingerprinting, and idle auto-reload of Polytome-started/resumed SSH daemons.
+- **`H12` · Docs & Full Integrated Check:** Documentation updates and full workspace/clippy/cross-compile/UI/Playwright verification.
 
 ---
 
@@ -146,5 +125,5 @@ flowchart TD
 
 ### Batched Attended Checks (`🖐`) for Handoff
 - **`Z1`:** Real external editor launch (`code -g path:line` / `$VISUAL`) from bundled `.app`.
-- **`SSH-1/2/3/6`:** Real SSH host smoke test (e.g. `timos-mac-mini`) — verify `ControlMaster` latency, folder browse, CAS save + external-edit conflict, and interactive remote `jj log` + `Ctrl+D` terminal teardown with no orphan `ssh` process.
+- **`H12` (`pt-ssh-helper`):** Real Mac→Linux and Mac→Mac install, update, reconnect, and `fish` login-shell smoke test (folder browse, CAS save + conflict, interactive remote terminal teardown, artifacts/export, attachments, and per-host config auto-reload).
 - **`D6` (if landed):** macOS IME / selection entry & exit on Live Markdown tables in bundled WKWebView.
