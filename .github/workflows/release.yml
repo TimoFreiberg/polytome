@@ -338,13 +338,13 @@ jobs:
           }
 
           const trustedFields = trustedComment.trim().split(/\s+/).filter(Boolean);
-          const versionFields = trustedFields.filter((f) => f.startsWith("app_version:"));
+          const versionFields = trustedFields.filter((f) => f.startsWith("version:"));
           if (
             versionFields.length !== 1 ||
-            versionFields[0] !== `app_version:${expectedVersion}`
+            versionFields[0] !== `version:${expectedVersion}`
           ) {
             throw new Error(
-              `Trusted comment must contain exact app_version:${expectedVersion} field (got: ${trustedComment})`
+              `Trusted comment must contain exact version:${expectedVersion} field (got: ${trustedComment})`
             );
           }
 
