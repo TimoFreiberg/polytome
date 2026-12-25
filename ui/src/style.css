@@ -8121,6 +8121,7 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .interview-collapsed,
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .fyi-banner,
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .stopped-banner,
+  .workbench-main:not(.floating) .chat-stage.has-overview-open > .empty-session-landing,
   .workbench-main:not(.floating) .chat-stage.has-overview-open .find-bar {
     --ov-width: clamp(270px, calc(100cqi - 828px), 320px);
     --ov-reserve: calc(var(--ov-width) + 28px);
@@ -8138,7 +8139,8 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .interview-overlay,
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .interview-collapsed,
   .workbench-main:not(.floating) .chat-stage.has-overview-open > .fyi-banner,
-  .workbench-main:not(.floating) .chat-stage.has-overview-open > .stopped-banner {
+  .workbench-main:not(.floating) .chat-stage.has-overview-open > .stopped-banner,
+  .workbench-main:not(.floating) .chat-stage.has-overview-open > .empty-session-landing {
     width: min(var(--ov-col-w), 94%);
     margin-left: var(--ov-col-left);
     margin-right: auto;
@@ -10109,6 +10111,7 @@ button.danger-ghost:hover:not(:disabled) {
 .empty-session-landing {
   flex: none;
   width: min(var(--thread-max-width), 94%);
+  min-width: 0;
   margin: 0 auto 14px;
   display: flex;
   flex-direction: column;
@@ -10120,20 +10123,28 @@ button.danger-ghost:hover:not(:disabled) {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  max-width: 100%;
+  min-width: 0;
   font-size: calc(18px * var(--pt-font-scale, 1));
   font-weight: 600;
   color: var(--fg);
 }
 .empty-session-badge svg.lucide {
+  flex: none;
   width: 20px;
   height: 20px;
   color: var(--accent);
+}
+.empty-session-project {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .empty-session-picker {
   display: inline-flex;
   align-items: center;
   gap: 8px;
   max-width: 100%;
+  min-width: 0;
   padding: 4px 10px;
   border: 1px solid transparent;
   border-radius: 8px;
@@ -10158,6 +10169,7 @@ button.danger-ghost:hover:not(:disabled) {
   color: var(--mut);
 }
 .empty-session-host {
+  flex: none;
   font-size: calc(11px * var(--pt-font-scale, 1));
   font-weight: 500;
   padding: 2px 8px;

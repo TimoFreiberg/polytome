@@ -3718,3 +3718,192 @@ test("OverviewPopover shifts .fyi-banner and .stopped-banner into the left colum
 
   expect(pageErrors).toEqual([]);
 });
+
+test("OverviewPopover shifts .empty-session-landing into the left column without overlap at >=880px stage width", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const longProjectPath =
+    "/Users/timo/src/polytome/.workspaces/very-long-unbroken-workspace-identifier-for-empty-landing-overview-shift-regression-test/crates/pt-bridge";
+  const longProjectName =
+    "very-long-unbroken-project-name-for-empty-landing-overview-shift-regression-test";
+
+  const session = {
+    session_key: "local:empty-landing-overview-shift",
+    host_id: "local",
+    remote_host_label: null,
+    session_id: "empty-landing-overview-shift",
+    title: "Empty Landing Shift",
+    project_path: longProjectPath,
+    project_name: longProjectName,
+    starred: false,
+    lifecycle: "live",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+  };
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [session],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: "Empty Landing Shift",
+            title_is_manual: false,
+            starred: false,
+            cwd: longProjectPath,
+            project_cwd: longProjectPath,
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: {
+            jobs: [],
+            artifacts: [],
+            surfaces: [],
+            flags: [],
+            todos: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: req.session_key, entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+
+  const stage = p.locator(".chat-stage");
+  const landing = p.locator("[data-empty-session-landing]");
+  const badge = landing.locator(".empty-session-badge");
+  const pathEl = landing.locator(".empty-session-path");
+  const composeWrap = p.locator(".compose-wrap");
+  const popover = p.locator("[data-overview-popover]");
+
+  await expect(landing).toBeVisible();
+  await expect(badge).toBeVisible();
+  await expect(pathEl).toBeVisible();
+  await expect(composeWrap).toBeVisible();
+
+  const stageBefore = await stage.boundingBox();
+  const landingBefore = await landing.boundingBox();
+  expect(stageBefore).not.toBeNull();
+  expect(landingBefore).not.toBeNull();
+  expect(stageBefore!.width).toBeGreaterThanOrEqual(880);
+
+  await p.locator("[data-overview-trigger]").click();
+  await expect(popover).toBeVisible();
+  await expect(stage).toHaveClass(/has-overview-open/);
+
+  const overviewRect = await popover.boundingBox();
+  const landingAfter = await landing.boundingBox();
+  const badgeAfter = await badge.boundingBox();
+  const pathAfter = await pathEl.boundingBox();
+  const composeAfter = await composeWrap.boundingBox();
+
+  expect(overviewRect).not.toBeNull();
+  expect(landingAfter).not.toBeNull();
+  expect(badgeAfter).not.toBeNull();
+  expect(pathAfter).not.toBeNull();
+  expect(composeAfter).not.toBeNull();
+
+  // Landing shifts left to match .compose-wrap and stays clear of .overview-popover.
+  expect(landingAfter!.x).toBeLessThan(landingBefore!.x);
+  expect(Math.abs(landingAfter!.x - composeAfter!.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(landingAfter!.width - composeAfter!.width)).toBeLessThanOrEqual(1);
+  expect(landingAfter!.x + landingAfter!.width).toBeLessThanOrEqual(overviewRect!.x);
+  expect(badgeAfter!.x + badgeAfter!.width).toBeLessThanOrEqual(overviewRect!.x);
+  expect(pathAfter!.x + pathAfter!.width).toBeLessThanOrEqual(overviewRect!.x);
+
+  // Closing Overview restores the centered landing column.
+  await p.locator("[data-overview-trigger]").click();
+  await expect(popover).toBeHidden();
+  const landingRestored = await landing.boundingBox();
+  expect(Math.abs(landingRestored!.x - landingBefore!.x)).toBeLessThanOrEqual(1);
+
+  // At the exact 880px stage boundary, long project badge and path stay inside the
+  // shifted landing column without overflowing behind .overview-popover.
+  const sidebarW = Math.round(1340 - stageBefore!.width);
+  await p.setViewportSize({ width: sidebarW + 880, height: 870 });
+  await p.locator("[data-overview-trigger]").click();
+  await expect(popover).toBeVisible();
+  await expect(stage).toHaveClass(/has-overview-open/);
+  await expect
+    .poll(async () => Math.round((await stage.boundingBox())?.width ?? 0))
+    .toBe(880);
+
+  const overviewAt880 = await popover.boundingBox();
+  const landingAt880 = await landing.boundingBox();
+  const badgeAt880 = await badge.boundingBox();
+  const pathAt880 = await pathEl.boundingBox();
+  const composeAt880 = await composeWrap.boundingBox();
+
+  expect(overviewAt880).not.toBeNull();
+  expect(landingAt880).not.toBeNull();
+  expect(badgeAt880).not.toBeNull();
+  expect(pathAt880).not.toBeNull();
+  expect(composeAt880).not.toBeNull();
+
+  const overflow = await p.evaluate(() => {
+    const landingEl = document.querySelector("[data-empty-session-landing]") as HTMLElement;
+    const badgeEl = landingEl.querySelector(".empty-session-badge") as HTMLElement;
+    return {
+      landingOverflow: landingEl.scrollWidth - landingEl.clientWidth,
+      badgeOverflow: badgeEl.scrollWidth - badgeEl.clientWidth,
+    };
+  });
+
+  expect(overflow.landingOverflow).toBeLessThanOrEqual(1);
+  expect(overflow.badgeOverflow).toBeLessThanOrEqual(1);
+  expect(Math.abs(landingAt880!.x - composeAt880!.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(landingAt880!.width - composeAt880!.width)).toBeLessThanOrEqual(1);
+  expect(landingAt880!.x + landingAt880!.width).toBeLessThanOrEqual(overviewAt880!.x);
+  expect(badgeAt880!.x + badgeAt880!.width).toBeLessThanOrEqual(overviewAt880!.x);
+  expect(pathAt880!.x + pathAt880!.width).toBeLessThanOrEqual(overviewAt880!.x);
+
+  expect(pageErrors).toEqual([]);
+});
