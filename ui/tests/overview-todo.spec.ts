@@ -3560,7 +3560,9 @@ test("OverviewPopover shifts .fyi-banner and .stopped-banner into the left colum
           ],
           interrogatives: [],
           queued_inputs: [],
-          fyi_updates: ["FYI: background indexer finished warming the workspace cache."],
+          fyi_updates: [
+            "FYI: /Users/timo/src/polytome/.workspaces/very-long-unbroken-workspace-identifier-for-overview-boundary-wrapping-regression-test/crates/pt-bridge/src/session_resume_handler.rs",
+          ],
           attached: {
             jobs: [
               {
@@ -3578,6 +3580,21 @@ test("OverviewPopover shifts .fyi-banner and .stopped-banner into the left colum
         };
       } else if (req.type === "session_evidence") {
         data = { session_key: req.session_key, entries: [] };
+      } else if (req.type === "resume_session") {
+        ws.send(
+          JSON.stringify({
+            id,
+            res: {
+              ok: false,
+              error: {
+                code: "resume_failed",
+                message:
+                  "Cannot resume /Users/timo/src/polytome/.workspaces/very-long-unbroken-workspace-identifier-for-overview-boundary-wrapping-regression-test/sessions/0195f8a2-7b3c-7d4e-8f90-123456789abc/daemon.sock",
+              },
+            },
+          }),
+        );
+        return;
       }
       ws.send(JSON.stringify({ id, res: { ok: true, data } }));
     });
@@ -3636,6 +3653,68 @@ test("OverviewPopover shifts .fyi-banner and .stopped-banner into the left colum
   const stoppedRestored = await stoppedBanner.boundingBox();
   expect(Math.abs(fyiRestored!.x - fyiBefore!.x)).toBeLessThanOrEqual(1);
   expect(Math.abs(stoppedRestored!.x - stoppedBefore!.x)).toBeLessThanOrEqual(1);
+
+  // At the exact 880px stage boundary (column shrinks to 550px), long unbroken tokens in
+  // both .fyi-banner and a .stopped-banner resume error wrap inside the banner without
+  // overflowing behind .overview-popover, and Retry stays inside the banner and clickable.
+  const sidebarW = Math.round(1340 - stageBefore!.width);
+  await p.setViewportSize({ width: sidebarW + 880, height: 870 });
+  await p.locator("[data-overview-trigger]").click();
+  await expect(popover).toBeVisible();
+  await expect(stage).toHaveClass(/has-overview-open/);
+  await expect
+    .poll(async () => Math.round((await stage.boundingBox())?.width ?? 0))
+    .toBe(880);
+
+  await stoppedBanner.getByRole("button", { name: "Resume" }).click();
+  const retryBtn = stoppedBanner.getByRole("button", { name: "Retry" });
+  const errorEl = stoppedBanner.locator("small.error");
+  await expect(retryBtn).toBeVisible();
+  await expect(errorEl).toBeVisible();
+
+  const overviewAt880 = await popover.boundingBox();
+  const fyiAt880 = await fyiBanner.boundingBox();
+  const stoppedAt880 = await stoppedBanner.boundingBox();
+  const errorAt880 = await errorEl.boundingBox();
+  const retryAt880 = await retryBtn.boundingBox();
+
+  expect(overviewAt880).not.toBeNull();
+  expect(fyiAt880).not.toBeNull();
+  expect(stoppedAt880).not.toBeNull();
+  expect(errorAt880).not.toBeNull();
+  expect(retryAt880).not.toBeNull();
+
+  const overflow = await p.evaluate(() => {
+    const fyi = document.querySelector("[data-fyi-banner]") as HTMLElement;
+    const stopped = document.querySelector(".stopped-banner") as HTMLElement;
+    const err = document.querySelector(".stopped-banner small.error") as HTMLElement;
+    const btn = document.querySelector(".stopped-banner button.primary") as HTMLElement;
+    const btnRect = btn.getBoundingClientRect();
+    const hit = document.elementFromPoint(
+      btnRect.left + btnRect.width / 2,
+      btnRect.top + btnRect.height / 2,
+    );
+    return {
+      fyiOverflow: fyi.scrollWidth - fyi.clientWidth,
+      stoppedOverflow: stopped.scrollWidth - stopped.clientWidth,
+      errOverflow: err.scrollWidth - err.clientWidth,
+      retryHitMatches: hit === btn || btn.contains(hit),
+    };
+  });
+
+  expect(overflow.fyiOverflow).toBeLessThanOrEqual(1);
+  expect(overflow.stoppedOverflow).toBeLessThanOrEqual(1);
+  expect(overflow.errOverflow).toBeLessThanOrEqual(1);
+  expect(fyiAt880!.x + fyiAt880!.width).toBeLessThanOrEqual(overviewAt880!.x);
+  expect(stoppedAt880!.x + stoppedAt880!.width).toBeLessThanOrEqual(overviewAt880!.x);
+  expect(errorAt880!.x + errorAt880!.width).toBeLessThanOrEqual(overviewAt880!.x);
+  expect(retryAt880!.x).toBeGreaterThanOrEqual(stoppedAt880!.x);
+  expect(retryAt880!.x + retryAt880!.width).toBeLessThanOrEqual(
+    stoppedAt880!.x + stoppedAt880!.width + 1,
+  );
+  expect(retryAt880!.x + retryAt880!.width).toBeLessThanOrEqual(overviewAt880!.x);
+  expect(overflow.retryHitMatches).toBe(true);
+  await retryBtn.click({ trial: true });
 
   expect(pageErrors).toEqual([]);
 });

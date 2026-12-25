@@ -3027,11 +3027,13 @@ article img {
 }
 .fyi-banner {
   flex: none;
+  min-width: 0;
   padding: 7px 12px;
   margin: 8px auto 0;
   border-bottom: 1px solid var(--line);
   color: var(--fg);
   font-size: calc(12.5px * var(--pt-font-scale, 1));
+  overflow-wrap: anywhere;
 }
 .composer-source {
   position: relative;
@@ -4168,8 +4170,14 @@ article img {
   color: var(--mut);
   font-size: calc(13px * var(--pt-font-scale, 1));
 }
+.stopped-banner > small.error {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .stopped-banner .primary {
   margin-left: auto;
+  flex: none;
 }
 .modal-section {
   margin: 14px 0 4px;
