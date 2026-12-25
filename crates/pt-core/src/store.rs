@@ -4701,6 +4701,26 @@ mod tests {
             source
         );
 
+        // Stale materialized content is overwritten on the next materialization.
+        std::fs::write(&expected_path, "stale skill content").expect("write stale skill");
+        materialize_bundled_skills(&dir).expect("refresh stale bundled skills");
+        assert_eq!(
+            std::fs::read(&expected_path).expect("read refreshed skill"),
+            source
+        );
+
+        // Guard must only suppress embeds when harness_type is explicitly a non-Polytome client,
+        // so empty/unset harness_type still renders the Polytome embed instructions.
+        let skill_text = std::str::from_utf8(source).expect("skill is valid utf-8");
+        assert!(
+            skill_text.contains("{% if harness_type and harness_type != \"polytome\" %}"),
+            "artifact-embed skill must only suppress embeds for explicit non-Polytome clients"
+        );
+        assert!(
+            !skill_text.contains("{% if harness_type == \"polytome\" %}"),
+            "artifact-embed skill must not reject empty/unset harness_type"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

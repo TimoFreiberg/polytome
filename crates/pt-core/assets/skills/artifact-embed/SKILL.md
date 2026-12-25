@@ -4,7 +4,9 @@ description: Show inline interactive HTML/SVG widgets, charts, diagrams, and vis
 polytoken: true
 ---
 
-{% if harness_type == "polytome" %}
+{% if harness_type and harness_type != "polytome" %}
+The active client is `{{ harness_type }}`. Do not emit `<agent-embed>` tags. Write a standalone HTML file with its own styling and tell the user its path.
+{% else %}
 # Embed a widget in the transcript
 
 Write a self-contained HTML file first. {% if scratch_space_enabled %}Prefer session scratch space (`{{ scratch_space_path }}`) for temporary widgets to keep the repository clean. {% endif %}You can also use a local workspace file.
@@ -41,6 +43,4 @@ Inline embeds start with transparent `html, body` and `margin: 0; padding: 0`. A
 ## Links and downloads
 
 User clicks on `file:///...` links open local files in the sidebar. `https://...` and `http://...` links open in the default browser. Avoid localhost, loopback addresses and URLs with embedded credentials, which the frame blocks. For downloads, give the user a link such as `<a download="results.csv" href="data:text/csv,a%2Cb">Save CSV</a>` or use a `blob:` URL from `URL.createObjectURL(blob)`. Keep downloads at or below 16 MiB and data URLs within 24 million characters.
-{% else %}
-The active client is {% if harness_type %}`{{ harness_type }}`{% else %}a non-Polytome client{% endif %}. Do not emit `<agent-embed>` tags. Write a standalone HTML file with its own styling and tell the user its path.
 {% endif %}
