@@ -1911,9 +1911,7 @@ export async function live(): Promise<Live> {
             if (Array.isArray(res.store_recovery_warnings)) {
               setStoreRecoveryWarnings(res.store_recovery_warnings);
             }
-            if (Array.isArray(res.store_persistence_warnings)) {
-              setStorePersistenceWarnings(res.store_persistence_warnings);
-            }
+            setStorePersistenceWarnings(res.store_persistence_warnings ?? []);
           });
           notifyArchiveSettled(settled);
           pruneStaleSessionTerminals();

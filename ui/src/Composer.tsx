@@ -525,6 +525,28 @@ export function Composer(p: {
       ),
     );
   const CARET_ANCHOR_CHAR = "\u200B";
+  const caretAnchorNodes = new WeakSet<Text>();
+  function caretAnchorCharIndex(node: Text): number {
+    if (!caretAnchorNodes.has(node)) return -1;
+    const data = node.data;
+    if (data.startsWith(CARET_ANCHOR_CHAR)) return 0;
+    if (data.endsWith(CARET_ANCHOR_CHAR)) return data.length - 1;
+    return -1;
+  }
+  function textWithoutCaretAnchor(node: Text): string {
+    const idx = caretAnchorCharIndex(node);
+    if (idx < 0) return node.data;
+    return node.data.slice(0, idx) + node.data.slice(idx + 1);
+  }
+  function hasNonAnchorText(): boolean {
+    if (!el) return false;
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let node: Text | null;
+    while ((node = walker.nextNode() as Text | null)) {
+      if (textWithoutCaretAnchor(node).length > 0) return true;
+    }
+    return false;
+  }
   const dialogIdPrefix =
     "composer-dialog-" + Math.random().toString(36).slice(2, 9);
 
@@ -1710,7 +1732,10 @@ export function Composer(p: {
         n.nodeType === Node.TEXT_NODE ||
         (n instanceof HTMLElement && n.hasAttribute("data-composer-run"))
       ) {
-        const txt = (n.textContent || "").replaceAll(CARET_ANCHOR_CHAR, "");
+        const txt =
+          n.nodeType === Node.TEXT_NODE
+            ? textWithoutCaretAnchor(n as Text)
+            : n.textContent || "";
         if (txt.length === 0) return;
         if (afterCodeBlock) {
           if (!txt.startsWith("\n")) list.push("\n");
@@ -2036,11 +2061,7 @@ export function Composer(p: {
   function isCaretOnVisualEdge(edge: "first" | "last"): boolean {
     const sel = getSelection();
     if (sel && sel.rangeCount > 0 && !sel.isCollapsed) return false;
-    if (
-      !(el.textContent || "").replaceAll(CARET_ANCHOR_CHAR, "").length &&
-      !el.querySelector(".chip, [data-composer-code-block]")
-    )
-      return true;
+    if (isElVisuallyEmpty()) return true;
     if (!sel || !sel.rangeCount) return false;
     const caret = sel.getRangeAt(0);
     if (!el.contains(caret.startContainer)) return false;
@@ -2156,22 +2177,27 @@ export function Composer(p: {
   function isElVisuallyEmpty(): boolean {
     if (!el) return true;
     if (el.querySelector(".chip, [data-composer-code-block]")) return false;
-    return (el.textContent || "").replaceAll(CARET_ANCHOR_CHAR, "").length === 0;
+    return !hasNonAnchorText();
   }
   function stripStaleCaretAnchors() {
     if (!el) return;
     const sel = getSelection();
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-    const toUpdate: Text[] = [];
+    const toUpdate: Array<{ node: Text; anchorIdx: number }> = [];
     let node: Text | null;
     while ((node = walker.nextNode() as Text | null)) {
-      if (!node.data.includes(CARET_ANCHOR_CHAR)) continue;
+      if (!caretAnchorNodes.has(node)) continue;
+      const anchorIdx = caretAnchorCharIndex(node);
+      if (anchorIdx < 0) {
+        caretAnchorNodes.delete(node);
+        continue;
+      }
       const isPureAnchorAfterChip =
         node.data === CARET_ANCHOR_CHAR &&
         node.previousSibling instanceof HTMLElement &&
         node.previousSibling.classList.contains("chip");
       if (!isPureAnchorAfterChip) {
-        toUpdate.push(node);
+        toUpdate.push({ node, anchorIdx });
       }
     }
     if (!toUpdate.length) return;
@@ -2180,21 +2206,16 @@ export function Composer(p: {
     let focusNode = sel?.focusNode ?? null;
     let focusOffset = sel?.focusOffset ?? 0;
     let selAdjusted = false;
-    for (const tn of toUpdate) {
+    for (const { node: tn, anchorIdx } of toUpdate) {
+      caretAnchorNodes.delete(tn);
       const before = tn.data;
-      const next = before.replaceAll(CARET_ANCHOR_CHAR, "");
+      const next = before.slice(0, anchorIdx) + before.slice(anchorIdx + 1);
       if (anchorNode === tn) {
-        const prefix = before.slice(0, anchorOffset);
-        const removedBefore =
-          prefix.length - prefix.replaceAll(CARET_ANCHOR_CHAR, "").length;
-        anchorOffset = Math.max(0, anchorOffset - removedBefore);
+        if (anchorOffset > anchorIdx) anchorOffset -= 1;
         selAdjusted = true;
       }
       if (focusNode === tn) {
-        const prefix = before.slice(0, focusOffset);
-        const removedBefore =
-          prefix.length - prefix.replaceAll(CARET_ANCHOR_CHAR, "").length;
-        focusOffset = Math.max(0, focusOffset - removedBefore);
+        if (focusOffset > anchorIdx) focusOffset -= 1;
         selAdjusted = true;
       }
       if (next.length === 0) {
@@ -2365,11 +2386,13 @@ export function Composer(p: {
     if (
       r.collapsed &&
       r.startContainer.nodeType === Node.TEXT_NODE &&
+      caretAnchorNodes.has(r.startContainer as Text) &&
       (r.startContainer as Text).data === CARET_ANCHOR_CHAR
     ) {
       const prevAnchor = r.startContainer as Text;
       r.setStartAfter(prevAnchor);
       r.collapse(true);
+      caretAnchorNodes.delete(prevAnchor);
       prevAnchor.remove();
     }
     r.deleteContents();
@@ -2381,7 +2404,12 @@ export function Composer(p: {
       (next as Text).data.length > 0
     ) {
       const nextText = next as Text;
-      r.setStart(nextText, nextText.data === CARET_ANCHOR_CHAR ? 1 : 0);
+      r.setStart(
+        nextText,
+        caretAnchorNodes.has(nextText) && nextText.data === CARET_ANCHOR_CHAR
+          ? 1
+          : 0,
+      );
       r.collapse(true);
     } else {
       let anchor: Text;
@@ -2392,6 +2420,7 @@ export function Composer(p: {
         anchor = document.createTextNode(CARET_ANCHOR_CHAR);
         n.after(anchor);
       }
+      caretAnchorNodes.add(anchor);
       r.setStart(anchor, anchor.data.length);
       r.collapse(true);
     }
@@ -5622,13 +5651,16 @@ export function Composer(p: {
           if (e.target !== el) return;
           setComposing(false);
           compositionEndedAt = performance.now();
+          surface?.prepare();
+          stripStaleCaretAnchors();
+          syncContent();
         }}
         onFocus={() => {
           if (!applyingHistory && reverseSearchOpen()) {
             resetReverseSearchState();
           }
         }}
-        onInput={() => {
+        onInput={(e) => {
           dismissedCompletion = null;
           setSuppressSuggest(false);
           if (!applyingHistory) {
@@ -5637,7 +5669,9 @@ export function Composer(p: {
             historyIdx = -1;
             createdRecallStashThisWalk = false;
           }
-          stripStaleCaretAnchors();
+          if (!composing() && !e.isComposing) {
+            stripStaleCaretAnchors();
+          }
           save();
         }}
         onDrop={(e) => void handleDrop(e)}

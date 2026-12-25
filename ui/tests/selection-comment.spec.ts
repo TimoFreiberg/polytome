@@ -39,7 +39,11 @@ function makeSummary() {
 
 async function setupMock(
   page: Page,
-  opts?: { terminalScrollback?: string },
+  opts?: {
+    terminalScrollback?: string;
+    initialPromptDrafts?: Record<string, unknown>;
+    onPutStore?: (req: Record<string, unknown>) => void;
+  },
 ) {
   let terminalAlive = false;
   await page.routeWebSocket("**/api/bridge*", (ws) => {
@@ -57,7 +61,7 @@ async function setupMock(
           hosts: [],
           themes: [],
           client_store: {
-            prompt_drafts: {},
+            prompt_drafts: opts?.initialPromptDrafts ?? {},
             interview_drafts: {},
             view_strips: {},
             workbench_tabs: {},
@@ -120,6 +124,7 @@ async function setupMock(
       } else if (req.type === "session_evidence") {
         data = { session_key: "local:sel", entries: [] };
       } else if (req.type === "put_client_store_entry") {
+        opts?.onPutStore?.(req);
         data = { saved: true };
       } else if (req.type === "terminal_list") {
         data = {
@@ -1388,5 +1393,292 @@ test.describe("FR #12, #13, #14, #26: Selection comment popup & composer scroll"
     });
     expect(domAfterType.before).toBe("");
     expect(domAfterType.after).toBe("follow-up note");
+  });
+
+  test("preserves user-authored U+200B verbatim without a chip, on restore, and immediately after a chip", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    const savedDrafts: Array<{ parts?: unknown[] }> = [];
+    await setupMock(page, {
+      initialPromptDrafts: {
+        "local:sel": { parts: ["a\u200Bb"], images: [] },
+      },
+      onPutStore: (req) => {
+        if (req.namespace === "prompt_drafts" && req.key === "local:sel" && req.value) {
+          savedDrafts.push(req.value as { parts?: unknown[] });
+        }
+      },
+    });
+    await page.goto("/");
+
+    const composer = page.locator("[data-composer]");
+    await expect(composer).toBeVisible();
+
+    // 1. Restored draft containing U+200B without any chip preserves it verbatim.
+    await expect
+      .poll(() => composer.evaluate((el) => el.textContent || ""))
+      .toBe("a\u200Bb");
+
+    // Typing additional text and saving must keep the user-authored U+200B intact.
+    await composer.click();
+    await page.keyboard.press("End");
+    await page.keyboard.type("!");
+    await expect
+      .poll(() => composer.evaluate((el) => el.textContent || ""))
+      .toBe("a\u200Bb!");
+    await expect
+      .poll(() => savedDrafts.at(-1)?.parts)
+      .toEqual(["a\u200Bb!"]);
+
+    // 2. Clear composer, paste a\u200Bb without a chip -> preserved verbatim.
+    await composer.fill("");
+    await composer.evaluate((el) => {
+      (el as HTMLElement).focus();
+      const dt = new DataTransfer();
+      dt.setData("text/plain", "a\u200Bb");
+      el.dispatchEvent(
+        new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        }),
+      );
+    });
+    await expect
+      .poll(() => composer.evaluate((el) => el.textContent || ""))
+      .toBe("a\u200Bb");
+    await expect
+      .poll(() => savedDrafts.at(-1)?.parts)
+      .toEqual(["a\u200Bb"]);
+
+    // 3. Clear composer, add a comment chip, then paste a\u200Bb into the post-chip anchor node.
+    await composer.fill("");
+    await selectParagraphText(page, 0);
+    const pin = page.locator(".pin");
+    await expect(pin).toBeVisible();
+    await pin.getByRole("button", { name: "Comment" }).dblclick();
+    await expect(pin).toHaveCount(0);
+    await expect(composer.locator(".chip")).toHaveCount(1);
+    await expect(composer).toBeFocused();
+
+    await composer.evaluate((el) => {
+      const dt = new DataTransfer();
+      dt.setData("text/plain", "a\u200Bb");
+      el.dispatchEvent(
+        new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        }),
+      );
+    });
+
+    const afterChipText = await composer.evaluate((el) => {
+      const chip = el.querySelector<HTMLElement>(".chip")!;
+      let after = "";
+      for (let n = chip.nextSibling; n; n = n.nextSibling) {
+        after += n.textContent || "";
+      }
+      return after;
+    });
+    expect(afterChipText).toBe("a\u200Bb");
+    await expect
+      .poll(() =>
+        savedDrafts
+          .at(-1)
+          ?.parts?.filter((p) => typeof p === "string" && p !== "\n"),
+      )
+      .toEqual(["a\u200Bb"]);
+  });
+
+  test("defers caret-anchor cleanup and selection restoration during IME composition and cleans up on committed and cancelled compositionend", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await setupMock(page);
+    await page.goto("/");
+
+    const composer = page.locator("[data-composer]");
+    await expect(composer).toBeVisible();
+
+    // Insert a chip so focus and caret sit in the post-chip caret-anchor Text node ("\u200B").
+    await selectParagraphText(page, 0);
+    const pin = page.locator(".pin");
+    await expect(pin).toBeVisible();
+    await pin.getByRole("button", { name: "Comment" }).dblclick();
+    await expect(pin).toHaveCount(0);
+    await expect(composer.locator(".chip")).toHaveCount(1);
+    await expect(composer).toBeFocused();
+
+    // 1. Committed composition inside the post-chip anchor node.
+    const committedResult = await composer.evaluate((el) => {
+      const sel = window.getSelection()!;
+      const anchorNode = sel.anchorNode as Text;
+      if (!anchorNode || anchorNode.nodeType !== Node.TEXT_NODE) {
+        throw new Error("Expected caret in post-chip anchor Text node");
+      }
+      const origSetBaseAndExtent = Selection.prototype.setBaseAndExtent;
+      let setBaseAndExtentDuringCompose = 0;
+      Selection.prototype.setBaseAndExtent = function (...args) {
+        setBaseAndExtentDuringCompose += 1;
+        return origSetBaseAndExtent.apply(this, args);
+      };
+
+      try {
+        el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+        anchorNode.data = "\u200Bにほん";
+        const r = document.createRange();
+        r.setStart(anchorNode, anchorNode.data.length);
+        r.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r);
+        el.dispatchEvent(
+          new InputEvent("input", {
+            bubbles: true,
+            isComposing: true,
+            inputType: "insertCompositionText",
+            data: "にほん",
+          }),
+        );
+
+        const duringCompose = {
+          nodeData: anchorNode.data,
+          setBaseAndExtentCalls: setBaseAndExtentDuringCompose,
+          selAnchorSameNode: sel.anchorNode === anchorNode,
+          selAnchorOffset: sel.anchorOffset,
+        };
+
+        el.dispatchEvent(
+          new CompositionEvent("compositionend", { bubbles: true, data: "にほん" }),
+        );
+
+        const afterEnd = {
+          nodeData: anchorNode.data,
+          selAnchorSameNode: sel.anchorNode === anchorNode,
+          selAnchorOffset: sel.anchorOffset,
+        };
+
+        return { duringCompose, afterEnd };
+      } finally {
+        Selection.prototype.setBaseAndExtent = origSetBaseAndExtent;
+      }
+    });
+
+    expect(committedResult.duringCompose).toEqual({
+      nodeData: "\u200Bにほん",
+      setBaseAndExtentCalls: 0,
+      selAnchorSameNode: true,
+      selAnchorOffset: 4,
+    });
+    expect(committedResult.afterEnd).toEqual({
+      nodeData: "にほん",
+      selAnchorSameNode: true,
+      selAnchorOffset: 3,
+    });
+
+    // 2. Cancelled composition inside a fresh post-chip anchor node (both with chip present and after chip removed).
+    await composer.fill("");
+    await selectParagraphText(page, 0);
+    await expect(pin).toBeVisible();
+    await pin.getByRole("button", { name: "Comment" }).dblclick();
+    await expect(pin).toHaveCount(0);
+    await expect(composer.locator(".chip")).toHaveCount(1);
+    await expect(composer).toBeFocused();
+
+    const cancelledResult = await composer.evaluate((el) => {
+      const sel = window.getSelection()!;
+      const anchorNode = sel.anchorNode as Text;
+      const chip = el.querySelector<HTMLElement>(".chip")!;
+      if (!anchorNode || anchorNode.nodeType !== Node.TEXT_NODE) {
+        throw new Error("Expected caret in post-chip anchor Text node");
+      }
+      const origSetBaseAndExtent = Selection.prototype.setBaseAndExtent;
+      let setBaseAndExtentDuringCompose = 0;
+      Selection.prototype.setBaseAndExtent = function (...args) {
+        setBaseAndExtentDuringCompose += 1;
+        return origSetBaseAndExtent.apply(this, args);
+      };
+
+      try {
+        el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+        anchorNode.data = "\u200Bか";
+        el.dispatchEvent(
+          new InputEvent("input", {
+            bubbles: true,
+            isComposing: true,
+            inputType: "insertCompositionText",
+            data: "か",
+          }),
+        );
+        const midData = anchorNode.data;
+        const midCalls = setBaseAndExtentDuringCompose;
+
+        // Cancel composition: browser reverts preedit back to just the anchor, then fires compositionend.
+        anchorNode.data = "\u200B";
+        el.dispatchEvent(
+          new InputEvent("input", {
+            bubbles: true,
+            isComposing: true,
+            inputType: "insertCompositionText",
+            data: "",
+          }),
+        );
+        el.dispatchEvent(
+          new CompositionEvent("compositionend", { bubbles: true, data: "" }),
+        );
+        const afterCancelWithChip = {
+          anchorConnected: anchorNode.isConnected,
+          anchorData: anchorNode.data,
+          chipStillBeforeAnchor: anchorNode.previousSibling === chip,
+        };
+
+        // Also verify cancelled composition when the anchor becomes orphaned (no preceding chip).
+        el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+        chip.remove();
+        anchorNode.data = "\u200B";
+        el.dispatchEvent(
+          new InputEvent("input", {
+            bubbles: true,
+            isComposing: true,
+            inputType: "insertCompositionText",
+            data: "",
+          }),
+        );
+        el.dispatchEvent(
+          new CompositionEvent("compositionend", { bubbles: true, data: "" }),
+        );
+        const afterCancelOrphaned = {
+          anchorConnected: anchorNode.isConnected,
+          composerText: el.textContent || "",
+        };
+
+        return {
+          midData,
+          midCalls,
+          afterCancelWithChip,
+          afterCancelOrphaned,
+        };
+      } finally {
+        Selection.prototype.setBaseAndExtent = origSetBaseAndExtent;
+      }
+    });
+
+    expect(cancelledResult.midData).toBe("\u200Bか");
+    expect(cancelledResult.midCalls).toBe(0);
+    expect(cancelledResult.afterCancelWithChip).toEqual({
+      anchorConnected: true,
+      anchorData: "\u200B",
+      chipStillBeforeAnchor: true,
+    });
+    expect(cancelledResult.afterCancelOrphaned).toEqual({
+      anchorConnected: false,
+      composerText: "",
+    });
+    await expect(page.locator(".composer-source > .composer-placeholder")).toBeVisible();
   });
 });

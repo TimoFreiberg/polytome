@@ -5791,4 +5791,59 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       client.dispose();
     }
   });
+
+  it("clears stale storePersistenceWarnings when a healthy bootstrap refresh omits store_persistence_warnings", async () => {
+    let onEvent: ((e: BridgeEvent) => void) | undefined;
+    let hooksRef: { onReconnected?: () => void } | undefined;
+    connectMock.mockImplementationOnce((events, _setFail, hooks) => {
+      onEvent = events as (e: BridgeEvent) => void;
+      hooksRef = hooks as { onReconnected?: () => void };
+      return rpcCallMock;
+    });
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          // Intentionally omit store_persistence_warnings (Rust skip_serializing_if = Vec::is_empty).
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      expect(client.storePersistenceWarnings?.()).toEqual([]);
+
+      // Simulate a persistence warning event, followed by a missed clear event during disconnect.
+      onEvent!({
+        type: "store_persistence_warning",
+        affected_data: "client_store",
+        message: "disk full",
+      });
+      expect(client.storePersistenceWarnings?.()).toEqual([
+        { affected_data: "client_store", message: "disk full" },
+      ]);
+
+      // Trigger reconnect bootstrap refresh whose healthy response omits store_persistence_warnings.
+      hooksRef?.onReconnected?.();
+      await vi.waitFor(() => {
+        expect(client.storePersistenceWarnings?.()).toEqual([]);
+      });
+    } finally {
+      client.dispose();
+    }
+  });
 });
