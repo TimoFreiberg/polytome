@@ -1,20 +1,28 @@
-//! Per-host SSH helper lifecycle manager (`HelperManager`).
+//! Per-host SSH helper lifecycle manager (`HelperManager`), remote watch registry, and remote PTY registry.
 //!
 //! Lazily spawns and caches one [`HelperClient`] per SSH `host_id` (e.g. `"ssh:devbox"`),
-//! shared across all sessions on that host. Manages remote file watches (routing events
-//! into `StreamHub`, emitting rescan signals on overflow, and automatically re-arming
-//! watches + emitting rescan on helper reconnect).
+//! shared across all sessions on that host. Manages:
+//! - Remote file watches (H6): routing events into `StreamHub`, emitting rescan signals
+//!   on overflow, and automatically re-arming watches + emitting rescan on helper reconnect.
+//! - Remote integrated terminals (H7): routing `PtyOutput` / `PtyExit` into `StreamHub`
+//!   with synchronized scrollback, closing remote PTYs on session archive, and marking
+//!   prior remote PTYs ended on helper disconnect or reconnect.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
-use pt_bridge::{FsWatchEvent, FsWatchEventKind, FsWatchResponse, SshHostConfig};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use pt_bridge::{
+    FsWatchEvent, FsWatchEventKind, FsWatchResponse, SshHostConfig, TerminalAttachResponse,
+    TerminalInfo,
+};
 use pt_fleet::{FleetError, HostFsError, SshRunner};
 use pt_host::{
     ControlRequest, ControlResponse, HelperClient, HelperClientError, HelperEvent, HelperWireError,
-    ProtocolError, StreamHub, WatcherError, HELPER_PROTOCOL_VERSION,
+    ProtocolError, PtyError, ScrollbackRing, StreamHub, WatcherError, DEFAULT_SCROLLBACK_BYTES,
+    HELPER_PROTOCOL_VERSION,
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
@@ -24,6 +32,7 @@ use uuid::Uuid;
 const HELPER_MISSING_MARKER: &str = "PT-SSH-HELPER-MISSING";
 const RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(5);
+const REMOTE_PTY_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Remote environment metadata returned by the helper's `Hello` handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +101,22 @@ impl HelperConnectError {
         }
     }
 
+    /// Convert a helper connection error into a [`PtyError`].
+    ///
+    /// Missing/outdated/unconfigured helpers degrade cleanly to
+    /// [`PtyError::UnsupportedRemote`] so agentless hosts keep working.
+    pub fn into_pty_error(self) -> PtyError {
+        match self {
+            Self::UnconfiguredHost(host_id)
+            | Self::NotInstalled(host_id)
+            | Self::UnsupportedTransport(host_id)
+            | Self::ProtocolMismatch { host_id, .. } => PtyError::UnsupportedRemote(host_id),
+            Self::Transport { host_id, message } => {
+                PtyError::Io(format!("SSH helper transport error on {host_id}: {message}"))
+            }
+        }
+    }
+
     fn is_permanent(&self) -> bool {
         matches!(
             self,
@@ -102,6 +127,442 @@ impl HelperConnectError {
         )
     }
 }
+
+fn helper_client_error_to_pty(err: HelperClientError, terminal_id: Option<&str>) -> PtyError {
+    match err {
+        HelperClientError::Remote(wire) => match wire {
+            HelperWireError::SessionArchived { message } => PtyError::SessionArchived(message),
+            HelperWireError::PathOutsideRoot { message } => PtyError::PathOutsideRoot(message),
+            HelperWireError::InvalidArgument { message } => PtyError::InvalidArgument(message),
+            HelperWireError::PtyNotFound { message } => PtyError::NotFound(message),
+            HelperWireError::PtyClosed { message } => PtyError::TerminalClosed(message),
+            HelperWireError::Unsupported { message } => PtyError::UnsupportedRemote(message),
+            other => PtyError::Io(other.to_string()),
+        },
+        HelperClientError::Disconnected => match terminal_id {
+            Some(tid) => PtyError::TerminalClosed(tid.to_string()),
+            None => PtyError::Io("SSH helper connection closed".to_string()),
+        },
+        HelperClientError::ProtocolMismatch { expected, actual } => PtyError::UnsupportedRemote(
+            format!("helper protocol mismatch (expected v{expected}, got v{actual})"),
+        ),
+        other => PtyError::Io(other.to_string()),
+    }
+}
+
+// ============================================================================
+// Remote PTY Registry (H7)
+// ============================================================================
+
+struct RemotePtyEntry {
+    terminal_id: String,
+    host_id: String,
+    connection_gen: u64,
+    session_key: String,
+    stream_name: String,
+    cwd: String,
+    created_seq: u64,
+    cols: u16,
+    rows: u16,
+    alive: bool,
+    pid: Option<u32>,
+    terminating: Arc<AtomicBool>,
+    scrollback: ScrollbackRing,
+    registered: bool,
+}
+
+impl RemotePtyEntry {
+    fn info(&self) -> TerminalInfo {
+        TerminalInfo {
+            terminal_id: self.terminal_id.clone(),
+            stream_name: self.stream_name.clone(),
+            cwd: self.cwd.clone(),
+            cols: self.cols,
+            rows: self.rows,
+            alive: self.alive,
+        }
+    }
+
+    fn attach(&self) -> TerminalAttachResponse {
+        let (bytes, scrollback_seq) = self.scrollback.snapshot();
+        TerminalAttachResponse {
+            terminal: self.info(),
+            scrollback_base64: BASE64.encode(&bytes),
+            scrollback_seq,
+        }
+    }
+}
+
+#[derive(Default)]
+struct RemotePtyState {
+    next_seq: u64,
+    terminals: HashMap<String, RemotePtyEntry>,
+    archived_sessions: HashSet<String>,
+}
+
+struct RemotePtyRegistry {
+    streams: StreamHub,
+    state: StdMutex<RemotePtyState>,
+}
+
+impl RemotePtyRegistry {
+    fn new(streams: StreamHub) -> Self {
+        Self {
+            streams,
+            state: StdMutex::new(RemotePtyState::default()),
+        }
+    }
+
+    fn is_session_archived(&self, session_key: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .archived_sessions
+            .contains(session_key)
+    }
+
+    fn register_terminal(
+        &self,
+        host_id: &str,
+        connection_gen: u64,
+        session_key: &str,
+        terminal: TerminalInfo,
+        pid: Option<u32>,
+    ) -> Result<TerminalInfo, PtyError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.archived_sessions.contains(session_key) {
+            return Err(PtyError::SessionArchived(session_key.to_string()));
+        }
+        state.next_seq += 1;
+        let created_seq = state.next_seq;
+        let tid = terminal.terminal_id.clone();
+
+        if let Some(existing) = state.terminals.get_mut(&tid) {
+            // Preserve any early PtyOutput scrollback / PtyExit state that arrived on the
+            // event pump before this registration task was scheduled.
+            existing.host_id = host_id.to_string();
+            existing.connection_gen = connection_gen;
+            existing.session_key = session_key.to_string();
+            existing.stream_name = terminal.stream_name;
+            existing.cwd = terminal.cwd;
+            existing.created_seq = created_seq;
+            existing.cols = terminal.cols;
+            existing.rows = terminal.rows;
+            existing.alive = existing.alive && terminal.alive;
+            existing.pid = pid;
+            existing.registered = true;
+            return Ok(existing.info());
+        }
+
+        let entry = RemotePtyEntry {
+            terminal_id: tid.clone(),
+            host_id: host_id.to_string(),
+            connection_gen,
+            session_key: session_key.to_string(),
+            stream_name: terminal.stream_name,
+            cwd: terminal.cwd,
+            created_seq,
+            cols: terminal.cols,
+            rows: terminal.rows,
+            alive: terminal.alive,
+            pid,
+            terminating: Arc::new(AtomicBool::new(false)),
+            scrollback: ScrollbackRing::new(DEFAULT_SCROLLBACK_BYTES),
+            registered: true,
+        };
+        let info = entry.info();
+        state.terminals.insert(tid, entry);
+        Ok(info)
+    }
+
+    fn on_pty_output(&self, host_id: &str, connection_gen: u64, terminal_id: &str, bytes: &[u8]) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = state
+            .terminals
+            .entry(terminal_id.to_string())
+            .or_insert_with(|| RemotePtyEntry {
+                terminal_id: terminal_id.to_string(),
+                host_id: host_id.to_string(),
+                connection_gen,
+                session_key: String::new(),
+                stream_name: format!("terminal:{terminal_id}"),
+                cwd: String::new(),
+                created_seq: 0,
+                cols: pt_host::pty::DEFAULT_PTY_COLS,
+                rows: pt_host::pty::DEFAULT_PTY_ROWS,
+                alive: true,
+                pid: None,
+                terminating: Arc::new(AtomicBool::new(false)),
+                scrollback: ScrollbackRing::new(DEFAULT_SCROLLBACK_BYTES),
+                registered: false,
+            });
+        if entry.connection_gen != connection_gen {
+            return;
+        }
+        if let Some(stats) =
+            self.streams
+                .push_terminal_bytes(&entry.stream_name, bytes, &entry.terminating)
+        {
+            entry.scrollback.push(bytes, stats.seq);
+        }
+    }
+
+    fn on_pty_exit(
+        &self,
+        host_id: &str,
+        connection_gen: u64,
+        terminal_id: &str,
+        exit_code: Option<i32>,
+    ) {
+        let reason = match exit_code {
+            Some(0) | None => "eof".to_string(),
+            Some(code) => format!("exit:{code}"),
+        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = state
+            .terminals
+            .entry(terminal_id.to_string())
+            .or_insert_with(|| RemotePtyEntry {
+                terminal_id: terminal_id.to_string(),
+                host_id: host_id.to_string(),
+                connection_gen,
+                session_key: String::new(),
+                stream_name: format!("terminal:{terminal_id}"),
+                cwd: String::new(),
+                created_seq: 0,
+                cols: pt_host::pty::DEFAULT_PTY_COLS,
+                rows: pt_host::pty::DEFAULT_PTY_ROWS,
+                alive: false,
+                pid: None,
+                terminating: Arc::new(AtomicBool::new(false)),
+                scrollback: ScrollbackRing::new(DEFAULT_SCROLLBACK_BYTES),
+                registered: false,
+            });
+        if entry.connection_gen != connection_gen {
+            return;
+        }
+        entry.alive = false;
+        self.streams
+            .terminal_eof(&entry.stream_name, reason, &entry.terminating);
+    }
+
+    fn mark_host_disconnected(&self, host_id: &str, max_connection_gen: u64) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for entry in state.terminals.values_mut() {
+            if entry.host_id == host_id && entry.connection_gen <= max_connection_gen && entry.alive
+            {
+                entry.alive = false;
+                self.streams.terminal_eof(
+                    &entry.stream_name,
+                    "helper_disconnected".to_string(),
+                    &entry.terminating,
+                );
+            }
+        }
+    }
+
+    fn has_terminal(&self, terminal_id: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .terminals
+            .get(terminal_id)
+            .is_some_and(|e| e.registered)
+    }
+
+    fn pid(&self, terminal_id: &str) -> Option<u32> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .terminals
+            .get(terminal_id)
+            .and_then(|e| e.pid)
+    }
+
+    fn target_for_io(&self, terminal_id: &str) -> Result<(String, u64), PtyError> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = state
+            .terminals
+            .get(terminal_id)
+            .filter(|e| e.registered)
+            .ok_or_else(|| PtyError::NotFound(terminal_id.to_string()))?;
+        if !entry.alive {
+            return Err(PtyError::TerminalClosed(terminal_id.to_string()));
+        }
+        Ok((entry.host_id.clone(), entry.connection_gen))
+    }
+
+    fn update_size(&self, terminal_id: &str, cols: u16, rows: u16) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = state.terminals.get_mut(terminal_id) {
+            entry.cols = cols;
+            entry.rows = rows;
+        }
+    }
+
+    fn attach(&self, terminal_id: &str) -> Result<TerminalAttachResponse, PtyError> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = state
+            .terminals
+            .get(terminal_id)
+            .filter(|e| e.registered)
+            .ok_or_else(|| PtyError::NotFound(terminal_id.to_string()))?;
+        Ok(entry.attach())
+    }
+
+    fn list(&self, session_key: &str) -> Vec<TerminalInfo> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut entries: Vec<&RemotePtyEntry> = state
+            .terminals
+            .values()
+            .filter(|e| e.registered && e.session_key == session_key)
+            .collect();
+        entries.sort_by_key(|e| e.created_seq);
+        entries.into_iter().map(RemotePtyEntry::info).collect()
+    }
+
+    fn remove_for_close(
+        &self,
+        terminal_id: &str,
+        reason: &str,
+    ) -> Result<(String, u64), PtyError> {
+        let entry = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .terminals
+            .remove(terminal_id)
+            .ok_or_else(|| PtyError::NotFound(terminal_id.to_string()))?;
+        entry.terminating.store(true, Ordering::SeqCst);
+        self.streams
+            .close(&entry.stream_name, Some(reason.to_string()));
+        Ok((entry.host_id, entry.connection_gen))
+    }
+
+    fn fence_archive_session(&self, session_key: &str) -> Vec<FencedRemotePty> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.archived_sessions.insert(session_key.to_string());
+        let ids: Vec<String> = state
+            .terminals
+            .iter()
+            .filter(|(_, e)| e.session_key == session_key)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| state.terminals.remove(&id))
+            .map(|entry| FencedRemotePty {
+                terminal_id: entry.terminal_id,
+                host_id: entry.host_id,
+                connection_gen: entry.connection_gen,
+                stream_name: entry.stream_name,
+                terminating: entry.terminating,
+            })
+            .collect()
+    }
+
+    fn unarchive_session(&self, session_key: &str) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .archived_sessions
+            .remove(session_key);
+    }
+
+    fn close_all_local_streams(&self) -> Vec<FencedRemotePty> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let drained: Vec<RemotePtyEntry> = state.terminals.drain().map(|(_, e)| e).collect();
+        let mut out = Vec::with_capacity(drained.len());
+        for entry in drained {
+            entry.terminating.store(true, Ordering::SeqCst);
+            self.streams
+                .close(&entry.stream_name, Some("shutdown".to_string()));
+            out.push(FencedRemotePty {
+                terminal_id: entry.terminal_id,
+                host_id: entry.host_id,
+                connection_gen: entry.connection_gen,
+                stream_name: entry.stream_name,
+                terminating: entry.terminating,
+            });
+        }
+        out
+    }
+}
+
+struct FencedRemotePty {
+    terminal_id: String,
+    host_id: String,
+    connection_gen: u64,
+    stream_name: String,
+    terminating: Arc<AtomicBool>,
+}
+
+/// Remote terminals captured synchronously when fencing a session for archive,
+/// so async remote `PtyClose` RPCs can run without touching terminals created
+/// after a concurrent restore/unarchive.
+pub(crate) struct ArchivedRemotePtys {
+    helpers: Arc<HelperManager>,
+    streams: StreamHub,
+    entries: Vec<FencedRemotePty>,
+}
+
+impl ArchivedRemotePtys {
+    pub(crate) async fn terminate(self) -> usize {
+        let count = self.entries.len();
+        for entry in self.entries {
+            entry.terminating.store(true, Ordering::SeqCst);
+            self.streams
+                .close(&entry.stream_name, Some("session_archived".to_string()));
+            if let Some(client) = self
+                .helpers
+                .active_client_for_gen(&entry.host_id, entry.connection_gen)
+                .await
+            {
+                let _ = tokio::time::timeout(
+                    REMOTE_PTY_CLOSE_TIMEOUT,
+                    client.request(ControlRequest::PtyClose {
+                        terminal_id: entry.terminal_id,
+                    }),
+                )
+                .await;
+            }
+        }
+        count
+    }
+}
+
+// ============================================================================
+// Per-Host Helper Manager (H4 / H5 / H6 / H7)
+// ============================================================================
 
 #[derive(Default)]
 struct HostHelperSlot {
@@ -128,7 +589,7 @@ struct RemoteWatchRegistry {
 }
 
 /// Per-host registry managing lazy connections to `pt-ssh-helper --stdio`,
-/// event forwarding, and remote watch lifecycle/re-arming across reconnects.
+/// event forwarding, remote watch lifecycle/re-arming across reconnects, and remote PTYs.
 pub(crate) struct HelperManager {
     ssh_runner: Arc<dyn SshRunner>,
     streams: StreamHub,
@@ -136,11 +597,13 @@ pub(crate) struct HelperManager {
     live_clients: StdMutex<HashMap<String, HelperClient>>,
     event_tasks: StdMutex<HashMap<String, JoinHandle<()>>>,
     remote_watches: StdMutex<RemoteWatchRegistry>,
+    remote_ptys: Arc<RemotePtyRegistry>,
     shutting_down: AtomicBool,
 }
 
 impl HelperManager {
     pub(crate) fn new(ssh_runner: Arc<dyn SshRunner>, streams: StreamHub) -> Self {
+        let remote_ptys = Arc::new(RemotePtyRegistry::new(streams.clone()));
         Self {
             ssh_runner,
             streams,
@@ -148,6 +611,7 @@ impl HelperManager {
             live_clients: StdMutex::new(HashMap::new()),
             event_tasks: StdMutex::new(HashMap::new()),
             remote_watches: StdMutex::new(RemoteWatchRegistry::default()),
+            remote_ptys,
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -170,6 +634,20 @@ impl HelperManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(host_id)
             .cloned()
+    }
+
+    async fn active_client_for_gen(
+        &self,
+        host_id: &str,
+        expected_gen: u64,
+    ) -> Option<HelperClient> {
+        let slot_lock = self.slot_for(host_id);
+        let slot = slot_lock.lock().await;
+        if slot.generation == expected_gen {
+            slot.client.as_ref().filter(|c| !c.is_closed()).cloned()
+        } else {
+            None
+        }
     }
 
     async fn connect_fresh(
@@ -259,8 +737,9 @@ impl HelperManager {
         Ok((client, env_info))
     }
 
-    /// Install a newly connected client into `slot`, start its event pump before re-arming
-    /// watches, and re-arm any active remote watches for `host_id` (emitting rescan for each).
+    /// Install a newly connected client into `slot`, mark any prior remote PTYs for
+    /// `host_id` as ended, start its event pump before re-arming watches, and re-arm
+    /// any active remote watches for `host_id` (emitting rescan for each).
     async fn activate_client(
         self: &Arc<Self>,
         host_id: &str,
@@ -269,7 +748,11 @@ impl HelperManager {
         env_info: Option<RemoteHelperEnvInfo>,
         config: Option<SshHostConfig>,
         abort_previous_task: bool,
-    ) {
+    ) -> u64 {
+        if slot.generation > 0 {
+            self.remote_ptys
+                .mark_host_disconnected(host_id, slot.generation);
+        }
         slot.generation = slot.generation.wrapping_add(1);
         let generation = slot.generation;
         slot.manual_disconnect = false;
@@ -284,7 +767,8 @@ impl HelperManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(host_id.to_string(), client.clone());
 
-        // Subscribe to helper events BEFORE re-arming watches so no watch events are missed.
+        // Subscribe to helper events BEFORE re-arming watches or returning the client
+        // so no watch or PTY events are missed.
         let events_rx = client.subscribe_events();
         let closed_rx = client.subscribe_closed();
         let weak = Arc::downgrade(self);
@@ -308,15 +792,16 @@ impl HelperManager {
         }
 
         self.rearm_watches_for_host(host_id, &client).await;
+        generation
     }
 
-    /// Return the active [`HelperClient`] for `host_id`, lazily spawning `pt-ssh-helper`
-    /// over `SshRunner::spawn_exec_stream` if needed.
-    pub(crate) async fn get_or_connect(
+    /// Return the active [`HelperClient`] and its connection generation for `host_id`,
+    /// lazily spawning `pt-ssh-helper` over `SshRunner::spawn_exec_stream` if needed.
+    pub(crate) async fn get_or_connect_with_gen(
         self: &Arc<Self>,
         host_id: &str,
         config: Option<&SshHostConfig>,
-    ) -> Result<HelperClient, HelperConnectError> {
+    ) -> Result<(HelperClient, u64), HelperConnectError> {
         let slot_lock = self.slot_for(host_id);
         let mut slot = slot_lock.lock().await;
 
@@ -324,9 +809,13 @@ impl HelperManager {
             if let Some(cfg) = config {
                 slot.last_config = Some(cfg.clone());
             }
-            return Ok(existing);
+            return Ok((existing, slot.generation));
         }
         if slot.client.is_some() {
+            if slot.generation > 0 {
+                self.remote_ptys
+                    .mark_host_disconnected(host_id, slot.generation);
+            }
             slot.client = None;
             slot.env_info = None;
             self.live_clients
@@ -340,16 +829,29 @@ impl HelperManager {
         };
 
         let (client, env_info) = self.connect_fresh(host_id, cfg).await?;
-        self.activate_client(
-            host_id,
-            &mut slot,
-            client.clone(),
-            Some(env_info),
-            Some(cfg.clone()),
-            true,
-        )
-        .await;
-        Ok(client)
+        let generation = self
+            .activate_client(
+                host_id,
+                &mut slot,
+                client.clone(),
+                Some(env_info),
+                Some(cfg.clone()),
+                true,
+            )
+            .await;
+        Ok((client, generation))
+    }
+
+    /// Return the active [`HelperClient`] for `host_id`, lazily spawning `pt-ssh-helper`
+    /// over `SshRunner::spawn_exec_stream` if needed.
+    pub(crate) async fn get_or_connect(
+        self: &Arc<Self>,
+        host_id: &str,
+        config: Option<&SshHostConfig>,
+    ) -> Result<HelperClient, HelperConnectError> {
+        self.get_or_connect_with_gen(host_id, config)
+            .await
+            .map(|(client, _)| client)
     }
 
     /// Attempt to reconnect a stale slot from the background reconnect loop.
@@ -375,6 +877,10 @@ impl HelperManager {
             if let Some(existing) = slot.client.as_ref() {
                 if !existing.is_closed() {
                     return Ok(true);
+                }
+                if slot.generation > 0 {
+                    self.remote_ptys
+                        .mark_host_disconnected(host_id, slot.generation);
                 }
                 slot.client = None;
                 slot.env_info = None;
@@ -411,7 +917,8 @@ impl HelperManager {
     }
 
     /// Register an already-connected [`HelperClient`] for `host_id` (used after one-click
-    /// install/update in H4 or in tests). Re-arms any active remote watches for `host_id`.
+    /// install/update in H4 or in tests). Re-arms any active remote watches for `host_id`
+    /// and marks any prior remote PTYs as ended.
     #[allow(dead_code)]
     pub(crate) async fn register_client(
         self: &Arc<Self>,
@@ -425,11 +932,13 @@ impl HelperManager {
             .await;
     }
 
-    /// Close and clear any cached helper connection for `host_id`.
+    /// Close and clear any cached helper connection for `host_id`, marking all prior
+    /// remote PTYs for that host as ended and clearing remote watch IDs.
     #[allow(dead_code)]
     pub(crate) async fn disconnect(&self, host_id: &str) {
         let slot_lock = self.slot_for(host_id);
         let mut slot = slot_lock.lock().await;
+        let prev_gen = slot.generation;
         slot.manual_disconnect = true;
         slot.generation = slot.generation.wrapping_add(1);
         if let Some(client) = slot.client.take() {
@@ -449,12 +958,16 @@ impl HelperManager {
             handle.abort();
         }
         self.clear_remote_watch_ids(host_id);
+        if prev_gen > 0 {
+            self.remote_ptys.mark_host_disconnected(host_id, prev_gen);
+        }
     }
 
-    /// Synchronously tear down all helper connections, background event tasks, and
-    /// remote watch streams (called from `Core::drop`).
+    /// Synchronously tear down all helper connections, background event tasks, remote
+    /// watch streams, and remote PTY streams (called from `Core::drop`).
     pub(crate) fn shutdown_all(&self) {
         self.shutting_down.store(true, Ordering::Release);
+        let _ = self.remote_ptys.close_all_local_streams();
 
         let streams_to_close: Vec<String> = {
             let mut reg = self
@@ -494,9 +1007,236 @@ impl HelperManager {
         }
     }
 
-    // ------------------------------------------------------------------------
+    // ========================================================================
+    // Remote Integrated Terminal (PTY) Operations (H7)
+    // ========================================================================
+
+    pub(crate) async fn pty_create(
+        self: &Arc<Self>,
+        host_id: &str,
+        config: Option<&SshHostConfig>,
+        session_key: &str,
+        project_root: &str,
+        cwd: Option<&str>,
+        cols: Option<u16>,
+        rows: Option<u16>,
+    ) -> Result<TerminalInfo, PtyError> {
+        if self.remote_ptys.is_session_archived(session_key) {
+            return Err(PtyError::SessionArchived(session_key.to_string()));
+        }
+        let (client, conn_gen) = self
+            .get_or_connect_with_gen(host_id, config)
+            .await
+            .map_err(HelperConnectError::into_pty_error)?;
+
+        let resp = client
+            .request(ControlRequest::PtySpawn {
+                session_key: session_key.to_string(),
+                project_root: project_root.to_string(),
+                cwd: cwd.map(str::to_string),
+                cols,
+                rows,
+            })
+            .await
+            .map_err(|err| helper_client_error_to_pty(err, None))?;
+
+        let (terminal, pid): (TerminalInfo, Option<u32>) = match resp {
+            ControlResponse::PtySpawned { terminal, pid } => (terminal.into(), pid),
+            _ => {
+                return Err(PtyError::Io(
+                    "unexpected helper response to PtySpawn".to_string(),
+                ));
+            }
+        };
+
+        let tid = terminal.terminal_id.clone();
+        match self
+            .remote_ptys
+            .register_terminal(host_id, conn_gen, session_key, terminal, pid)
+        {
+            Ok(info) => Ok(info),
+            Err(err) => {
+                // Session was archived concurrently while PtySpawn was in flight: close on helper.
+                let _ = tokio::time::timeout(
+                    REMOTE_PTY_CLOSE_TIMEOUT,
+                    client.request(ControlRequest::PtyClose { terminal_id: tid }),
+                )
+                .await;
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn has_remote_pty(&self, terminal_id: &str) -> bool {
+        self.remote_ptys.has_terminal(terminal_id)
+    }
+
+    pub(crate) fn remote_pty_pid(&self, terminal_id: &str) -> Option<u32> {
+        self.remote_ptys.pid(terminal_id)
+    }
+
+    pub(crate) fn remote_pty_list(&self, session_key: &str) -> Vec<TerminalInfo> {
+        self.remote_ptys.list(session_key)
+    }
+
+    pub(crate) fn remote_pty_attach(
+        &self,
+        terminal_id: &str,
+    ) -> Result<TerminalAttachResponse, PtyError> {
+        self.remote_ptys.attach(terminal_id)
+    }
+
+    pub(crate) async fn remote_pty_write(
+        &self,
+        terminal_id: &str,
+        data_base64: String,
+    ) -> Result<(), PtyError> {
+        let (host_id, conn_gen) = self.remote_ptys.target_for_io(terminal_id)?;
+        let Some(client) = self.active_client_for_gen(&host_id, conn_gen).await else {
+            self.remote_ptys.mark_host_disconnected(&host_id, conn_gen);
+            return Err(PtyError::TerminalClosed(terminal_id.to_string()));
+        };
+        let resp = client
+            .request(ControlRequest::PtyWrite {
+                terminal_id: terminal_id.to_string(),
+                data_base64,
+            })
+            .await
+            .map_err(|err| {
+                if matches!(err, HelperClientError::Disconnected) {
+                    self.remote_ptys.mark_host_disconnected(&host_id, conn_gen);
+                }
+                helper_client_error_to_pty(err, Some(terminal_id))
+            })?;
+        match resp {
+            ControlResponse::Ok => Ok(()),
+            _ => Err(PtyError::Io(
+                "unexpected helper response to PtyWrite".to_string(),
+            )),
+        }
+    }
+
+    pub(crate) async fn remote_pty_resize(
+        &self,
+        terminal_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), PtyError> {
+        if cols == 0 || rows == 0 {
+            return Err(PtyError::InvalidArgument(
+                "cols and rows must be > 0".to_string(),
+            ));
+        }
+        let (host_id, conn_gen) = self.remote_ptys.target_for_io(terminal_id)?;
+        let Some(client) = self.active_client_for_gen(&host_id, conn_gen).await else {
+            self.remote_ptys.mark_host_disconnected(&host_id, conn_gen);
+            return Err(PtyError::TerminalClosed(terminal_id.to_string()));
+        };
+        let resp = client
+            .request(ControlRequest::PtyResize {
+                terminal_id: terminal_id.to_string(),
+                cols,
+                rows,
+            })
+            .await
+            .map_err(|err| {
+                if matches!(err, HelperClientError::Disconnected) {
+                    self.remote_ptys.mark_host_disconnected(&host_id, conn_gen);
+                }
+                helper_client_error_to_pty(err, Some(terminal_id))
+            })?;
+        match resp {
+            ControlResponse::Ok => {
+                self.remote_ptys.update_size(terminal_id, cols, rows);
+                Ok(())
+            }
+            _ => Err(PtyError::Io(
+                "unexpected helper response to PtyResize".to_string(),
+            )),
+        }
+    }
+
+    pub(crate) async fn remote_pty_close(&self, terminal_id: &str) -> Result<(), PtyError> {
+        let (host_id, conn_gen) = self.remote_ptys.remove_for_close(terminal_id, "closed")?;
+        if let Some(client) = self.active_client_for_gen(&host_id, conn_gen).await {
+            let res = tokio::time::timeout(
+                REMOTE_PTY_CLOSE_TIMEOUT,
+                client.request(ControlRequest::PtyClose {
+                    terminal_id: terminal_id.to_string(),
+                }),
+            )
+            .await;
+            if let Ok(Err(err)) = res {
+                match err {
+                    HelperClientError::Disconnected
+                    | HelperClientError::Remote(HelperWireError::PtyNotFound { .. })
+                    | HelperClientError::Remote(HelperWireError::PtyClosed { .. }) => {}
+                    other => return Err(helper_client_error_to_pty(other, Some(terminal_id))),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fence_archive_session(
+        self: &Arc<Self>,
+        session_key: &str,
+    ) -> ArchivedRemotePtys {
+        let entries = self.remote_ptys.fence_archive_session(session_key);
+        ArchivedRemotePtys {
+            helpers: Arc::clone(self),
+            streams: self.streams.clone(),
+            entries,
+        }
+    }
+
+    pub(crate) fn unarchive_session(&self, session_key: &str) {
+        self.remote_ptys.unarchive_session(session_key);
+    }
+
+    pub(crate) fn close_all_remote_ptys(&self) -> usize {
+        let closed = self.remote_ptys.close_all_local_streams();
+        let count = closed.len();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let slots: Vec<Arc<AsyncMutex<HostHelperSlot>>> = self
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .values()
+                .cloned()
+                .collect();
+            for entry in closed {
+                let slots_clone = slots.clone();
+                handle.spawn(async move {
+                    for slot_lock in slots_clone {
+                        let client = {
+                            let slot = slot_lock.lock().await;
+                            if slot.generation == entry.connection_gen {
+                                slot.client.as_ref().filter(|c| !c.is_closed()).cloned()
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(client) = client {
+                            let _ = tokio::time::timeout(
+                                REMOTE_PTY_CLOSE_TIMEOUT,
+                                client.request(ControlRequest::PtyClose {
+                                    terminal_id: entry.terminal_id.clone(),
+                                }),
+                            )
+                            .await;
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+        count
+    }
+
+    // ========================================================================
     // Remote File Watching (H6)
-    // ------------------------------------------------------------------------
+    // ========================================================================
 
     /// Start a remote filesystem watch on `host_id` through its SSH helper,
     /// returning a stable local `watch_id` and `stream_name` backed by `StreamHub`.
@@ -535,8 +1275,10 @@ impl HelperManager {
                 .remote_watches
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            reg.by_remote_id
-                .insert((host_id.to_string(), remote_resp.watch_id.clone()), watch_id.clone());
+            reg.by_remote_id.insert(
+                (host_id.to_string(), remote_resp.watch_id.clone()),
+                watch_id.clone(),
+            );
             reg.by_local_id.insert(
                 watch_id.clone(),
                 RemoteWatchEntry {
@@ -823,8 +1565,10 @@ impl HelperManager {
                     if let Some(prev_rid) = entry.remote_watch_id.replace(resp.watch_id.clone()) {
                         reg.by_remote_id.remove(&(host_id.to_string(), prev_rid));
                     }
-                    reg.by_remote_id
-                        .insert((host_id.to_string(), resp.watch_id.clone()), local_id.clone());
+                    reg.by_remote_id.insert(
+                        (host_id.to_string(), resp.watch_id.clone()),
+                        local_id.clone(),
+                    );
                     if entry.paths != paths {
                         PostRearm::SyncPaths(entry.paths.clone())
                     } else {
@@ -896,6 +1640,31 @@ async fn run_host_event_pump(
                             manager.push_rescan(&stream_name);
                         }
                     }
+                    HelperEvent::PtyOutput {
+                        terminal_id,
+                        data_base64,
+                        ..
+                    } => {
+                        if let Ok(bytes) = BASE64.decode(&data_base64) {
+                            manager.remote_ptys.on_pty_output(
+                                &host_id,
+                                generation,
+                                &terminal_id,
+                                &bytes,
+                            );
+                        }
+                    }
+                    HelperEvent::PtyExit {
+                        terminal_id,
+                        exit_code,
+                    } => {
+                        manager.remote_ptys.on_pty_exit(
+                            &host_id,
+                            generation,
+                            &terminal_id,
+                            exit_code,
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -911,11 +1680,13 @@ async fn run_host_event_pump(
         }
     }
 
-    // Helper client disconnected: clear remote watch IDs and reconnect with backoff if
-    // this host still has active watches and was not manually disconnected.
+    // Helper client disconnected: mark prior remote PTYs ended, clear remote watch IDs,
+    // and reconnect with backoff if this host still has active watches and was not manually
+    // disconnected.
     let Some(manager) = weak.upgrade() else {
         return;
     };
+    manager.remote_ptys.mark_host_disconnected(&host_id, generation);
     if manager.shutting_down.load(Ordering::Acquire) {
         return;
     }

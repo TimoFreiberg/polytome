@@ -9,6 +9,7 @@ name = "pt-ssh-helper"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
 pt-bridge = { path = "../pt-bridge" }
 pt-fleet = { path = "../pt-fleet" }
 pt-host = { path = "../pt-host" }

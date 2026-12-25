@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use pt_bridge::{FsWatchEvent, StreamFrame};
 use pt_fleet::{home_dir, resolve_polytoken_config_root, HostFs, LocalHostFs};
 use pt_host::{
@@ -133,6 +134,7 @@ struct RequestOutcome {
     pty_cleanup: Option<PtyCleanupGuard>,
     watch_cleanup: Option<WatchCleanupGuard>,
     watch_forwarder: Option<PendingWatchForwarder>,
+    pty_stream: Option<(String, StreamSubscription)>,
 }
 
 impl RequestOutcome {
@@ -142,6 +144,7 @@ impl RequestOutcome {
             pty_cleanup: None,
             watch_cleanup: None,
             watch_forwarder: None,
+            pty_stream: None,
         }
     }
 
@@ -160,6 +163,7 @@ struct ServerState {
     in_flight: Mutex<HashMap<u64, InFlightTask>>,
     inbound_streams: Mutex<HashMap<u64, mpsc::Sender<InboundStreamEvent>>>,
     streams: StreamHub,
+    pty_forwarders: Mutex<HashMap<String, JoinHandle<()>>>,
     pty_manager: Arc<PtyManager>,
     fs_watchers: Arc<FsWatcherManager>,
     watch_forwarders: Mutex<HashMap<String, JoinHandle<()>>>,
@@ -175,9 +179,58 @@ impl ServerState {
             in_flight: Mutex::new(HashMap::new()),
             inbound_streams: Mutex::new(HashMap::new()),
             streams,
+            pty_forwarders: Mutex::new(HashMap::new()),
             pty_manager,
             fs_watchers,
             watch_forwarders: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn spawn_pty_forwarder(self: &Arc<Self>, terminal_id: String, mut sub: StreamSubscription) {
+        let state = Arc::clone(self);
+        let writer = self.writer.clone();
+        let tid = terminal_id.clone();
+        let handle = tokio::spawn(async move {
+            while let Some(frame) = sub.recv().await {
+                match frame {
+                    StreamFrame::Bytes { seq, data_base64 } => {
+                        let event = HelperEvent::PtyOutput {
+                            terminal_id: tid.clone(),
+                            seq,
+                            data_base64,
+                        };
+                        if let Ok(wire_frame) = Frame::json(FrameKind::Event, 0, &event) {
+                            if writer.send_high(wire_frame).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    StreamFrame::Closed { reason, .. } => {
+                        let event = HelperEvent::PtyExit {
+                            terminal_id: tid.clone(),
+                            exit_code: parse_exit_code_from_reason(reason.as_deref()),
+                        };
+                        if let Ok(wire_frame) = Frame::json(FrameKind::Event, 0, &event) {
+                            let _ = writer.send_high(wire_frame).await;
+                        }
+                        break;
+                    }
+                    StreamFrame::Overflow { .. } | StreamFrame::Json { .. } => {}
+                }
+            }
+            state
+                .pty_forwarders
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&tid);
+        });
+        let prev = self
+            .pty_forwarders
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(terminal_id, handle);
+        if let Some(prev) = prev {
+            prev.abort();
         }
     }
 
@@ -263,21 +316,41 @@ impl ServerState {
         for (_, tx) in streams {
             let _ = tx.try_send(InboundStreamEvent::Cancelled);
         }
-        let forwarders = {
+        let watch_forwarders = {
             let mut guard = self
                 .watch_forwarders
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             std::mem::take(&mut *guard)
         };
-        for (_, handle) in forwarders {
+        for (_, handle) in watch_forwarders {
             handle.abort();
         }
         // Drop all active OS watches and join their debounce threads before exiting.
         let _ = self.fs_watchers.stop_all();
+        let pty_forwarders = {
+            let mut guard = self
+                .pty_forwarders
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for (_, handle) in pty_forwarders {
+            handle.abort();
+        }
         // Kill and reap all spawned PTYs before exiting.
         let _ = self.pty_manager.close_all();
         self.writer.mark_closed();
+    }
+}
+
+fn parse_exit_code_from_reason(reason: Option<&str>) -> Option<i32> {
+    match reason {
+        Some("eof") => Some(0),
+        Some(other) => other
+            .strip_prefix("exit:")
+            .and_then(|code| code.trim().parse::<i32>().ok()),
+        None => None,
     }
 }
 
@@ -466,10 +539,14 @@ async fn handle_inbound_frame(state: &Arc<ServerState>, frame: Frame) {
                             let watch_forwarder = outcome.watch_forwarder.take();
                             send_control_response(&state_clone.writer, req_id, &outcome.response)
                                 .await;
-                            // Spawn watch event forwarding strictly after ControlResponse::FsWatch
-                            // is queued on the high-priority writer so no watch events precede it.
+                            // Spawn watch and PTY event forwarding strictly after the control
+                            // response is queued on the FIFO high-priority writer so events
+                            // always follow the start/spawn reply.
                             if let Some(pending) = watch_forwarder {
                                 state_clone.spawn_watch_forwarder(pending);
+                            }
+                            if let Some((terminal_id, sub)) = outcome.pty_stream {
+                                state_clone.spawn_pty_forwarder(terminal_id, sub);
                             }
                         }
                         Err(err) => send_control_error(&state_clone.writer, req_id, err).await,
@@ -830,6 +907,7 @@ async fn dispatch_request(
                 pty_cleanup: None,
                 watch_cleanup: Some(watch_cleanup),
                 watch_forwarder: Some(PendingWatchForwarder { watch_id, sub }),
+                pty_stream: None,
             })
         }
         ControlRequest::FsWatchUpdate { watch_id, paths } => {
@@ -861,27 +939,35 @@ async fn dispatch_request(
         } => {
             let pty_manager = Arc::clone(&state.pty_manager);
             let root = PathBuf::from(project_root);
-            let (terminal, pid, pty_cleanup) = tokio::task::spawn_blocking(move || {
+            let (terminal, pid, pty_cleanup, sub) = tokio::task::spawn_blocking(move || {
                 if cancel_flag.load(Ordering::Acquire) {
                     return Err(HelperWireError::Cancelled {
                         message: "PtySpawn cancelled before creation".to_string(),
                     });
                 }
-                let info = pty_manager.create(&session_key, &root, cwd.as_deref(), cols, rows)?;
+                let (info, sub) = pty_manager.create_with_subscription(
+                    &session_key,
+                    &root,
+                    cwd.as_deref(),
+                    cols,
+                    rows,
+                )?;
                 let pid = pty_manager.pid(&info.terminal_id);
-                let cleanup = PtyCleanupGuard::new(Arc::clone(&pty_manager), info.terminal_id.clone());
+                let cleanup =
+                    PtyCleanupGuard::new(Arc::clone(&pty_manager), info.terminal_id.clone());
                 if cancel_flag.load(Ordering::Acquire) {
                     cleanup.close_now();
                     return Err(HelperWireError::Cancelled {
                         message: "PtySpawn cancelled during creation".to_string(),
                     });
                 }
-                Ok::<_, HelperWireError>((info, pid, cleanup))
+                Ok::<_, HelperWireError>((info, pid, cleanup, sub))
             })
             .await
             .map_err(|err| HelperWireError::Internal {
                 message: err.to_string(),
             })??;
+            let terminal_id = terminal.terminal_id.clone();
             Ok(RequestOutcome {
                 response: ControlResponse::PtySpawned {
                     terminal: terminal.into(),
@@ -890,7 +976,49 @@ async fn dispatch_request(
                 pty_cleanup: Some(pty_cleanup),
                 watch_cleanup: None,
                 watch_forwarder: None,
+                pty_stream: Some((terminal_id, sub)),
             })
+        }
+        ControlRequest::PtyAttach { terminal_id } => {
+            let pty_manager = Arc::clone(&state.pty_manager);
+            let attached = tokio::task::spawn_blocking(move || pty_manager.attach(&terminal_id))
+                .await
+                .map_err(|err| HelperWireError::Internal {
+                    message: err.to_string(),
+                })??;
+            Ok(RequestOutcome::ok(ControlResponse::PtyAttach(
+                attached.into(),
+            )))
+        }
+        ControlRequest::PtyWrite {
+            terminal_id,
+            data_base64,
+        } => {
+            let bytes = BASE64
+                .decode(&data_base64)
+                .map_err(|err| HelperWireError::InvalidArgument {
+                    message: format!("invalid base64: {err}"),
+                })?;
+            let pty_manager = Arc::clone(&state.pty_manager);
+            tokio::task::spawn_blocking(move || pty_manager.write(&terminal_id, &bytes))
+                .await
+                .map_err(|err| HelperWireError::Internal {
+                    message: err.to_string(),
+                })??;
+            Ok(RequestOutcome::ok(ControlResponse::Ok))
+        }
+        ControlRequest::PtyResize {
+            terminal_id,
+            cols,
+            rows,
+        } => {
+            let pty_manager = Arc::clone(&state.pty_manager);
+            tokio::task::spawn_blocking(move || pty_manager.resize(&terminal_id, cols, rows))
+                .await
+                .map_err(|err| HelperWireError::Internal {
+                    message: err.to_string(),
+                })??;
+            Ok(RequestOutcome::ok(ControlResponse::Ok))
         }
         ControlRequest::PtyClose { terminal_id } => {
             let pty_manager = Arc::clone(&state.pty_manager);

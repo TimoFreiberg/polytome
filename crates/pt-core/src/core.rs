@@ -441,6 +441,7 @@ impl Drop for Core {
             subscriptions.abort_all();
         }
         self.inner.pty.close_all();
+        self.inner.helpers.close_all_remote_ptys();
         self.inner.watcher.stop_all();
         self.inner.helpers.shutdown_all();
         self.inner.release_sleep_inhibitor();
@@ -747,11 +748,14 @@ impl Core {
     }
 
     pub fn close_all_terminals(&self) -> usize {
-        self.inner.pty.close_all()
+        self.inner.pty.close_all() + self.inner.helpers.close_all_remote_ptys()
     }
 
     pub fn terminal_pid(&self, terminal_id: &str) -> Option<u32> {
-        self.inner.pty.pid(terminal_id)
+        self.inner
+            .pty
+            .pid(terminal_id)
+            .or_else(|| self.inner.helpers.remote_pty_pid(terminal_id))
     }
 
     pub fn set_terminal_env_overrides(&self, overrides: Vec<(String, String)>) {
@@ -3122,7 +3126,7 @@ async fn resolve_terminal_target(
     session_key: &str,
     host_id: Option<&str>,
     project_root: Option<&str>,
-) -> Result<PathBuf, RpcError> {
+) -> Result<(String, String), RpcError> {
     let (existing, is_archived_in_fleet) = {
         let fleet = inner.fleet.lock().await;
         let existing = fleet
@@ -3166,19 +3170,17 @@ async fn resolve_terminal_target(
                 }
             })
             .ok_or_else(|| rpc_error("session_not_found", format!("unknown session: {session_key}")))?;
-        if host != "local" {
-            return Err(pty_error_to_rpc(PtyError::UnsupportedRemote(host)));
-        }
         let root = project_root
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| rpc_error("session_not_found", format!("unknown session: {session_key}")))?;
         (host, root.to_string())
     };
-    if host != "local" {
-        return Err(pty_error_to_rpc(PtyError::UnsupportedRemote(host)));
+    if host == "local" {
+        Ok((host, expand_tilde_local(&raw_root).to_string_lossy().into_owned()))
+    } else {
+        Ok((host, raw_root))
     }
-    Ok(expand_tilde_local(&raw_root))
 }
 
 fn ok_envelope(data: Value) -> Value {
@@ -5451,6 +5453,7 @@ async fn commit_scope_and_collect_polls(
             }
             fleet.purge_archived_recent_for_key(&key);
             inner.pty.unarchive_session(&key);
+            inner.helpers.unarchive_session(&key);
             re_admitting_archived = true;
         } else if fleet.archived_recent.iter().any(|e| e.session_key == key) {
             continue;
@@ -10083,20 +10086,41 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             cols,
             rows,
         } => {
-            let root = resolve_terminal_target(
+            let (host, root) = resolve_terminal_target(
                 inner,
                 &session_key,
                 host_id.as_deref(),
                 project_root.as_deref(),
             )
             .await?;
-            let pty = Arc::clone(&inner.pty);
-            let info = tokio::task::spawn_blocking(move || {
-                pty.create(&session_key, &root, cwd.as_deref(), cols, rows)
-            })
-            .await
-            .map_err(|err| rpc_error("io_error", format!("terminal create task failed: {err}")))?
-            .map_err(pty_error_to_rpc)?;
+            let info = if host == "local" {
+                let pty = Arc::clone(&inner.pty);
+                let root_path = PathBuf::from(root);
+                tokio::task::spawn_blocking(move || {
+                    pty.create(&session_key, &root_path, cwd.as_deref(), cols, rows)
+                })
+                .await
+                .map_err(|err| rpc_error("io_error", format!("terminal create task failed: {err}")))?
+                .map_err(pty_error_to_rpc)?
+            } else {
+                let config = match host.strip_prefix("ssh:") {
+                    Some(alias) => ssh_config_opt(inner, alias).await,
+                    None => None,
+                };
+                inner
+                    .helpers
+                    .pty_create(
+                        &host,
+                        config.as_ref(),
+                        &session_key,
+                        &root,
+                        cwd.as_deref(),
+                        cols,
+                        rows,
+                    )
+                    .await
+                    .map_err(pty_error_to_rpc)?
+            };
             encode(info)
         }
         BridgeRequest::TerminalWrite {
@@ -10116,11 +10140,22 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     ));
                 }
             };
-            let pty = Arc::clone(&inner.pty);
-            tokio::task::spawn_blocking(move || pty.write(&terminal_id, &bytes))
-                .await
-                .map_err(|err| rpc_error("io_error", format!("terminal write task failed: {err}")))?
-                .map_err(pty_error_to_rpc)?;
+            if inner.helpers.has_remote_pty(&terminal_id) {
+                let encoded = BASE64.encode(&bytes);
+                inner
+                    .helpers
+                    .remote_pty_write(&terminal_id, encoded)
+                    .await
+                    .map_err(pty_error_to_rpc)?;
+            } else {
+                let pty = Arc::clone(&inner.pty);
+                tokio::task::spawn_blocking(move || pty.write(&terminal_id, &bytes))
+                    .await
+                    .map_err(|err| {
+                        rpc_error("io_error", format!("terminal write task failed: {err}"))
+                    })?
+                    .map_err(pty_error_to_rpc)?;
+            }
             encode(AckResponse::default())
         }
         BridgeRequest::TerminalResize {
@@ -10128,31 +10163,61 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             cols,
             rows,
         } => {
-            let pty = Arc::clone(&inner.pty);
-            tokio::task::spawn_blocking(move || pty.resize(&terminal_id, cols, rows))
-                .await
-                .map_err(|err| rpc_error("io_error", format!("terminal resize task failed: {err}")))?
-                .map_err(pty_error_to_rpc)?;
+            if inner.helpers.has_remote_pty(&terminal_id) {
+                inner
+                    .helpers
+                    .remote_pty_resize(&terminal_id, cols, rows)
+                    .await
+                    .map_err(pty_error_to_rpc)?;
+            } else {
+                let pty = Arc::clone(&inner.pty);
+                tokio::task::spawn_blocking(move || pty.resize(&terminal_id, cols, rows))
+                    .await
+                    .map_err(|err| {
+                        rpc_error("io_error", format!("terminal resize task failed: {err}"))
+                    })?
+                    .map_err(pty_error_to_rpc)?;
+            }
             encode(AckResponse::default())
         }
         BridgeRequest::TerminalClose { terminal_id } => {
-            let pty = Arc::clone(&inner.pty);
-            tokio::task::spawn_blocking(move || pty.close(&terminal_id))
-                .await
-                .map_err(|err| rpc_error("io_error", format!("terminal close task failed: {err}")))?
-                .map_err(pty_error_to_rpc)?;
+            if inner.helpers.has_remote_pty(&terminal_id) {
+                inner
+                    .helpers
+                    .remote_pty_close(&terminal_id)
+                    .await
+                    .map_err(pty_error_to_rpc)?;
+            } else {
+                let pty = Arc::clone(&inner.pty);
+                tokio::task::spawn_blocking(move || pty.close(&terminal_id))
+                    .await
+                    .map_err(|err| {
+                        rpc_error("io_error", format!("terminal close task failed: {err}"))
+                    })?
+                    .map_err(pty_error_to_rpc)?;
+            }
             encode(AckResponse::default())
         }
         BridgeRequest::TerminalList { session_key } => {
-            let terminals = inner.pty.list(&session_key);
+            let mut terminals = inner.pty.list(&session_key);
+            terminals.extend(inner.helpers.remote_pty_list(&session_key));
             encode(TerminalListResponse { terminals })
         }
         BridgeRequest::TerminalAttach { terminal_id } => {
-            let pty = Arc::clone(&inner.pty);
-            let attached = tokio::task::spawn_blocking(move || pty.attach(&terminal_id))
-                .await
-                .map_err(|err| rpc_error("io_error", format!("terminal attach task failed: {err}")))?
-                .map_err(pty_error_to_rpc)?;
+            let attached = if inner.helpers.has_remote_pty(&terminal_id) {
+                inner
+                    .helpers
+                    .remote_pty_attach(&terminal_id)
+                    .map_err(pty_error_to_rpc)?
+            } else {
+                let pty = Arc::clone(&inner.pty);
+                tokio::task::spawn_blocking(move || pty.attach(&terminal_id))
+                    .await
+                    .map_err(|err| {
+                        rpc_error("io_error", format!("terminal attach task failed: {err}"))
+                    })?
+                    .map_err(pty_error_to_rpc)?
+            };
             encode(attached)
         }
         BridgeRequest::SessionEvidence { session_key } => {
@@ -10696,6 +10761,7 @@ async fn register_session(
         fleet.stopping_sessions.remove(&key);
         fleet.purge_archived_recent_for_key(&key);
         inner.pty.unarchive_session(&key);
+        inner.helpers.unarchive_session(&key);
         let invalidated = fleet.upsert_session_checking_identity(key.clone(), runtime, false);
         let actions = invalidated
             .map(|inv| claim_reconcile_actions(inner, &fleet, vec![inv]))
@@ -11052,6 +11118,7 @@ fn spawn_archive_terminate(
                 let key = restored.summary.session_key.clone();
                 fleet.insert_session(key.clone(), restored);
                 inner.pty.unarchive_session(&key);
+                inner.helpers.unarchive_session(&key);
                 drop(fleet);
                 resolution_guard.resolve();
                 inner.emit_sessions_updated().await;
@@ -11183,7 +11250,7 @@ async fn archive_session(
     };
 
     if !daemon_present {
-        let (response, persist_result, archived_ptys) = {
+        let (response, persist_result, archived_ptys, archived_remote_ptys) = {
             let mut fleet = inner.fleet.lock().await;
             if fleet.session_identity(session_key).as_ref() != Some(&captured_identity) {
                 return Err(RpcError {
@@ -11204,6 +11271,7 @@ async fn archive_session(
                 false,
             );
             let archived_ptys = inner.pty.fence_archive_session(session_key);
+            let archived_remote_ptys = inner.helpers.fence_archive_session(session_key);
             let persist_res = inner
                 .membership
                 .lock()
@@ -11217,6 +11285,7 @@ async fn archive_session(
                 },
                 persist_res,
                 archived_ptys,
+                archived_remote_ptys,
             )
         };
         stop_subscription(inner, session_key);
@@ -11237,6 +11306,7 @@ async fn archive_session(
                 }
             }
             let _ = tokio::task::spawn_blocking(move || archived_ptys.terminate()).await;
+            let _ = archived_remote_ptys.terminate().await;
             let inner_search = Arc::clone(&inner_task);
             let key_search = key_task.clone();
             tokio::spawn(async move {
@@ -11263,7 +11333,7 @@ async fn archive_session(
         return Ok(response);
     }
 
-    let (response, archived_ptys) = {
+    let (response, archived_ptys, archived_remote_ptys) = {
         let mut fleet = inner.fleet.lock().await;
         if fleet.session_identity(session_key).as_ref() != Some(&captured_identity) {
             return Err(RpcError {
@@ -11284,6 +11354,7 @@ async fn archive_session(
             true,
         );
         let archived_ptys = inner.pty.fence_archive_session(session_key);
+        let archived_remote_ptys = inner.helpers.fence_archive_session(session_key);
         (
             ArchiveSessionResponse::Accepted {
                 archived,
@@ -11291,6 +11362,7 @@ async fn archive_session(
                 archived_recent: fleet.archived_recent.clone(),
             },
             archived_ptys,
+            archived_remote_ptys,
         )
     };
     stop_subscription(inner, session_key);
@@ -11311,6 +11383,7 @@ async fn archive_session(
             }
         }
         let _ = tokio::task::spawn_blocking(move || archived_ptys.terminate()).await;
+        let _ = archived_remote_ptys.terminate().await;
         let still_owned = {
             let fleet = inner_task.fleet.lock().await;
             fleet.stopping_owned_by(&key_task, &undo_token)
@@ -11444,6 +11517,7 @@ async fn undo_archive_session(
                         })
                         .unwrap_or_default();
                     inner.pty.unarchive_session(&key);
+                    inner.helpers.unarchive_session(&key);
                     let persist_res = inner
                         .membership
                         .lock()
@@ -26640,11 +26714,16 @@ mod tests {
             fn run_command<'a>(
                 &'a self,
                 _alias: &'a str,
-                _script: &'a str,
+                script: &'a str,
             ) -> pt_fleet::BoxFuture<'a, Result<SshOutput, FleetError>> {
-                Box::pin(async {
+                let stdout = if script.contains("PT_CHECK_SESSION") {
+                    "PT_CHECK rec=0 pid_known=0 alive=0\n".to_string()
+                } else {
+                    String::new()
+                };
+                Box::pin(async move {
                     Ok(SshOutput {
-                        stdout: String::new(),
+                        stdout,
                         stderr: String::new(),
                         status: Some(0),
                     })
@@ -27192,6 +27271,611 @@ mod tests {
             .unwrap();
         assert_eq!(devbox["connection_state"], json!("connected"));
         assert_eq!(devbox["helper_status"]["state"], json!("ready"));
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn h7_remote_pty_echo_resize_close_archive_disconnect_and_zero_orphans() {
+        use pt_bridge::StreamFrame;
+        use pt_fleet::{SshExecStream, SshOutput, SshRunner, TunnelStream};
+        use pt_host::{
+            read_frame, write_ready_marker, ControlRequest, ControlResponse, Frame, FrameKind,
+            FrameWriter, HelperEvent, HelperWireError, PtyManager, StreamHub,
+            HELPER_PROTOCOL_VERSION, MAX_FRAME_BYTES,
+        };
+
+        struct InProcessPtyHelperRunner {
+            env_overrides: Vec<(String, String)>,
+        }
+
+        impl SshRunner for InProcessPtyHelperRunner {
+            fn run_command<'a>(
+                &'a self,
+                _alias: &'a str,
+                script: &'a str,
+            ) -> pt_fleet::BoxFuture<'a, Result<SshOutput, FleetError>> {
+                let stdout = if script.contains("PT_CHECK_SESSION") {
+                    "PT_CHECK rec=0 pid_known=0 alive=0\n".to_string()
+                } else {
+                    String::new()
+                };
+                Box::pin(async move {
+                    Ok(SshOutput {
+                        stdout,
+                        stderr: String::new(),
+                        status: Some(0),
+                    })
+                })
+            }
+
+            fn open_tunnel<'a>(
+                &'a self,
+                alias: &'a str,
+                _remote_port: u16,
+            ) -> pt_fleet::BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+                let alias = alias.to_string();
+                Box::pin(async move { Err(FleetError::Ssh(format!("no tunnel in test ({alias})"))) })
+            }
+
+            fn spawn_exec_stream<'a>(
+                &'a self,
+                _alias: &'a str,
+                _script: &'a str,
+            ) -> pt_fleet::BoxFuture<'a, Result<SshExecStream, FleetError>> {
+                let env_overrides = self.env_overrides.clone();
+                Box::pin(async move {
+                    let (client_read, mut server_write) = tokio::io::duplex(256 * 1024);
+                    let (mut server_read, client_write) = tokio::io::duplex(256 * 1024);
+
+                    tokio::spawn(async move {
+                        if write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let (fw, writer_handle) = FrameWriter::spawn(server_write, MAX_FRAME_BYTES);
+                        let streams = StreamHub::new();
+                        let pty = Arc::new(PtyManager::new(streams));
+                        pty.set_env_overrides(env_overrides);
+
+                        while let Ok(Some(frame)) =
+                            read_frame(&mut server_read, MAX_FRAME_BYTES).await
+                        {
+                            if frame.kind != FrameKind::ControlRequest {
+                                continue;
+                            }
+                            let req: ControlRequest =
+                                match serde_json::from_slice(&frame.payload) {
+                                    Ok(r) => r,
+                                    Err(_) => break,
+                                };
+                            let mut pty_stream = None;
+                            let result: Result<ControlResponse, HelperWireError> = match req {
+                                ControlRequest::Hello { .. } => Ok(ControlResponse::Hello {
+                                    protocol_version: HELPER_PROTOCOL_VERSION,
+                                    pid: std::process::id(),
+                                    os: std::env::consts::OS.to_string(),
+                                    arch: std::env::consts::ARCH.to_string(),
+                                    home_dir: None,
+                                    config_root: None,
+                                }),
+                                ControlRequest::PtySpawn {
+                                    session_key,
+                                    project_root,
+                                    cwd,
+                                    cols,
+                                    rows,
+                                } => {
+                                    let pty_c = Arc::clone(&pty);
+                                    let root = PathBuf::from(project_root);
+                                    match tokio::task::spawn_blocking(move || {
+                                        let (info, sub) = pty_c.create_with_subscription(
+                                            &session_key,
+                                            &root,
+                                            cwd.as_deref(),
+                                            cols,
+                                            rows,
+                                        )?;
+                                        let pid = pty_c.pid(&info.terminal_id);
+                                        Ok::<_, pt_host::PtyError>((info, pid, sub))
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok((terminal, pid, sub))) => {
+                                            pty_stream =
+                                                Some((terminal.terminal_id.clone(), sub));
+                                            Ok(ControlResponse::PtySpawned {
+                                                terminal: terminal.into(),
+                                                pid,
+                                            })
+                                        }
+                                        Ok(Err(err)) => Err(HelperWireError::from(err)),
+                                        Err(err) => Err(HelperWireError::Internal {
+                                            message: err.to_string(),
+                                        }),
+                                    }
+                                }
+                                ControlRequest::PtyWrite {
+                                    terminal_id,
+                                    data_base64,
+                                } => {
+                                    let bytes = BASE64.decode(&data_base64).unwrap_or_default();
+                                    let pty_c = Arc::clone(&pty);
+                                    match tokio::task::spawn_blocking(move || {
+                                        pty_c.write(&terminal_id, &bytes)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(())) => Ok(ControlResponse::Ok),
+                                        Ok(Err(err)) => Err(HelperWireError::from(err)),
+                                        Err(err) => Err(HelperWireError::Internal {
+                                            message: err.to_string(),
+                                        }),
+                                    }
+                                }
+                                ControlRequest::PtyResize {
+                                    terminal_id,
+                                    cols,
+                                    rows,
+                                } => {
+                                    let pty_c = Arc::clone(&pty);
+                                    match tokio::task::spawn_blocking(move || {
+                                        pty_c.resize(&terminal_id, cols, rows)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(())) => Ok(ControlResponse::Ok),
+                                        Ok(Err(err)) => Err(HelperWireError::from(err)),
+                                        Err(err) => Err(HelperWireError::Internal {
+                                            message: err.to_string(),
+                                        }),
+                                    }
+                                }
+                                ControlRequest::PtyClose { terminal_id } => {
+                                    let pty_c = Arc::clone(&pty);
+                                    match tokio::task::spawn_blocking(move || {
+                                        pty_c.close(&terminal_id)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(())) => Ok(ControlResponse::Ok),
+                                        Ok(Err(err)) => Err(HelperWireError::from(err)),
+                                        Err(err) => Err(HelperWireError::Internal {
+                                            message: err.to_string(),
+                                        }),
+                                    }
+                                }
+                                ControlRequest::PtyList { session_key } => {
+                                    Ok(ControlResponse::PtyList {
+                                        terminals: pty
+                                            .list(&session_key)
+                                            .into_iter()
+                                            .map(Into::into)
+                                            .collect(),
+                                    })
+                                }
+                                _ => Err(HelperWireError::Unsupported {
+                                    message: "unsupported in test".to_string(),
+                                }),
+                            };
+                            let reply = match result {
+                                Ok(resp) => {
+                                    Frame::json(FrameKind::ControlResponse, frame.id, &resp)
+                                        .unwrap()
+                                }
+                                Err(err) => {
+                                    Frame::json(FrameKind::ControlError, frame.id, &err).unwrap()
+                                }
+                            };
+                            if fw.send_high(reply).await.is_err() {
+                                break;
+                            }
+                            if let Some((tid, mut sub)) = pty_stream {
+                                let fw_ev = fw.clone();
+                                tokio::spawn(async move {
+                                    while let Some(sf) = sub.recv().await {
+                                        match sf {
+                                            StreamFrame::Bytes { seq, data_base64 } => {
+                                                let ev = HelperEvent::PtyOutput {
+                                                    terminal_id: tid.clone(),
+                                                    seq,
+                                                    data_base64,
+                                                };
+                                                if let Ok(f) =
+                                                    Frame::json(FrameKind::Event, 0, &ev)
+                                                {
+                                                    if fw_ev.send_high(f).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            StreamFrame::Closed { reason, .. } => {
+                                                let exit_code = match reason.as_deref() {
+                                                    Some("eof") => Some(0),
+                                                    Some(r) => r
+                                                        .strip_prefix("exit:")
+                                                        .and_then(|c| c.parse().ok()),
+                                                    None => None,
+                                                };
+                                                let ev = HelperEvent::PtyExit {
+                                                    terminal_id: tid.clone(),
+                                                    exit_code,
+                                                };
+                                                if let Ok(f) =
+                                                    Frame::json(FrameKind::Event, 0, &ev)
+                                                {
+                                                    let _ = fw_ev.send_high(f).await;
+                                                }
+                                                break;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                });
+                            }
+                        }
+
+                        // Stdin EOF teardown: kill and reap all spawned PTYs.
+                        let _ = tokio::task::spawn_blocking(move || pty.close_all()).await;
+                        fw.mark_closed();
+                        drop(fw);
+                        let _ = writer_handle.await;
+                    });
+
+                    Ok(SshExecStream::from_parts(
+                        Box::new(client_read),
+                        Box::new(client_write),
+                    ))
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-h7-remote-pty-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let home_dir = tmp.join("home");
+        let xdg_config = tmp.join("xdg-config");
+        let xdg_data = tmp.join("xdg-data");
+        let state_dir = tmp.join("state");
+        let data_dir = tmp.join("data");
+        let remote_repo = tmp.join("remote-repo");
+        for dir in [
+            &home_dir,
+            &xdg_config,
+            &xdg_data,
+            &state_dir,
+            &data_dir,
+            &remote_repo,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let env_overrides = vec![
+            ("HOME".to_string(), home_dir.to_string_lossy().into_owned()),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                xdg_config.to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_DATA_HOME".to_string(),
+                xdg_data.to_string_lossy().into_owned(),
+            ),
+            ("SHELL".to_string(), "/bin/sh".to_string()),
+        ];
+
+        let core = Core::with_ssh_runner(
+            CoreOptions {
+                state_dir_override: Some(state_dir),
+                polytoken_data_dir_override: Some(data_dir),
+                ..CoreOptions::default()
+            },
+            Arc::new(InProcessPtyHelperRunner { env_overrides }),
+        )
+        .await
+        .expect("core");
+
+        let repo_str = remote_repo.to_string_lossy().into_owned();
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            fleet.ssh_hosts.push(SshHostConfig {
+                alias: "devbox".to_string(),
+                data_path: None,
+                polytoken_bin: None,
+            });
+            for sid in ["s1", "s2"] {
+                let key = format!("ssh:devbox:{sid}");
+                let mut rt = runtime_from_archived(&ArchivedSessionEntry {
+                    undo_token: format!("undo-{sid}"),
+                    session_key: key.clone(),
+                    session_id: sid.to_string(),
+                    host_id: "ssh:devbox".to_string(),
+                    project_path: repo_str.clone(),
+                    project_name: "remote-repo".to_string(),
+                    title: format!("Remote {sid}"),
+                    archived_at_ms: 1_700_000_000_000,
+                    stop_outcome: pt_bridge::ArchiveStopOutcome::Stopped,
+                    stop_detail: None,
+                });
+                rt.ssh_alias = Some("devbox".to_string());
+                fleet.sessions.insert(key, rt);
+            }
+        }
+
+        // 1. Spawn remote PTY, echo hello, verify live StreamHub output + TerminalAttach scrollback.
+        let created = core
+            .rpc(json!({
+                "type": "terminal_create",
+                "session_key": "ssh:devbox:s1",
+                "cols": 80,
+                "rows": 24
+            }))
+            .await;
+        assert_eq!(created["ok"], json!(true), "terminal_create failed: {created}");
+        let tid1 = created["data"]["terminal_id"].as_str().unwrap().to_string();
+        let stream_name1 = created["data"]["stream_name"].as_str().unwrap().to_string();
+        let pid1 = core.terminal_pid(&tid1).expect("remote pty pid") as i32;
+        assert_eq!(unsafe { libc::kill(pid1, 0) }, 0, "remote PTY should be alive");
+
+        let mut sub1 = core.streams().subscribe(&stream_name1);
+        let written = core
+            .rpc(json!({
+                "type": "terminal_write",
+                "terminal_id": &tid1,
+                "data": "echo REMOTE_H7_OK\n"
+            }))
+            .await;
+        assert_eq!(written["ok"], json!(true), "terminal_write failed: {written}");
+
+        let mut captured = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !captured.contains("REMOTE_H7_OK") {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for REMOTE_H7_OK; got {captured:?}");
+            if let Some(StreamFrame::Bytes { data_base64, .. }) =
+                tokio::time::timeout(rem, sub1.recv())
+                    .await
+                    .expect("stream recv timeout")
+            {
+                let bytes = BASE64.decode(&data_base64).unwrap();
+                captured.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+
+        let attached = core
+            .rpc(json!({
+                "type": "terminal_attach",
+                "terminal_id": &tid1
+            }))
+            .await;
+        assert_eq!(attached["ok"], json!(true), "terminal_attach failed: {attached}");
+        assert!(attached["data"]["scrollback_seq"].as_u64().unwrap() > 0);
+        let sb_bytes = BASE64
+            .decode(attached["data"]["scrollback_base64"].as_str().unwrap())
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&sb_bytes).contains("REMOTE_H7_OK"),
+            "attach scrollback missing echo"
+        );
+
+        // 2. Resize remote PTY and verify stty size + terminal_list dimensions.
+        let resized = core
+            .rpc(json!({
+                "type": "terminal_resize",
+                "terminal_id": &tid1,
+                "cols": 120,
+                "rows": 35
+            }))
+            .await;
+        assert_eq!(resized["ok"], json!(true), "terminal_resize failed: {resized}");
+
+        let listed = core
+            .rpc(json!({
+                "type": "terminal_list",
+                "session_key": "ssh:devbox:s1"
+            }))
+            .await;
+        assert_eq!(listed["ok"], json!(true));
+        assert_eq!(listed["data"]["terminals"][0]["cols"], json!(120));
+        assert_eq!(listed["data"]["terminals"][0]["rows"], json!(35));
+
+        let _ = core
+            .rpc(json!({
+                "type": "terminal_write",
+                "terminal_id": &tid1,
+                "data": "stty size\n"
+            }))
+            .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !captured.contains("35 120") {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for stty size 35 120; got {captured:?}");
+            if let Some(StreamFrame::Bytes { data_base64, .. }) =
+                tokio::time::timeout(rem, sub1.recv())
+                    .await
+                    .expect("stream recv timeout")
+            {
+                let bytes = BASE64.decode(&data_base64).unwrap();
+                captured.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+
+        // 3. Explicit close removes from list and reaps child PID (zero orphans).
+        let closed = core
+            .rpc(json!({
+                "type": "terminal_close",
+                "terminal_id": &tid1
+            }))
+            .await;
+        assert_eq!(closed["ok"], json!(true), "terminal_close failed: {closed}");
+        let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if unsafe { libc::kill(pid1, 0) } != 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < reap_deadline,
+                "closed remote PTY pid {pid1} leaked as orphan"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        drop(sub1);
+
+        // 4. Archive session teardown closes remote PTYs and reaps child PID.
+        let created_arch = core
+            .rpc(json!({
+                "type": "terminal_create",
+                "session_key": "ssh:devbox:s1",
+                "cols": 80,
+                "rows": 24
+            }))
+            .await;
+        assert_eq!(created_arch["ok"], json!(true));
+        let tid_arch = created_arch["data"]["terminal_id"].as_str().unwrap().to_string();
+        let stream_arch = created_arch["data"]["stream_name"].as_str().unwrap().to_string();
+        let pid_arch = core.terminal_pid(&tid_arch).expect("arch pty pid") as i32;
+        let mut sub_arch = core.streams().subscribe(&stream_arch);
+
+        let archived = core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": "ssh:devbox:s1",
+                "confirmed_active_work": true
+            }))
+            .await;
+        assert_eq!(archived["ok"], json!(true), "archive_session failed: {archived}");
+
+        // Stream must receive Closed { reason: Some("session_archived") }.
+        let mut got_arch_closed = false;
+        let arch_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !got_arch_closed {
+            let rem = arch_deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for session_archived stream close");
+            match tokio::time::timeout(rem, sub_arch.recv())
+                .await
+                .expect("arch stream timeout")
+            {
+                Some(StreamFrame::Closed { reason, .. }) => {
+                    assert_eq!(reason.as_deref(), Some("session_archived"));
+                    got_arch_closed = true;
+                }
+                Some(_) => continue,
+                None => panic!("stream ended without Closed frame"),
+            }
+        }
+        let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if unsafe { libc::kill(pid_arch, 0) } != 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < reap_deadline,
+                "archived remote PTY pid {pid_arch} leaked as orphan"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let after_arch_create = core
+            .rpc(json!({
+                "type": "terminal_create",
+                "session_key": "ssh:devbox:s1",
+                "host_id": "ssh:devbox",
+                "project_root": &repo_str
+            }))
+            .await;
+        assert_eq!(after_arch_create["ok"], json!(false));
+        assert_eq!(after_arch_create["error"]["code"], json!("session_archived"));
+
+        // 5. Helper disconnect marks all prior remote PTYs for that host as ended.
+        let created_s2 = core
+            .rpc(json!({
+                "type": "terminal_create",
+                "session_key": "ssh:devbox:s2",
+                "cols": 80,
+                "rows": 24
+            }))
+            .await;
+        assert_eq!(created_s2["ok"], json!(true));
+        let tid_s2 = created_s2["data"]["terminal_id"].as_str().unwrap().to_string();
+        let stream_s2 = created_s2["data"]["stream_name"].as_str().unwrap().to_string();
+        let pid_s2 = core.terminal_pid(&tid_s2).expect("s2 pty pid") as i32;
+        let mut sub_s2 = core.streams().subscribe(&stream_s2);
+
+        core.inner.helpers.disconnect("ssh:devbox").await;
+
+        let mut got_disc_closed = false;
+        let disc_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !got_disc_closed {
+            let rem = disc_deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for helper_disconnected stream close");
+            match tokio::time::timeout(rem, sub_s2.recv())
+                .await
+                .expect("disc stream timeout")
+            {
+                Some(StreamFrame::Closed { reason, .. }) => {
+                    assert_eq!(reason.as_deref(), Some("helper_disconnected"));
+                    got_disc_closed = true;
+                }
+                Some(_) => continue,
+                None => panic!("stream ended without Closed frame"),
+            }
+        }
+        let listed_s2 = core
+            .rpc(json!({
+                "type": "terminal_list",
+                "session_key": "ssh:devbox:s2"
+            }))
+            .await;
+        assert_eq!(listed_s2["data"]["terminals"][0]["alive"], json!(false));
+
+        let write_dead = core
+            .rpc(json!({
+                "type": "terminal_write",
+                "terminal_id": &tid_s2,
+                "data": "echo dead\n"
+            }))
+            .await;
+        assert_eq!(write_dead["ok"], json!(false));
+        assert_eq!(write_dead["error"]["code"], json!("terminal_closed"));
+
+        // Helper stdin EOF after disconnect must also reap the remote PTY child.
+        let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if unsafe { libc::kill(pid_s2, 0) } != 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < reap_deadline,
+                "disconnected remote PTY pid {pid_s2} leaked as orphan"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // 6. Agentless / unconfigured SSH host still degrades to unsupported_remote,
+        //    and OS-local open_in_terminal stays unsupported_remote.
+        let unconfigured = core
+            .rpc(json!({
+                "type": "terminal_create",
+                "session_key": "ssh:unconfigured:s1",
+                "host_id": "ssh:unconfigured",
+                "project_root": &repo_str
+            }))
+            .await;
+        assert_eq!(unconfigured["ok"], json!(false));
+        assert_eq!(unconfigured["error"]["code"], json!("unsupported_remote"));
+
+        let os_term = core
+            .rpc(json!({
+                "type": "open_in_terminal",
+                "host_id": "ssh:devbox",
+                "root": &repo_str
+            }))
+            .await;
+        assert_eq!(os_term["ok"], json!(false));
+        assert_eq!(os_term["error"]["code"], json!("unsupported_remote"));
 
         drop(core);
         let _ = std::fs::remove_dir_all(&tmp);

@@ -47,7 +47,7 @@ pub use protocol::{
     HELPER_READY_MARKER_PREFIX, MAX_BANNER_BYTES, MAX_FRAME_BYTES, MAX_IN_FLIGHT_REQUESTS,
     STREAM_WINDOW_LOW_WATER,
 };
-pub use pty::{ArchivedPtyTerminals, PtyError, PtyManager};
+pub use pty::{ArchivedPtyTerminals, PtyError, PtyManager, ScrollbackRing, DEFAULT_SCROLLBACK_BYTES};
 pub use remote_fs::RemoteHostFs;
 pub use stream_hub::{PushStats, StreamHub, StreamSubscription, DEFAULT_STREAM_CAPACITY};
 pub use watcher::{FsWatcherManager, WatcherError};

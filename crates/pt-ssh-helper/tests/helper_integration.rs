@@ -4,11 +4,12 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use pt_fleet::sha256_hex;
 use pt_host::{
     format_ready_marker, read_frame, ControlRequest, ControlResponse, FrameKind, HelperClient,
-    HelperClientConfig, HelperClientError, HelperWireError, ProtocolError, BULK_CHUNK_BYTES,
-    DEFAULT_STREAM_WINDOW_BYTES, HELPER_PROTOCOL_VERSION, MAX_FRAME_BYTES,
+    HelperClientConfig, HelperClientError, HelperEvent, HelperWireError, ProtocolError,
+    BULK_CHUNK_BYTES, DEFAULT_STREAM_WINDOW_BYTES, HELPER_PROTOCOL_VERSION, MAX_FRAME_BYTES,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -676,6 +677,206 @@ async fn interactive_rpc_latency_stays_low_during_25mb_bulk_download_and_upload(
         ul_max_latency < Duration::from_millis(500),
         "interactive ping during 25 MB upload was starved: max latency = {ul_max_latency:?}"
     );
+
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .expect("helper exit timeout")
+        .expect("wait helper");
+    assert!(status.success());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pty_interactive_echo_resize_exit_and_zero_orphans() {
+    let (env, mut child, client) = spawn_helper_stdio("pty-h7-io").await;
+    let mut events_rx = client.subscribe_events();
+
+    let spawned = client
+        .request(ControlRequest::PtySpawn {
+            session_key: "ssh:devbox:h7-io".to_string(),
+            project_root: env.project_root.to_string_lossy().into_owned(),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .expect("spawn pty");
+
+    let (terminal, pty_pid) = match spawned {
+        ControlResponse::PtySpawned {
+            terminal,
+            pid: Some(pid),
+        } => (terminal, pid as i32),
+        other => panic!("expected PtySpawned with pid, got: {other:?}"),
+    };
+    let tid = terminal.terminal_id.clone();
+
+    // 1. Write interactive command and verify live HelperEvent::PtyOutput streaming.
+    client
+        .request(ControlRequest::PtyWrite {
+            terminal_id: tid.clone(),
+            data_base64: BASE64.encode(b"echo H7_ECHO_OK\n"),
+        })
+        .await
+        .expect("pty write echo");
+
+    let mut output = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !output.contains("H7_ECHO_OK") {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for echo; output={output:?}");
+        if let Ok(HelperEvent::PtyOutput {
+            terminal_id,
+            data_base64,
+            ..
+        }) = tokio::time::timeout(remaining, events_rx.recv())
+            .await
+            .expect("event timeout")
+        {
+            if terminal_id == tid {
+                let bytes = BASE64.decode(&data_base64).expect("decode pty output");
+                output.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+    }
+
+    // 2. Resize PTY and verify `stty size` observes the new dimensions + PtyAttach reflects them.
+    client
+        .request(ControlRequest::PtyResize {
+            terminal_id: tid.clone(),
+            cols: 132,
+            rows: 40,
+        })
+        .await
+        .expect("pty resize");
+
+    let attached = client
+        .request(ControlRequest::PtyAttach {
+            terminal_id: tid.clone(),
+        })
+        .await
+        .expect("pty attach");
+    match attached {
+        ControlResponse::PtyAttach(resp) => {
+            assert_eq!(resp.terminal.cols, 132);
+            assert_eq!(resp.terminal.rows, 40);
+            assert!(resp.terminal.alive);
+            let sb = String::from_utf8_lossy(&BASE64.decode(&resp.scrollback_base64).unwrap())
+                .into_owned();
+            assert!(sb.contains("H7_ECHO_OK"), "scrollback missing echo: {sb:?}");
+        }
+        other => panic!("expected PtyAttach response, got: {other:?}"),
+    }
+
+    client
+        .request(ControlRequest::PtyWrite {
+            terminal_id: tid.clone(),
+            data_base64: BASE64.encode(b"stty size\n"),
+        })
+        .await
+        .expect("pty write stty");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !output.contains("40 132") {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for stty size 40 132; output={output:?}"
+        );
+        if let Ok(HelperEvent::PtyOutput {
+            terminal_id,
+            data_base64,
+            ..
+        }) = tokio::time::timeout(remaining, events_rx.recv())
+            .await
+            .expect("event timeout")
+        {
+            if terminal_id == tid {
+                let bytes = BASE64.decode(&data_base64).expect("decode pty output");
+                output.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+    }
+
+    // 3. Exit shell with non-zero code and verify HelperEvent::PtyExit + zero orphan process.
+    client
+        .request(ControlRequest::PtyWrite {
+            terminal_id: tid.clone(),
+            data_base64: BASE64.encode(b"exit 7\n"),
+        })
+        .await
+        .expect("pty write exit");
+
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_exit = None;
+    while got_exit.is_none() {
+        let remaining = exit_deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for PtyExit");
+        if let Ok(HelperEvent::PtyExit {
+            terminal_id,
+            exit_code,
+        }) = tokio::time::timeout(remaining, events_rx.recv())
+            .await
+            .expect("exit event timeout")
+        {
+            if terminal_id == tid {
+                got_exit = Some(exit_code);
+            }
+        }
+    }
+    assert_eq!(got_exit, Some(Some(7)));
+
+    let reap_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if unsafe { libc::kill(pty_pid, 0) } != 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < reap_deadline,
+            "exited PTY pid {pty_pid} was not reaped"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 4. Spawn a second PTY, close it explicitly, and verify zero orphan child process.
+    let spawned2 = client
+        .request(ControlRequest::PtySpawn {
+            session_key: "ssh:devbox:h7-io".to_string(),
+            project_root: env.project_root.to_string_lossy().into_owned(),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .expect("spawn second pty");
+    let (tid2, pid2) = match spawned2 {
+        ControlResponse::PtySpawned {
+            terminal,
+            pid: Some(pid),
+        } => (terminal.terminal_id, pid as i32),
+        other => panic!("expected PtySpawned with pid, got: {other:?}"),
+    };
+    assert_eq!(unsafe { libc::kill(pid2, 0) }, 0, "second PTY should be alive");
+
+    client
+        .request(ControlRequest::PtyClose {
+            terminal_id: tid2.clone(),
+        })
+        .await
+        .expect("close second pty");
+
+    let close_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if unsafe { libc::kill(pid2, 0) } != 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < close_deadline,
+            "closed PTY pid {pid2} leaked as orphan"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 
     drop(client);
     let status = tokio::time::timeout(Duration::from_secs(3), child.wait())

@@ -291,7 +291,7 @@ impl StreamHub {
     /// Push terminal bytes unless the terminal owner has begun disposal.
     /// Checking `disposing` under the hub lock prevents a buffered flush racing
     /// with `close` from recreating and leaking the removed stream entry.
-    pub(crate) fn push_terminal_bytes(
+    pub fn push_terminal_bytes(
         &self,
         stream: &str,
         bytes: &[u8],
@@ -315,7 +315,12 @@ impl StreamHub {
 
     /// Keep the final sequence and reason until the terminal owner calls close.
     /// Check disposal under the same lock so a racing EOF cannot resurrect it.
-    pub(crate) fn terminal_eof(&self, stream: &str, reason: String, disposing: &std::sync::atomic::AtomicBool) {
+    pub fn terminal_eof(
+        &self,
+        stream: &str,
+        reason: String,
+        disposing: &std::sync::atomic::AtomicBool,
+    ) {
         let mut state = self.inner.state.lock().expect("stream hub lock");
         if disposing.load(std::sync::atomic::Ordering::SeqCst) {
             return;

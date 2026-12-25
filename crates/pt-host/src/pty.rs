@@ -18,7 +18,7 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, ExitStatus, MasterP
 use pt_bridge::{TerminalAttachResponse, TerminalInfo};
 use thiserror::Error;
 
-use crate::stream_hub::StreamHub;
+use crate::stream_hub::{StreamHub, StreamSubscription};
 
 pub const DEFAULT_PTY_COLS: u16 = 80;
 pub const DEFAULT_PTY_ROWS: u16 = 24;
@@ -76,7 +76,7 @@ impl Drop for StartupGuard {
     }
 }
 
-struct ScrollbackRing {
+pub struct ScrollbackRing {
     cap: usize,
     buf: VecDeque<u8>,
     last_seq: u64,
@@ -84,7 +84,7 @@ struct ScrollbackRing {
 }
 
 impl ScrollbackRing {
-    fn new(cap: usize) -> Self {
+    pub fn new(cap: usize) -> Self {
         Self {
             cap,
             buf: VecDeque::with_capacity(cap.min(16 * 1024)),
@@ -93,7 +93,7 @@ impl ScrollbackRing {
         }
     }
 
-    fn push(&mut self, data: &[u8], seq: u64) {
+    pub fn push(&mut self, data: &[u8], seq: u64) {
         self.last_seq = self.last_seq.max(seq);
         if self.cap == 0 || data.is_empty() {
             return;
@@ -114,7 +114,7 @@ impl ScrollbackRing {
         self.buf.extend(data);
     }
 
-    fn snapshot(&self) -> (Vec<u8>, u64) {
+    pub fn snapshot(&self) -> (Vec<u8>, u64) {
         let (a, b) = self.buf.as_slices();
         let mut out = Vec::with_capacity(a.len() + b.len());
         out.extend_from_slice(a);
@@ -569,6 +569,21 @@ impl PtyManager {
         cols: Option<u16>,
         rows: Option<u16>,
     ) -> Result<TerminalInfo, PtyError> {
+        let (info, _sub) =
+            self.create_with_subscription(session_key, project_root, cwd, cols, rows)?;
+        Ok(info)
+    }
+
+    /// Spawn a PTY and return a [`StreamSubscription`] registered before the reader thread
+    /// starts so zero initial output bytes or early EOFs can be missed.
+    pub fn create_with_subscription(
+        &self,
+        session_key: &str,
+        project_root: &Path,
+        cwd: Option<&str>,
+        cols: Option<u16>,
+        rows: Option<u16>,
+    ) -> Result<(TerminalInfo, StreamSubscription), PtyError> {
         let (cols, rows) = (cols.unwrap_or(DEFAULT_PTY_COLS), rows.unwrap_or(DEFAULT_PTY_ROWS));
         if cols == 0 || rows == 0 {
             return Err(PtyError::InvalidArgument("cols and rows must be > 0".into()));
@@ -628,6 +643,10 @@ impl PtyManager {
         if state.archived_sessions.contains(session_key) {
             return Err(PtyError::SessionArchived(session_key.to_string()));
         }
+
+        // Subscribe before spawning the coalescer/reader threads so every byte and EOF
+        // frame from seq=1 onward is captured in order.
+        let subscription = self.streams.subscribe(stream_name.clone());
 
         let (streams_r, stream_r, alive_r, terminating_r, child_r, scrollback_r) = (
             self.streams.clone(),
@@ -731,7 +750,7 @@ impl PtyManager {
         state.next_seq += 1;
         state.terminals.insert(terminal_id, Arc::clone(&session));
         startup.0 = None;
-        Ok(session.info())
+        Ok((session.info(), subscription))
     }
 
     pub fn attach(&self, terminal_id: &str) -> Result<TerminalAttachResponse, PtyError> {
