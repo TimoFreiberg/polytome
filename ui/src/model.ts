@@ -465,31 +465,62 @@ export function formatArchiveRiskPopoverText(risk: {
 export function archiveRiskPopoverText(x: Session): string {
   return formatArchiveRiskPopoverText(archiveRiskItems(x));
 }
-export function archiveRiskToastText(x: Session, dirtyClause: string): string {
-  const { items, unverified } = archiveRiskItems(x);
+function formatActiveRiskToastText(
+  title: string,
+  risk: { items: string[]; unverified: boolean },
+  dirtyClause: string,
+): string {
+  const { items, unverified } = risk;
   if (items.length > 0) {
     const joined = items.join(", ");
     const unverifiedSuffix = unverified
       ? " (daemon state could not be verified)"
       : "";
     return (
-      `Stop and archive “${x.title}”? This stops ${joined}${unverifiedSuffix}` +
+      `Stop and archive “${title}”? This stops ${joined}${unverifiedSuffix}` +
       (dirtyClause ? ` and discards ${dirtyClause}` : "") +
       "."
     );
   }
   if (unverified) {
     return (
-      `Stop and archive “${x.title}”? Daemon state could not be verified; active work may be stopped` +
+      `Stop and archive “${title}”? Daemon state could not be verified; active work may be stopped` +
       (dirtyClause ? ` and ${dirtyClause} discarded` : "") +
       "."
     );
   }
   return (
-    `Stop and archive “${x.title}”? This stops active work` +
+    `Stop and archive “${title}”? This stops active work` +
     (dirtyClause ? ` and discards ${dirtyClause}` : "") +
     "."
   );
+}
+export function formatArchiveRiskToastText(
+  title: string,
+  risk: Pick<
+    ArchiveRiskSnapshot,
+    "activeRisk" | "items" | "unverified" | "dirtyFiles"
+  >,
+): string {
+  const dirtyLabel =
+    risk.dirtyFiles.length === 1
+      ? risk.dirtyFiles[0].split("/").at(-1) || risk.dirtyFiles[0]
+      : "";
+  const dirtyClause =
+    risk.dirtyFiles.length === 1
+      ? `unsaved edits in ${dirtyLabel}`
+      : risk.dirtyFiles.length > 1
+        ? `${risk.dirtyFiles.length} unsaved files`
+        : "";
+  if (!risk.activeRisk) {
+    return dirtyClause
+      ? `Archive “${title}”? This discards ${dirtyClause}.`
+      : `Archive “${title}”?`;
+  }
+  return formatActiveRiskToastText(title, risk, dirtyClause);
+}
+export function archiveRiskToastText(x: Session, dirtyClause: string): string {
+  return formatActiveRiskToastText(x.title, archiveRiskItems(x), dirtyClause);
 }
 export function parseTimestampMs(iso?: string | null): number | undefined {
   if (!iso) return undefined;

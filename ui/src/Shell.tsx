@@ -114,8 +114,8 @@ import {
   type Pane,
   type SshHostInput,
   isSessionWorking,
-  archiveRiskToastText,
   formatArchiveRiskPopoverText,
+  formatArchiveRiskToastText,
   hasUnwarnedActiveWork,
   hasUnwarnedArchiveRisk,
   narrowArchiveActiveWork,
@@ -692,6 +692,7 @@ export function Shell(p: {
     [undo, allow] = createSignal(""),
     [confirm, arm] = createSignal<{
       id: string;
+      title: string;
       risk: ArchiveRiskSnapshot;
     }>(),
     [confirmAnchor, setConfirmAnchor] = createSignal<HTMLElement | null>(null),
@@ -1969,6 +1970,15 @@ export function Shell(p: {
     notify(t);
     timer = window.setTimeout(clear, ms);
   }
+  const toastMessage = () => {
+    const armed = confirm();
+    if (armed && !confirmAnchor()) {
+      const liveTitle =
+        c.sessions().find((s) => s.id === armed.id)?.title ?? armed.title;
+      return formatArchiveRiskToastText(liveTitle, armed.risk);
+    }
+    return alert();
+  };
   let skipRestore = false;
   let preserveSettingsTabFocus = false;
   const settings = () =>
@@ -2332,28 +2342,16 @@ export function Shell(p: {
       ) {
         dismissHoverPreview();
         clear();
-        arm({ id: liveSession.id, risk: nowRisk });
+        arm({ id: liveSession.id, title: liveSession.title, risk: nowRisk });
         setConfirmAnchor(resolvedAnchor);
         armedAt = performance.now();
         armedGuardId = liveSession.id;
         timer = window.setTimeout(clear, 4000);
         return;
       }
-      const dirtyLabel =
-        nowRisk.dirtyFiles.length === 1
-          ? nowRisk.dirtyFiles[0].split("/").at(-1) || nowRisk.dirtyFiles[0]
-          : "";
-      const dirtyClause =
-        nowRisk.dirtyFiles.length === 1
-          ? `unsaved edits in ${dirtyLabel}`
-          : nowRisk.dirtyFiles.length > 1
-            ? `${nowRisk.dirtyFiles.length} unsaved files`
-            : "";
-      const message = nowRisk.activeRisk
-        ? archiveRiskToastText(liveSession, dirtyClause)
-        : "Archive “" + liveSession.title + "”? This discards " + dirtyClause + ".";
+      const message = formatArchiveRiskToastText(liveSession.title, nowRisk);
       note(message, nowRisk.dirtyFiles.length > 0 ? 5000 : 4000);
-      arm({ id: liveSession.id, risk: nowRisk });
+      arm({ id: liveSession.id, title: liveSession.title, risk: nowRisk });
       setConfirmAnchor(null);
       armedAt = performance.now();
       armedGuardId = liveSession.id;
@@ -5543,7 +5541,7 @@ export function Shell(p: {
       <Show when={alert()}>
         <div role="status" class="toast">
           <div class="toast-body">
-            <span class="toast-message">{alert()}</span>
+            <span class="toast-message">{toastMessage()}</span>
             <Show when={confirm() || confirmBatch() || undo()}>
               <div class="row">
                 <Show when={confirm()}>

@@ -4,6 +4,7 @@ import {
   archiveRiskPopoverText,
   archiveRiskToastText,
   formatArchiveRiskPopoverText,
+  formatArchiveRiskToastText,
   hasUnwarnedActiveWork,
   hasUnwarnedArchiveRisk,
   narrowArchiveActiveWork,
@@ -291,6 +292,12 @@ describe("archive risk snapshots and escalation checks", () => {
       unverified: false,
       dirtyFiles: ["src/plan.ts"],
     });
+    expect(formatArchiveRiskToastText("Service Job Bounce", warned)).toBe(
+      "Stop and archive “Service Job Bounce”? This stops 1 active service, 1 running job and discards unsaved edits in plan.ts.",
+    );
+    expect(formatArchiveRiskToastText("Service Job Bounce", narrowed)).toBe(
+      "Stop and archive “Service Job Bounce”? This stops 1 active service and discards unsaved edits in plan.ts.",
+    );
 
     // Returning job alongside the continuing service is NOT re-added to consent
     // and must be treated as unwarned active work.
@@ -313,11 +320,17 @@ describe("archive risk snapshots and escalation checks", () => {
       }),
       [],
     );
-    expect(narrowArchiveActiveWork(narrowed, replacedWork)).toEqual({
+    const clearedToDirtyOnly = narrowArchiveActiveWork(narrowed, replacedWork);
+    expect(clearedToDirtyOnly).toEqual({
       activeRisk: false,
       items: [],
       unverified: false,
       dirtyFiles: ["src/plan.ts"],
     });
+    expect(
+      formatArchiveRiskToastText("Service Job Bounce", clearedToDirtyOnly),
+    ).toBe(
+      "Archive “Service Job Bounce”? This discards unsaved edits in plan.ts.",
+    );
   });
 });

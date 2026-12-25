@@ -1559,7 +1559,10 @@ test("REQ-029 archive: 1->0->1 job sequence and same-basename dirty file both re
     archived_recent: archivedList,
   });
 
-  await p.waitForTimeout(50);
+  await expect(toast).toContainText(
+    "Archive “Job Bounce”? This discards unsaved edits in plan.ts.",
+  );
+  await expect(toast).not.toContainText("1 running job");
 
   sessionsList = sessionsList.map((s) =>
     s.session_key === "local:job-bounce"
@@ -1772,7 +1775,10 @@ test("REQ-029 archive: continuing service narrows job consent on 1->0->1 bounce 
     archived_recent: archivedList,
   });
 
-  await p.waitForTimeout(50);
+  await expect(toast).toContainText(
+    "Stop and archive “Service Job Bounce”? This stops 1 active service and discards unsaved edits in plan.ts.",
+  );
+  await expect(toast).not.toContainText("1 running job");
 
   // New job starts while service continues -> final labels match original,
   // but narrowed consent does not include the new job.
@@ -1796,6 +1802,10 @@ test("REQ-029 archive: continuing service narrows job consent on 1->0->1 bounce 
 
   // Next press after 400 ms must re-arm with a fresh 400 ms guard instead of archiving.
   await p.waitForTimeout(430);
+  await expect(toast).toContainText(
+    "Stop and archive “Service Job Bounce”? This stops 1 active service and discards unsaved edits in plan.ts.",
+  );
+  await expect(toast).not.toContainText("1 running job");
   await p.keyboard.press("Alt+KeyA");
   expect(archiveCalls).toHaveLength(0);
   await expect(
