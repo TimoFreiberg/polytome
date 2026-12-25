@@ -416,7 +416,9 @@ export function Composer(p: {
     writeDraftStore = (sessionKey: string, value: unknown | null) =>
       p.client.putStore("prompt_drafts", sessionKey, value);
   let el!: HTMLDivElement,
-    highlight!: HTMLDivElement,
+    surface: ReturnType<
+      typeof import("./composerHighlight").mountComposerHighlight
+    > | undefined,
     composeEl!: HTMLDivElement,
     suggestionsEl: HTMLDivElement | undefined,
     file!: HTMLInputElement,
@@ -830,10 +832,26 @@ export function Composer(p: {
       link.append(" ", badge);
     }
   }
+  // Only accept a move from this mounted composer. Keep the widget itself
+  // (including its listeners and any expanded paste editor) out of drag data.
+  let draggedChip: HTMLElement | null = null;
+  function enableChipMove(widget: HTMLElement) {
+    widget.draggable = true;
+    widget.ondragstart = (event) => {
+      if (!event.dataTransfer || event.target !== widget) return;
+      draggedChip = widget;
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("application/x-polytome-chip", "move");
+    };
+    widget.ondragend = () => {
+      draggedChip = null;
+    };
+  }
   function chip(r: ReferenceItem) {
     const e = document.createElement("span");
     e.className = "chip";
     e.contentEditable = "false";
+    enableChipMove(e);
     e.dataset.uid = r.uid;
     const link = document.createElement("button");
     link.type = "button";
@@ -878,6 +896,7 @@ export function Composer(p: {
     const wrap = document.createElement("span");
     wrap.className = "chip paste-chip";
     wrap.contentEditable = "false";
+    enableChipMove(wrap);
     wrap.dataset.pasteUid = entry.uid;
     wrap.setAttribute("data-paste-chip", "true");
 
@@ -1510,7 +1529,10 @@ export function Composer(p: {
       return false;
     }
     function read(n: Node) {
-      if (n.nodeType === 3) {
+      if (
+        n.nodeType === Node.TEXT_NODE ||
+        (n instanceof HTMLElement && n.hasAttribute("data-composer-run"))
+      ) {
         const txt = n.textContent || "";
         if (txt.length === 0) return;
         if (afterCodeBlock) {
@@ -2052,6 +2074,7 @@ export function Composer(p: {
     }
   }
   function insert(value: DraftPart) {
+    surface?.prepare();
     const prevScrollTop = el.scrollTop;
     let n = domNodeForPart(value);
     const hasValidRange =
@@ -2079,6 +2102,7 @@ export function Composer(p: {
     el.scrollTop = prevScrollTop;
   }
   function insertReferenceChipIntoDom(item: ReferenceItem) {
+    surface?.prepare();
     const prevScrollTop = el.scrollTop;
     const n = chip(item);
     const hasValidRange =
@@ -2158,14 +2182,13 @@ export function Composer(p: {
     reconcileDomWithStoreRefs(storeRefs, true);
   });
   onMount(() => {
-    let stopHighlight: (() => void) | undefined;
     void import("./composerHighlight")
       .then(({ mountComposerHighlight }) => {
         if (disposed) return;
-        stopHighlight = mountComposerHighlight(el, highlight, composing());
+        surface = mountComposerHighlight(el, composing(), () => range);
       })
       .catch((error) => console.warn("Composer highlighting unavailable", error));
-    onCleanup(() => stopHighlight?.());
+    onCleanup(() => surface?.destroy());
     const restoreMounted = (
       next: DraftPayload,
       opts?: { notice?: string; preserveDom?: boolean },
@@ -2392,6 +2415,7 @@ export function Composer(p: {
   }
   function insertPastedText(raw: string) {
     if (!raw) return;
+    surface?.prepare();
     if (shouldFoldPaste(raw)) {
       const before = snapshotDraftPayload();
       insert({
@@ -2475,13 +2499,12 @@ export function Composer(p: {
       }
     }
     if (dropRange && el.contains(dropRange.startContainer)) {
-      if (
-        dropRange.startContainer instanceof Element &&
-        dropRange.startContainer.closest(".chip")
-      ) {
-        const chipEl = dropRange.startContainer.closest(".chip")!;
+      const node = dropRange.startContainer;
+      const widget = (node instanceof Element ? node : node.parentElement)
+        ?.closest(".chip, [data-composer-code-block]");
+      if (widget) {
         const after = document.createRange();
-        after.setStartAfter(chipEl);
+        after.setStartAfter(widget);
         after.collapse(true);
         range = after;
       } else {
@@ -2491,7 +2514,9 @@ export function Composer(p: {
       const sel = getSelection();
       sel?.removeAllRanges();
       sel?.addRange(range);
+      return true;
     }
+    return false;
   }
   type ParsedFileUriList =
     | { kind: "empty"; paths: string[] }
@@ -2698,6 +2723,29 @@ export function Composer(p: {
     if (!isDraftGenerationActive(draftGeneration)) return;
     const dt = e.dataTransfer;
     if (!dt) return;
+    if (draggedChip && el.contains(draggedChip)) {
+      const widget = draggedChip;
+      draggedChip = null;
+      if (!(e.target instanceof Element) || !el.contains(e.target)) return;
+      const target = e.target.closest(".chip");
+      if (target === widget) return;
+      if (target) {
+        const rect = target.getBoundingClientRect();
+        range = document.createRange();
+        if (e.clientX < rect.left + rect.width / 2) range.setStartBefore(target);
+        else range.setStartAfter(target);
+        range.collapse(true);
+      } else if (!placeCaretAtPoint(e.clientX, e.clientY) || !range) {
+        return;
+      }
+      surface?.prepare();
+      range.insertNode(widget);
+      range.setStartAfter(widget);
+      range.collapse(true);
+      placeComposerSelection(range.startContainer, range.startOffset, false);
+      save();
+      return;
+    }
     placeCaretAtPoint(e.clientX, e.clientY);
     const files = Array.from(dt.files || []);
     const parsedUris = parseFileUriList(dt.getData("text/uri-list"));
@@ -3252,6 +3300,9 @@ export function Composer(p: {
       )
     ) {
       return null;
+    }
+    if (surface) {
+      [node, offset] = surface.sourcePoint(node, offset);
     }
     const data = node.data;
     let start = offset;
@@ -3982,6 +4033,7 @@ export function Composer(p: {
       return;
     }
     const replacement = ctx.mode === "slash_arg" ? name : name + " ";
+    surface?.prepare();
     tok.node.replaceData(tok.start, tok.end - tok.start, replacement);
     const nextOffset = tok.start + replacement.length;
     const r = document.createRange();
@@ -4505,7 +4557,10 @@ export function Composer(p: {
         class="compose"
         classList={{ "drop-target": dropping() }}
       onDragOver={(e) => {
-        if (hasDraggedFiles(e.dataTransfer)) {
+        if (draggedChip && el.contains(e.target)) {
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        } else if (hasDraggedFiles(e.dataTransfer)) {
           e.preventDefault();
           if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
           setDropping(true);
@@ -5262,7 +5317,6 @@ export function Composer(p: {
         </div>
       </Show>
       <div class="composer-source">
-      <div ref={highlight} class="composer-highlight" aria-hidden="true" hidden inert />
       <div
         data-composer
         data-composer-has-draft={hasDraftOrPendingImages() ? "true" : undefined}

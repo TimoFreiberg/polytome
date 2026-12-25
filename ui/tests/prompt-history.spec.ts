@@ -121,7 +121,9 @@ test("N6: Ctrl+R reverse-incremental search, draft+attachment stash/restore, and
     await page.setViewportSize({ width: 1340, height: 870 });
     await page.goto(bootUrl, { waitUntil: "domcontentloaded" });
     await page
-      .getByRole("button", { name: "N6 Prompt History", exact: true })
+      .locator(".session")
+      .filter({ hasText: "N6 Prompt History" })
+      .locator("button.fill")
       .click();
 
     const composer = page.locator("[data-composer]");
@@ -171,8 +173,14 @@ test("N6: Ctrl+R reverse-incremental search, draft+attachment stash/restore, and
     await expect(composer).toBeFocused();
     await expect(composer).toContainText("Inspect prompt history");
 
+    // A fresh simulator has no transcript to reference until the first turn.
+    await composer.press("Enter");
+    await expect(page.locator(".duration").first()).toContainText("Worked for", {
+      timeout: 15_000,
+    });
+
     // 3. Stashed draft + attachments (reference chip + image) restored on Escape, preserved on Enter.
-    await composer.fill("Unsent draft with attachments");
+    await composer.fill("Unsent `draft` with attachments");
     const transcriptPara = page.locator(".pane .markdown p").first();
     await expect(transcriptPara).toBeVisible();
     const paraBox = await transcriptPara.boundingBox();
@@ -204,17 +212,24 @@ test("N6: Ctrl+R reverse-incremental search, draft+attachment stash/restore, and
     await searchInput.press("Escape");
     await expect(searchBar).toHaveCount(0);
     await expect(composer).toBeFocused();
-    await expect(composer).toContainText("Unsent draft with attachments");
+    await expect(composer).toContainText("Unsent `draft` with attachments");
     await expect(composer.locator(".chip")).toHaveCount(1);
     await expect(page.locator(".compose img")).toHaveCount(1);
 
-    // Accepting with Enter preserves attached reference chip and image.
+    // Enter keeps attachments in the original draft, out of the recalled prompt.
     await composer.press("Control+KeyR");
     await searchInput.fill("deploy");
     await expect(preview).toHaveText("Deploy staging release");
     await searchInput.press("Enter");
     await expect(searchBar).toHaveCount(0);
-    await expect(composer).toContainText("Deploy staging release");
+    await expect(composer).toHaveText("Deploy staging release");
+    await expect(composer.locator(".chip")).toHaveCount(0);
+    await expect(page.locator(".compose img")).toHaveCount(0);
+    // Discard the recall so restoring the draft doesn't stash it in turn.
+    await composer.fill("");
+    await page.locator("[data-restore-stashed-draft]").click();
+    await expect(composer.locator(".cm-md-inline-code")).toHaveText("`draft`");
+    await expect(composer.locator(".chip")).toHaveText(chipText!);
     await expect(composer.locator(".chip")).toHaveCount(1);
     await expect(page.locator(".compose img")).toHaveCount(1);
 

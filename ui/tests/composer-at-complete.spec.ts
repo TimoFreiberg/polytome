@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Locator, type Page } from "@playwright/test";
 
 function makeSessionSummary() {
   return {
@@ -369,7 +369,7 @@ test("FR #27: bare @<query> cross-category fuzzy matching, mid-text replacement,
   // Mid-text replacement preserves surrounding text before and after caret
   await composer.fill("Before @s:rev after");
   await composer.evaluate((el) => {
-    const tn = el.firstChild as Text;
+    const tn = el.querySelector(".composer-ref")!.firstChild as Text;
     const idx = tn.data.indexOf("@s:rev") + "@s:rev".length;
     const r = document.createRange();
     r.setStart(tn, idx);
@@ -641,7 +641,7 @@ test("FR #27: Escape dismissal tracks token occurrence identity across identical
 
   // Moving/clicking into the FIRST @fast occurrence opens completion cleanly.
   await composer.evaluate((el) => {
-    const tn = el.firstChild as Text;
+    const tn = el.querySelector(".composer-ref")!.firstChild as Text;
     const r = document.createRange();
     r.setStart(tn, 3); // inside first "@fast" (indices 0..5)
     r.collapse(true);
@@ -723,9 +723,9 @@ test("FR #27: range selection and chip-caret reject both keyboard and pointer co
 
   // 1a. Non-collapsed range selection rejects keyboard (Tab) insertion.
   await composer.evaluate((el) => {
-    const tn = el.firstChild as Text;
+    const tn = el.querySelector(".composer-ref")!.firstChild as Text;
     const r = document.createRange();
-    r.setStart(tn, 6);
+    r.setStart(tn, 0);
     r.setEnd(tn, tn.data.length);
     const sel = window.getSelection();
     sel?.removeAllRanges();
@@ -737,7 +737,7 @@ test("FR #27: range selection and chip-caret reject both keyboard and pointer co
 
   // 1b. Non-collapsed range selection rejects pointer click insertion.
   await composer.evaluate((el) => {
-    const tn = el.firstChild as Text;
+    const tn = el.querySelector(".composer-ref")!.firstChild as Text;
     const r = document.createRange();
     r.setStart(tn, tn.data.length);
     r.collapse(true);
@@ -749,9 +749,9 @@ test("FR #27: range selection and chip-caret reject both keyboard and pointer co
   await expect(rows).toHaveCount(1);
   await page.evaluate(() => {
     const el = document.querySelector<HTMLElement>("[data-composer]")!;
-    const tn = el.firstChild as Text;
+    const tn = el.querySelector(".composer-ref")!.firstChild as Text;
     const r = document.createRange();
-    r.setStart(tn, 6);
+    r.setStart(tn, 0);
     r.setEnd(tn, tn.data.length);
     const sel = window.getSelection();
     sel?.removeAllRanges();
@@ -803,7 +803,7 @@ test("FR #27: range selection and chip-caret reject both keyboard and pointer co
 
   // 2b. Reopen suggestions on trailing text, move caret into chip, and click suggestion -> rejected.
   await composer.evaluate((el) => {
-    const after = el.lastChild as Text;
+    const after = el.querySelector(".composer-ref")!.firstChild as Text;
     const r = document.createRange();
     r.setStart(after, after.data.length);
     r.collapse(true);
@@ -1222,8 +1222,7 @@ test("§1: secret reference insertion (.env / .env.local) via keyboard and point
     if (!n || !c || !c.firstChild) return false;
     const nr = n.getBoundingClientRect();
     const r = document.createRange();
-    r.setStart(c.firstChild, 0);
-    r.setEnd(c.firstChild, 5);
+    r.selectNodeContents(c.querySelector(".composer-ref")!);
     const rr = r.getBoundingClientRect();
     return nr.bottom <= rr.top + 2;
   });
@@ -1341,36 +1340,35 @@ test("source highlighting keeps syntax, native editing and the sent prompt intac
   page,
 }) => {
   const { composer, sentPrompts } = await setupIgnoredMock(page);
-  const layer = page.locator(".composer-highlight");
   const source =
     "# Heading\n**bold** *italic* `code` ~~strike~~\n@skill:pr-review @model:astra-copilot @src/main.rs";
   await composer.click();
   await page.keyboard.insertText(source);
-  await expect(layer).toBeVisible();
-  await expect(layer.locator(".composer-ref")).toHaveText([
+  await expect(composer).toBeVisible();
+  await expect(composer.locator(".composer-ref")).toHaveText([
     "@skill:pr-review",
     "@model:astra-copilot",
     "@src/main.rs",
   ]);
-  for (const ref of await layer.locator(".composer-ref").all()) {
+  for (const ref of await composer.locator(".composer-ref").all()) {
     await expect(ref).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   }
   await expect(
-    layer.locator(".cm-md-h1").filter({ hasText: "Heading" }),
+    composer.locator(".cm-md-h1").filter({ hasText: "Heading" }),
   ).toHaveCSS("font-weight", "700");
   await expect(
-    layer.locator(".cm-md-strong").filter({ hasText: "bold" }),
+    composer.locator(".cm-md-strong").filter({ hasText: "bold" }),
   ).toHaveCSS("font-weight", "700");
   await expect(
-    layer.locator(".cm-md-em").filter({ hasText: "italic" }),
+    composer.locator(".cm-md-em").filter({ hasText: "italic" }),
   ).toHaveCSS("font-style", "italic");
   await expect(
-    layer.locator(".cm-md-inline-code").filter({ hasText: "code" }),
+    composer.locator(".cm-md-inline-code").filter({ hasText: "code" }),
   ).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   await expect(
-    layer.locator(".cm-md-strike").filter({ hasText: "strike" }),
+    composer.locator(".cm-md-strike").filter({ hasText: "strike" }),
   ).toHaveCSS("text-decoration-line", "line-through");
-  await expect(layer.locator(".cm-md-mark")).toHaveText([
+  await expect(composer.locator(".cm-md-mark")).toHaveText([
     "#",
     "**",
     "**",
@@ -1381,13 +1379,15 @@ test("source highlighting keeps syntax, native editing and the sent prompt intac
     "~~",
     "~~",
   ]);
-  await expect(layer).toHaveText(source, { useInnerText: true });
+  await expect(composer).toHaveText(source, { useInnerText: true });
   await page.keyboard.press("Escape");
   await page.keyboard.press("ArrowLeft");
   await page.keyboard.press("Backspace");
-  await expect(layer.locator(".composer-ref").last()).toHaveText("@src/main.s");
+  await expect(composer.locator(".composer-ref").last()).toHaveText(
+    "@src/main.s",
+  );
   await page.keyboard.type("r");
-  await expect(layer.locator(".composer-ref").last()).toHaveText(
+  await expect(composer.locator(".composer-ref").last()).toHaveText(
     "@src/main.rs",
   );
   await page.keyboard.press("Escape");
@@ -1399,114 +1399,179 @@ test("source decorations leave composition and native undo intact", async ({
   page,
 }) => {
   const { composer } = await setupIgnoredMock(page);
-  const layer = page.locator(".composer-highlight");
   await composer.click();
   await page.keyboard.type("**one**");
-  await expect(layer).toBeVisible();
+  await expect(composer.locator(".cm-md-strong")).toBeVisible();
   await composer.dispatchEvent("compositionstart");
-  await expect(layer).toBeHidden();
+  await expect(composer.locator(".cm-md-strong")).toHaveCount(0);
   await expect(composer).toHaveText("**one**");
   await composer.dispatchEvent("compositionend");
-  await expect(layer).toBeVisible();
+  await expect(composer.locator(".cm-md-strong")).toBeVisible();
   await page.keyboard.press("ControlOrMeta+z");
   // Browsers group typed punctuation into different undo units.
   await expect(composer).not.toHaveText("**one**");
   await page.keyboard.press("ControlOrMeta+Shift+z");
-  await expect(layer).toHaveText("**one**");
+  await expect(composer).toHaveText("**one**");
 });
 
-test("wrapped source stays aligned with the editable selection after scrolling", async ({
+test("mixed fonts keep source selection and insertion aligned after wrapping", async ({
   page,
 }) => {
-  const { composer } = await setupIgnoredMock(page);
-  const layer = page.locator(".composer-highlight");
-  const source = "**bold** *em* ~~strike~~ ".repeat(80) + "@src/main.rs";
+  const { composer, sentPrompts } = await setupIgnoredMock(page);
+  const source = "**bold** Wiwi `iiii` ".repeat(80) + "@src/main.rs";
   await composer.click();
   await page.keyboard.insertText(source);
-  await composer.evaluate((el) => (el.scrollTop = el.scrollHeight));
-  await expect(layer.locator(".composer-ref")).toBeInViewport();
-  await expect
-    .poll(() =>
-      composer.evaluate((el) => {
-        const node = el.lastChild!;
-        const range = document.createRange();
-        range.setStart(node, node.textContent!.length - "@src/main.rs".length);
-        range.setEnd(node, node.textContent!.length);
-        const text = range.getBoundingClientRect();
-        const ref = el
-          .previousElementSibling!.querySelector(".composer-ref")!
-          .getBoundingClientRect();
-        return Math.max(Math.abs(text.x - ref.x), Math.abs(text.y - ref.y));
-      }),
-    )
-    .toBeLessThan(2);
-  await page.keyboard.press("ControlOrMeta+a");
-  expect(await page.evaluate(() => getSelection()?.toString())).toBe(source);
-});
-
-test("highlight mirror preserves fractional width at wrap boundaries", async ({
-  page,
-}) => {
-  const { composer } = await setupIgnoredMock(page);
-  const layer = page.locator(".composer-highlight");
-  const ref = "@src/" + "a".repeat(24) + ".rs";
-  const source = `**bold** ${ref}`;
-  await composer.click();
-  await page.keyboard.insertText(source);
-  await expect(layer.locator(".composer-ref")).toHaveText(ref);
-
-  const fitWidth = await composer.evaluate((el) => {
-    const node = el.firstChild!;
-    const range = document.createRange();
-    range.selectNodeContents(node);
-    const style = getComputedStyle(el);
-    return (
-      range.getBoundingClientRect().width +
-      parseFloat(style.paddingLeft) +
-      parseFloat(style.paddingRight)
-    );
+  await composer.evaluate((el) => {
+    el.parentElement!.style.width = "317.4px";
+    el.scrollTop = el.scrollHeight;
   });
+  const ref = composer.locator(".composer-ref");
+  await expect(ref).toBeInViewport();
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => document.fonts.ready);
+  const point = await composer
+    .locator(".cm-md-inline-code")
+    .last()
+    .evaluate((code) => {
+      const text = code.childNodes[1];
+      const range = document.createRange();
+      range.setStart(text, 2);
+      range.setEnd(text, 3);
+      const rect = range.getBoundingClientRect();
+      return { x: rect.x + rect.width * 0.2, y: rect.y + rect.height / 2 };
+    });
+  await page.mouse.click(point.x, point.y);
+  await page.keyboard.press("Shift+ArrowRight");
+  expect(await page.evaluate(() => getSelection()?.toString())).toBe("i");
+  await page.keyboard.type("X");
+  const edited = source.replace("iiii` @", "iiXi` @");
+  await page.keyboard.press("ControlOrMeta+a");
+  expect(await page.evaluate(() => getSelection()?.toString())).toBe(edited);
+  await page.keyboard.press("Enter");
+  await expect.poll(() => sentPrompts).toEqual([{ text: edited }]);
+});
 
-  // Straddle the wrap threshold with fractional widths (plus a fixed fractional
-  // width) so whole-pixel rounding would misalign the wrapped final character.
-  for (const width of [
-    fitWidth - 0.45,
-    fitWidth - 0.2,
-    fitWidth + 0.2,
-    fitWidth + 0.45,
-    317.4,
-  ]) {
-    await composer.evaluate((el, w) => {
-      el.parentElement!.style.width = `${w}px`;
-    }, width);
-    await expect
-      .poll(() =>
-        composer.evaluate((el) => {
-          const mirror = el.previousElementSibling as HTMLElement;
-          const editorWidth = el.getBoundingClientRect().width;
-          const mirrorWidth = mirror.getBoundingClientRect().width;
+test("prose and references use sans while inline and fenced source use mono", async ({
+  page,
+}) => {
+  const { composer } = await setupIgnoredMock(page);
+  await composer.fill("Wiwi `iiii` @s:test\n```ts\nconst x = 1\n```");
+  const fonts = await composer.evaluate((el) => {
+    const probe = document.createElement("span");
+    el.parentElement!.append(probe);
+    const font = (name: string) => {
+      probe.style.fontFamily = `var(--${name})`;
+      return getComputedStyle(probe).fontFamily;
+    };
+    const result = { sans: font("sans"), mono: font("mono") };
+    probe.remove();
+    return result;
+  });
+  expect(fonts.sans).not.toEqual(fonts.mono);
+  await expect(composer).toHaveCSS("font-family", fonts.sans);
+  await expect(composer.locator(".composer-ref")).toHaveCSS(
+    "font-family",
+    fonts.sans,
+  );
+  await expect(composer.locator(".cm-md-inline-code")).toHaveCSS(
+    "font-family",
+    fonts.mono,
+  );
+  await expect(
+    composer.locator(".cm-md-code-block").filter({ hasText: "const" }),
+  ).toHaveCSS("font-family", fonts.mono);
+});
 
-          const editorNode = el.firstChild!;
-          const editorLen = editorNode.textContent!.length;
-          const editorRange = document.createRange();
-          editorRange.setStart(editorNode, editorLen - 1);
-          editorRange.setEnd(editorNode, editorLen);
-          const editorChar = editorRange.getBoundingClientRect();
+async function pasteText(composer: Locator, value: string) {
+  await composer.evaluate((el, text) => {
+    const dt = new DataTransfer();
+    dt.setData("text/plain", text);
+    el.dispatchEvent(
+      new ClipboardEvent("paste", {
+        clipboardData: dt,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  }, value);
+}
 
-          const refNode = mirror.querySelector(".composer-ref")!.firstChild!;
-          const refLen = refNode.textContent!.length;
-          const refRange = document.createRange();
-          refRange.setStart(refNode, refLen - 1);
-          refRange.setEnd(refNode, refLen);
-          const mirrorChar = refRange.getBoundingClientRect();
+test("moving a folded paste preserves rich prose, widget controls and prompt order", async ({
+  page,
+}) => {
+  const { composer, sentPrompts } = await setupIgnoredMock(page);
+  const prose = "Review `main` ";
+  const first = "A".repeat(900);
+  const second = "B".repeat(900);
+  await composer.click();
+  await page.keyboard.insertText(prose);
+  for (const value of [first, second]) {
+    await pasteText(composer, value);
+  }
+  const chips = composer.locator("[data-paste-chip]");
+  await expect(chips).toHaveCount(2);
+  await chips.last().dragTo(chips.first(), { targetPosition: { x: 5, y: 8 } });
+  await chips.first().locator("[data-paste-toggle]").click();
+  await expect(chips.first().locator("textarea")).toHaveValue(second);
+  await chips.first().locator("[data-paste-toggle]").click();
+  await expect(composer.locator(".cm-md-inline-code")).toHaveText("`main`");
+  await composer.press("Enter");
+  await expect
+    .poll(() => sentPrompts)
+    .toEqual([{ text: prose + second + first }]);
+});
 
-          return Math.max(
-            Math.abs(editorWidth - mirrorWidth),
-            Math.abs(editorChar.x - mirrorChar.x),
-            Math.abs(editorChar.y - mirrorChar.y),
-          );
-        }),
-      )
-      .toBeLessThan(0.5);
+test("zoom and IME preserve a rich draft and completion at the caret", async ({
+  page,
+}) => {
+  const { composer, sentPrompts } = await setupIgnoredMock(page);
+  const wb = page.locator("[data-workbench]");
+  await page.keyboard.press("ControlOrMeta+Shift+KeyB");
+  await expect(wb).toHaveAttribute("data-workbench-layout", "split");
+  await composer.fill("Draft `line` ");
+  await expect(composer.locator(".cm-md-inline-code")).toBeVisible();
+  await page.keyboard.press("ControlOrMeta+Shift+Enter");
+  await expect(wb).toHaveAttribute("data-workbench-layout", "full");
+  await page.keyboard.press("ControlOrMeta+Shift+Enter");
+  await expect(wb).toHaveAttribute("data-workbench-layout", "split");
+  expect(await composer.innerText()).toBe("Draft `line` ");
+  await composer.focus();
+  await page.keyboard.press("ControlOrMeta+ArrowRight");
+  await composer.dispatchEvent("compositionstart");
+  await page.keyboard.insertText("原稿");
+  await composer.dispatchEvent("compositionend");
+  await expect(composer.locator(".cm-md-inline-code")).toBeVisible();
+  await page.keyboard.type(" @s:rev");
+  await expect(page.locator(".suggestion-row")).toHaveCount(1);
+  await page.keyboard.press("Tab");
+  await expect(composer.locator(".composer-ref")).toHaveText("@s:review-brief");
+  expect(await composer.innerText()).toBe("Draft `line` 原稿 @s:review-brief ");
+  expect(sentPrompts).toEqual([]);
+});
+
+test("Backspace and Delete remove adjacent chips without consuming styled text", async ({
+  page,
+}) => {
+  const { composer } = await setupIgnoredMock(page);
+  const prose = "Review `code`";
+  await composer.fill(prose);
+  await expect(composer.locator(".cm-md-inline-code")).toBeVisible();
+  for (const key of ["Backspace", "Delete"]) {
+    await pasteText(composer, "x".repeat(900));
+    const chip = composer.locator("[data-paste-chip]");
+    await expect(chip).toBeVisible();
+    if (key === "Delete") {
+      await chip.evaluate((widget) => {
+        const caret = document.createRange();
+        caret.setStartBefore(widget);
+        caret.collapse(true);
+        const sel = getSelection()!;
+        sel.removeAllRanges();
+        sel.addRange(caret);
+      });
+    }
+    await page.keyboard.press(key);
+    await expect(chip).toHaveCount(0);
+    await expect(composer).toHaveText(prose);
   }
 });

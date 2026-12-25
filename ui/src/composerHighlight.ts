@@ -44,57 +44,97 @@ export function composerMarks(source: string): Mark[] {
   return marks.sort((a, b) => a.from - b.from || b.to - a.to);
 }
 
-// Keep the browser's undo records, IME range and autocomplete offsets attached
-// to the original text nodes. Only the inert sibling gets decoration spans.
-export function paintComposer(editor: HTMLElement, layer: HTMLElement) {
+type Point = [Node, number];
+
+// Decorations replace one text node with one inline run. Retain the original
+// node for native undo and for completions keyed by node identity.
+const originals = new WeakMap<Element, Text>();
+
+function sourcePoint(node: Text, offset: number): [Text, number];
+function sourcePoint(node: Node, offset: number): Point;
+function sourcePoint(node: Node, offset: number): Point {
+  const run = (node instanceof Element ? node : node.parentElement)?.closest(
+    "[data-composer-run]",
+  );
+  const text = run && originals.get(run);
+  if (!run || !text) return [node, offset];
+  const prefix = document.createRange();
+  prefix.selectNodeContents(run);
+  prefix.setEnd(node, offset);
+  return [text, prefix.toString().length];
+}
+
+function swapRuns(
+  editor: HTMLElement,
+  replacements: Map<Node, Node>,
+  saved?: Range,
+) {
+  if (!replacements.size) return;
+  const sel = editor.ownerDocument.getSelection();
+  function map(node: Node, offset: number): Point {
+    const run = replacements.get(node);
+    if (!run) return sourcePoint(node, offset);
+    const walker = document.createTreeWalker(run, NodeFilter.SHOW_TEXT);
+    for (
+      let child = walker.nextNode() as Text | null;
+      child;
+      child = walker.nextNode() as Text | null
+    ) {
+      if (offset <= child.length) return [child, offset];
+      offset -= child.length;
+    }
+    return [run, run.childNodes.length];
+  }
+  const live =
+    sel?.anchorNode &&
+    sel.focusNode &&
+    editor.contains(sel.anchorNode) &&
+    editor.contains(sel.focusNode)
+      ? [
+          map(sel.anchorNode, sel.anchorOffset),
+          map(sel.focusNode, sel.focusOffset),
+        ]
+      : null;
+  const start = saved && map(saved.startContainer, saved.startOffset);
+  const end = saved && map(saved.endContainer, saved.endOffset);
+  for (const [node, replacement] of replacements)
+    node.parentNode!.replaceChild(replacement, node);
+  if (saved && start && end) {
+    saved.setStart(...start);
+    saved.setEnd(...end);
+  }
+  if (live && sel) sel.setBaseAndExtent(...live[0], ...live[1]);
+}
+
+function decorate(editor: HTMLElement, saved?: Range) {
   let source = "";
   const runs: { node: Text; start: number }[] = [];
-  function copy(node: Node, parent: Node) {
+  function read(node: Node) {
     if (node instanceof Text) {
-      const text = node.cloneNode() as Text;
-      runs.push({ node: text, start: source.length });
-      source += text.data;
-      parent.appendChild(text);
+      runs.push({ node, start: source.length });
+      source += node.data;
     } else if (node instanceof HTMLElement) {
       if (node.matches(".chip, [data-composer-code-block]")) {
-        const box = document.createElement("span");
-        const rect = node.getBoundingClientRect();
-        box.style.width = rect.width + "px";
-        box.style.height = rect.height + "px";
-        const block = node.hasAttribute("data-composer-code-block");
-        box.className = block
-          ? "source-block"
-          : node.classList.contains("expanded")
-            ? "source-expanded"
-            : "source-chip";
-        source += block ? "\n\n" : "\uFFFC";
-        parent.appendChild(box);
+        source += node.matches(".chip") ? "\uFFFC" : "\n\n";
         return;
       }
-      const tag = node.tagName;
-      if (tag === "BR" || tag === "DIV" || tag === "P") source += "\n";
-      const child = document.createElement(
-        tag === "BR" ? "br" : tag === "DIV" || tag === "P" ? "div" : "span",
-      );
-      parent.appendChild(child);
-      node.childNodes.forEach((n) => copy(n, child));
+      if (node.matches("br, div, p")) source += "\n";
+      node.childNodes.forEach(read);
     }
   }
-  const fragment = document.createDocumentFragment();
-  editor.childNodes.forEach((n) => copy(n, fragment));
+  editor.childNodes.forEach(read);
   const marks = composerMarks(source);
-  if (!marks.length) {
-    layer.hidden = true;
-    layer.replaceChildren();
-    return;
-  }
+  const replacements = new Map<Node, Node>();
   // Parser offsets span DOM boundaries. Reopen active marks in each new
   // text node so block structure and chip placement stay browser-native.
   let next = 0;
   let active: Mark[] = [];
   for (const { node, start } of runs) {
     const end = start + node.length;
-    const output = document.createDocumentFragment();
+    if (!active.some((m) => m.to > start) && (marks[next]?.from ?? end) >= end)
+      continue;
+    const output = document.createElement("span");
+    output.dataset.composerRun = "";
     const spans = new Map<Mark, HTMLElement>();
     for (let pos = start; pos < end;) {
       while (next < marks.length && marks[next].from <= pos)
@@ -121,71 +161,112 @@ export function paintComposer(editor: HTMLElement, layer: HTMLElement) {
       );
       pos = stop;
     }
-    node.replaceWith(output);
+    originals.set(output, node);
+    replacements.set(node, output);
   }
-  layer.hidden = false;
-  layer.replaceChildren(fragment);
-}
-
-export function composerClientWidth(editor: HTMLElement): number {
-  const rect = editor.getBoundingClientRect();
-  if (rect.width > 0) {
-    const style = getComputedStyle(editor);
-    const borderX =
-      (parseFloat(style.borderLeftWidth) || 0) +
-      (parseFloat(style.borderRightWidth) || 0);
-    const scrollbar = Math.max(
-      0,
-      editor.offsetWidth - editor.clientWidth - Math.round(borderX),
-    );
-    return Math.max(0, rect.width - borderX - scrollbar);
-  }
-  return editor.clientWidth;
+  swapRuns(editor, replacements, saved);
 }
 
 export function mountComposerHighlight(
   editor: HTMLElement,
-  layer: HTMLElement,
   composing: boolean,
+  saved: () => Range | undefined,
 ) {
-  function scroll() {
-    layer.scrollTop = editor.scrollTop;
-    layer.scrollLeft = editor.scrollLeft;
+  let fallback: number | undefined;
+  const observer = new MutationObserver(paint);
+  function observe() {
+    observer.observe(editor, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+    });
+  }
+  function unwrap() {
+    observer.disconnect();
+    const replacements = new Map<Node, Node>();
+    for (const run of editor.querySelectorAll("[data-composer-run]")) {
+      const text = originals.get(run);
+      if (!text) continue;
+      if (text.data !== run.textContent) text.data = run.textContent ?? "";
+      replacements.set(run, text);
+    }
+    swapRuns(editor, replacements, saved());
   }
   function paint() {
+    clearTimeout(fallback);
     if (composing) return;
-    paintComposer(editor, layer);
-    if (layer.hidden) return;
-    layer.style.width = composerClientWidth(editor) + "px";
-    scroll();
+    unwrap();
+    decorate(editor, saved());
+    observe();
   }
-  function start() {
+  function prepare() {
+    if (composing || !editor.querySelector("[data-composer-run]")) return;
+    unwrap();
+    observe();
+    // Also repaint when a command was cancelled without an input event.
+    clearTimeout(fallback);
+    fallback = window.setTimeout(paint, 0);
+  }
+  // WebKit captures its edit target before beforeinput. Restore the original
+  // nodes during keydown so typing, deletion and undo operate on those nodes.
+  function keydown(event: KeyboardEvent) {
+    if (event.target !== editor || event.isComposing || event.defaultPrevented)
+      return;
+    const modified = event.metaKey || event.ctrlKey;
+    if (
+      (!modified && (event.key.length === 1 || event.key === "Enter")) ||
+      (modified && ["KeyX", "KeyZ", "KeyY"].includes(event.code)) ||
+      event.key === "Backspace" ||
+      event.key === "Delete"
+    )
+      prepare();
+  }
+  function before(event: Event) {
+    if (
+      event.target !== editor ||
+      composing ||
+      !editor.querySelector("[data-composer-run]")
+    )
+      return;
+    prepare();
+    // Text services can insert without a keydown. Retarget that insertion
+    // through the browser's undoable editing command after moving the range.
+    if (
+      event instanceof InputEvent &&
+      event.cancelable &&
+      event.inputType === "insertText" &&
+      event.data
+    ) {
+      if (document.execCommand("insertText", false, event.data))
+        event.preventDefault();
+    }
+  }
+  function start(event: Event) {
+    if (event.target !== editor) return;
     composing = true;
-    layer.hidden = true;
+    unwrap();
   }
-  function end() {
+  function end(event: Event) {
+    if (event.target !== editor) return;
     composing = false;
     paint();
   }
-  const observer = new MutationObserver(paint);
-  observer.observe(editor, {
-    childList: true,
-    characterData: true,
-    subtree: true,
-    attributes: true,
-    attributeFilter: ["class", "style"],
-  });
-  const resize = new ResizeObserver(paint);
-  resize.observe(editor);
-  editor.addEventListener("scroll", scroll);
+  editor.addEventListener("keydown", keydown);
+  editor.addEventListener("beforeinput", before);
   editor.addEventListener("compositionstart", start);
   editor.addEventListener("compositionend", end);
   paint();
-  return () => {
-    observer.disconnect();
-    resize.disconnect();
-    editor.removeEventListener("scroll", scroll);
-    editor.removeEventListener("compositionstart", start);
-    editor.removeEventListener("compositionend", end);
+  return {
+    prepare,
+    sourcePoint,
+    destroy() {
+      clearTimeout(fallback);
+      composing = true;
+      observer.disconnect();
+      editor.removeEventListener("keydown", keydown);
+      editor.removeEventListener("beforeinput", before);
+      editor.removeEventListener("compositionstart", start);
+      editor.removeEventListener("compositionend", end);
+    },
   };
 }

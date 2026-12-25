@@ -1,10 +1,5 @@
-import { expect, it, vi } from "vitest";
-import {
-  composerClientWidth,
-  composerMarks,
-  mountComposerHighlight,
-  paintComposer,
-} from "./composerHighlight";
+import { expect, it } from "vitest";
+import { composerMarks, mountComposerHighlight } from "./composerHighlight";
 
 function tokens(source: string, cls: string) {
   return composerMarks(source)
@@ -72,79 +67,46 @@ it("uses GFM structure for headings, nested formatting, URLs and punctuation", (
   }
 });
 
-it("keeps split source nodes byte-for-byte intact and treats widgets as opaque", () => {
+it("decorates split text in place and leaves widgets opaque", () => {
   const editor = document.createElement("div");
-  const layer = document.createElement("div");
   editor.innerHTML =
     '<div>**bo<span>ld</span>** 😄 @a:x</div><span class="chip">@chip</span><div data-composer-code-block>@code</div><span class="chip paste-chip">@paste</span>';
   const before = editor.innerHTML;
   const first = editor.firstChild?.firstChild;
-  paintComposer(editor, layer);
-  expect(editor.innerHTML).toBe(before);
-  expect(editor.firstChild?.firstChild).toBe(first);
-  expect(layer.textContent).toBe("**bold** 😄 @a:x");
-  expect(layer.querySelectorAll(".composer-ref")).toHaveLength(1);
+  const widgets = Array.from(editor.children).slice(1);
+  const surface = mountComposerHighlight(editor, false, () => undefined);
+  expect(editor.querySelectorAll(".composer-ref")).toHaveLength(1);
   expect(
     Array.from(
-      layer.querySelectorAll(".cm-md-strong"),
+      editor.querySelectorAll(".cm-md-strong"),
       (n) => n.textContent,
     ).join(""),
   ).toBe("**bold**");
+  widgets.forEach((widget, i) => {
+    expect(editor.children[i + 1]).toBe(widget);
+    expect(widget.childElementCount).toBe(0);
+  });
+  surface.prepare();
+  expect(editor.innerHTML).toBe(before);
+  expect(editor.firstChild?.firstChild).toBe(first);
+  surface.destroy();
 });
 
-it("preserves fractional layout width with and without scrollbars or borders", () => {
+it("maps a saved selection through inline syntax and back to the original text", () => {
   const editor = document.createElement("div");
-  const layer = document.createElement("div");
-  editor.textContent = "**bold**";
-
-  const mockMetrics = (
-    rectWidth: number,
-    offsetWidth: number,
-    clientWidth: number,
-    border = "",
-  ) => {
-    editor.style.borderLeft = border;
-    editor.style.borderRight = border;
-    editor.getBoundingClientRect = () =>
-      ({ width: rectWidth }) as DOMRect;
-    Object.defineProperty(editor, "offsetWidth", {
-      configurable: true,
-      get: () => offsetWidth,
-    });
-    Object.defineProperty(editor, "clientWidth", {
-      configurable: true,
-      get: () => clientWidth,
-    });
-  };
-
-  // Fractional width without scrollbar (including subpixel edge-snap where
-  // rect.width rounds to 318 while offsetWidth/clientWidth are both 317).
-  mockMetrics(317.6, 317, 317);
-  expect(composerClientWidth(editor)).toBeCloseTo(317.6, 5);
-
-  // Fractional width with a 15px vertical scrollbar.
-  mockMetrics(317.4, 317, 302);
-  expect(composerClientWidth(editor)).toBeCloseTo(302.4, 5);
-
-  // Fractional width with horizontal borders and scrollbar.
-  mockMetrics(319.4, 319, 302, "1px solid transparent");
-  expect(composerClientWidth(editor)).toBeCloseTo(302.4, 5);
-
-  // mountComposerHighlight applies the fractional width to the mirror layer.
-  mockMetrics(317.4, 317, 317, "0px solid transparent");
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      disconnect() {}
-    },
+  const text = document.createTextNode("😄 `code` @s:test");
+  editor.append(text);
+  const saved = document.createRange();
+  saved.setStart(text, 5);
+  saved.setEnd(text, 12);
+  const surface = mountComposerHighlight(editor, false, () => saved);
+  expect(saved.toString()).toBe(text.data.slice(5, 12));
+  expect(saved.startContainer.parentElement?.className).toBe(
+    "cm-md-inline-code",
   );
-  let stop: (() => void) | undefined;
-  try {
-    stop = mountComposerHighlight(editor, layer, false);
-    expect(layer.style.width).toBe("317.4px");
-  } finally {
-    stop?.();
-    vi.unstubAllGlobals();
-  }
+  surface.prepare();
+  expect(saved.startContainer).toBe(text);
+  expect(saved.startOffset).toBe(5);
+  expect(saved.endOffset).toBe(12);
+  surface.destroy();
 });
