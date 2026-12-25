@@ -462,6 +462,7 @@ test("no bare Alt+Key defaults remain, zoom chords include Shift+Equal and Numpa
       overview: keys.binding("overview"),
       search: keys.binding("search"),
       toggleSidebar: keys.binding("toggleSidebar"),
+      zoom: keys.binding("zoom"),
       zoomIn: keys.activeKeysFor("zoomIn"),
       zoomOut: keys.activeKeysFor("zoomOut"),
       zoomReset: keys.activeKeysFor("zoomReset"),
@@ -469,7 +470,6 @@ test("no bare Alt+Key defaults remain, zoom chords include Shift+Equal and Numpa
         archive: keys.binding("archive"),
         nextWaiting: keys.binding("nextWaiting"),
         nextUnread: keys.binding("nextUnread"),
-        zoom: keys.binding("zoom"),
         refer: keys.binding("refer"),
       },
       stored: localStorage.getItem("keys.bindings.v1"),
@@ -482,6 +482,7 @@ test("no bare Alt+Key defaults remain, zoom chords include Shift+Equal and Numpa
   expect(audit.overview).toBe(`${keyMod}+KeyE`);
   expect(audit.search).toBe(`${keyMod}+KeyK`);
   expect(audit.toggleSidebar).toBe(`${keyMod}+KeyB`);
+  expect(audit.zoom).toBe(`${keyMod}+Shift+Enter`);
   expect(audit.zoomIn).toEqual([
     `${keyMod}+Equal`,
     `${keyMod}+Shift+Equal`,
@@ -499,7 +500,6 @@ test("no bare Alt+Key defaults remain, zoom chords include Shift+Equal and Numpa
     archive: "",
     nextWaiting: "",
     nextUnread: "",
-    zoom: "",
     refer: "",
   });
   expect(audit.stored).toBeNull();
@@ -562,4 +562,36 @@ test("Tab cycling defaults to Ctrl+Tab / Ctrl+Shift+Tab, migrates legacy binding
   await expect(nextTabRow.locator("kbd")).toHaveText("⌃⇥");
   await p.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
+});
+
+test("zoom default hotkey (Meta/Ctrl+Shift+Enter) maximizes and restores pane even when focused in composer without newline or send", async ({
+  page: p,
+}) => {
+  const { pressMod } = await platformMod(p);
+  const wb = p.locator("[data-workbench]");
+  const composer = p.locator("[data-composer]");
+
+  // Open right sidebar so we start in split layout.
+  await p.keyboard.press(`${pressMod}+Shift+KeyB`);
+  await expect(wb).toHaveAttribute("data-workbench-layout", "split");
+
+  const turnsBefore = await p.locator("[data-turn]").count();
+
+  // Focus composer and type draft text.
+  await composer.click();
+  await p.keyboard.type("draft line");
+  await expect(composer).toBeFocused();
+  await expect(composer).toHaveValue("draft line");
+
+  // Trigger zoom hotkey while focused in composer.
+  await p.keyboard.press(`${pressMod}+Shift+Enter`);
+  await expect(wb).toHaveAttribute("data-workbench-layout", "full");
+
+  // Restore split view via the same hotkey.
+  await p.keyboard.press(`${pressMod}+Shift+Enter`);
+  await expect(wb).toHaveAttribute("data-workbench-layout", "split");
+
+  // Verify draft was neither sent nor modified with a newline.
+  await expect(p.locator("[data-turn]")).toHaveCount(turnsBefore);
+  await expect(composer).toHaveValue("draft line");
 });

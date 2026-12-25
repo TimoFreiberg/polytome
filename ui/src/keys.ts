@@ -92,7 +92,7 @@ export const BUILTIN_COMMANDS = [
   { id: "prevPrompt", title: "Previous prompt", category: "Navigation", keywords: "turn jump scroll up", defaultKeys: [], when: requiresSession },
   { id: "nextPrompt", title: "Next prompt", category: "Navigation", keywords: "turn jump scroll down", defaultKeys: [], when: requiresSession },
   { id: "overview", title: "Toggle pane overview", category: "Workspace", defaultKeys: [`${primaryMod}+KeyE`], when: requiresSession },
-  { id: "zoom", title: "Maximize or restore pane", category: "Workspace", defaultKeys: [], when: requiresSession },
+  { id: "zoom", title: "Maximize or restore pane", category: "Workspace", defaultKeys: [`${primaryMod}+Shift+Enter`], when: requiresSession },
   { id: "nextPane", title: "Next tab", category: "Workspace", defaultKeys: [`${primaryMod}+Shift+BracketRight`, "Ctrl+Tab"], when: requiresSession },
   { id: "prevPane", title: "Previous tab", category: "Workspace", defaultKeys: [`${primaryMod}+Shift+BracketLeft`, "Ctrl+Shift+Tab"], when: requiresSession },
   { id: "toggleSidebar", title: "Toggle sidebar", category: "Workspace", defaultKeys: [`${primaryMod}+KeyB`, `${primaryMod}+Backslash`] },

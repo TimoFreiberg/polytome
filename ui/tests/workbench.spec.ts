@@ -507,7 +507,7 @@ test("B2 layout cycle (hidden/split/full), resizable split persistence, floating
     await expect(wb).toHaveAttribute("data-workbench-layout", "hidden");
     await expect(page.locator("[data-right-sidebar]")).toHaveCount(0);
 
-    // 2. Open Diff tab and test keyboard shortcuts (Alt+KeyZ for zoom, Meta+Shift+KeyB for toggleDrawer).
+    // 2. Open Diff tab and test keyboard shortcuts (Meta/Ctrl+Shift+Enter for zoom, Meta+Shift+KeyB for toggleDrawer).
     await page.locator("[data-toggle-drawer]").click();
     await expect(wb).toHaveAttribute("data-workbench-layout", "full");
     await page.locator("[data-right-sidebar-zoom]").click();
@@ -517,11 +517,35 @@ test("B2 layout cycle (hidden/split/full), resizable split persistence, floating
       timeout: 10_000,
     });
 
+    // Verify default zoom hotkey works while focused in real contenteditable Composer
+    // without inserting a newline or sending the draft.
+    const isMac = await page.evaluate(() =>
+      /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent),
+    );
+    const zoomChord = isMac ? "Meta+Shift+Enter" : "Control+Shift+Enter";
+    const turnsBeforeZoom = await page.locator("[data-turn]").count();
+    await composer.click();
+    await page.keyboard.type("zoom draft");
+    await expect(composer).toBeFocused();
+    await expect(composer).toHaveText("zoom draft");
+    await page.keyboard.press(zoomChord);
+    await expect(wb).toHaveAttribute("data-workbench-layout", "full");
+    await page.keyboard.press(zoomChord);
+    await expect(wb).toHaveAttribute("data-workbench-layout", "split");
+    await expect(page.locator("[data-turn]")).toHaveCount(turnsBeforeZoom);
+    const composerHtml = await composer.evaluate((el) => ({
+      text: el.textContent ?? "",
+      hasBrOrBlock: !!el.querySelector("br, div, p"),
+    }));
+    expect(composerHtml.text).toBe("zoom draft");
+    expect(composerHtml.hasBrOrBlock).toBe(false);
+    await composer.fill("");
+
     // Blur composer so shortcuts are tested cleanly from window scope too.
     await page.locator('[data-tab-id="jj"] .rs-tab-btn').click();
-    await page.locator("[data-right-sidebar-zoom]").click();
+    await page.keyboard.press(zoomChord);
     await expect(wb).toHaveAttribute("data-workbench-layout", "full");
-    await page.locator("[data-right-sidebar-zoom]").click();
+    await page.keyboard.press(zoomChord);
     await expect(wb).toHaveAttribute("data-workbench-layout", "split");
 
     await page.keyboard.press("Meta+Shift+KeyB");

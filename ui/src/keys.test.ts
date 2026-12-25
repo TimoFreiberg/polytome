@@ -70,3 +70,49 @@ it("displays Mac modifier order while preserving canonical bindings", async () =
   expect(pretty(chord)).toBe("⇧⌘O");
   expect(pretty("Meta+Ctrl+Alt+Shift+KeyO")).toBe("⌃⌥⇧⌘O");
 });
+
+it("defaults zoom to primaryMod+Shift+Enter and dispatches inside editable targets", async () => {
+  const {
+    binding,
+    defaults,
+    dispatchCommandKey,
+    isMacPlatform,
+    pretty,
+    registerCommandHandlers,
+  } = await import("./keys");
+
+  const expectedChord = isMacPlatform ? "Meta+Shift+Enter" : "Ctrl+Shift+Enter";
+  expect(defaults.zoom).toBe(expectedChord);
+  expect(binding("zoom")).toBe(expectedChord);
+  expect(pretty("Meta+Shift+Enter")).toBe("⇧⌘↵");
+  expect(pretty("Ctrl+Shift+Enter")).toBe("⌃⇧↵");
+
+  const onZoom = vi.fn();
+  const dispose = registerCommandHandlers({ zoom: onZoom });
+  try {
+    const editable = document.createElement("div");
+    editable.setAttribute("contenteditable", "true");
+    const event = new KeyboardEvent("keydown", {
+      key: "Enter",
+      code: "Enter",
+      metaKey: isMacPlatform,
+      ctrlKey: !isMacPlatform,
+      shiftKey: true,
+      cancelable: true,
+    });
+    Object.defineProperty(event, "target", { value: editable });
+
+    const handled = dispatchCommandKey(event, {
+      hasSession: true,
+      inEditable: true,
+      modalOpen: false,
+      event,
+    });
+
+    expect(handled).toBe(true);
+    expect(onZoom).toHaveBeenCalledTimes(1);
+    expect(event.defaultPrevented).toBe(true);
+  } finally {
+    dispose();
+  }
+});
