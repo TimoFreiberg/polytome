@@ -176,6 +176,9 @@ pub struct CoreOptions {
     pub polytoken_data_dir_override: Option<PathBuf>,
     pub polytoken_config_dir_override: Option<PathBuf>,
     pub polytoken_bin_override: Option<PathBuf>,
+    /// Directory containing bundled `pt-ssh-helper` target binaries and `manifest.json`
+    /// (e.g. `Polytome.app/Contents/Resources/ssh-helper` or a `--helper-dir` override).
+    pub helper_dir: Option<PathBuf>,
     pub config_watch_debounce_override: Option<Duration>,
     pub config_reload_queued_timeout_override: Option<Duration>,
     /// Opt-in flag enabling background idle local daemon auto-reaping.
@@ -215,6 +218,7 @@ impl std::fmt::Debug for CoreOptions {
                 &self.polytoken_config_dir_override,
             )
             .field("polytoken_bin_override", &self.polytoken_bin_override)
+            .field("helper_dir", &self.helper_dir)
             .field(
                 "config_watch_debounce_override",
                 &self.config_watch_debounce_override,
@@ -282,6 +286,7 @@ impl Default for CoreOptions {
             polytoken_data_dir_override: None,
             polytoken_config_dir_override: None,
             polytoken_bin_override: None,
+            helper_dir: None,
             config_watch_debounce_override: None,
             config_reload_queued_timeout_override: None,
             idle_daemon_auto_reap_enabled: false,
@@ -521,6 +526,7 @@ impl Core {
             polytoken_data_dir: data_dir,
             polytoken_config_dir: config_dir,
             polytoken_bin,
+            helper_dir: options.helper_dir,
             local,
             ssh_runner,
             store,
@@ -764,6 +770,11 @@ impl Core {
         if let Ok(mut slot) = self.inner.finder_opener_override.lock() {
             *slot = Some(opener);
         }
+    }
+
+    /// Returns the configured directory containing bundled `pt-ssh-helper` binaries and `manifest.json`.
+    pub fn helper_dir(&self) -> Option<&Path> {
+        self.inner.helper_dir.as_deref()
     }
 
     /// Returns the most recently computed attention badge count across fleet sessions.
@@ -1255,6 +1266,7 @@ pub(crate) struct Inner {
     polytoken_data_dir: PathBuf,
     polytoken_config_dir: Option<PathBuf>,
     polytoken_bin: PathBuf,
+    helper_dir: Option<PathBuf>,
     local: LocalHostProvider,
     ssh_runner: Arc<dyn SshRunner>,
     store: AsyncClientStore,

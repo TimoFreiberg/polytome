@@ -1222,6 +1222,19 @@ fn should_defer_exit_for_install(
             == updater::InstallExitAction::DeferUntilInstallFinishes
 }
 
+fn resolve_bundled_helper_dir_from_exe(exe_path: Option<&Path>) -> Option<PathBuf> {
+    let contents_dir = exe_path?.parent()?.parent()?;
+    let candidate = contents_dir.join("Resources").join("ssh-helper");
+    candidate.is_dir().then_some(candidate)
+}
+
+fn resolve_bundled_helper_dir() -> Option<PathBuf> {
+    if let Some(override_dir) = std::env::var_os("POLYTOME_HELPER_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(override_dir));
+    }
+    resolve_bundled_helper_dir_from_exe(std::env::current_exe().ok().as_deref())
+}
+
 fn main() {
     if let Some(code) = pt_core::maybe_run_env_probe_cli() {
         std::process::exit(code);
@@ -1251,6 +1264,7 @@ fn main() {
         ])
         .setup(move |app| {
             let mut options = CoreOptions::default();
+            options.helper_dir = resolve_bundled_helper_dir();
             let core_slot: Arc<OnceLock<Weak<Core>>> = Arc::new(OnceLock::new());
             {
                 let quit_handle = app.handle().clone();
@@ -2970,5 +2984,29 @@ mod tests {
         super::commit_deferred_normal_exit_state(&is_quitting, &relaunch_slot, None);
         assert!(is_quitting.load(std::sync::atomic::Ordering::SeqCst));
         assert!(relaunch_slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn resolves_bundled_ssh_helper_dir_from_app_bundle_exe() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-tauri-helper-dir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let macos_dir = tmp.join("Polytome.app/Contents/MacOS");
+        let helper_dir = tmp.join("Polytome.app/Contents/Resources/ssh-helper");
+        std::fs::create_dir_all(&macos_dir).unwrap();
+        let exe = macos_dir.join("pt-tauri");
+
+        // Absent before Resources/ssh-helper exists.
+        assert_eq!(super::resolve_bundled_helper_dir_from_exe(Some(&exe)), None);
+
+        // Present once Resources/ssh-helper directory exists.
+        std::fs::create_dir_all(&helper_dir).unwrap();
+        assert_eq!(
+            super::resolve_bundled_helper_dir_from_exe(Some(&exe)),
+            Some(helper_dir)
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

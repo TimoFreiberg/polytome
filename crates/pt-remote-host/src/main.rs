@@ -39,6 +39,8 @@ struct Args {
     state_dir: PathBuf,
     #[arg(long, default_value = "ui/dist")]
     dist: PathBuf,
+    #[arg(long)]
+    helper_dir: Option<PathBuf>,
 }
 
 struct Policy {
@@ -291,6 +293,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         Core::with_options(CoreOptions {
             state_dir_override: Some(state),
             sandbox_host: Some(policy.sandbox(args.artifact_port)),
+            helper_dir: args.helper_dir,
             ..Default::default()
         })
         .await?,

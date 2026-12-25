@@ -8,6 +8,7 @@ pub mod artifact_policy;
 pub mod config_watch;
 pub mod file_links;
 pub mod helper_client;
+pub mod helper_manifest;
 pub mod prompt_history;
 pub mod protocol;
 pub mod pty;
@@ -23,6 +24,10 @@ pub use config_watch::{ConfigWatcherHandle, DEFAULT_CONFIG_WATCH_DEBOUNCE};
 pub use helper_client::{
     HelperClient, HelperClientConfig, HelperClientError, HelperConnectionError, InFlightRequest,
     InboundStream,
+};
+pub use helper_manifest::{
+    target_triple_for_uname, HelperBinaryEntry, HelperManifest, HelperManifestError,
+    ResolvedHelperBinary, ALL_HELPER_TARGETS, HELPER_BINARY_NAME, HELPER_MANIFEST_FILE,
 };
 pub use prompt_history::PromptHistoryStore;
 pub use protocol::{

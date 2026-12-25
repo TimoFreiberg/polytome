@@ -22,6 +22,7 @@ fn args(root: &Path) -> Args {
         allow_tailscale_user: USER.into(),
         state_dir: root.join("remote"),
         dist: root.join("dist"),
+        helper_dir: None,
     }
 }
 

@@ -33,6 +33,8 @@ struct Args {
     data_dir: PathBuf,
     #[arg(long)]
     polytoken: Option<PathBuf>,
+    #[arg(long)]
+    helper_dir: Option<PathBuf>,
 }
 #[derive(Clone)]
 struct Host {
@@ -194,6 +196,7 @@ async fn async_main() -> anyhow::Result<()> {
             state_dir_override: Some(args.state_dir),
             polytoken_data_dir_override: Some(args.data_dir),
             polytoken_bin_override: args.polytoken,
+            helper_dir: args.helper_dir,
             ..CoreOptions::default()
         })
         .await?,

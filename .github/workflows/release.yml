@@ -75,6 +75,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -96,7 +98,8 @@ jobs:
 
       - name: Run Rust and UI tests
         run: |
-          cargo test -p pt-bridge -p pt-core
+          ./scripts/check-ssh-helper-deps.sh
+          cargo test -p pt-host -p pt-ssh-helper -p pt-bridge -p pt-core
           pnpm --dir ui check
           pnpm --dir ui test:unit
 
@@ -240,6 +243,9 @@ jobs:
         run: |
           ./scripts/build-macos-app.sh
           codesign --verify --deep --strict target/release/bundle/macos/Polytome.app
+          codesign --verify --strict target/release/bundle/macos/Polytome.app/Contents/Resources/ssh-helper/aarch64-apple-darwin/pt-ssh-helper
+          codesign --verify --strict target/release/bundle/macos/Polytome.app/Contents/Resources/ssh-helper/x86_64-apple-darwin/pt-ssh-helper
+          test -f target/release/bundle/macos/Polytome.app/Contents/Resources/ssh-helper/manifest.json
           if ! grep -Fq "$EFFECTIVE_UPDATER_PUBKEY" target/release/bundle/macos/Polytome.app/Contents/MacOS/pt-tauri; then
             echo "ERROR: Built Polytome.app binary does not contain the expected minisign updater public key." >&2
             exit 1

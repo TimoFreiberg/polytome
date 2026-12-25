@@ -113,14 +113,63 @@ cat > "$BUNDLE_DIR/Contents/Info.plist" << PLIST
 </plist>
 PLIST
 
+HELPER_STAGE_DIR="$BUNDLE_DIR/Contents/Resources/ssh-helper"
+if [[ "$FAST" -eq 1 ]]; then
+  echo "==> Building bundled pt-ssh-helper (fast, host target only)..."
+  CARGO_TARGET_DIR="$TARGET_DIR" "$ROOT/scripts/build-ssh-helpers.sh" --fast --out "$HELPER_STAGE_DIR"
+else
+  echo "==> Building bundled pt-ssh-helper (all 4 targets)..."
+  CARGO_TARGET_DIR="$TARGET_DIR" "$ROOT/scripts/build-ssh-helpers.sh" --out "$HELPER_STAGE_DIR"
+fi
+
+sign_macos_helper() {
+  local helper_bin="$1"
+  local strict="$2"
+  local -a sign_args=(--force --options runtime --sign "$SIGNING_IDENTITY")
+  if [[ "$SIGNING_IDENTITY" != "-" ]]; then
+    sign_args+=(--timestamp)
+  fi
+  if [[ "$strict" -eq 1 ]]; then
+    codesign "${sign_args[@]}" "$helper_bin"
+    codesign --verify --strict "$helper_bin"
+  else
+    codesign "${sign_args[@]}" "$helper_bin" >/dev/null 2>&1 || true
+  fi
+}
+
+MACOS_HELPER_TARGETS=(
+  "aarch64-apple-darwin"
+  "x86_64-apple-darwin"
+)
+
 if [[ "$FAST" -eq 1 ]]; then
   if command -v codesign >/dev/null 2>&1; then
+    for target in "${MACOS_HELPER_TARGETS[@]}"; do
+      if [[ -f "$HELPER_STAGE_DIR/$target/pt-ssh-helper" ]]; then
+        sign_macos_helper "$HELPER_STAGE_DIR/$target/pt-ssh-helper" 0
+      fi
+    done
+    "$ROOT/scripts/build-ssh-helpers.sh" --refresh-manifest --out "$HELPER_STAGE_DIR"
     codesign --force --deep --sign "$SIGNING_IDENTITY" "$BUNDLE_DIR" >/dev/null 2>&1 || true
   fi
 else
+  echo "==> Signing bundled macOS pt-ssh-helper executables with identity: $SIGNING_IDENTITY"
+  for target in "${MACOS_HELPER_TARGETS[@]}"; do
+    HELPER_BIN="$HELPER_STAGE_DIR/$target/pt-ssh-helper"
+    if [[ ! -f "$HELPER_BIN" ]]; then
+      echo "ERROR: expected bundled macOS helper missing at $HELPER_BIN" >&2
+      exit 1
+    fi
+    sign_macos_helper "$HELPER_BIN" 1
+  done
+  "$ROOT/scripts/build-ssh-helpers.sh" --refresh-manifest --out "$HELPER_STAGE_DIR"
+
   echo "==> Signing macOS app bundle with identity: $SIGNING_IDENTITY"
   codesign --force --deep --sign "$SIGNING_IDENTITY" "$BUNDLE_DIR"
   codesign --verify --deep --strict "$BUNDLE_DIR"
+  for target in "${MACOS_HELPER_TARGETS[@]}"; do
+    codesign --verify --strict "$HELPER_STAGE_DIR/$target/pt-ssh-helper"
+  done
 fi
 
 echo "==> Built macOS app bundle: $BUNDLE_DIR (v${APP_VERSION}, sha ${GIT_SHA:-none})"
