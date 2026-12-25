@@ -313,6 +313,32 @@ impl StreamHub {
         }))
     }
 
+    /// Push a terminal overflow notification unless the terminal owner has begun disposal.
+    pub fn push_terminal_overflow(
+        &self,
+        stream: &str,
+        dropped: u64,
+        disposing: &std::sync::atomic::AtomicBool,
+    ) -> Option<PushStats> {
+        if disposing.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        let mut state = self.inner.state.lock().expect("stream hub lock");
+        if disposing.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        let dropped = dropped.max(1);
+        Some(Self::push_frame_locked(&mut state, stream, |seq| {
+            StreamFrame::Overflow { seq, dropped }
+        }))
+    }
+
+    /// Return the latest sequence number assigned to `stream`, or 0 if none yet.
+    pub fn current_seq(&self, stream: &str) -> u64 {
+        let state = self.inner.state.lock().expect("stream hub lock");
+        state.streams.get(stream).map_or(0, |e| e.next_seq)
+    }
+
     /// Keep the final sequence and reason until the terminal owner calls close.
     /// Check disposal under the same lock so a racing EOF cannot resurrect it.
     pub fn terminal_eof(

@@ -43,6 +43,10 @@ const MAX_FRAME_SAFE_TEXT_BYTES: usize = MAX_FRAME_BYTES - 64 * 1024;
 /// Frame-safe ceiling for `FsReadImage` `max_bytes` (base64 expands 4/3x).
 const MAX_FRAME_SAFE_IMAGE_BYTES: usize = (MAX_FRAME_BYTES - 64 * 1024) * 3 / 4;
 
+/// Frame-safe JSON byte budget for `PromptHistoryRead` responses so oversized history
+/// files return the newest page well below `MAX_FRAME_BYTES` instead of failing with `FrameTooLarge`.
+const MAX_FRAME_SAFE_PROMPT_HISTORY_BYTES: usize = MAX_FRAME_BYTES - 64 * 1024;
+
 enum InboundStreamEvent {
     Data(Vec<u8>),
     End,
@@ -208,6 +212,7 @@ struct ServerState {
     watch_forwarders: Mutex<HashMap<String, JoinHandle<()>>>,
     config_watcher: Mutex<Option<ActiveConfigWatcher>>,
     default_config_path_override: Mutex<Option<PathBuf>>,
+    prompt_history_read_budget: usize,
 }
 
 struct DownloadRequestCleanup {
@@ -242,6 +247,7 @@ impl ServerState {
             watch_forwarders: Mutex::new(HashMap::new()),
             config_watcher: Mutex::new(None),
             default_config_path_override: Mutex::new(None),
+            prompt_history_read_budget: MAX_FRAME_SAFE_PROMPT_HISTORY_BYTES,
         }
     }
 
@@ -274,7 +280,19 @@ impl ServerState {
                         }
                         break;
                     }
-                    StreamFrame::Overflow { .. } | StreamFrame::Json { .. } => {}
+                    StreamFrame::Overflow { seq, dropped } => {
+                        let event = HelperEvent::PtyOverflow {
+                            terminal_id: tid.clone(),
+                            seq,
+                            dropped,
+                        };
+                        if let Ok(wire_frame) = Frame::json(FrameKind::Event, 0, &event) {
+                            if writer.send_high(wire_frame).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    StreamFrame::Json { .. } => {}
                 }
             }
             state
@@ -1260,11 +1278,13 @@ async fn dispatch_request(
             }
             let project = expand_tilde_remote(trimmed);
             let store = state.prompt_history_store(config_path_override.as_deref());
-            let resp = tokio::task::spawn_blocking(move || store.read(&project))
-                .await
-                .map_err(|err| HelperWireError::Internal {
-                    message: err.to_string(),
-                })?;
+            let budget = state.prompt_history_read_budget;
+            let resp =
+                tokio::task::spawn_blocking(move || store.read_newest_bounded(&project, budget))
+                    .await
+                    .map_err(|err| HelperWireError::Internal {
+                        message: err.to_string(),
+                    })?;
             Ok(RequestOutcome::ok(ControlResponse::PromptHistoryRead(resp)))
         }
         ControlRequest::PromptHistoryAppend {
@@ -2488,6 +2508,127 @@ mod tests {
         let resp: ControlResponse =
             serde_json::from_slice(&pong_frame.payload).expect("decode Pong");
         assert!(matches!(resp, ControlResponse::Pong { nonce: 99 }));
+
+        state.shutdown();
+        drop(state);
+        drop(writer);
+        let _ = tokio::time::timeout(Duration::from_secs(2), writer_handle).await;
+    }
+
+    #[tokio::test]
+    async fn prompt_history_read_returns_newest_page_within_budget_without_frame_too_large() {
+        let root = std::env::temp_dir().join(format!(
+            "pt-helper-history-budget-{}",
+            Uuid::new_v4().simple()
+        ));
+        let project = root.join("proj");
+        let cfg_dir = root.join("config");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        let store = PromptHistoryStore::new(Some(cfg_dir.join(PROMPT_HISTORY_DIR_NAME)));
+        for i in 0..30 {
+            store
+                .append(&project, &format!("prompt-{i:02}-{}", "a\"\\".repeat(50)))
+                .unwrap();
+        }
+        let history_file = store.history_file_path(&project).unwrap();
+        let original_bytes = std::fs::read(&history_file).unwrap();
+
+        let small_max_frame = 2048usize;
+        let (mut reader_end, writer_end) = tokio::io::duplex(64 * 1024);
+        let (writer, writer_handle) = FrameWriter::spawn(writer_end, small_max_frame);
+        let mut raw_state = ServerState::new(writer.clone());
+        raw_state.prompt_history_read_budget = small_max_frame;
+        let state = Arc::new(raw_state);
+
+        let req_frame = Frame::json(
+            FrameKind::ControlRequest,
+            11,
+            &ControlRequest::PromptHistoryRead {
+                project_path: project.to_string_lossy().into_owned(),
+                config_path_override: Some(cfg_dir.to_string_lossy().into_owned()),
+            },
+        )
+        .expect("encode PromptHistoryRead");
+        handle_inbound_frame(&state, req_frame).await;
+
+        let resp_frame = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_frame(&mut reader_end, small_max_frame),
+        )
+        .await
+        .expect("PromptHistoryRead timed out")
+        .expect("read response frame")
+        .expect("response frame present");
+        assert_eq!(resp_frame.kind, FrameKind::ControlResponse);
+        assert_eq!(resp_frame.id, 11);
+        assert!(resp_frame.payload.len() <= small_max_frame);
+
+        let resp: ControlResponse =
+            serde_json::from_slice(&resp_frame.payload).expect("decode PromptHistoryRead");
+        match resp {
+            ControlResponse::PromptHistoryRead(hist) => {
+                assert!(!hist.read_only);
+                assert!(!hist.entries.is_empty());
+                assert!(hist.entries.len() < 30);
+                assert!(
+                    hist.entries.last().unwrap().starts_with("prompt-29-"),
+                    "newest entry must be preserved, got {:?}",
+                    hist.entries.last()
+                );
+            }
+            other => panic!("expected PromptHistoryRead, got {other:?}"),
+        }
+
+        // File on disk must be untouched.
+        assert_eq!(std::fs::read(&history_file).unwrap(), original_bytes);
+
+        state.shutdown();
+        drop(state);
+        drop(writer);
+        let _ = tokio::time::timeout(Duration::from_secs(2), writer_handle).await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pty_forwarder_propagates_stream_overflow_event() {
+        let (mut reader_end, writer_end) = tokio::io::duplex(64 * 1024);
+        let (writer, writer_handle) = FrameWriter::spawn(writer_end, MAX_FRAME_BYTES);
+        let state = Arc::new(ServerState::new(writer.clone()));
+
+        let stream_name = "terminal:term-overflow-1";
+        let sub = state.streams.subscribe_with_capacity(stream_name, 2);
+        // Fill and overflow the subscriber queue before starting the forwarder.
+        for i in 0..5 {
+            state
+                .streams
+                .push_bytes(stream_name, format!("chunk-{i}").as_bytes());
+        }
+        state.spawn_pty_forwarder("term-overflow-1".to_string(), sub);
+
+        let mut saw_overflow = false;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(Some(frame)) = read_frame(&mut reader_end, MAX_FRAME_BYTES).await {
+                if frame.kind == FrameKind::Event {
+                    let ev: HelperEvent = serde_json::from_slice(&frame.payload).unwrap();
+                    if let HelperEvent::PtyOverflow {
+                        terminal_id,
+                        dropped,
+                        ..
+                    } = ev
+                    {
+                        assert_eq!(terminal_id, "term-overflow-1");
+                        assert!(dropped >= 1);
+                        saw_overflow = true;
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("expected PtyOverflow event");
+        assert!(saw_overflow);
 
         state.shutdown();
         drop(state);

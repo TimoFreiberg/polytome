@@ -16,7 +16,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use pt_bridge::{AppendPromptHistoryResponse, PromptHistoryResponse, RpcError};
@@ -35,6 +35,13 @@ const MAX_CONCURRENT_HISTORY_WORKERS: usize = 8;
 
 /// Default maximum persisted prompt history entries per kind (matches upstream `tui.history.max_entries`).
 pub const DEFAULT_MAX_PROMPT_HISTORY_ENTRIES: usize = 1_000;
+
+/// Conservative JSON envelope overhead reserved for `ControlResponse::PromptHistoryRead`
+/// (`{"op":"prompt_history_read","entries":[...],"read_only":false}`).
+const PROMPT_HISTORY_WIRE_ENVELOPE_OVERHEAD: usize = 256;
+
+/// Upper cap on bytes read from the tail of an oversized prompt history file in a single bounded read.
+const MAX_BOUNDED_HISTORY_READ_WINDOW: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 struct ProjectWriteQueue {
@@ -135,19 +142,46 @@ impl PromptHistoryStore {
                 read_only: false,
                 notice: None,
             },
+            ReadOutcome::Parsed(records) => PromptHistoryResponse {
+                entries: extract_prompt_entries(records),
+                read_only: false,
+                notice: None,
+            },
+            ReadOutcome::Unparseable(reason) => PromptHistoryResponse {
+                entries: Vec::new(),
+                read_only: true,
+                notice: Some(read_only_notice(&file_path, &reason)),
+            },
+        }
+    }
+
+    /// Read the newest prompt history entries that fit within `max_json_bytes` (including
+    /// JSON string escaping and wire envelope overhead), bounding file reads cleanly without
+    /// modifying or corrupting oversized files on disk.
+    pub fn read_newest_bounded(
+        &self,
+        project_path: &Path,
+        max_json_bytes: usize,
+    ) -> PromptHistoryResponse {
+        let Some(file_path) = self.readable_history_file_path(project_path) else {
+            return PromptHistoryResponse {
+                entries: Vec::new(),
+                read_only: true,
+                notice: Some("Prompt history directory is unavailable.".to_string()),
+            };
+        };
+        let read_window = max_json_bytes
+            .saturating_mul(4)
+            .clamp(4 * 1024, MAX_BOUNDED_HISTORY_READ_WINDOW);
+        match read_and_parse_v2_bounded(&file_path, read_window) {
+            ReadOutcome::Missing => PromptHistoryResponse {
+                entries: Vec::new(),
+                read_only: false,
+                notice: None,
+            },
             ReadOutcome::Parsed(records) => {
-                let mut entries: Vec<String> = Vec::with_capacity(records.len());
-                for rec in records {
-                    if rec.kind != PromptHistoryKind::Prompt {
-                        continue;
-                    }
-                    if rec.text.trim().is_empty() {
-                        continue;
-                    }
-                    if entries.last().map(String::as_str) != Some(rec.text.as_str()) {
-                        entries.push(rec.text);
-                    }
-                }
+                let all_entries = extract_prompt_entries(records);
+                let entries = select_newest_entries_within_budget(all_entries, max_json_bytes);
                 PromptHistoryResponse {
                     entries,
                     read_only: false,
@@ -566,6 +600,65 @@ enum ReadOutcome {
     Unparseable(String),
 }
 
+fn extract_prompt_entries(records: Vec<PromptHistoryRecordV2>) -> Vec<String> {
+    let mut entries: Vec<String> = Vec::with_capacity(records.len());
+    for rec in records {
+        if rec.kind != PromptHistoryKind::Prompt {
+            continue;
+        }
+        if rec.text.trim().is_empty() {
+            continue;
+        }
+        if entries.last().map(String::as_str) != Some(rec.text.as_str()) {
+            entries.push(rec.text);
+        }
+    }
+    entries
+}
+
+struct JsonByteCounter(usize);
+
+impl Write for JsonByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_string_byte_len(s: &str) -> usize {
+    let mut counter = JsonByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, s);
+    counter.0
+}
+
+fn select_newest_entries_within_budget(
+    entries: Vec<String>,
+    max_json_bytes: usize,
+) -> Vec<String> {
+    let entries_budget = max_json_bytes.saturating_sub(PROMPT_HISTORY_WIRE_ENVELOPE_OVERHEAD);
+    if entries_budget == 0 {
+        return Vec::new();
+    }
+    let mut selected = Vec::new();
+    let mut used_bytes = 0usize;
+    for entry in entries.into_iter().rev() {
+        let item_bytes = json_string_byte_len(&entry);
+        let sep_bytes: usize = if selected.is_empty() { 0 } else { 1 };
+        let needed = sep_bytes.saturating_add(item_bytes);
+        if used_bytes.saturating_add(needed) > entries_budget {
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(needed);
+        selected.push(entry);
+    }
+    selected.reverse();
+    selected
+}
+
 fn read_and_parse_v2(path: &Path) -> ReadOutcome {
     let bytes = match fs::read(path) {
         Ok(b) => b,
@@ -577,6 +670,47 @@ fn read_and_parse_v2(path: &Path) -> ReadOutcome {
         Err(err) => return ReadOutcome::Unparseable(format!("invalid UTF-8: {err}")),
     };
     match parse_v2_file(&text) {
+        Ok(records) => ReadOutcome::Parsed(records),
+        Err(reason) => ReadOutcome::Unparseable(reason),
+    }
+}
+
+fn read_and_parse_v2_bounded(path: &Path, max_read_bytes: usize) -> ReadOutcome {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return ReadOutcome::Missing,
+        Err(err) => return ReadOutcome::Unparseable(format!("read failed: {err}")),
+    };
+    let file_len = match file.metadata() {
+        Ok(meta) => meta.len(),
+        Err(err) => return ReadOutcome::Unparseable(format!("metadata failed: {err}")),
+    };
+    let window = max_read_bytes.max(1) as u64;
+    let seeked = file_len > window;
+    if seeked {
+        if let Err(err) = file.seek(SeekFrom::Start(file_len - window)) {
+            return ReadOutcome::Unparseable(format!("seek failed: {err}"));
+        }
+    }
+    let mut bytes = Vec::with_capacity(file_len.min(window) as usize);
+    if let Err(err) = file.take(window).read_to_end(&mut bytes) {
+        return ReadOutcome::Unparseable(format!("read failed: {err}"));
+    }
+    let slice = if seeked {
+        // Seeking into the middle of an oversized file may land mid-line or mid-UTF-8
+        // codepoint; skip through the first newline byte before UTF-8 decoding.
+        match bytes.iter().position(|&b| b == b'\n') {
+            Some(pos) => &bytes[pos + 1..],
+            None => return ReadOutcome::Parsed(Vec::new()),
+        }
+    } else {
+        bytes.as_slice()
+    };
+    let text = match std::str::from_utf8(slice) {
+        Ok(s) => s,
+        Err(err) => return ReadOutcome::Unparseable(format!("invalid UTF-8: {err}")),
+    };
+    match parse_v2_file(text) {
         Ok(records) => ReadOutcome::Parsed(records),
         Err(reason) => ReadOutcome::Unparseable(reason),
     }
@@ -1277,6 +1411,67 @@ mod tests {
                 "first prompt".to_string(),
             ]
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_newest_bounded_returns_newest_page_within_json_budget_and_leaves_file_untouched() {
+        let root = temp_dir("bounded-read");
+        let project = root.join("repo");
+        fs::create_dir_all(&project).unwrap();
+        let store = PromptHistoryStore::new(Some(root.join("prompt_history")));
+
+        // Include quotes and control characters so JSON escaping expands significantly.
+        for i in 0..40 {
+            let text = format!("entry-{i:02}-\"{}\"", "x\\\n".repeat(40));
+            store.append(&project, &text).unwrap();
+        }
+        let file_path = store.history_file_path(&project).unwrap();
+        let original_disk_bytes = fs::read(&file_path).unwrap();
+
+        let full_resp = store.read(&project);
+        let full_json_len = serde_json::to_vec(&crate::ControlResponse::PromptHistoryRead(
+            full_resp.clone(),
+        ))
+        .unwrap()
+        .len();
+        assert!(
+            full_json_len > 6_000,
+            "fixture must exceed test budget, got {full_json_len}"
+        );
+
+        // Request a tight budget smaller than the full JSON (and small enough to also
+        // exercise the bounded tail-seek path when the file exceeds 4x the budget).
+        let budget = 1_500usize;
+        let bounded = store.read_newest_bounded(&project, budget);
+        assert!(!bounded.read_only);
+        assert!(bounded.notice.is_none());
+        assert!(
+            !bounded.entries.is_empty(),
+            "newest entries must be returned within budget"
+        );
+        assert!(
+            bounded.entries.len() < full_resp.entries.len(),
+            "bounded read must trim older entries"
+        );
+
+        // Returned entries must be an exact suffix of the full history (newest page, oldest->newest).
+        let expected_suffix =
+            &full_resp.entries[full_resp.entries.len() - bounded.entries.len()..];
+        assert_eq!(bounded.entries, expected_suffix);
+
+        // Full ControlResponse JSON must fit strictly within the budget.
+        let wire_bytes =
+            serde_json::to_vec(&crate::ControlResponse::PromptHistoryRead(bounded)).unwrap();
+        assert!(
+            wire_bytes.len() <= budget,
+            "wire payload {} exceeded budget {budget}",
+            wire_bytes.len()
+        );
+
+        // Oversized history file on disk must remain completely untouched.
+        assert_eq!(fs::read(&file_path).unwrap(), original_disk_bytes);
 
         let _ = fs::remove_dir_all(&root);
     }

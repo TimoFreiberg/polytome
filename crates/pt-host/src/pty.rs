@@ -114,6 +114,13 @@ impl ScrollbackRing {
         self.buf.extend(data);
     }
 
+    pub fn reset_with_snapshot(&mut self, data: &[u8], seq: u64) {
+        self.buf.clear();
+        self.wrapped = false;
+        self.last_seq = seq;
+        self.push(data, seq);
+    }
+
     pub fn snapshot(&self) -> (Vec<u8>, u64) {
         let (a, b) = self.buf.as_slices();
         let mut out = Vec::with_capacity(a.len() + b.len());

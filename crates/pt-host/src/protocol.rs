@@ -968,6 +968,11 @@ pub enum HelperEvent {
         seq: u64,
         data_base64: String,
     },
+    PtyOverflow {
+        terminal_id: String,
+        seq: u64,
+        dropped: u64,
+    },
     PtyExit {
         terminal_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
