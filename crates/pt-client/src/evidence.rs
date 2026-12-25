@@ -176,7 +176,11 @@ impl ProjectContainment {
     /// normalization.
     pub fn resolve_abs_path(&self, raw: &str, active_cwd: &str) -> Option<String> {
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || trimmed.starts_with('\\')
+            || is_windows_drive_path(trimmed)
+        {
             return None;
         }
         let raw_path = Path::new(trimmed);
@@ -212,6 +216,26 @@ impl ProjectContainment {
             None
         } else {
             Some(out)
+        }
+    }
+
+    /// Strip `lexical_root` from an already-resolved absolute path, returning a non-empty
+    /// POSIX-normalized project-relative path, or `None` if `abs_path` is not strictly inside
+    /// `lexical_root`.
+    pub fn strip_project_root(&self, abs_path: &str) -> Option<String> {
+        let lex_root = self.lexical_root.as_ref()?;
+        let rel = Path::new(abs_path).strip_prefix(lex_root).ok()?;
+        let mut segments = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(seg) => segments.push(seg.to_string_lossy()),
+                _ => return None,
+            }
+        }
+        if segments.is_empty() {
+            None
+        } else {
+            Some(segments.join("/"))
         }
     }
 

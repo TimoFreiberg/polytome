@@ -3189,17 +3189,28 @@ impl SessionReducer {
                     .collect();
             }
         }
+        let project_root = self.effective_project_path();
         let containment = self.project_containment();
         let flags = state
             .map(|state| {
                 state
                     .flags
                     .iter()
-                    .filter(|flag| containment.is_allowed_for_session(&flag.path))
-                    .map(|flag| FlaggedFileEntry {
-                        path: flag.path.clone(),
-                        mode: Some(flag.mode.clone()),
-                        note: None,
+                    .filter_map(|flag| {
+                        let path = if containment.has_local_root() {
+                            let resolved = containment.resolve_abs_path(&flag.path, project_root)?;
+                            if !containment.is_allowed_for_session(&resolved) {
+                                return None;
+                            }
+                            containment.strip_project_root(&resolved)?
+                        } else {
+                            flag.path.clone()
+                        };
+                        Some(FlaggedFileEntry {
+                            path,
+                            mode: Some(flag.mode.clone()),
+                            note: None,
+                        })
                     })
                     .collect::<Vec<_>>()
             })
@@ -10013,7 +10024,67 @@ mod tests {
 
         let attached = reducer.attached();
         let paths: Vec<&str> = attached.flags.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths, vec!["src/deleted.rs", abs_deleted.as_str()]);
+        assert_eq!(paths, vec!["src/deleted.rs", "src/deleted.rs"]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attached_flags_resolve_symlink_dotdot_to_project_relative_path() {
+        use std::os::unix::fs::symlink;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("pt-flags-symlink-rel-{nonce}"));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join("src/sub")).expect("create repo/src/sub");
+        symlink(repo.join("src/sub"), repo.join("link")).expect("symlink link -> src/sub");
+        std::fs::write(repo.join("src/note.ts"), "export const nested = true;\n")
+            .expect("write src/note.ts");
+        std::fs::write(repo.join("note.ts"), "export const root = true;\n")
+            .expect("write note.ts");
+
+        let repo_str = repo.to_string_lossy().to_string();
+        let abs_link_dotdot = repo
+            .join("link/../note.ts")
+            .to_string_lossy()
+            .to_string();
+
+        let mut reducer = SessionReducer::new(SessionMetadata::local("flags-sym-rel", repo_str.clone()));
+        let state: SessionStateSnapshot = serde_json::from_value(serde_json::json!({
+            "session_id": "flags-sym-rel",
+            "active_facet": "default",
+            "flags": [
+                { "path": "link/../note.ts", "mode": "read" },
+                { "path": abs_link_dotdot, "mode": "write" },
+                { "path": "note.ts", "mode": "read" }
+            ]
+        }))
+        .expect("parses SessionStateSnapshot with flags");
+        reducer.state = Some(state);
+
+        let attached = reducer.attached();
+        let paths: Vec<&str> = attached.flags.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["src/note.ts", "src/note.ts", "note.ts"]);
+
+        // Remote sessions keep lexical handling without local filesystem resolution.
+        let mut remote_meta = SessionMetadata::local("flags-sym-remote", repo_str);
+        remote_meta.host_id = "ssh:devbox".to_string();
+        let mut remote_reducer = SessionReducer::new(remote_meta);
+        remote_reducer.state = reducer.state.clone();
+        let remote_attached = remote_reducer.attached();
+        let remote_paths: Vec<&str> = remote_attached
+            .flags
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(
+            remote_paths,
+            vec!["link/../note.ts", abs_link_dotdot.as_str(), "note.ts"]
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
