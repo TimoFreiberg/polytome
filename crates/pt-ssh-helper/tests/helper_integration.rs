@@ -1,5 +1,6 @@
 //! End-to-end child-process integration tests spawning the real `pt-ssh-helper` binary.
 
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -16,8 +17,74 @@ fn helper_bin() -> &'static str {
     env!("CARGO_BIN_EXE_pt-ssh-helper")
 }
 
-async fn spawn_helper_stdio() -> (tokio::process::Child, HelperClient) {
-    let mut child = Command::new(helper_bin())
+/// Fixture-owned isolated temporary environment for spawning `pt-ssh-helper` and its PTYs
+/// without touching operator `HOME`, `XDG_*`, shell startup files, or prompt history.
+struct HelperTestEnv {
+    root: PathBuf,
+    home: PathBuf,
+    xdg_config_home: PathBuf,
+    xdg_data_home: PathBuf,
+    xdg_state_home: PathBuf,
+    xdg_cache_home: PathBuf,
+    project_root: PathBuf,
+}
+
+impl HelperTestEnv {
+    fn new(label: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "pt-ssh-helper-it-{label}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let home = root.join("home");
+        let xdg_config_home = root.join("xdg-config");
+        let xdg_data_home = root.join("xdg-data");
+        let xdg_state_home = root.join("xdg-state");
+        let xdg_cache_home = root.join("xdg-cache");
+        let project_root = root.join("project");
+        for dir in [
+            &home,
+            &xdg_config_home,
+            &xdg_data_home,
+            &xdg_state_home,
+            &xdg_cache_home,
+            &project_root,
+        ] {
+            std::fs::create_dir_all(dir).expect("create isolated test dir");
+        }
+        Self {
+            root,
+            home,
+            xdg_config_home,
+            xdg_data_home,
+            xdg_state_home,
+            xdg_cache_home,
+            project_root,
+        }
+    }
+
+    fn helper_command(&self) -> Command {
+        let mut cmd = Command::new(helper_bin());
+        cmd.env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", &self.xdg_config_home)
+            .env("XDG_DATA_HOME", &self.xdg_data_home)
+            .env("XDG_STATE_HOME", &self.xdg_state_home)
+            .env("XDG_CACHE_HOME", &self.xdg_cache_home)
+            .env("SHELL", "/bin/sh")
+            .env("ENV", "/dev/null");
+        cmd
+    }
+}
+
+impl Drop for HelperTestEnv {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+async fn spawn_helper_stdio(label: &str) -> (HelperTestEnv, tokio::process::Child, HelperClient) {
+    let env = HelperTestEnv::new(label);
+    let mut child = env
+        .helper_command()
         .arg("--stdio")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -31,12 +98,14 @@ async fn spawn_helper_stdio() -> (tokio::process::Child, HelperClient) {
     let client = HelperClient::connect(stdout, stdin)
         .await
         .expect("connect to pt-ssh-helper");
-    (child, client)
+    (env, child, client)
 }
 
 #[tokio::test]
 async fn protocol_version_cli_flag_matches_constant() {
-    let output = Command::new(helper_bin())
+    let env = HelperTestEnv::new("protocol-version");
+    let output = env
+        .helper_command()
         .arg("--protocol-version")
         .output()
         .await
@@ -48,8 +117,10 @@ async fn protocol_version_cli_flag_matches_constant() {
 
 #[tokio::test]
 async fn handshake_tolerates_bounded_login_banner_and_rejects_oversized_or_mismatch() {
+    let env = HelperTestEnv::new("handshake");
     // 1. Prepend realistic SSH login-banner noise before the real helper's stdout.
-    let mut child = Command::new(helper_bin())
+    let mut child = env
+        .helper_command()
         .arg("--stdio")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -74,12 +145,14 @@ async fn handshake_tolerates_bounded_login_banner_and_rejects_oversized_or_misma
             pid,
             os,
             arch,
+            home_dir,
             ..
         } => {
             assert_eq!(protocol_version, HELPER_PROTOCOL_VERSION);
             assert_eq!(pid, child.id().expect("child pid"));
             assert!(!os.is_empty());
             assert!(!arch.is_empty());
+            assert_eq!(home_dir.as_deref(), Some(env.home.to_string_lossy().as_ref()));
         }
         other => panic!("unexpected hello response: {other:?}"),
     }
@@ -135,7 +208,7 @@ async fn handshake_tolerates_bounded_login_banner_and_rejects_oversized_or_misma
 
 #[tokio::test]
 async fn concurrent_multiplexed_requests_and_cancellation() {
-    let (mut child, client) = spawn_helper_stdio().await;
+    let (_env, mut child, client) = spawn_helper_stdio("concurrent").await;
 
     // Start a long sleep that we will cancel while concurrent requests proceed.
     let slow = client
@@ -198,7 +271,9 @@ async fn concurrent_multiplexed_requests_and_cancellation() {
 
 #[tokio::test]
 async fn oversized_frame_is_rejected_cleanly() {
-    let mut child = Command::new(helper_bin())
+    let env = HelperTestEnv::new("oversized");
+    let mut child = env
+        .helper_command()
         .arg("--stdio")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -251,18 +326,12 @@ async fn oversized_frame_is_rejected_cleanly() {
 #[cfg(unix)]
 #[tokio::test]
 async fn stdin_eof_kills_spawned_ptys_and_exits_cleanly_with_zero_orphans() {
-    let dir = std::env::temp_dir().join(format!(
-        "pt-ssh-helper-pty-eof-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-
-    let (mut child, client) = spawn_helper_stdio().await;
+    let (env, mut child, client) = spawn_helper_stdio("pty-eof").await;
 
     let spawned = client
         .request(ControlRequest::PtySpawn {
             session_key: "test-session".to_string(),
-            project_root: dir.to_string_lossy().into_owned(),
+            project_root: env.project_root.to_string_lossy().into_owned(),
             cwd: None,
             cols: Some(80),
             rows: Some(24),
@@ -303,14 +372,200 @@ async fn stdin_eof_kills_spawned_ptys_and_exits_cleanly_with_zero_orphans() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    drop(env);
+}
 
-    let _ = std::fs::remove_dir_all(&dir);
+#[tokio::test]
+async fn stream_cancellation_is_isolated_from_requests_and_request_cancel_cleans_up_stream() {
+    let (_env, mut child, client) = spawn_helper_stdio("cancel-namespaces").await;
+
+    // 1. Start pending Sleep request (request_id == 1).
+    let pending_sleep = client
+        .start_request(ControlRequest::Sleep { delay_ms: 350 })
+        .await
+        .expect("start sleep");
+    assert_eq!(pending_sleep.id(), 1);
+
+    // 2. Start a bulk download on stream_id == 1 (colliding numeric ID with pending_sleep!).
+    let stream_id = client.allocate_stream_id();
+    assert_eq!(stream_id, 1);
+    let mut inbound = client.register_inbound_stream(stream_id);
+    let dl_resp = client
+        .request(ControlRequest::BulkDownloadStart {
+            stream_id,
+            total_bytes: 4 * 1024 * 1024,
+            chunk_bytes: Some(BULK_CHUNK_BYTES as u32),
+            pattern_byte: Some(0x33),
+        })
+        .await
+        .expect("start bulk download");
+    assert!(matches!(dl_resp, ControlResponse::StreamStarted { stream_id: 1, .. }));
+
+    // Read one chunk, then drop the unfinished InboundStream (sends CancelStream(1)).
+    let first_chunk = inbound
+        .next_chunk()
+        .await
+        .expect("first download chunk")
+        .expect("chunk present");
+    assert!(!first_chunk.is_empty());
+    drop(inbound);
+
+    // Dropping stream 1 MUST NOT cancel pending request 1!
+    let sleep_res = tokio::time::timeout(Duration::from_secs(3), pending_sleep.wait())
+        .await
+        .expect("sleep should complete")
+        .expect("dropping stream 1 must not cancel request 1");
+    assert!(matches!(sleep_res, ControlResponse::Ok));
+
+    // 3. Start an upload request whose request_id differs from its stream_id, then cancel
+    //    the request and verify its associated stream is cleaned up on the helper.
+    let ul_stream_id = client.allocate_stream_id();
+    assert_eq!(ul_stream_id, 2);
+    let upload_req = client
+        .start_request(ControlRequest::BulkUploadStart {
+            stream_id: ul_stream_id,
+            expected_bytes: Some(1024 * 1024),
+        })
+        .await
+        .expect("start upload");
+    assert_ne!(upload_req.id(), ul_stream_id);
+
+    let mut outbound = client
+        .open_outbound_stream(ul_stream_id, DEFAULT_STREAM_WINDOW_BYTES, BULK_CHUNK_BYTES)
+        .expect("open outbound stream");
+    outbound
+        .send_bytes(&vec![0xAA; 4096])
+        .await
+        .expect("send initial upload chunk");
+
+    upload_req.cancel().await.expect("cancel upload request");
+    let cancel_res = tokio::time::timeout(Duration::from_secs(2), upload_req.wait())
+        .await
+        .expect("cancelled upload resolves promptly");
+    assert!(
+        matches!(
+            cancel_res,
+            Err(HelperClientError::Remote(HelperWireError::Cancelled { .. }))
+        ),
+        "expected Cancelled, got: {cancel_res:?}"
+    );
+    drop(outbound);
+
+    // Reusing the same stream ID for a fresh upload succeeds cleanly because the cancelled
+    // request unregistered its associated stream.
+    let payload = vec![0x77u8; 8192];
+    let upload_req2 = client
+        .start_request(ControlRequest::BulkUploadStart {
+            stream_id: ul_stream_id,
+            expected_bytes: Some(payload.len() as u64),
+        })
+        .await
+        .expect("start second upload");
+    let mut outbound2 = client
+        .open_outbound_stream(ul_stream_id, DEFAULT_STREAM_WINDOW_BYTES, BULK_CHUNK_BYTES)
+        .expect("open second outbound stream");
+    outbound2.send_bytes(&payload).await.expect("send payload");
+    outbound2.finish(Vec::new()).expect("finish second upload");
+
+    let resp2 = tokio::time::timeout(Duration::from_secs(3), upload_req2.wait())
+        .await
+        .expect("second upload timeout")
+        .expect("second upload should succeed");
+    match resp2 {
+        ControlResponse::BulkUploadComplete {
+            stream_id,
+            bytes_received,
+            sha256,
+        } => {
+            assert_eq!(stream_id, ul_stream_id);
+            assert_eq!(bytes_received, payload.len() as u64);
+            assert_eq!(sha256, sha256_hex(&payload));
+        }
+        other => panic!("unexpected upload response: {other:?}"),
+    }
+
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .expect("helper exit timeout")
+        .expect("wait helper");
+    assert!(status.success());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_pty_spawn_leaves_zero_leaked_ptys() {
+    let (env, mut child, client) = spawn_helper_stdio("pty-cancel").await;
+    let session_key = "pty-cancel-session";
+
+    for delay_ms in [0u64, 0, 1, 2, 5] {
+        let req = client
+            .start_request(ControlRequest::PtySpawn {
+                session_key: session_key.to_string(),
+                project_root: env.project_root.to_string_lossy().into_owned(),
+                cwd: None,
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .expect("start PtySpawn");
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        req.cancel().await.expect("cancel PtySpawn");
+        match tokio::time::timeout(Duration::from_secs(5), req.wait())
+            .await
+            .expect("PtySpawn resolve timeout")
+        {
+            Err(HelperClientError::Remote(HelperWireError::Cancelled { .. })) => {}
+            Ok(ControlResponse::PtySpawned { terminal, .. }) => {
+                // Spawn beat cancellation cleanly; close it normally.
+                client
+                    .request(ControlRequest::PtyClose {
+                        terminal_id: terminal.terminal_id,
+                    })
+                    .await
+                    .expect("close spawned pty");
+            }
+            other => panic!("unexpected PtySpawn cancellation outcome: {other:?}"),
+        }
+    }
+
+    // Wait briefly for any detached cleanup guards to complete and verify zero leaked PTYs.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let list_resp = client
+            .request(ControlRequest::PtyList {
+                session_key: session_key.to_string(),
+            })
+            .await
+            .expect("PtyList");
+        match list_resp {
+            ControlResponse::PtyList { terminals } if terminals.is_empty() => break,
+            ControlResponse::PtyList { terminals } => {
+                assert!(
+                    Instant::now() < deadline,
+                    "cancelled PtySpawn leaked live PTYs: {terminals:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            other => panic!("unexpected PtyList response: {other:?}"),
+        }
+    }
+
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .expect("helper exit timeout")
+        .expect("wait helper");
+    assert!(status.success());
+    drop(env);
 }
 
 #[tokio::test]
 async fn interactive_rpc_latency_stays_low_during_25mb_bulk_download_and_upload() {
     const TOTAL_BYTES: u64 = 25 * 1024 * 1024;
-    let (mut child, client) = spawn_helper_stdio().await;
+    let (_env, mut child, client) = spawn_helper_stdio("bulk-25mb").await;
 
     // --- 1. 25 MB Bulk Download (helper -> client) with concurrent interactive Pings ---
     let dl_stream_id = client.allocate_stream_id();

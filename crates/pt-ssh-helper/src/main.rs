@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,9 +32,78 @@ enum InboundStreamEvent {
     Cancelled,
 }
 
+struct InFlightTask {
+    handle: JoinHandle<()>,
+    associated_stream_id: Option<u64>,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+/// Ownership guard for a newly spawned PTY until delivery to the client is committed
+/// under the `in_flight` lock. If the `PtySpawn` request is cancelled or aborted at any
+/// point — including while `spawn_blocking` is still running — dropping this guard
+/// closes the PTY immediately so no unclosable terminal leaks.
+struct PtyCleanupGuard {
+    pty_manager: Arc<PtyManager>,
+    terminal_id: Option<String>,
+}
+
+impl PtyCleanupGuard {
+    fn new(pty_manager: Arc<PtyManager>, terminal_id: String) -> Self {
+        Self {
+            pty_manager,
+            terminal_id: Some(terminal_id),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.terminal_id = None;
+    }
+
+    fn close_now(mut self) {
+        if let Some(terminal_id) = self.terminal_id.take() {
+            let _ = self.pty_manager.close(&terminal_id);
+        }
+    }
+}
+
+impl Drop for PtyCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(terminal_id) = self.terminal_id.take() {
+            let pty_manager = Arc::clone(&self.pty_manager);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = pty_manager.close(&terminal_id);
+                });
+            } else {
+                let _ = pty_manager.close(&terminal_id);
+            }
+        }
+    }
+}
+
+struct RequestOutcome {
+    response: ControlResponse,
+    pty_cleanup: Option<PtyCleanupGuard>,
+}
+
+impl RequestOutcome {
+    fn ok(response: ControlResponse) -> Self {
+        Self {
+            response,
+            pty_cleanup: None,
+        }
+    }
+
+    fn disarm_cleanup(&mut self) {
+        if let Some(guard) = self.pty_cleanup.as_mut() {
+            guard.disarm();
+        }
+    }
+}
+
 struct ServerState {
     writer: FrameWriter,
-    in_flight: Mutex<HashMap<u64, JoinHandle<()>>>,
+    in_flight: Mutex<HashMap<u64, InFlightTask>>,
     inbound_streams: Mutex<HashMap<u64, mpsc::Sender<InboundStreamEvent>>>,
     pty_manager: Arc<PtyManager>,
     _fs_watchers: Arc<FsWatcherManager>,
@@ -77,8 +147,9 @@ impl ServerState {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             std::mem::take(&mut *guard)
         };
-        for (_, handle) in tasks {
-            handle.abort();
+        for (_, task) in tasks {
+            task.cancel_flag.store(true, Ordering::Release);
+            task.handle.abort();
         }
         let streams = {
             let mut guard = self
@@ -186,6 +257,7 @@ async fn handle_inbound_frame(state: &Arc<ServerState>, frame: Frame) {
 
             // Pre-register inbound stream synchronously before spawning so immediately
             // following StreamData frames cannot race ahead of the upload task.
+            let associated_stream_id = req.associated_stream_id();
             let pre_registered_rx = match &req {
                 ControlRequest::BulkUploadStart { stream_id, .. } => {
                     Some((*stream_id, state.register_inbound_stream(*stream_id)))
@@ -216,59 +288,103 @@ async fn handle_inbound_frame(state: &Arc<ServerState>, frame: Frame) {
                 return;
             }
 
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let task_cancel_flag = Arc::clone(&cancel_flag);
             let state_clone = Arc::clone(state);
             let handle = tokio::spawn(async move {
-                let result = dispatch_request(&state_clone, req, pre_registered_rx).await;
-                // Remove from in_flight before replying; if already removed by Cancel, do not
-                // send a duplicate reply.
-                let still_active = state_clone
-                    .in_flight
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&req_id)
-                    .is_some();
+                let mut result =
+                    dispatch_request(&state_clone, req, pre_registered_rx, task_cancel_flag).await;
+                // Atomically commit delivery vs. cancellation under the in_flight lock.
+                // Only disarm resource cleanup guards (e.g. newly spawned PTYs) if this
+                // request is still active and will actually be delivered to the client.
+                let still_active = {
+                    let mut in_flight = state_clone
+                        .in_flight
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let active = in_flight.remove(&req_id).is_some();
+                    if active {
+                        if let Ok(ref mut outcome) = result {
+                            outcome.disarm_cleanup();
+                        }
+                    }
+                    active
+                };
                 if still_active {
                     match result {
-                        Ok(resp) => send_control_response(&state_clone.writer, req_id, &resp).await,
+                        Ok(outcome) => {
+                            send_control_response(&state_clone.writer, req_id, &outcome.response)
+                                .await;
+                        }
                         Err(err) => send_control_error(&state_clone.writer, req_id, err).await,
                     }
                 }
             });
-            guard.insert(req_id, handle);
+            guard.insert(
+                req_id,
+                InFlightTask {
+                    handle,
+                    associated_stream_id,
+                    cancel_flag,
+                },
+            );
         }
-        FrameKind::Cancel => {
-            let target_id = frame.id;
+        FrameKind::CancelRequest => {
+            let req_id = frame.id;
             let removed_task = state
                 .in_flight
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&target_id);
-            if let Some(handle) = removed_task {
-                handle.abort();
+                .remove(&req_id);
+            if let Some(task) = removed_task {
+                task.cancel_flag.store(true, Ordering::Release);
+                task.handle.abort();
+                if let Some(stream_id) = task.associated_stream_id {
+                    state.writer.cancel_outbound_stream(stream_id);
+                    let removed_stream = state
+                        .inbound_streams
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&stream_id);
+                    if let Some(tx) = removed_stream {
+                        let _ = tx.try_send(InboundStreamEvent::Cancelled);
+                    }
+                }
                 send_control_error(
                     &state.writer,
-                    target_id,
+                    req_id,
                     HelperWireError::Cancelled {
-                        message: format!("request {target_id} cancelled by client"),
+                        message: format!("request {req_id} cancelled by client"),
                     },
                 )
                 .await;
             }
-            state.writer.cancel_outbound_stream(target_id);
+        }
+        FrameKind::CancelStream => {
+            let stream_id = frame.id;
+            state.writer.cancel_outbound_stream(stream_id);
             let removed_stream = state
                 .inbound_streams
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&target_id);
+                .remove(&stream_id);
             if let Some(tx) = removed_stream {
                 let _ = tx.try_send(InboundStreamEvent::Cancelled);
             }
         }
-        FrameKind::WindowUpdate => {
-            if let Ok(delta) = frame.parse_window_update() {
-                state.writer.credit_stream_window(frame.id, delta);
+        FrameKind::WindowUpdate => match frame.parse_window_update() {
+            Ok(delta) => state.writer.credit_stream_window(frame.id, delta),
+            Err(err) => {
+                send_control_error(
+                    &state.writer,
+                    0,
+                    HelperWireError::ProtocolError {
+                        message: format!("invalid WindowUpdate for stream {}: {err}", frame.id),
+                    },
+                )
+                .await;
             }
-        }
+        },
         FrameKind::StreamData => {
             let tx = state
                 .inbound_streams
@@ -298,8 +414,11 @@ async fn handle_inbound_frame(state: &Arc<ServerState>, frame: Frame) {
                 .remove(&frame.id);
             if let Some(tx) = tx {
                 let err = serde_json::from_slice::<HelperWireError>(&frame.payload)
-                    .unwrap_or_else(|_| HelperWireError::Internal {
-                        message: "malformed stream error payload".to_string(),
+                    .unwrap_or_else(|e| HelperWireError::ProtocolError {
+                        message: format!(
+                            "malformed stream error payload for stream {}: {e}",
+                            frame.id
+                        ),
                     });
                 let _ = tx.send(InboundStreamEvent::Error(err)).await;
             }
@@ -314,7 +433,8 @@ async fn dispatch_request(
     state: &Arc<ServerState>,
     req: ControlRequest,
     pre_registered_rx: Option<(u64, mpsc::Receiver<InboundStreamEvent>)>,
-) -> Result<ControlResponse, HelperWireError> {
+    cancel_flag: Arc<AtomicBool>,
+) -> Result<RequestOutcome, HelperWireError> {
     match req {
         ControlRequest::Hello {
             client_protocol_version,
@@ -330,7 +450,7 @@ async fn dispatch_request(
             let home = Some(home_dir().to_string_lossy().into_owned());
             let config_override_path = config_path_override.as_deref().map(std::path::Path::new);
             let resolved_config = resolve_polytoken_config_root(config_override_path, None);
-            Ok(ControlResponse::Hello {
+            Ok(RequestOutcome::ok(ControlResponse::Hello {
                 protocol_version: HELPER_PROTOCOL_VERSION,
                 pid: std::process::id(),
                 os: std::env::consts::OS.to_string(),
@@ -338,13 +458,15 @@ async fn dispatch_request(
                 home_dir: home,
                 config_root: resolved_config
                     .map(|cfg| cfg.config_dir.to_string_lossy().into_owned()),
-            })
+            }))
         }
-        ControlRequest::Ping { nonce } => Ok(ControlResponse::Pong { nonce }),
-        ControlRequest::Echo { payload } => Ok(ControlResponse::Echo { payload }),
+        ControlRequest::Ping { nonce } => Ok(RequestOutcome::ok(ControlResponse::Pong { nonce })),
+        ControlRequest::Echo { payload } => {
+            Ok(RequestOutcome::ok(ControlResponse::Echo { payload }))
+        }
         ControlRequest::Sleep { delay_ms } => {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            Ok(ControlResponse::Ok)
+            Ok(RequestOutcome::ok(ControlResponse::Ok))
         }
         ControlRequest::BulkDownloadStart {
             stream_id,
@@ -377,10 +499,10 @@ async fn dispatch_request(
                 let _ = sender.finish(Vec::new());
             });
 
-            Ok(ControlResponse::StreamStarted {
+            Ok(RequestOutcome::ok(ControlResponse::StreamStarted {
                 stream_id,
                 initial_window: DEFAULT_STREAM_WINDOW_BYTES,
-            })
+            }))
         }
         ControlRequest::BulkUploadStart {
             stream_id,
@@ -404,9 +526,17 @@ async fn dispatch_request(
                         if consumed_since_credit >= STREAM_WINDOW_LOW_WATER {
                             let credit = consumed_since_credit;
                             consumed_since_credit = 0;
-                            let _ = state
+                            state
                                 .writer
-                                .try_send_high(Frame::window_update(stream_id, credit));
+                                .queue_window_update(stream_id, credit)
+                                .map_err(|err| {
+                                    state.unregister_inbound_stream(stream_id);
+                                    HelperWireError::Io {
+                                        message: format!(
+                                            "failed to queue flow-control window update: {err}"
+                                        ),
+                                    }
+                                })?;
                         }
                     }
                     Some(InboundStreamEvent::End) => {
@@ -425,11 +555,11 @@ async fn dispatch_request(
                         for b in digest {
                             let _ = write!(&mut sha256, "{b:02x}");
                         }
-                        return Ok(ControlResponse::BulkUploadComplete {
+                        return Ok(RequestOutcome::ok(ControlResponse::BulkUploadComplete {
                             stream_id,
                             bytes_received,
                             sha256,
-                        });
+                        }));
                     }
                     Some(InboundStreamEvent::Error(err)) => {
                         state.unregister_inbound_stream(stream_id);
@@ -453,16 +583,31 @@ async fn dispatch_request(
         } => {
             let pty_manager = Arc::clone(&state.pty_manager);
             let root = PathBuf::from(project_root);
-            let (terminal, pid) = tokio::task::spawn_blocking(move || {
+            let (terminal, pid, pty_cleanup) = tokio::task::spawn_blocking(move || {
+                if cancel_flag.load(Ordering::Acquire) {
+                    return Err(HelperWireError::Cancelled {
+                        message: "PtySpawn cancelled before creation".to_string(),
+                    });
+                }
                 let info = pty_manager.create(&session_key, &root, cwd.as_deref(), cols, rows)?;
                 let pid = pty_manager.pid(&info.terminal_id);
-                Ok::<_, pt_host::PtyError>((info, pid))
+                let cleanup = PtyCleanupGuard::new(Arc::clone(&pty_manager), info.terminal_id.clone());
+                if cancel_flag.load(Ordering::Acquire) {
+                    cleanup.close_now();
+                    return Err(HelperWireError::Cancelled {
+                        message: "PtySpawn cancelled during creation".to_string(),
+                    });
+                }
+                Ok::<_, HelperWireError>((info, pid, cleanup))
             })
             .await
             .map_err(|err| HelperWireError::Internal {
                 message: err.to_string(),
             })??;
-            Ok(ControlResponse::PtySpawned { terminal, pid })
+            Ok(RequestOutcome {
+                response: ControlResponse::PtySpawned { terminal, pid },
+                pty_cleanup: Some(pty_cleanup),
+            })
         }
         ControlRequest::PtyClose { terminal_id } => {
             let pty_manager = Arc::clone(&state.pty_manager);
@@ -471,11 +616,11 @@ async fn dispatch_request(
                 .map_err(|err| HelperWireError::Internal {
                     message: err.to_string(),
                 })??;
-            Ok(ControlResponse::Ok)
+            Ok(RequestOutcome::ok(ControlResponse::Ok))
         }
         ControlRequest::PtyList { session_key } => {
             let terminals = state.pty_manager.list(&session_key);
-            Ok(ControlResponse::PtyList { terminals })
+            Ok(RequestOutcome::ok(ControlResponse::PtyList { terminals }))
         }
         other => Err(HelperWireError::Unsupported {
             message: format!("helper operation not implemented in this slice: {other:?}"),
@@ -504,5 +649,81 @@ async fn send_control_response(writer: &FrameWriter, req_id: u64, resp: &Control
 async fn send_control_error(writer: &FrameWriter, req_id: u64, err: HelperWireError) {
     if let Ok(frame) = Frame::json(FrameKind::ControlError, req_id, &err) {
         let _ = writer.send_high(frame).await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pty_cleanup_guard_closes_pty_when_spawn_blocking_waiter_is_aborted() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-ssh-helper-pty-guard-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let streams = StreamHub::default();
+        let pty_manager = Arc::new(PtyManager::new(streams));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let created_notify = Arc::new(tokio::sync::Notify::new());
+        let proceed_notify = Arc::new(std::sync::Barrier::new(2));
+
+        let mgr_clone = Arc::clone(&pty_manager);
+        let dir_clone = dir.clone();
+        let flag_clone = Arc::clone(&cancel_flag);
+        let created_clone = Arc::clone(&created_notify);
+        let barrier_clone = Arc::clone(&proceed_notify);
+
+        // Simulate a PtySpawn task whose async waiter is aborted while spawn_blocking
+        // is mid-flight after pty_manager.create() has already registered the PTY.
+        let waiter = tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let info = mgr_clone
+                    .create("cancel-race-session", &dir_clone, None, Some(80), Some(24))
+                    .expect("create pty");
+                let guard = PtyCleanupGuard::new(Arc::clone(&mgr_clone), info.terminal_id.clone());
+                created_clone.notify_one();
+                // Wait until the caller aborts the async waiter.
+                barrier_clone.wait();
+                if flag_clone.load(Ordering::Acquire) {
+                    guard.close_now();
+                    return Err(HelperWireError::Cancelled {
+                        message: "cancelled during creation".to_string(),
+                    });
+                }
+                Ok(guard)
+            })
+            .await;
+        });
+
+        created_notify.notified().await;
+        assert_eq!(
+            pty_manager.list("cancel-race-session").len(),
+            1,
+            "PTY should be registered before cancellation settles"
+        );
+
+        // Abort the async waiter and set cancel_flag, then let spawn_blocking finish.
+        cancel_flag.store(true, Ordering::Release);
+        waiter.abort();
+        let _ = waiter.await;
+        proceed_notify.wait();
+
+        // Poll briefly for close_now / Drop cleanup to finish.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if pty_manager.list("cancel-race-session").is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "cancelled PtySpawn leaked a live PTY"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

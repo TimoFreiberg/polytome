@@ -79,8 +79,8 @@ pub enum FrameKind {
     ControlResponse = 2,
     /// JSON-encoded [`HelperWireError`] (helper → client, keyed by `request_id`).
     ControlError = 3,
-    /// Cancel an in-flight `request_id` or `stream_id` (client → helper).
-    Cancel = 4,
+    /// Cancel an in-flight `request_id` (client → helper).
+    CancelRequest = 4,
     /// Raw binary bytes for `stream_id` (bidirectional).
     StreamData = 5,
     /// Clean end-of-stream for `stream_id` (bidirectional; empty or optional JSON trailer).
@@ -91,6 +91,8 @@ pub enum FrameKind {
     WindowUpdate = 8,
     /// JSON-encoded [`HelperEvent`] pushed from helper → client.
     Event = 9,
+    /// Cancel an active `stream_id` (bidirectional).
+    CancelStream = 10,
 }
 
 impl TryFrom<u8> for FrameKind {
@@ -101,12 +103,13 @@ impl TryFrom<u8> for FrameKind {
             1 => Ok(Self::ControlRequest),
             2 => Ok(Self::ControlResponse),
             3 => Ok(Self::ControlError),
-            4 => Ok(Self::Cancel),
+            4 => Ok(Self::CancelRequest),
             5 => Ok(Self::StreamData),
             6 => Ok(Self::StreamEnd),
             7 => Ok(Self::StreamError),
             8 => Ok(Self::WindowUpdate),
             9 => Ok(Self::Event),
+            10 => Ok(Self::CancelStream),
             other => Err(ProtocolError::UnknownFrameKind(other)),
         }
     }
@@ -175,10 +178,18 @@ impl Frame {
         ]))
     }
 
-    pub fn cancel(id: u64) -> Self {
+    pub fn cancel_request(request_id: u64) -> Self {
         Self {
-            kind: FrameKind::Cancel,
-            id,
+            kind: FrameKind::CancelRequest,
+            id: request_id,
+            payload: Vec::new(),
+        }
+    }
+
+    pub fn cancel_stream(stream_id: u64) -> Self {
+        Self {
+            kind: FrameKind::CancelStream,
+            id: stream_id,
             payload: Vec::new(),
         }
     }
@@ -377,7 +388,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 
 /// Structured error preserved across the helper wire boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
-#[serde(tag = "code", rename_all = "snake_case")]
+#[serde(tag = "code", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HelperWireError {
     #[error("file modified on disk (CAS conflict): {message}")]
     FileConflict {
@@ -542,7 +553,7 @@ impl From<PtyError> for HelperWireError {
 
 /// Control RPC request sent from Polytome to `pt-ssh-helper`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlRequest {
     // --- Core / Transport / Diagnostics (H2) ---
     Hello {
@@ -716,9 +727,23 @@ pub enum ControlRequest {
     },
 }
 
+impl ControlRequest {
+    /// Returns the bulk stream ID associated with this request, if any.
+    pub fn associated_stream_id(&self) -> Option<u64> {
+        match self {
+            Self::BulkDownloadStart { stream_id, .. }
+            | Self::BulkUploadStart { stream_id, .. }
+            | Self::ArtifactReadSubasset { stream_id, .. }
+            | Self::ExportSessionStart { stream_id, .. }
+            | Self::UploadAttachmentStart { stream_id, .. } => Some(*stream_id),
+            _ => None,
+        }
+    }
+}
+
 /// Control RPC response sent from `pt-ssh-helper` to Polytome.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlResponse {
     Ok,
     Hello {
@@ -796,7 +821,7 @@ pub enum ControlResponse {
 
 /// Asynchronous server-pushed events (`FrameKind::Event`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
+#[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HelperEvent {
     FsWatch {
         watch_id: String,
@@ -854,6 +879,13 @@ struct BulkStreamsState {
     closed: bool,
 }
 
+#[derive(Default)]
+struct PendingWindowUpdates {
+    credits: HashMap<u64, u32>,
+    order: VecDeque<u64>,
+    closed: bool,
+}
+
 /// Error returned when enqueueing frames onto a closed [`FrameWriter`].
 #[derive(Debug, Error)]
 pub enum WriteQueueError {
@@ -867,14 +899,15 @@ pub enum WriteQueueError {
 
 /// Fair-scheduled, per-stream flow-controlled outbound frame writer.
 ///
-/// Control frames (`ControlRequest`, `ControlResponse`, `ControlError`, `Cancel`,
-/// `WindowUpdate`, `Event`) are always drained ahead of bulk `StreamData` chunks.
+/// Control frames (`ControlRequest`, `ControlResponse`, `ControlError`, `CancelRequest`,
+/// `CancelStream`, `WindowUpdate`, `Event`) are always drained ahead of bulk `StreamData` chunks.
 /// Active bulk streams share bandwidth round-robin (at most one [`BULK_CHUNK_BYTES`]
 /// chunk per turn before re-checking high-priority control frames) and respect each
 /// stream's independent flow-control window.
 #[derive(Clone)]
 pub struct FrameWriter {
     high_tx: mpsc::Sender<Frame>,
+    window_updates: Arc<Mutex<PendingWindowUpdates>>,
     bulk: Arc<Mutex<BulkStreamsState>>,
     wake: Arc<Notify>,
     max_frame_bytes: usize,
@@ -897,12 +930,14 @@ impl FrameWriter {
         max_frame_bytes: usize,
     ) -> (Self, JoinHandle<Result<(), ProtocolError>>) {
         let (high_tx, high_rx) = mpsc::channel(HIGH_PRIORITY_QUEUE_CAPACITY);
+        let window_updates = Arc::new(Mutex::new(PendingWindowUpdates::default()));
         let bulk = Arc::new(Mutex::new(BulkStreamsState::default()));
         let wake = Arc::new(Notify::new());
 
         let handle = tokio::spawn(run_frame_writer(
             writer,
             high_rx,
+            Arc::clone(&window_updates),
             Arc::clone(&bulk),
             Arc::clone(&wake),
             max_frame_bytes,
@@ -910,6 +945,7 @@ impl FrameWriter {
 
         let fw = Self {
             high_tx,
+            window_updates,
             bulk,
             wake,
             max_frame_bytes,
@@ -933,11 +969,40 @@ impl FrameWriter {
         Ok(())
     }
 
-    /// Try to enqueue a high-priority frame without awaiting (used by window updates).
+    /// Try to enqueue a high-priority frame without awaiting (best-effort, e.g. from `Drop`).
     pub fn try_send_high(&self, frame: Frame) -> Result<(), WriteQueueError> {
         self.high_tx
             .try_send(frame)
             .map_err(|_| WriteQueueError::Closed)?;
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Queue a flow-control `WindowUpdate` credit increment for `stream_id`.
+    ///
+    /// Credits for the same stream coalesce in a per-stream map drained by the writer task
+    /// ahead of bulk data so flow-control credit is never dropped under outbound backpressure.
+    pub fn queue_window_update(&self, stream_id: u64, delta: u32) -> Result<(), WriteQueueError> {
+        if delta == 0 {
+            return Ok(());
+        }
+        let mut guard = self
+            .window_updates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.closed {
+            return Err(WriteQueueError::Closed);
+        }
+        match guard.credits.entry(stream_id) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                *entry.get_mut() = entry.get().saturating_add(delta);
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(delta);
+                guard.order.push_back(stream_id);
+            }
+        }
+        drop(guard);
         self.wake.notify_one();
         Ok(())
     }
@@ -1025,6 +1090,15 @@ impl FrameWriter {
 
     /// Mark the writer closed and wake any blocked outbound stream producers.
     pub fn mark_closed(&self) {
+        {
+            let mut wu = self
+                .window_updates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            wu.closed = true;
+            wu.credits.clear();
+            wu.order.clear();
+        }
         let mut guard = self
             .bulk
             .lock()
@@ -1168,6 +1242,7 @@ impl Drop for OutboundStreamSender {
 async fn run_frame_writer<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut high_rx: mpsc::Receiver<Frame>,
+    window_updates: Arc<Mutex<PendingWindowUpdates>>,
     bulk: Arc<Mutex<BulkStreamsState>>,
     wake: Arc<Notify>,
     max_frame_bytes: usize,
@@ -1175,8 +1250,15 @@ async fn run_frame_writer<W: AsyncWrite + Unpin>(
     let mut high_closed = false;
 
     let res = 'writer: loop {
-        // 1. Always drain all ready high-priority control frames first.
+        // 1. Always drain coalesced WindowUpdates and all ready high-priority control frames first.
         let mut wrote_any_high = false;
+        while let Some((stream_id, delta)) = pop_next_window_update(&window_updates) {
+            let frame = Frame::window_update(stream_id, delta);
+            if let Err(err) = write_frame(&mut writer, &frame, max_frame_bytes).await {
+                break 'writer Err(err);
+            }
+            wrote_any_high = true;
+        }
         while !high_closed {
             match high_rx.try_recv() {
                 Ok(frame) => {
@@ -1214,19 +1296,25 @@ async fn run_frame_writer<W: AsyncWrite + Unpin>(
         }
 
         if high_closed {
-            // Check if any bulk streams still have pending work; if not, exit cleanly.
+            // Check if any window updates or bulk streams still have pending work; if not, exit cleanly.
+            let has_pending_window_updates = {
+                let guard = window_updates
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                !guard.order.is_empty()
+            };
             let has_active_streams = {
                 let guard = bulk
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 !guard.streams.is_empty()
             };
-            if !has_active_streams {
+            if !has_pending_window_updates && !has_active_streams {
                 break 'writer Ok(());
             }
         }
 
-        // 3. Wait for either a high-priority frame or a bulk stream wakeup/credit.
+        // 3. Wait for either a high-priority frame, coalesced WindowUpdate, or bulk wakeup/credit.
         let notified = wake.notified();
         tokio::select! {
             biased;
@@ -1249,7 +1337,15 @@ async fn run_frame_writer<W: AsyncWrite + Unpin>(
         }
     };
 
-    // Mark bulk state closed so any blocked producers wake up immediately.
+    // Mark window-update and bulk state closed so any blocked producers wake up immediately.
+    {
+        let mut wu = window_updates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        wu.closed = true;
+        wu.credits.clear();
+        wu.order.clear();
+    }
     {
         let mut guard = bulk
             .lock()
@@ -1263,6 +1359,20 @@ async fn run_frame_writer<W: AsyncWrite + Unpin>(
     }
     let _ = writer.shutdown().await;
     res
+}
+
+fn pop_next_window_update(window_updates: &Arc<Mutex<PendingWindowUpdates>>) -> Option<(u64, u32)> {
+    let mut guard = window_updates
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    while let Some(stream_id) = guard.order.pop_front() {
+        if let Some(delta) = guard.credits.remove(&stream_id) {
+            if delta > 0 {
+                return Some((stream_id, delta));
+            }
+        }
+    }
+    None
 }
 
 fn pop_next_bulk_frame(bulk: &Arc<Mutex<BulkStreamsState>>) -> Option<Frame> {
@@ -1409,6 +1519,101 @@ mod tests {
         assert!(matches!(
             round_tripped,
             HostFsError::FileConflict { current_hash: Some(ref h) } if h == "abc123def"
+        ));
+    }
+
+    #[test]
+    fn wire_types_reject_unknown_fields() {
+        let bad_req = r#"{"op":"ping","nonce":1,"extra_field":true}"#;
+        let err = serde_json::from_str::<ControlRequest>(bad_req)
+            .expect_err("ControlRequest must reject unknown fields");
+        assert!(err.to_string().contains("unknown field"), "unexpected err: {err}");
+
+        let bad_resp = r#"{"op":"pong","nonce":1,"extra_field":123}"#;
+        let err = serde_json::from_str::<ControlResponse>(bad_resp)
+            .expect_err("ControlResponse must reject unknown fields");
+        assert!(err.to_string().contains("unknown field"), "unexpected err: {err}");
+
+        let bad_wire_err = r#"{"code":"not_found","message":"missing","extra":42}"#;
+        let err = serde_json::from_str::<HelperWireError>(bad_wire_err)
+            .expect_err("HelperWireError must reject unknown fields");
+        assert!(err.to_string().contains("unknown field"), "unexpected err: {err}");
+
+        let bad_event = r#"{"event":"pty_exit","terminal_id":"t1","unexpected":true}"#;
+        let err = serde_json::from_str::<HelperEvent>(bad_event)
+            .expect_err("HelperEvent must reject unknown fields");
+        assert!(err.to_string().contains("unknown field"), "unexpected err: {err}");
+    }
+
+    #[tokio::test]
+    async fn window_updates_coalesce_and_are_never_dropped_under_outbound_backpressure() {
+        // Tiny duplex buffer so the writer immediately backpressures on the transport.
+        let (mut reader_end, writer_end) = tokio::io::duplex(32);
+        let (fw, writer_handle) = FrameWriter::spawn(writer_end, MAX_FRAME_BYTES);
+
+        // Saturate the high-priority mpsc queue until try_send_high returns Closed/Full.
+        let mut queued_pings = 0usize;
+        let payload = vec![0x42u8; 64];
+        loop {
+            let frame = Frame::new(FrameKind::ControlRequest, queued_pings as u64 + 1, payload.clone());
+            if fw.try_send_high(frame).is_err() {
+                break;
+            }
+            queued_pings += 1;
+            if queued_pings > HIGH_PRIORITY_QUEUE_CAPACITY + 64 {
+                panic!("expected high-priority queue to saturate under backpressure");
+            }
+        }
+        assert!(queued_pings >= HIGH_PRIORITY_QUEUE_CAPACITY);
+
+        // Even while high_tx is completely full, queue_window_update must never drop credit.
+        fw.queue_window_update(7, STREAM_WINDOW_LOW_WATER)
+            .expect("first window update must succeed under backpressure");
+        fw.queue_window_update(7, STREAM_WINDOW_LOW_WATER)
+            .expect("second window update must coalesce under backpressure");
+        fw.queue_window_update(9, 16_384)
+            .expect("independent stream window update must succeed");
+
+        drop(fw);
+
+        let mut total_credit_7 = 0u32;
+        let mut total_credit_9 = 0u32;
+        let mut seen_pings = 0usize;
+        while let Some(frame) = read_frame(&mut reader_end, MAX_FRAME_BYTES)
+            .await
+            .expect("read frame")
+        {
+            match frame.kind {
+                FrameKind::WindowUpdate => {
+                    let delta = frame.parse_window_update().expect("parse window update");
+                    if frame.id == 7 {
+                        total_credit_7 += delta;
+                    } else if frame.id == 9 {
+                        total_credit_9 += delta;
+                    }
+                }
+                FrameKind::ControlRequest => {
+                    seen_pings += 1;
+                }
+                other => panic!("unexpected frame kind: {other:?}"),
+            }
+        }
+
+        writer_handle
+            .await
+            .expect("writer task join")
+            .expect("writer clean exit");
+        assert_eq!(seen_pings, queued_pings);
+        assert_eq!(total_credit_7, DEFAULT_STREAM_WINDOW_BYTES);
+        assert_eq!(total_credit_9, 16_384);
+
+        // Verify closed writer propagates WriteQueueError::Closed cleanly.
+        let (_r2, w2) = tokio::io::duplex(64);
+        let (fw2, _h2) = FrameWriter::spawn(w2, MAX_FRAME_BYTES);
+        fw2.mark_closed();
+        assert!(matches!(
+            fw2.queue_window_update(1, STREAM_WINDOW_LOW_WATER),
+            Err(WriteQueueError::Closed)
         ));
     }
 }

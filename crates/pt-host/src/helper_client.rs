@@ -19,6 +19,7 @@ use crate::protocol::{
 };
 
 const EVENT_BROADCAST_CAPACITY: usize = 256;
+const ERROR_BROADCAST_CAPACITY: usize = 64;
 const INBOUND_STREAM_QUEUE_CAPACITY: usize = 32;
 
 /// Configuration for [`HelperClient`].
@@ -41,6 +42,21 @@ impl Default for HelperClientConfig {
     }
 }
 
+/// Observable connection-level protocol or transport error recorded by [`HelperClient`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum HelperConnectionError {
+    #[error("protocol decode error on {kind:?} frame (id={id}): {detail}")]
+    ProtocolDecode {
+        kind: FrameKind,
+        id: u64,
+        detail: String,
+    },
+    #[error("frame read error: {detail}")]
+    FrameRead { detail: String },
+    #[error("unexpected inbound frame {kind:?} (id={id})")]
+    UnexpectedFrame { kind: FrameKind, id: u64 },
+}
+
 /// Client-side errors returned by [`HelperClient`].
 #[derive(Debug, Error)]
 pub enum HelperClientError {
@@ -48,6 +64,14 @@ pub enum HelperClientError {
     ProtocolMismatch { expected: u32, actual: u32 },
     #[error("protocol error: {0}")]
     Protocol(#[from] ProtocolError),
+    #[error("protocol decode error on {kind:?} frame (id={id}): {detail}")]
+    ProtocolDecode {
+        kind: FrameKind,
+        id: u64,
+        detail: String,
+    },
+    #[error("helper connection error: {0}")]
+    ConnectionError(#[from] HelperConnectionError),
     #[error("remote helper error: {0}")]
     Remote(#[from] HelperWireError),
     #[error("too many in-flight requests (max {max_in_flight})")]
@@ -82,6 +106,8 @@ struct ClientInner {
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<ControlResponse, HelperClientError>>>>,
     inbound_streams: Mutex<HashMap<u64, mpsc::Sender<InboundStreamItem>>>,
     events_tx: broadcast::Sender<HelperEvent>,
+    errors_tx: broadcast::Sender<HelperConnectionError>,
+    last_error: Mutex<Option<HelperConnectionError>>,
     next_request_id: AtomicU64,
     next_stream_id: AtomicU64,
     closed: AtomicBool,
@@ -89,7 +115,19 @@ struct ClientInner {
 }
 
 impl ClientInner {
+    fn record_error(&self, err: HelperConnectionError) {
+        *self
+            .last_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(err.clone());
+        let _ = self.errors_tx.send(err);
+    }
+
     fn fail_all_pending(&self) {
+        self.fail_all_pending_with(None);
+    }
+
+    fn fail_all_pending_with(&self, cause: Option<HelperConnectionError>) {
         self.closed.store(true, Ordering::Release);
         self.writer.mark_closed();
         let pending = {
@@ -100,7 +138,11 @@ impl ClientInner {
             std::mem::take(&mut *guard)
         };
         for (_, tx) in pending {
-            let _ = tx.send(Err(HelperClientError::Disconnected));
+            let err = match &cause {
+                Some(conn_err) => HelperClientError::ConnectionError(conn_err.clone()),
+                None => HelperClientError::Disconnected,
+            };
+            let _ = tx.send(Err(err));
         }
         let streams = {
             let mut guard = self
@@ -110,7 +152,11 @@ impl ClientInner {
             std::mem::take(&mut *guard)
         };
         for (_, tx) in streams {
-            let _ = tx.try_send(InboundStreamItem::Error(HelperClientError::Disconnected));
+            let err = match &cause {
+                Some(conn_err) => HelperClientError::ConnectionError(conn_err.clone()),
+                None => HelperClientError::Disconnected,
+            };
+            let _ = tx.try_send(InboundStreamItem::Error(err));
         }
     }
 }
@@ -153,6 +199,7 @@ pub struct HelperClient {
 /// Handle to an in-flight control request that can be awaited or explicitly cancelled.
 pub struct InFlightRequest {
     id: u64,
+    associated_stream_id: Option<u64>,
     rx: oneshot::Receiver<Result<ControlResponse, HelperClientError>>,
     client: HelperClient,
 }
@@ -162,9 +209,13 @@ impl InFlightRequest {
         self.id
     }
 
-    /// Send a `Cancel` frame for this in-flight request.
+    /// Send a `CancelRequest` frame for this in-flight request (and cancel any locally
+    /// associated outbound bulk stream without affecting unrelated IDs).
     pub async fn cancel(&self) -> Result<(), HelperClientError> {
-        self.client.cancel(self.id).await
+        if let Some(stream_id) = self.associated_stream_id {
+            self.client.inner().writer.cancel_outbound_stream(stream_id);
+        }
+        self.client.cancel_request(self.id).await
     }
 
     /// Await the helper's response for this request.
@@ -205,12 +256,11 @@ impl InboundStream {
                 if self.consumed_since_credit >= STREAM_WINDOW_LOW_WATER {
                     let credit = self.consumed_since_credit;
                     self.consumed_since_credit = 0;
-                    let _ = self
-                        .client
+                    self.client
                         .lifecycle
                         .inner
                         .writer
-                        .try_send_high(Frame::window_update(self.stream_id, credit));
+                        .queue_window_update(self.stream_id, credit)?;
                 }
                 Ok(Some(bytes))
             }
@@ -242,7 +292,7 @@ impl Drop for InboundStream {
                 .lifecycle
                 .inner
                 .writer
-                .try_send_high(Frame::cancel(self.stream_id));
+                .try_send_high(Frame::cancel_stream(self.stream_id));
         }
     }
 }
@@ -280,12 +330,15 @@ impl HelperClient {
 
         let (frame_writer, writer_handle) = FrameWriter::spawn(writer, config.max_frame_bytes);
         let (events_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
+        let (errors_tx, _) = broadcast::channel(ERROR_BROADCAST_CAPACITY);
 
         let inner = Arc::new(ClientInner {
             writer: frame_writer,
             pending: Mutex::new(HashMap::new()),
             inbound_streams: Mutex::new(HashMap::new()),
             events_tx,
+            errors_tx,
+            last_error: Mutex::new(None),
             next_request_id: AtomicU64::new(1),
             next_stream_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
@@ -342,6 +395,20 @@ impl HelperClient {
         self.inner().events_tx.subscribe()
     }
 
+    /// Subscribe to observable connection-level protocol/decode errors.
+    pub fn subscribe_errors(&self) -> broadcast::Receiver<HelperConnectionError> {
+        self.inner().errors_tx.subscribe()
+    }
+
+    /// Returns the most recent connection-level protocol or decode error, if any.
+    pub fn last_error(&self) -> Option<HelperConnectionError> {
+        self.inner()
+            .last_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// Allocate a unique client-side stream ID.
     pub fn allocate_stream_id(&self) -> u64 {
         self.inner().next_stream_id.fetch_add(1, Ordering::Relaxed)
@@ -357,6 +424,7 @@ impl HelperClient {
         }
 
         let id = self.inner().next_request_id.fetch_add(1, Ordering::Relaxed);
+        let associated_stream_id = req.associated_stream_id();
         let frame = Frame::json(FrameKind::ControlRequest, id, &req)?;
         let (tx, rx) = oneshot::channel();
 
@@ -388,6 +456,7 @@ impl HelperClient {
 
         Ok(InFlightRequest {
             id,
+            associated_stream_id,
             rx,
             client: self.clone(),
         })
@@ -401,10 +470,22 @@ impl HelperClient {
         self.start_request(req).await?.wait().await
     }
 
-    /// Cancel an in-flight request or stream by ID.
-    pub async fn cancel(&self, id: u64) -> Result<(), HelperClientError> {
-        self.inner().writer.cancel_outbound_stream(id);
-        self.inner().writer.send_high(Frame::cancel(id)).await?;
+    /// Cancel an in-flight control request by request ID.
+    pub async fn cancel_request(&self, request_id: u64) -> Result<(), HelperClientError> {
+        self.inner()
+            .writer
+            .send_high(Frame::cancel_request(request_id))
+            .await?;
+        Ok(())
+    }
+
+    /// Cancel an active bulk stream by stream ID without affecting control requests.
+    pub async fn cancel_stream(&self, stream_id: u64) -> Result<(), HelperClientError> {
+        self.inner().writer.cancel_outbound_stream(stream_id);
+        self.inner()
+            .writer
+            .send_high(Frame::cancel_stream(stream_id))
+            .await?;
         Ok(())
     }
 
@@ -472,11 +553,20 @@ async fn run_reader_loop<R: AsyncRead + Unpin>(
     mut reader: BufReader<R>,
     inner: Arc<ClientInner>,
 ) {
+    let mut terminal_error: Option<HelperConnectionError> = None;
+
     loop {
         let frame = match read_frame(&mut reader, inner.config.max_frame_bytes).await {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
-            Err(_) => break,
+            Err(err) => {
+                let conn_err = HelperConnectionError::FrameRead {
+                    detail: err.to_string(),
+                };
+                inner.record_error(conn_err.clone());
+                terminal_error = Some(conn_err);
+                break;
+            }
         };
 
         match frame.kind {
@@ -486,10 +576,27 @@ async fn run_reader_loop<R: AsyncRead + Unpin>(
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .remove(&frame.id);
-                if let Some(tx) = pending {
-                    let parsed = serde_json::from_slice::<ControlResponse>(&frame.payload)
-                        .map_err(|err| HelperClientError::Protocol(ProtocolError::Json(err)));
-                    let _ = tx.send(parsed);
+                match serde_json::from_slice::<ControlResponse>(&frame.payload) {
+                    Ok(resp) => {
+                        if let Some(tx) = pending {
+                            let _ = tx.send(Ok(resp));
+                        }
+                    }
+                    Err(err) => {
+                        let detail = err.to_string();
+                        inner.record_error(HelperConnectionError::ProtocolDecode {
+                            kind: FrameKind::ControlResponse,
+                            id: frame.id,
+                            detail: detail.clone(),
+                        });
+                        if let Some(tx) = pending {
+                            let _ = tx.send(Err(HelperClientError::ProtocolDecode {
+                                kind: FrameKind::ControlResponse,
+                                id: frame.id,
+                                detail,
+                            }));
+                        }
+                    }
                 }
             }
             FrameKind::ControlError => {
@@ -498,13 +605,27 @@ async fn run_reader_loop<R: AsyncRead + Unpin>(
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .remove(&frame.id);
-                if let Some(tx) = pending {
-                    let parsed = serde_json::from_slice::<HelperWireError>(&frame.payload)
-                        .map_or_else(
-                            |err| Err(HelperClientError::Protocol(ProtocolError::Json(err))),
-                            |wire_err| Err(HelperClientError::Remote(wire_err)),
-                        );
-                    let _ = tx.send(parsed);
+                match serde_json::from_slice::<HelperWireError>(&frame.payload) {
+                    Ok(wire_err) => {
+                        if let Some(tx) = pending {
+                            let _ = tx.send(Err(HelperClientError::Remote(wire_err)));
+                        }
+                    }
+                    Err(err) => {
+                        let detail = err.to_string();
+                        inner.record_error(HelperConnectionError::ProtocolDecode {
+                            kind: FrameKind::ControlError,
+                            id: frame.id,
+                            detail: detail.clone(),
+                        });
+                        if let Some(tx) = pending {
+                            let _ = tx.send(Err(HelperClientError::ProtocolDecode {
+                                kind: FrameKind::ControlError,
+                                id: frame.id,
+                                detail,
+                            }));
+                        }
+                    }
                 }
             }
             FrameKind::StreamData => {
@@ -540,30 +661,226 @@ async fn run_reader_loop<R: AsyncRead + Unpin>(
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .remove(&frame.id);
+                let err = match serde_json::from_slice::<HelperWireError>(&frame.payload) {
+                    Ok(wire_err) => HelperClientError::Remote(wire_err),
+                    Err(e) => {
+                        let detail = e.to_string();
+                        inner.record_error(HelperConnectionError::ProtocolDecode {
+                            kind: FrameKind::StreamError,
+                            id: frame.id,
+                            detail: detail.clone(),
+                        });
+                        HelperClientError::ProtocolDecode {
+                            kind: FrameKind::StreamError,
+                            id: frame.id,
+                            detail,
+                        }
+                    }
+                };
                 if let Some(tx) = tx {
-                    let err = serde_json::from_slice::<HelperWireError>(&frame.payload)
-                        .map_or_else(
-                            |e| HelperClientError::Protocol(ProtocolError::Json(e)),
-                            HelperClientError::Remote,
-                        );
                     let _ = tx.send(InboundStreamItem::Error(err)).await;
                 }
             }
-            FrameKind::WindowUpdate => {
-                if let Ok(delta) = frame.parse_window_update() {
-                    inner.writer.credit_stream_window(frame.id, delta);
+            FrameKind::WindowUpdate => match frame.parse_window_update() {
+                Ok(delta) => inner.writer.credit_stream_window(frame.id, delta),
+                Err(err) => {
+                    inner.record_error(HelperConnectionError::ProtocolDecode {
+                        kind: FrameKind::WindowUpdate,
+                        id: frame.id,
+                        detail: err.to_string(),
+                    });
                 }
-            }
-            FrameKind::Event => {
-                if let Ok(event) = serde_json::from_slice::<HelperEvent>(&frame.payload) {
+            },
+            FrameKind::Event => match serde_json::from_slice::<HelperEvent>(&frame.payload) {
+                Ok(event) => {
                     let _ = inner.events_tx.send(event);
                 }
+                Err(err) => {
+                    inner.record_error(HelperConnectionError::ProtocolDecode {
+                        kind: FrameKind::Event,
+                        id: frame.id,
+                        detail: err.to_string(),
+                    });
+                }
+            },
+            FrameKind::CancelStream => {
+                inner.writer.cancel_outbound_stream(frame.id);
+                let tx = inner
+                    .inbound_streams
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&frame.id);
+                if let Some(tx) = tx {
+                    let _ = tx.send(InboundStreamItem::Error(HelperClientError::Cancelled)).await;
+                }
             }
-            FrameKind::ControlRequest | FrameKind::Cancel => {
-                // Server-only inbound frame kinds; ignore safely on client.
+            FrameKind::ControlRequest | FrameKind::CancelRequest => {
+                inner.record_error(HelperConnectionError::UnexpectedFrame {
+                    kind: frame.kind,
+                    id: frame.id,
+                });
             }
         }
     }
 
-    inner.fail_all_pending();
+    inner.fail_all_pending_with(terminal_error);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{write_frame, write_ready_marker};
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn unknown_fields_and_malformed_events_surface_as_inspectable_errors() {
+        let (client_read, mut server_write) = tokio::io::duplex(4096);
+        let (mut server_read, client_write) = tokio::io::duplex(4096);
+
+        write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION)
+            .await
+            .expect("write ready marker");
+
+        let client = HelperClient::connect(client_read, client_write)
+            .await
+            .expect("connect client");
+        let mut errors_rx = client.subscribe_errors();
+
+        // 1. Unknown field on ControlResponse must fail the pending request with ProtocolDecode
+        //    and be observable on both subscribe_errors() and last_error().
+        let ping_req = client
+            .start_request(ControlRequest::Ping { nonce: 7 })
+            .await
+            .expect("start ping");
+        let req_frame = read_frame(&mut server_read, MAX_FRAME_BYTES)
+            .await
+            .expect("read req")
+            .expect("req present");
+        let bad_resp_frame = Frame::new(
+            FrameKind::ControlResponse,
+            req_frame.id,
+            br#"{"op":"pong","nonce":7,"unexpected_field":true}"#.to_vec(),
+        );
+        write_frame(&mut server_write, &bad_resp_frame, MAX_FRAME_BYTES)
+            .await
+            .expect("write bad resp");
+        server_write.flush().await.expect("flush");
+
+        let res = ping_req.wait().await;
+        match res {
+            Err(HelperClientError::ProtocolDecode { kind, id, detail }) => {
+                assert_eq!(kind, FrameKind::ControlResponse);
+                assert_eq!(id, req_frame.id);
+                assert!(detail.contains("unknown field"), "unexpected detail: {detail}");
+            }
+            other => panic!("expected ProtocolDecode error, got: {other:?}"),
+        }
+
+        let err_event = tokio::time::timeout(Duration::from_secs(2), errors_rx.recv())
+            .await
+            .expect("error broadcast timeout")
+            .expect("error broadcast");
+        assert!(matches!(
+            err_event,
+            HelperConnectionError::ProtocolDecode {
+                kind: FrameKind::ControlResponse,
+                id,
+                ref detail,
+            } if id == req_frame.id && detail.contains("unknown field")
+        ));
+        assert_eq!(client.last_error(), Some(err_event));
+
+        // 2. Unknown event variant and unknown field on a known event must both surface as
+        //    inspectable ProtocolDecode errors (never silently dropped).
+        let unknown_event = Frame::new(
+            FrameKind::Event,
+            0,
+            br#"{"event":"future_unknown_event","foo":1}"#.to_vec(),
+        );
+        write_frame(&mut server_write, &unknown_event, MAX_FRAME_BYTES)
+            .await
+            .expect("write unknown event");
+        let bad_field_event = Frame::new(
+            FrameKind::Event,
+            0,
+            br#"{"event":"pty_exit","terminal_id":"t-1","extra":99}"#.to_vec(),
+        );
+        write_frame(&mut server_write, &bad_field_event, MAX_FRAME_BYTES)
+            .await
+            .expect("write bad field event");
+        server_write.flush().await.expect("flush");
+
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), errors_rx.recv())
+            .await
+            .expect("ev1 timeout")
+            .expect("ev1");
+        assert!(matches!(
+            ev1,
+            HelperConnectionError::ProtocolDecode {
+                kind: FrameKind::Event,
+                id: 0,
+                ref detail,
+            } if detail.contains("unknown variant")
+        ));
+
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), errors_rx.recv())
+            .await
+            .expect("ev2 timeout")
+            .expect("ev2");
+        assert!(matches!(
+            ev2,
+            HelperConnectionError::ProtocolDecode {
+                kind: FrameKind::Event,
+                id: 0,
+                ref detail,
+            } if detail.contains("unknown field")
+        ));
+        assert_eq!(client.last_error(), Some(ev2));
+    }
+
+    #[tokio::test]
+    async fn frame_read_error_propagates_to_pending_requests_with_detail() {
+        let (client_read, mut server_write) = tokio::io::duplex(4096);
+        let (mut server_read, client_write) = tokio::io::duplex(4096);
+
+        write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION)
+            .await
+            .expect("write ready marker");
+
+        let client = HelperClient::connect(client_read, client_write)
+            .await
+            .expect("connect client");
+
+        let pending_req = client
+            .start_request(ControlRequest::Ping { nonce: 99 })
+            .await
+            .expect("start ping");
+        let _ = read_frame(&mut server_read, MAX_FRAME_BYTES)
+            .await
+            .expect("read req");
+
+        // Write a header with unknown frame kind 250.
+        let mut bad_header = [0u8; crate::protocol::FRAME_HEADER_LEN];
+        bad_header[0..4].copy_from_slice(&0u32.to_be_bytes());
+        bad_header[4] = 250u8;
+        bad_header[5..13].copy_from_slice(&1u64.to_be_bytes());
+        server_write.write_all(&bad_header).await.expect("write bad header");
+        server_write.flush().await.expect("flush");
+
+        let res = pending_req.wait().await;
+        match res {
+            Err(HelperClientError::ConnectionError(HelperConnectionError::FrameRead { detail })) => {
+                assert!(
+                    detail.contains("250"),
+                    "expected unknown frame kind 250 in detail, got: {detail}"
+                );
+            }
+            other => panic!("expected ConnectionError(FrameRead), got: {other:?}"),
+        }
+        assert!(matches!(
+            client.last_error(),
+            Some(HelperConnectionError::FrameRead { ref detail }) if detail.contains("250")
+        ));
+    }
 }

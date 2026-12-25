@@ -21,7 +21,8 @@ pub use artifact_policy::{
 };
 pub use config_watch::{ConfigWatcherHandle, DEFAULT_CONFIG_WATCH_DEBOUNCE};
 pub use helper_client::{
-    HelperClient, HelperClientConfig, HelperClientError, InFlightRequest, InboundStream,
+    HelperClient, HelperClientConfig, HelperClientError, HelperConnectionError, InFlightRequest,
+    InboundStream,
 };
 pub use prompt_history::PromptHistoryStore;
 pub use protocol::{
