@@ -7107,6 +7107,25 @@ async fn update_runtime_summary_for_gen(
     if is_activity_busy(&summary.activity) {
         inner.record_session_busy(session_key);
     }
+    if runtime.ssh_alias.is_none() && summary.lifecycle == SessionLifecycleState::Live {
+        let current_sig = daemon_signature(runtime);
+        let current_token = inner
+            .managed_local_instance(session_key)
+            .filter(|inst| managed_instance_matches_runtime(inst, runtime))
+            .map(|inst| inst.instance_token);
+        if let Some(reap_diag) = inner
+            .matching_reap_diagnostic_entry(session_key, &current_sig, current_token)
+            .and_then(|entry| entry.formatted_message())
+        {
+            let base = strip_reap_message(
+                summary.activity.discreet_error.as_deref(),
+                Some(reap_diag.as_str()),
+            )
+            .map(str::to_string);
+            summary.activity.discreet_error =
+                compose_discreet_error(base.as_deref(), Some(reap_diag.as_str()));
+        }
+    }
     if runtime.summary == summary {
         return false;
     }
@@ -24586,5 +24605,199 @@ mod tests {
             handle.shutdown().await;
             let _ = std::fs::remove_dir_all(&tmp);
         }
+    }
+
+    #[tokio::test]
+    async fn auto_reap_preserves_composed_probe_diagnostic_across_subscribe_refresh_and_live_events()
+    {
+        let (tmp, core, handle, session_key) = setup_reap_test_core(
+            "0reapsubc1",
+            Duration::from_millis(40),
+            Duration::from_secs(60),
+        )
+        .await;
+
+        // Seed an unrelated error on the daemon via a failed turn and background poll.
+        handle
+            .controller()
+            .run_scripted_turn(pt_sim::ScriptedTurn::new().with_outcome("failed"));
+        refresh_local_fleet(&core.inner, true)
+            .await
+            .expect("refresh after failed turn");
+
+        // Trigger a failed pre-reap probe (unknown wire field on /tui-attachment).
+        let mut extra = BTreeMap::new();
+        extra.insert("future_lease_mode".to_string(), json!("exclusive"));
+        handle.controller().set_tui_attachment_extra_fields(extra);
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+
+        let assert_composed_once = |discreet: &str, context: &str| {
+            assert_eq!(
+                discreet.matches("Turn failed").count(),
+                1,
+                "{context}: unrelated error must appear exactly once: {discreet}"
+            );
+            assert_eq!(
+                discreet.matches("future_lease_mode").count(),
+                1,
+                "{context}: probe diagnostic must appear exactly once: {discreet}"
+            );
+            assert_eq!(
+                discreet.matches("idle auto-reap skipped").count(),
+                1,
+                "{context}: reaper prefix must appear exactly once: {discreet}"
+            );
+        };
+
+        let fetch_bootstrap_discreet = || async {
+            let boot = core.rpc(json!({ "type": "get_bootstrap" })).await;
+            assert_eq!(boot["ok"], json!(true));
+            boot["data"]["sessions"]
+                .as_array()
+                .expect("sessions array")
+                .iter()
+                .find(|s| s["session_key"] == json!(session_key))
+                .expect("session present")["activity"]["discreet_error"]
+                .as_str()
+                .map(str::to_string)
+        };
+
+        // 1. Subscribe to the session (baseline) -> bootstrap must contain both messages once,
+        // and acknowledged_error must remain free of the reaper diagnostic.
+        let sub = core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(sub["ok"], json!(true), "subscribe failed: {sub}");
+
+        let discreet_after_subscribe = fetch_bootstrap_discreet()
+            .await
+            .expect("discreet_error present after subscribe");
+        assert_composed_once(&discreet_after_subscribe, "after subscribe baseline");
+        {
+            let fleet = core.inner.fleet.lock().await;
+            let rt = fleet.sessions.get(&session_key).expect("session");
+            assert!(
+                rt.acknowledged_error
+                    .as_deref()
+                    .is_none_or(|err| !err.contains("future_lease_mode")),
+                "acknowledged_error must stay separate from reaper diagnostic: {:?}",
+                rt.acknowledged_error
+            );
+        }
+
+        // 2. Local fleet refresh while subscribed -> both messages remain once without flicker.
+        refresh_local_fleet(&core.inner, true)
+            .await
+            .expect("refresh while subscribed");
+        let discreet_after_refresh = fetch_bootstrap_discreet()
+            .await
+            .expect("discreet_error present after refresh");
+        assert_composed_once(&discreet_after_refresh, "after local fleet refresh");
+        assert_eq!(
+            discreet_after_refresh, discreet_after_subscribe,
+            "local refresh must not alter or duplicate composed discreet_error"
+        );
+
+        // 3. Emit a live daemon event on the subscribed session -> both messages remain once
+        // in both sessions_updated and get_bootstrap.
+        let mut events = core.subscribe();
+        handle.controller().emit_daemon_event(
+            pt_wire::DaemonEvent::SessionTitleChanged(pt_wire::SessionTitleChangedDaemonEvent {
+                fallback_reason: None,
+                source: "user".to_string(),
+                subagent_handle: None,
+                title: "Updated live title".to_string(),
+                title_applied: Some(true),
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+
+        let event_discreet = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = events.recv().await {
+                if ev["type"] == json!("sessions_updated") {
+                    if let Some(session) = ev["sessions"]
+                        .as_array()
+                        .and_then(|arr| arr.iter().find(|s| s["session_key"] == json!(session_key)))
+                    {
+                        if session["title"] == json!("Updated live title") {
+                            return session["activity"]["discreet_error"]
+                                .as_str()
+                                .map(str::to_string);
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+        .expect("live daemon event must emit sessions_updated with updated title");
+        assert_composed_once(&event_discreet, "sessions_updated after live event");
+        assert_eq!(
+            event_discreet, discreet_after_subscribe,
+            "sessions_updated after live event must preserve exact composed discreet_error"
+        );
+
+        let discreet_after_live = fetch_bootstrap_discreet()
+            .await
+            .expect("discreet_error present after live event");
+        assert_composed_once(&discreet_after_live, "bootstrap after live event");
+        assert_eq!(
+            discreet_after_live, discreet_after_subscribe,
+            "bootstrap after live event must preserve exact composed discreet_error"
+        );
+
+        // 4. Unsubscribe and run a clean verification sweep -> only the probe diagnostic is
+        // removed while the unrelated error remains.
+        let unsub = core
+            .rpc(json!({
+                "type": "unsubscribe_session",
+                "session_key": session_key,
+                "client_epoch": 1,
+                "generation": 1,
+            }))
+            .await;
+        assert_eq!(unsub["ok"], json!(true), "unsubscribe failed: {unsub}");
+
+        handle
+            .controller()
+            .set_tui_attachment_extra_fields(BTreeMap::new());
+        handle
+            .controller()
+            .set_tui_attachment(Some(pt_wire::TuiAttachmentSnapshot {
+                active_pid: 4242,
+                active_process_start_token: Some(99),
+                active_terminal_label: Some("ttys005".to_string()),
+                expires_at: "2099-01-01T00:00:00Z".to_string(),
+                last_seen_at: "2026-12-25T00:00:00Z".to_string(),
+                unknown_fields: BTreeMap::new(),
+            }));
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+
+        let discreet_after_clean = fetch_bootstrap_discreet()
+            .await
+            .expect("unrelated error must remain after clean verification");
+        assert_eq!(
+            discreet_after_clean.matches("Turn failed").count(),
+            1,
+            "unrelated error must remain once after clean verification: {discreet_after_clean}"
+        );
+        assert!(
+            !discreet_after_clean.contains("future_lease_mode")
+                && !discreet_after_clean.contains("idle auto-reap skipped"),
+            "clean verification must remove probe diagnostic: {discreet_after_clean}"
+        );
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
