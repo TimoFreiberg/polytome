@@ -532,5 +532,40 @@ test.describe("Top-bar ••• session actions dropdown & non-Polytome harness
     // Escape dismisses the tooltip.
     await page.keyboard.press("Escape");
     await expect(tooltip).toHaveCount(0);
+
+    // Pressing Enter while still focused reopens the explanation.
+    await expect(pillButton).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(tooltip).toBeVisible();
+    await expect(tooltip).toContainText(/Started outside Polytome \(tui\)/i);
+
+    // Escape dismisses it again, and Space reopens it.
+    await page.keyboard.press("Escape");
+    await expect(tooltip).toHaveCount(0);
+    await page.keyboard.press("Space");
+    await expect(tooltip).toBeVisible();
+    await expect(tooltip).toContainText(/<agent-embed>/i);
+
+    // Space again toggles it closed cleanly.
+    await page.keyboard.press("Space");
+    await expect(tooltip).toHaveCount(0);
+
+    // Clicking the pill opens the explanation and keeps it visible until outside click or second click.
+    await pillButton.click();
+    await expect(tooltip).toBeVisible();
+    await expect(tooltip).toContainText(/Started outside Polytome \(tui\)/i);
+    await page.mouse.move(10, 10);
+    await page.waitForTimeout(250);
+    await expect(tooltip).toBeVisible();
+
+    // Outside click dismisses it cleanly.
+    await page.locator(".wb-bar-title").click();
+    await expect(tooltip).toHaveCount(0);
+
+    // Clicking the pill again opens it, and a second click toggles it closed.
+    await pillButton.click();
+    await expect(tooltip).toBeVisible();
+    await pillButton.click();
+    await expect(tooltip).toHaveCount(0);
   });
 });

@@ -21,7 +21,7 @@ import {
   X,
 } from "lucide-solid";
 import { hasOpenModal } from "./Modal";
-import { shortcutTitle } from "./Tooltip";
+import { shortcutTitle, toggleTooltipForElement } from "./Tooltip";
 import type {
   ResolvedTranscriptPath,
   SessionWorkbenchState,
@@ -1539,9 +1539,11 @@ export function Workbench(p: {
                   class="wb-harness-pill"
                   data-harness-pill=""
                   data-harness-type={harness().raw}
+                  data-tooltip-toggle=""
                   data-ui-control="true"
                   title={harness().tooltip}
                   aria-label={`${harness().label}. ${harness().tooltip}`}
+                  onClick={(e) => toggleTooltipForElement(e.currentTarget)}
                 >
                   <Terminal aria-hidden="true" />
                   <span class="wb-harness-pill-label">{harness().label}</span>

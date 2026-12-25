@@ -29,6 +29,25 @@ interface ActiveTooltip {
   shortcut?: string;
 }
 
+interface TooltipHostController {
+  showForElement: (target: HTMLElement) => void;
+  toggleForElement: (target: HTMLElement) => void;
+}
+
+const activeTooltipHosts = new Set<TooltipHostController>();
+
+export function showTooltipForElement(target: HTMLElement): void {
+  for (const host of activeTooltipHosts) {
+    host.showForElement(target);
+  }
+}
+
+export function toggleTooltipForElement(target: HTMLElement): void {
+  for (const host of activeTooltipHosts) {
+    host.toggleForElement(target);
+  }
+}
+
 function isShortcutChord(candidate: string): boolean {
   const s = candidate.trim();
   if (!s || s.length > 24) return false;
@@ -88,6 +107,11 @@ function findTooltipTarget(node: EventTarget | null): HTMLElement | null {
     return null;
   }
   return target;
+}
+
+function findTooltipToggle(node: EventTarget | null): HTMLElement | null {
+  if (!(node instanceof Element)) return null;
+  return node.closest<HTMLElement>("[data-tooltip-toggle]");
 }
 
 function readTooltipContent(target: HTMLElement): ParsedTooltip | null {
@@ -175,6 +199,7 @@ export function TooltipHost(props: {
   let tooltipEl: HTMLDivElement | undefined;
   let pendingTarget: HTMLElement | null = null;
   let activeTarget: HTMLElement | null = null;
+  let pinnedTarget: HTMLElement | null = null;
   let stashedTarget: HTMLElement | null = null;
   let describedTarget: HTMLElement | null = null;
   let observedTarget: HTMLElement | null = null;
@@ -428,6 +453,7 @@ export function TooltipHost(props: {
     pointerInTooltip = false;
     pointerDownInTooltip = false;
     selectingInTooltip = false;
+    pinnedTarget = null;
     if (activeTarget) {
       lastClosedAt = keepWarm ? Date.now() : 0;
       restoreTitle(activeTarget);
@@ -461,6 +487,7 @@ export function TooltipHost(props: {
     clearPositionRaf();
     stopObservingTarget();
     clearDescribedBy();
+    pinnedTarget = null;
     if (wasActive) {
       lastClosedAt = Date.now();
       restoreTitle(activeTarget);
@@ -504,6 +531,50 @@ export function TooltipHost(props: {
     }, TOOLTIP_OPEN_DELAY_MS);
   }
 
+  function openImmediate(target: HTMLElement, pin: boolean) {
+    if (!target.isConnected) {
+      dismiss(false);
+      return;
+    }
+    const content = readTooltipContent(target);
+    if (!content) {
+      dismiss(false);
+      return;
+    }
+    clearOpenTimer();
+    clearCloseTimer();
+    clearPositionRaf();
+    if (activeTarget && activeTarget !== target) {
+      stopObservingTarget();
+      clearDescribedBy();
+      restoreTitle(activeTarget);
+      activeTarget = null;
+    }
+    if (pendingTarget && pendingTarget !== target) {
+      restoreTitle(pendingTarget);
+      pendingTarget = null;
+    } else if (pendingTarget === target) {
+      pendingTarget = null;
+    }
+    if (stashedTarget && stashedTarget !== target) {
+      restoreTitle(stashedTarget);
+    }
+    stashTitle(target);
+    if (observedTarget !== target) {
+      startObservingTarget(target);
+    }
+    pinnedTarget = pin ? target : null;
+    showNow(target, content);
+  }
+
+  function toggleForElement(target: HTMLElement) {
+    if (activeTarget === target && pinnedTarget === target) {
+      dismiss(false);
+      return;
+    }
+    openImmediate(target, true);
+  }
+
   function onPointerOver(e: PointerEvent) {
     if (e.pointerType === "touch") return;
     if (tooltipEl && e.target instanceof Node && tooltipEl.contains(e.target)) {
@@ -520,7 +591,7 @@ export function TooltipHost(props: {
     if (!candidate) {
       if (pendingTarget) {
         dismiss(false);
-      } else if (activeTarget) {
+      } else if (activeTarget && pinnedTarget !== activeTarget) {
         if (closeTimer === undefined) {
           scheduleClose(true);
         }
@@ -550,7 +621,11 @@ export function TooltipHost(props: {
         clearCloseTimer();
         return;
       }
-      if (activeTarget && !isTooltipSelectionProtected()) {
+      if (
+        activeTarget &&
+        pinnedTarget !== activeTarget &&
+        !isTooltipSelectionProtected()
+      ) {
         scheduleClose(true);
       }
       return;
@@ -568,7 +643,7 @@ export function TooltipHost(props: {
       return;
     }
     if (activeTarget === current) {
-      if (!isTooltipSelectionProtected()) {
+      if (pinnedTarget !== current && !isTooltipSelectionProtected()) {
         scheduleClose(true);
       }
     } else {
@@ -585,6 +660,10 @@ export function TooltipHost(props: {
     }
     pointerDownInTooltip = false;
     selectingInTooltip = false;
+    const toggle = findTooltipToggle(e.target);
+    if (toggle && (toggle === activeTarget || toggle === pendingTarget)) {
+      return;
+    }
     onDismissImmediate();
   }
 
@@ -605,6 +684,10 @@ export function TooltipHost(props: {
       return;
     }
     if (startedInTooltip && hasSelectionInsideTooltip()) {
+      return;
+    }
+    const toggle = findTooltipToggle(e.target);
+    if (toggle && (toggle === activeTarget || toggle === pendingTarget)) {
       return;
     }
     onDismissImmediate();
@@ -717,6 +800,11 @@ export function TooltipHost(props: {
   });
 
   onMount(() => {
+    const controller: TooltipHostController = {
+      showForElement: (target) => openImmediate(target, true),
+      toggleForElement,
+    };
+    activeTooltipHosts.add(controller);
     document.addEventListener("pointerover", onPointerOver, true);
     document.addEventListener("pointerout", onPointerOut, true);
     document.addEventListener("pointerdown", onPointerDown, true);
@@ -731,6 +819,7 @@ export function TooltipHost(props: {
     window.addEventListener("resize", onDismissImmediate);
 
     onCleanup(() => {
+      activeTooltipHosts.delete(controller);
       document.removeEventListener("pointerover", onPointerOver, true);
       document.removeEventListener("pointerout", onPointerOut, true);
       document.removeEventListener("pointerdown", onPointerDown, true);

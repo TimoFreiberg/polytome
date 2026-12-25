@@ -314,6 +314,11 @@ export function SessionInfo(p: {
     const payload = toolsPayload();
     if (!payload) return;
     const seq = ++toolsCopySeq;
+    if (toolsCopyTimer !== undefined) {
+      window.clearTimeout(toolsCopyTimer);
+      toolsCopyTimer = undefined;
+    }
+    setToolsCopied(false);
     const ok = await copyTextWithNotice(
       payload.json,
       "Could not copy effective tools JSON.",
@@ -324,6 +329,7 @@ export function SessionInfo(p: {
     setToolsCopied(true);
     if (toolsCopyTimer !== undefined) window.clearTimeout(toolsCopyTimer);
     toolsCopyTimer = window.setTimeout(() => {
+      toolsCopyTimer = undefined;
       if (!disposed && seq === toolsCopySeq && toolsPayload() === payload) {
         setToolsCopied(false);
       }

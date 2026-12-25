@@ -668,6 +668,50 @@ test.describe("Slim Composer Footer + Session Info Tab (Z3)", () => {
     await expect(copyBtn).toHaveText("Copied");
   });
 
+  test("failed retry of effective tools copy immediately clears Copied label", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      let attempt = 0;
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: async () => {
+            attempt += 1;
+            if (attempt > 1) {
+              throw new Error("Clipboard unavailable");
+            }
+          },
+        },
+      });
+    });
+
+    await setupSessionInfoMock(page, {
+      effectiveTools: ["read_file", "edit_file", "run_shell"],
+    });
+
+    await page.locator("[data-session-title-actions]").click();
+    await page.locator("[data-ctx-session-info]").click();
+    const infoPane = page.locator("[data-session-info-pane]");
+    const advanced = infoPane.locator("[data-session-advanced]");
+    await advanced.locator("> summary").click();
+    const toolsDiag = advanced.locator("[data-si-effective-tools]");
+
+    await toolsDiag.locator("[data-si-generate-tools]").click();
+    const copyBtn = toolsDiag.locator("[data-si-copy-tools]");
+    await expect(copyBtn).toHaveText(/^Copy JSON \(\d+(\.\d+)? KB\)$/);
+
+    // First copy succeeds and shows "Copied".
+    await copyBtn.click();
+    await expect(copyBtn).toHaveText("Copied");
+
+    // Immediate retry fails within the 1.5s window; "Copied" must clear immediately.
+    await copyBtn.click();
+    await expect(copyBtn).toHaveText(/^Copy JSON \(\d+(\.\d+)? KB\)$/);
+    await page.waitForTimeout(50);
+    await expect(copyBtn).toHaveText(/^Copy JSON \(\d+(\.\d+)? KB\)$/);
+  });
+
   test("summary copy buttons copy directory and session key without hiding values from assistive tech", async ({
     page,
   }) => {
