@@ -24,6 +24,8 @@ const DB_FILENAME: &str = "search-fts5.sqlite3";
 const DEFAULT_LIMIT: usize = 25;
 const MAX_LIMIT: usize = 100;
 const DEFAULT_RESCAN_TTL: Duration = Duration::from_secs(5);
+const SEARCH_SCHEMA_VERSION: i32 = 2;
+const MAX_RETURNED_WARNINGS: usize = 50;
 const SNIPPET_MATCH_START: &str = "\u{0001}";
 const SNIPPET_MATCH_END: &str = "\u{0002}";
 
@@ -242,7 +244,14 @@ impl ConversationSearchIndex {
                 });
             };
             let mut stmt = conn.prepare(
-                "SELECT
+                "WITH top_hits AS (
+                     SELECT rowid AS id, bm25(search_messages_fts) AS score
+                     FROM search_messages_fts
+                     WHERE search_messages_fts MATCH ?3
+                     ORDER BY score, rowid DESC
+                     LIMIT ?4
+                 )
+                 SELECT
                     m.session_id,
                     m.title,
                     m.project_cwd,
@@ -250,11 +259,11 @@ impl ConversationSearchIndex {
                     m.prompt_id,
                     m.role,
                     snippet(search_messages_fts, 0, ?1, ?2, '…', 18) AS snip
-                 FROM search_messages_fts
-                 JOIN search_messages m ON m.id = search_messages_fts.rowid
+                 FROM top_hits t
+                 JOIN search_messages m ON m.id = t.id
+                 JOIN search_messages_fts ON search_messages_fts.rowid = t.id
                  WHERE search_messages_fts MATCH ?3
-                 ORDER BY bm25(search_messages_fts), m.id DESC
-                 LIMIT ?4",
+                 ORDER BY t.score, t.id DESC",
             )?;
             let rows = stmt.query_map(
                 params![SNIPPET_MATCH_START, SNIPPET_MATCH_END, fts_query, limit as i64],
@@ -367,7 +376,7 @@ fn init_schema(conn: &Connection) -> anyhow::Result<()> {
          END;
 
          CREATE TRIGGER IF NOT EXISTS search_messages_au
-         AFTER UPDATE ON search_messages BEGIN
+         AFTER UPDATE OF content ON search_messages BEGIN
              INSERT INTO search_messages_fts(search_messages_fts, rowid, content)
              VALUES ('delete', old.id, old.content);
              INSERT INTO search_messages_fts(rowid, content)
@@ -399,6 +408,23 @@ fn init_schema(conn: &Connection) -> anyhow::Result<()> {
         "ALTER TABLE indexed_sessions ADD COLUMN record_meta_mtime_ns INTEGER NOT NULL DEFAULT 0",
         [],
     );
+    let current_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if current_version < SEARCH_SCHEMA_VERSION {
+        conn.execute_batch(&format!(
+            "DROP TRIGGER IF EXISTS search_messages_au;
+             CREATE TRIGGER search_messages_au
+             AFTER UPDATE OF content ON search_messages BEGIN
+                 INSERT INTO search_messages_fts(search_messages_fts, rowid, content)
+                 VALUES ('delete', old.id, old.content);
+                 INSERT INTO search_messages_fts(rowid, content)
+                 VALUES (new.id, new.content);
+             END;
+             UPDATE indexed_sessions
+             SET file_size = -1, mtime_ns = 0, content_hash = '', warning = NULL
+             WHERE warning IS NOT NULL;
+             PRAGMA user_version = {SEARCH_SCHEMA_VERSION};"
+        ))?;
+    }
     Ok(())
 }
 
@@ -450,11 +476,46 @@ fn load_indexed_sessions(conn: &Connection) -> anyhow::Result<HashMap<String, In
     Ok(map)
 }
 
+struct WarningCollector {
+    items: Vec<String>,
+    total: usize,
+}
+
+impl WarningCollector {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            total: 0,
+        }
+    }
+
+    fn push(&mut self, warning: String) {
+        self.total += 1;
+        if self.items.len() < MAX_RETURNED_WARNINGS {
+            self.items.push(warning);
+        }
+    }
+
+    fn extend(&mut self, iter: impl IntoIterator<Item = String>) {
+        for warning in iter {
+            self.push(warning);
+        }
+    }
+
+    fn into_vec(mut self) -> Vec<String> {
+        if self.total > MAX_RETURNED_WARNINGS {
+            let remaining = self.total - MAX_RETURNED_WARNINGS;
+            self.items.push(format!("…and {remaining} more"));
+        }
+        self.items
+    }
+}
+
 fn sync_index(conn: &mut Connection, sessions_v1_dir: &Path) -> anyhow::Result<Vec<String>> {
     let existing = load_indexed_sessions(conn)?;
     let mut seen = HashSet::new();
     let mut unreadable = HashSet::new();
-    let mut warnings = Vec::new();
+    let mut warnings = WarningCollector::new();
     let mut complete = true;
 
     match std::fs::read_dir(sessions_v1_dir) {
@@ -554,7 +615,7 @@ fn sync_index(conn: &mut Connection, sessions_v1_dir: &Path) -> anyhow::Result<V
         }
     }
 
-    Ok(warnings)
+    Ok(warnings.into_vec())
 }
 
 fn file_stat(path: &Path) -> anyhow::Result<(i64, i64)> {
@@ -1092,7 +1153,7 @@ fn parse_log_jsonl(session_id: &str, raw: &str) -> Result<ParsedLog, String> {
             };
             match state {
                 "non_public" => {
-                    for key in collect_unknown_object_keys(payload_obj, &["state"]) {
+                    for key in collect_unknown_object_keys(payload_obj, &["state", "reason"]) {
                         warnings.push(format!(
                             "session {session_id}: log.jsonl line {line_no}: unknown public_payload field \"{key}\""
                         ));
@@ -2404,6 +2465,275 @@ mod tests {
             "NotFound sessions directory should prune stale rows"
         );
         assert!(after_not_found.warnings.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_public_payload_with_reason_produces_zero_warnings() {
+        let non_public_with_reason = json!({
+            "index": 0,
+            "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+            "committed_at": "2026-12-18T10:00:00Z",
+            "attribution": {
+                "provenance": "captured",
+                "secret_coverage": "current_inventory"
+            },
+            "public_payload": {
+                "state": "non_public",
+                "reason": "redacted_secret"
+            }
+        });
+        let raw = [
+            non_public_with_reason.clone(),
+            user_record(1, "p-1", "Check peridot_reason_token"),
+        ]
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let parsed = parse_log_jsonl("sess-reason", &raw).expect("parses cleanly");
+        assert_eq!(parsed.messages.len(), 1);
+        assert!(
+            parsed.warnings.is_empty(),
+            "non_public with reason must produce 0 warnings, got: {:?}",
+            parsed.warnings
+        );
+
+        // Unknown extra field on non_public must still surface an inspectable warning.
+        let mut with_unknown = non_public_with_reason.clone();
+        with_unknown["public_payload"]
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected_non_public_v99".to_string(), json!(true));
+        let raw_unknown = serde_json::to_string(&with_unknown).unwrap();
+        let parsed_unknown = parse_log_jsonl("sess-reason-unknown", &raw_unknown).unwrap();
+        assert_eq!(parsed_unknown.warnings.len(), 1);
+        assert!(parsed_unknown.warnings[0].contains("unexpected_non_public_v99"));
+
+        // End-to-end search index check.
+        let (root, state_dir, data_dir) = temp_dirs("non-public-reason");
+        write_session(
+            &data_dir,
+            "sess-reason",
+            "Reason test",
+            "/tmp/reason",
+            Some(r#"{"format_version":1}"#),
+            &[
+                non_public_with_reason,
+                user_record(1, "p-1", "Check peridot_reason_token"),
+            ],
+        );
+        let index = ConversationSearchIndex::new(&state_dir, &data_dir);
+        let res = index.search("peridot_reason_token", None).unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert!(res.warnings.is_empty(), "unexpected warnings: {:?}", res.warnings);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn schema_version_upgrade_clears_stale_warnings_and_updates_trigger() {
+        let (root, state_dir, data_dir) = temp_dirs("schema-upgrade");
+        let non_public_with_reason = json!({
+            "index": 0,
+            "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+            "committed_at": "2026-12-18T10:00:00Z",
+            "attribution": {
+                "provenance": "captured",
+                "secret_coverage": "current_inventory"
+            },
+            "public_payload": {
+                "state": "non_public",
+                "reason": "local_only"
+            }
+        });
+        write_session(
+            &data_dir,
+            "sess-legacy",
+            "Legacy session",
+            "/tmp/legacy",
+            Some(r#"{"format_version":1}"#),
+            &[
+                non_public_with_reason,
+                user_record(1, "p-1", "Verify tourmaline_upgrade_token"),
+            ],
+        );
+
+        // First index normally, then simulate a pre-v2 DB with user_version=0,
+        // the legacy AFTER UPDATE trigger, and stale cached "reason" warnings.
+        let index1 = ConversationSearchIndex::new(&state_dir, &data_dir);
+        assert_eq!(
+            index1.search("tourmaline_upgrade_token", None).unwrap().hits.len(),
+            1
+        );
+        index1
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "DROP TRIGGER IF EXISTS search_messages_au;
+                     CREATE TRIGGER search_messages_au
+                     AFTER UPDATE ON search_messages BEGIN
+                         INSERT INTO search_messages_fts(search_messages_fts, rowid, content)
+                         VALUES ('delete', old.id, old.content);
+                         INSERT INTO search_messages_fts(rowid, content)
+                         VALUES (new.id, new.content);
+                     END;
+                     UPDATE indexed_sessions
+                     SET warning = 'session sess-legacy: log.jsonl line 1: unknown public_payload field \"reason\"'
+                     WHERE session_id = 'sess-legacy';
+                     PRAGMA user_version = 0;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(index1);
+
+        // Opening a fresh index must upgrade user_version, recreate the column-scoped trigger,
+        // and re-parse sessions with stale warnings so they clear automatically.
+        let index2 = ConversationSearchIndex::new(&state_dir, &data_dir);
+        let res = index2.search("tourmaline_upgrade_token", None).unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert!(
+            res.warnings.is_empty(),
+            "stale cached warnings must be cleared on schema upgrade, got: {:?}",
+            res.warnings
+        );
+        index2
+            .with_conn(|conn| {
+                let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+                assert_eq!(version, SEARCH_SCHEMA_VERSION);
+                let trigger_sql: String = conn.query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'search_messages_au'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert!(
+                    trigger_sql.contains("AFTER UPDATE OF content ON search_messages"),
+                    "expected column-scoped trigger, got: {trigger_sql}"
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_index_bounds_warning_payload_to_max_returned_warnings() {
+        let (root, state_dir, data_dir) = temp_dirs("bounded-warnings");
+        let mut lines = Vec::new();
+        for i in 0..75u64 {
+            lines.push(envelope_present(
+                i,
+                "p-warn",
+                json!({
+                    "type": format!("future_variant_{i}"),
+                    "payload": i
+                }),
+            ));
+        }
+        lines.push(user_record(75, "p-ok", "Searchable opal_bounded_token"));
+        write_session(
+            &data_dir,
+            "sess-many-warns",
+            "Many warnings",
+            "/tmp/warns",
+            Some(r#"{"format_version":1}"#),
+            &lines,
+        );
+
+        let index = ConversationSearchIndex::new(&state_dir, &data_dir);
+        let res = index.search("opal_bounded_token", None).unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(
+            res.warnings.len(),
+            MAX_RETURNED_WARNINGS + 1,
+            "expected {} warnings + overflow summary, got {}",
+            MAX_RETURNED_WARNINGS,
+            res.warnings.len()
+        );
+        assert_eq!(
+            res.warnings.last().map(String::as_str),
+            Some("…and 25 more")
+        );
+
+        // Warm cached search returns the same bounded warnings.
+        let warm = index.search("opal_bounded_token", None).unwrap();
+        assert_eq!(warm.warnings, res.warnings);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn metadata_update_does_not_rewrite_fts_and_top_n_snippets_work() {
+        let (root, state_dir, data_dir) = temp_dirs("fts-trigger-and-snippets");
+        let lines: Vec<Value> = (0..12u64)
+            .map(|i| {
+                user_record(
+                    i,
+                    &format!("p-{i}"),
+                    &format!(
+                        "Turn {i} discusses amethyst_snippet_target {}",
+                        "amethyst_snippet_target ".repeat((i % 3) as usize)
+                    ),
+                )
+            })
+            .collect();
+        write_session(
+            &data_dir,
+            "sess-fts",
+            "Initial Title",
+            "/tmp/fts",
+            Some(r#"{"format_version":1}"#),
+            &lines,
+        );
+
+        let index = ConversationSearchIndex::new(&state_dir, &data_dir);
+        let res = index.search("amethyst_snippet_target", Some(5)).unwrap();
+        assert_eq!(res.hits.len(), 5, "limit must cap results to top 5");
+        for hit in &res.hits {
+            assert!(
+                hit.snippet.contains("amethyst_snippet_target"),
+                "snippet missing target: {:?}",
+                hit.snippet
+            );
+            assert!(
+                !hit.highlight_ranges.is_empty(),
+                "expected highlight_ranges for hit: {:?}",
+                hit
+            );
+        }
+
+        // Verify that updating title/project_cwd on search_messages does NOT fire
+        // search_messages_au (which would perform 2 extra FTS5 writes per row).
+        index
+            .with_conn(|conn| {
+                let before = conn.total_changes();
+                let updated = conn.execute(
+                    "UPDATE search_messages SET title = ?1, project_cwd = ?2 WHERE session_id = ?3",
+                    params!["Renamed Title", "/tmp/fts-renamed", "sess-fts"],
+                )?;
+                let delta = conn.total_changes() - before;
+                assert_eq!(updated, 12);
+                assert_eq!(
+                    delta, 12,
+                    "title/cwd update must not fire FTS5 delete+insert trigger (expected 12 changes, got {delta})"
+                );
+
+                // Verify FTS5 integrity check passes after metadata-only update.
+                conn.execute(
+                    "INSERT INTO search_messages_fts(search_messages_fts) VALUES('integrity-check')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Verify search results now reflect the updated title and valid snippets.
+        let after = index.search("amethyst_snippet_target", Some(5)).unwrap();
+        assert_eq!(after.hits.len(), 5);
+        assert!(after.hits.iter().all(|h| h.title == "Renamed Title"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -58,7 +58,7 @@ test("N1: unified Cmd+K palette groups sessions & A2 actions, fuzzy matches, exe
     ["stop & archive", "archive"],
   ]) {
     await input.fill(query);
-    await expect(palette.locator('[aria-selected="true"]')).toHaveAttribute("data-command-id", command);
+    await expect(palette.locator('.palette-item[aria-selected="true"]')).toHaveAttribute("data-command-id", command);
   }
   await input.fill("");
 
@@ -2918,4 +2918,198 @@ test("palette ranks command prefixes over session substrings and omits fuzzy fil
     "data-palette-section", "actions",
   );
   await expect(files).toHaveCount(0);
+});
+
+test("Cmd+K bottom category tabs filter sections, show tab empty states, keep input focus, and reset to All on reopen", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+  await p.setViewportSize({ width: 1340, height: 870 });
+
+  const sessionA = {
+    session_key: "local:alpha",
+    session_id: "alpha",
+    host_id: "local",
+    title: "Alpha live session",
+    project_name: "atlas",
+    project_path: "/repo/atlas",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+    lifecycle: "live",
+  };
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      if (!req?.type) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [sessionA],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          header: { active_model: "Model", permission_monitor: "ask", active_facet: "execute" },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "list_historical_sessions") {
+        data = { entries: [] };
+      } else if (req.type === "fs_catalog") {
+        data = {
+          entries: [
+            { rel_path: "src/app.tsx" },
+            { rel_path: "src/router.ts" },
+          ],
+        };
+      } else if (req.type === "search_conversations") {
+        const q = String(req.query ?? "").toLowerCase();
+        if (q.includes("zircon")) {
+          data = {
+            hits: [
+              {
+                session_key: "local:alpha",
+                session_id: "alpha",
+                title: "Alpha live session",
+                project_cwd: "/repo/atlas",
+                turn_index: 2,
+                prompt_id: "p-2",
+                role: "assistant",
+                snippet: "Investigating zircon scheduler stall",
+                matched_text: "zircon",
+                highlight_ranges: [[14, 20]],
+              },
+            ],
+            warnings: Array.from({ length: 70 }, (_, i) => `synthetic warning ${i + 1}`),
+          };
+        } else {
+          data = { hits: [], warnings: [] };
+        }
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Alpha live session" })).toBeVisible();
+
+  await p.keyboard.press("Meta+KeyK");
+  const palette = p.locator("[data-command-palette]");
+  await expect(palette).toBeVisible();
+
+  const input = palette.getByRole("combobox", { name: "Search" });
+  const tablist = palette.getByRole("tablist", { name: "Search categories" });
+  await expect(tablist).toBeVisible();
+
+  const allTab = tablist.getByRole("tab", { name: "All" });
+  const sessionsTab = tablist.getByRole("tab", { name: "Sessions" });
+  const textTab = tablist.getByRole("tab", { name: "Text" });
+  const filesTab = tablist.getByRole("tab", { name: "Files" });
+  const actionsTab = tablist.getByRole("tab", { name: "Actions" });
+
+  await expect(allTab).toHaveAttribute("aria-selected", "true");
+  await expect(sessionsTab).toHaveAttribute("aria-selected", "false");
+  await expect(textTab).toHaveAttribute("aria-selected", "false");
+  await expect(filesTab).toHaveAttribute("aria-selected", "false");
+  await expect(actionsTab).toHaveAttribute("aria-selected", "false");
+
+  // Default All tab shows Sessions, Files, and Actions sections.
+  await expect(palette.locator('[data-palette-section="sessions"]')).toBeVisible();
+  await expect(palette.locator('[data-palette-section="files"]')).toBeVisible();
+  await expect(palette.locator('[data-palette-section="actions"]')).toBeVisible();
+
+  // Switch to Files tab -> filters to only Files, keeps focus in search input.
+  await filesTab.click();
+  await expect(filesTab).toHaveAttribute("aria-selected", "true");
+  await expect(allTab).toHaveAttribute("aria-selected", "false");
+  await expect(input).toBeFocused();
+  await expect(palette.locator('[data-palette-section="files"]')).toBeVisible();
+  await expect(palette.locator('[data-palette-section="sessions"]')).toHaveCount(0);
+  await expect(palette.locator('[data-palette-section="actions"]')).toHaveCount(0);
+  await expect(
+    palette.locator('[data-palette-section="files"] .palette-item').first(),
+  ).toHaveAttribute("aria-selected", "true");
+
+  // Switch to Sessions tab -> filters to only Sessions, keeps focus in search input.
+  await sessionsTab.click();
+  await expect(sessionsTab).toHaveAttribute("aria-selected", "true");
+  await expect(input).toBeFocused();
+  await expect(palette.locator('[data-palette-section="sessions"]')).toBeVisible();
+  await expect(palette.locator('[data-palette-section="files"]')).toHaveCount(0);
+  await expect(palette.locator('[data-palette-section="actions"]')).toHaveCount(0);
+
+  // Switch to Actions tab -> filters to only Actions, keyboard nav works immediately.
+  await actionsTab.click();
+  await expect(actionsTab).toHaveAttribute("aria-selected", "true");
+  await expect(input).toBeFocused();
+  await expect(palette.locator('[data-palette-section="actions"]')).toBeVisible();
+  await expect(palette.locator('[data-palette-section="sessions"]')).toHaveCount(0);
+  const firstActionId = await palette
+    .locator('[data-palette-section="actions"] .palette-item')
+    .nth(0)
+    .getAttribute("data-palette-item");
+  const secondActionId = await palette
+    .locator('[data-palette-section="actions"] .palette-item')
+    .nth(1)
+    .getAttribute("data-palette-item");
+  expect(firstActionId).toBeTruthy();
+  expect(secondActionId).toBeTruthy();
+  await expect(
+    palette.locator(`[data-palette-item="${firstActionId}"]`),
+  ).toHaveAttribute("data-kbd-focus", "true");
+  await p.keyboard.press("ArrowDown");
+  await expect(
+    palette.locator(`[data-palette-item="${secondActionId}"]`),
+  ).toHaveAttribute("data-kbd-focus", "true");
+
+  // Switch to Text tab with empty query -> shows minimum-length empty state.
+  await textTab.click();
+  await expect(textTab).toHaveAttribute("aria-selected", "true");
+  await expect(input).toBeFocused();
+  await expect(palette.locator(".palette-empty")).toContainText(
+    "Type at least 2 characters to search conversation text",
+  );
+
+  // Typing continues seamlessly because focus stayed in the search input.
+  await p.keyboard.type("zircon");
+  await expect(input).toHaveValue("zircon");
+  await expect(palette.locator('[data-palette-section="text"]')).toBeVisible();
+  await expect(
+    palette.locator('[data-palette-section="text"] .palette-item').first(),
+  ).toHaveAttribute("aria-selected", "true");
+
+  // Defensively capped warnings: 70 warnings -> summary shows 70, expanded list mounts 50 + overflow row.
+  const warningBanner = palette.locator("[data-palette-search-warning]");
+  await expect(warningBanner).toContainText("70 search indexing warnings");
+  await palette.locator("[data-palette-warnings-toggle]").click();
+  const warningItems = palette.locator("[data-palette-warnings-list] .palette-warning-item");
+  await expect(warningItems).toHaveCount(51);
+  await expect(warningItems.last()).toHaveText("…and 20 more");
+
+  // Unmatched query on Files tab shows Files-specific empty state.
+  await filesTab.click();
+  await expect(palette.locator(".palette-empty")).toHaveText("No matching files");
+
+  // Closing and reopening resets active tab to All.
+  await p.keyboard.press("Escape");
+  await expect(palette).toHaveCount(0);
+  await p.keyboard.press("Meta+KeyK");
+  await expect(palette).toBeVisible();
+  await expect(
+    palette.getByRole("tablist", { name: "Search categories" }).getByRole("tab", { name: "All" }),
+  ).toHaveAttribute("aria-selected", "true");
+  await expect(palette.locator('[data-palette-section="sessions"]')).toBeVisible();
+  await expect(palette.locator('[data-palette-section="files"]')).toBeVisible();
+  await expect(palette.locator('[data-palette-section="actions"]')).toBeVisible();
 });

@@ -50,6 +50,7 @@ import {
 } from "./model";
 
 export type PaletteSectionId = "sessions" | "actions" | "files" | "text";
+export type PaletteTabId = "all" | PaletteSectionId;
 
 export interface PaletteBadge {
   readonly label: string;
@@ -113,6 +114,7 @@ export interface CommandPaletteProps {
   readonly currentSessionId?: string;
   readonly hasSession: boolean;
   readonly initialQuery?: string;
+  readonly initialTab?: PaletteTabId;
   readonly extraActions?: readonly PaletteExtraAction[];
   readonly fetchHistory?: (query: string) => Promise<HistoricalSessionEntry[]>;
   readonly catalogCacheKey?: string;
@@ -138,6 +140,13 @@ const MAX_CATALOG_CACHE_PROJECTS = 12;
 const MAX_EMPTY_FILE_RESULTS = 12;
 const MAX_SEARCH_FILE_RESULTS = 32;
 const MAX_EMPTY_ACTION_RESULTS = 8;
+const MAX_DISPLAY_WARNINGS = 50;
+const WARNING_OVERFLOW_RE = /^…and (\d+) more$/;
+
+function parseWarningOverflowCount(warning: string): number | null {
+  const match = WARNING_OVERFLOW_RE.exec(warning);
+  return match ? Number(match[1]) : null;
+}
 const EMPTY_ACTION_PRIORITY: readonly string[] = [
   "newSession",
   "projectPicker",
@@ -453,7 +462,9 @@ function buildSnippetParts(
 
 export function CommandPalette(props: CommandPaletteProps) {
   const initialQuery = untrack(() => props.initialQuery?.trim() ?? "");
+  const initialTab = untrack(() => props.initialTab ?? "all");
   const [query, setQuery] = createSignal(initialQuery);
+  const [activeTab, setActiveTab] = createSignal<PaletteTabId>(initialTab);
   const [activeItemId, setActiveItemId] = createSignal<string | null>(null);
   const [historyRows, setHistoryRows] = createSignal<HistoricalSessionEntry[]>(
     [],
@@ -906,40 +917,138 @@ export function CommandPalette(props: CommandPaletteProps) {
     return out;
   }
 
-  const sections = createMemo<readonly PaletteSection[]>(() => {
+  const localSectionsMemo = createMemo<readonly PaletteSection[]>(() => {
     const q = query();
     // Only fall back to subsequences if every local section missed.
     const direct = localSections(q, false);
-    const out = direct.length || !q.trim() ? direct : localSections(q, true);
-
-    // 4. Text (local SQLite FTS5 cross-session conversation search)
-    if (props.onSelectSearchHit && q.trim().length >= 2 && textHits().length > 0) {
-      const textItems: PaletteItem[] = textHits().map((hit, idx) => ({
-        id: `text:${hit.session_key}:${hit.turn_index}:${hit.prompt_id ?? ""}:${idx}`,
-        section: "text",
-        title: hit.snippet,
-        subtitle: hit.title,
-        subtitleSuffix: ` · Turn ${hit.turn_index + 1}`,
-        badges: [
-          {
-            label: hit.role === "user" ? "You" : "Assistant",
-            tone: hit.role === "user" ? "active" : "neutral",
-          },
-        ],
-        score: 0,
-        sessionId: hit.session_key,
-        turnIndex: hit.turn_index,
-        highlightRanges: hit.highlight_ranges,
-        onSelect: () => {
-          closeAfterSelection();
-          props.onSelectSearchHit?.(hit);
-        },
-      }));
-      out.push({ id: "text", title: "Text", items: textItems });
-    }
-
-    return out;
+    return direct.length || !q.trim() ? direct : localSections(q, true);
   });
+
+  // 4. Text (local SQLite FTS5 cross-session conversation search), memoized separately
+  // so incoming FTS5 hits never rebuild local section arrays or DOM rows.
+  const textSectionMemo = createMemo<PaletteSection | null>(() => {
+    const q = query();
+    const hits = textHits();
+    if (!props.onSelectSearchHit || q.trim().length < 2 || hits.length === 0) {
+      return null;
+    }
+    const textItems: PaletteItem[] = hits.map((hit, idx) => ({
+      id: `text:${hit.session_key}:${hit.turn_index}:${hit.prompt_id ?? ""}:${idx}`,
+      section: "text",
+      title: hit.snippet,
+      subtitle: hit.title,
+      subtitleSuffix: ` · Turn ${hit.turn_index + 1}`,
+      badges: [
+        {
+          label: hit.role === "user" ? "You" : "Assistant",
+          tone: hit.role === "user" ? "active" : "neutral",
+        },
+      ],
+      score: 0,
+      sessionId: hit.session_key,
+      turnIndex: hit.turn_index,
+      highlightRanges: hit.highlight_ranges,
+      onSelect: () => {
+        closeAfterSelection();
+        props.onSelectSearchHit?.(hit);
+      },
+    }));
+    return { id: "text", title: "Text", items: textItems };
+  });
+
+  const availableTabs = createMemo<
+    readonly { readonly id: PaletteTabId; readonly label: string }[]
+  >(() => {
+    const tabs: { id: PaletteTabId; label: string }[] = [
+      { id: "all", label: "All" },
+      { id: "sessions", label: "Sessions" },
+      { id: "text", label: "Text" },
+    ];
+    if (props.fetchFiles) {
+      tabs.push({ id: "files", label: "Files" });
+    }
+    tabs.push({ id: "actions", label: "Actions" });
+    return tabs;
+  });
+
+  const effectiveTab = createMemo<PaletteTabId>(() => {
+    const tab = activeTab();
+    if (tab === "files" && !props.fetchFiles) return "all";
+    return tab;
+  });
+
+  const allSections = createMemo<readonly PaletteSection[]>(() => {
+    const local = localSectionsMemo();
+    const text = textSectionMemo();
+    return text ? [...local, text] : local;
+  });
+
+  const sections = createMemo<readonly PaletteSection[]>(() => {
+    const tab = effectiveTab();
+    const all = allSections();
+    return tab === "all" ? all : all.filter((section) => section.id === tab);
+  });
+
+  const warningSummary = createMemo<{
+    readonly total: number;
+    readonly items: readonly string[];
+  }>(() => {
+    const all = textWarnings();
+    if (all.length === 0) return { total: 0, items: [] };
+    if (all.length === 1) return { total: 1, items: all };
+    const lastOverflow = parseWarningOverflowCount(all[all.length - 1]!);
+    if (all.length <= MAX_DISPLAY_WARNINGS) {
+      const total =
+        lastOverflow !== null ? all.length - 1 + lastOverflow : all.length;
+      return { total, items: all };
+    }
+    if (all.length === MAX_DISPLAY_WARNINGS + 1 && lastOverflow !== null) {
+      return { total: MAX_DISPLAY_WARNINGS + lastOverflow, items: all };
+    }
+    const extra =
+      lastOverflow !== null
+        ? all.length - 1 - MAX_DISPLAY_WARNINGS + lastOverflow
+        : all.length - MAX_DISPLAY_WARNINGS;
+    return {
+      total: MAX_DISPLAY_WARNINGS + extra,
+      items: [
+        ...all.slice(0, MAX_DISPLAY_WARNINGS),
+        `…and ${extra} more`,
+      ],
+    };
+  });
+
+  const selectTab = (tab: PaletteTabId) => {
+    if (effectiveTab() === tab) {
+      inputEl?.focus();
+      return;
+    }
+    batch(() => {
+      setActiveTab(tab);
+      setActiveItemId(null);
+    });
+    if (listEl) listEl.scrollTop = 0;
+    inputEl?.focus();
+  };
+
+  const emptyMessage = () => {
+    switch (effectiveTab()) {
+      case "sessions":
+        return "No matching sessions";
+      case "files":
+        return "No matching files";
+      case "actions":
+        return "No matching actions";
+      case "text":
+        return query().trim().length < 2
+          ? "Type at least 2 characters to search conversation text"
+          : "No matching conversation text";
+      case "all":
+        return props.fetchFiles
+          ? "No matching sessions, files, or actions"
+          : "No matching sessions or actions";
+    }
+  };
 
   const isSectionStale = (section: PaletteSection) =>
     section.id === "text" && isTextStale();
@@ -995,6 +1104,7 @@ export function CommandPalette(props: CommandPaletteProps) {
 
   createEffect(() => {
     query();
+    effectiveTab();
     const items = flatItems();
     const idx = untrack(activeIndex);
     if (items.length === 0 || idx < 0) {
@@ -1339,12 +1449,12 @@ export function CommandPalette(props: CommandPaletteProps) {
                     </div>
                   )}
                 </Show>
-                <Show when={textWarnings().length > 0}>
+                <Show when={warningSummary().total > 0}>
                   <div class="palette-warning-summary">
                     <span class="palette-warning-summary-text truncate">
-                      {textWarnings().length === 1
-                        ? `Search index warning: ${textWarnings()[0]}`
-                        : `${textWarnings().length} search indexing warnings`}
+                      {warningSummary().total === 1
+                        ? `Search index warning: ${warningSummary().items[0]}`
+                        : `${warningSummary().total} search indexing warnings`}
                     </span>
                     <button
                       ref={warningsToggleEl}
@@ -1366,10 +1476,12 @@ export function CommandPalette(props: CommandPaletteProps) {
                       role="region"
                       aria-label="Search indexing warnings"
                     >
-                      <For each={textWarnings()}>
+                      <For each={warningSummary().items}>
                         {(warn) => (
                           <div class="palette-warning-item">
-                            Search index warning: {warn}
+                            {parseWarningOverflowCount(warn) !== null
+                              ? warn
+                              : `Search index warning: ${warn}`}
                           </div>
                         )}
                       </For>
@@ -1392,14 +1504,15 @@ export function CommandPalette(props: CommandPaletteProps) {
             when={sections().length > 0}
             fallback={
               <Show
-                when={!textSearching()}
+                when={
+                  !(
+                    textSearching() &&
+                    (effectiveTab() === "all" || effectiveTab() === "text")
+                  )
+                }
                 fallback={<p class="palette-empty muted">Searching…</p>}
               >
-                <p class="palette-empty muted">
-                  {props.fetchFiles
-                    ? "No matching sessions, files, or actions"
-                    : "No matching sessions or actions"}
-                </p>
+                <p class="palette-empty muted">{emptyMessage()}</p>
               </Show>
             }
           >
@@ -1526,6 +1639,34 @@ export function CommandPalette(props: CommandPaletteProps) {
               )}
             </For>
           </Show>
+        </div>
+
+        <div
+          class="palette-tabs"
+          role="tablist"
+          aria-label="Search categories"
+          data-palette-tabs
+        >
+          <For each={availableTabs()}>
+            {(tab) => {
+              const selected = () => effectiveTab() === tab.id;
+              return (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  role="tab"
+                  aria-selected={selected()}
+                  aria-controls="palette-listbox"
+                  class="palette-tab"
+                  classList={{ active: selected() }}
+                  data-palette-tab={tab.id}
+                  onClick={() => selectTab(tab.id)}
+                >
+                  {tab.label}
+                </button>
+              );
+            }}
+          </For>
         </div>
 
         <div class="palette-foot">
