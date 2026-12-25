@@ -561,6 +561,8 @@ impl Core {
             test_reap_before_reserve: StdMutex::new(None),
             #[cfg(test)]
             test_reap_after_reservation: StdMutex::new(None),
+            #[cfg(test)]
+            test_resume_after_reap_block: StdMutex::new(None),
             reload_states: StdMutex::new(HashMap::new()),
             reload_locks: StdMutex::new(HashMap::new()),
             auto_reload: AutoReloadCoordinator::new(initial_watcher_status),
@@ -574,6 +576,7 @@ impl Core {
                 .unwrap_or(DEFAULT_IDLE_DAEMON_REAP_INTERVAL),
             reap_activity: StdMutex::new(HashMap::new()),
             reap_diagnostics: StdMutex::new(HashMap::new()),
+            reap_blocked_sessions: StdMutex::new(HashMap::new()),
             sandbox: SandboxState::new(sandbox_port),
             external_url_opener: StdMutex::new(None),
             folder_picker_override: StdMutex::new(None),
@@ -1224,6 +1227,8 @@ pub(crate) struct Inner {
     test_reap_before_reserve: StdMutex<Option<AsyncKeyTestHook>>,
     #[cfg(test)]
     test_reap_after_reservation: StdMutex<Option<AsyncKeyTestHook>>,
+    #[cfg(test)]
+    test_resume_after_reap_block: StdMutex<Option<AsyncKeyTestHook>>,
     reload_states: StdMutex<HashMap<String, SessionReloadStatus>>,
     reload_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     auto_reload: AutoReloadCoordinator,
@@ -1233,6 +1238,7 @@ pub(crate) struct Inner {
     idle_daemon_reap_interval: Duration,
     reap_activity: StdMutex<HashMap<String, SessionReapTimestamps>>,
     reap_diagnostics: StdMutex<HashMap<String, String>>,
+    reap_blocked_sessions: StdMutex<HashMap<String, usize>>,
     sandbox: SandboxState,
     external_url_opener: StdMutex<Option<PathBuf>>,
     folder_picker_override: StdMutex<Option<PathBuf>>,
@@ -1305,6 +1311,13 @@ impl Inner {
                     last_busy_at: now,
                 });
         }
+    }
+
+    fn is_reap_blocked(&self, session_key: &str) -> bool {
+        self.reap_blocked_sessions
+            .lock()
+            .map(|blocked| blocked.get(session_key).copied().unwrap_or(0) > 0)
+            .unwrap_or(true)
     }
 
     fn ensure_live_reap_tracking(&self, session_key: &str, reset: bool) {
@@ -4090,20 +4103,90 @@ fn managed_instance_matches_runtime(inst: &ManagedDaemonInstance, rt: &SessionRu
         && rt.record.as_ref().and_then(|r| r.port) == inst.port
 }
 
-async fn wait_for_reap_resolution(inner: &Arc<Inner>, session_key: &str) {
-    loop {
-        let waiter = {
-            let mut fleet = inner.fleet.lock().await;
-            fleet.active_reap_waiter(session_key)
-        };
-        let Some(mut rx) = waiter else {
-            return;
-        };
-        while !*rx.borrow() {
-            if rx.changed().await.is_err() {
-                break;
+struct ReapBlockGuard {
+    inner: Arc<Inner>,
+    session_key: String,
+}
+
+impl Drop for ReapBlockGuard {
+    fn drop(&mut self) {
+        if let Ok(mut blocked) = self.inner.reap_blocked_sessions.lock() {
+            if let Some(count) = blocked.get_mut(&self.session_key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    blocked.remove(&self.session_key);
+                }
             }
         }
+    }
+}
+
+async fn acquire_reap_block(inner: &Arc<Inner>, session_key: &str) -> ReapBlockGuard {
+    loop {
+        let mut fleet = inner.fleet.lock().await;
+        if let Some(mut rx) = fleet.active_reap_waiter(session_key) {
+            drop(fleet);
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            continue;
+        }
+        if let Ok(mut blocked) = inner.reap_blocked_sessions.lock() {
+            *blocked.entry(session_key.to_string()).or_insert(0) += 1;
+        }
+        return ReapBlockGuard {
+            inner: Arc::clone(inner),
+            session_key: session_key.to_string(),
+        };
+    }
+}
+
+fn sanitize_reap_field_path(path: &str) -> String {
+    let cleaned: String = path
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    if cleaned.is_empty() {
+        "<unnamed>".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn format_unknown_wire_diagnostic(
+    endpoint: &str,
+    diag: &pt_wire::UnknownWireDiagnostic,
+) -> String {
+    let mut parts = vec![diag.reason.as_str().to_string()];
+    if let Some(wire_type) = diag.wire_type.as_deref() {
+        parts.push(format!("type={wire_type}"));
+    }
+    if !diag.unhandled_field_paths.is_empty() {
+        let fields: Vec<String> = diag
+            .unhandled_field_paths
+            .iter()
+            .map(|p| sanitize_reap_field_path(p))
+            .collect();
+        parts.push(format!("fields=[{}]", fields.join(", ")));
+    }
+    format!("{endpoint} ({})", parts.join(", "))
+}
+
+fn format_reap_probe_error(endpoint: &str, err: &ClientError) -> String {
+    match err {
+        ClientError::Decode(detail) => format!("{endpoint} (decode_error: {detail})"),
+        ClientError::Http { status, code, .. } => format!("{endpoint} (http {status}: {code})"),
+        ClientError::OperationConflict { status, code, .. } => {
+            format!("{endpoint} (http {status}: {code})")
+        }
+        ClientError::Unauthorized(_) => format!("{endpoint} (unauthorized)"),
+        ClientError::ResyncRequired { reason } => {
+            format!("{endpoint} (resync_required: {reason})")
+        }
+        ClientError::Transport(_) => format!("{endpoint} (transport_error)"),
     }
 }
 
@@ -4169,6 +4252,7 @@ async fn sweep_idle_local_daemons(inner: &Arc<Inner>) -> usize {
             }
             if fleet.stopping_sessions.contains_key(key)
                 || fleet.is_session_reaping(key)
+                || inner.is_reap_blocked(key)
                 || subscribed_keys.contains(key)
             {
                 continue;
@@ -4227,10 +4311,9 @@ async fn sweep_idle_local_daemons(inner: &Arc<Inner>) -> usize {
         let _tunnel = connection.tunnel;
 
         // Pre-reap live verification: query /sync, /state, /jobs (strict), and /tui-attachment
-        // right before stopping. Any probe error, unknown wire diagnostic, unrecognized job
-        // status, active turn, active job/service, pending interrogative, or active interactive
-        // TUI lease aborts reaping for this daemon.
-        let Ok((Ok(sync), Ok(state), Ok(jobs), Ok(tui_attachment))) = tokio::time::timeout(
+        // right before stopping. Inspect all four probes independently so unknown wire
+        // diagnostics from successful probes are never discarded when a sibling probe fails.
+        let Ok((sync_res, state_res, jobs_res, tui_res)) = tokio::time::timeout(
             Duration::from_secs(3),
             async {
                 tokio::join!(
@@ -4246,37 +4329,78 @@ async fn sweep_idle_local_daemons(inner: &Arc<Inner>) -> usize {
             continue;
         };
 
-        if !inner.bind_or_verify_managed_epoch(
-            &candidate.session_key,
-            candidate.managed.instance_token,
-            &sync.value.daemon_epoch,
-        ) {
-            continue;
+        if let Ok(sync) = &sync_res {
+            if !inner.bind_or_verify_managed_epoch(
+                &candidate.session_key,
+                candidate.managed.instance_token,
+                &sync.value.daemon_epoch,
+            ) {
+                continue;
+            }
         }
 
-        // Affirmative evidence of idleness required: any unknown wire fields/diagnostics on
-        // /sync, /state, /jobs, or /tui-attachment surface an inspectable diagnostic and abort.
-        let mut unknown_wire_sources = Vec::new();
-        if !sync.diagnostics.is_empty() {
-            unknown_wire_sources.push(format!("/sync ({} unknown field/variant)", sync.diagnostics.len()));
+        // Affirmative evidence of idleness required: collect sanitized, detailed wire
+        // diagnostics from every probe independently before failing closed on any probe error.
+        let mut wire_diagnostics: Vec<String> = Vec::new();
+        let mut probe_errors: Vec<String> = Vec::new();
+        let mut collect_probe =
+            |endpoint: &str,
+             diagnostics: Result<&[pt_wire::UnknownWireDiagnostic], &ClientError>| match diagnostics
+            {
+                Ok(diags) => {
+                    for diag in diags {
+                        wire_diagnostics.push(format_unknown_wire_diagnostic(endpoint, diag));
+                    }
+                }
+                Err(err) => {
+                    if matches!(err, ClientError::Decode(_)) {
+                        wire_diagnostics.push(format_reap_probe_error(endpoint, err));
+                    } else {
+                        probe_errors.push(format_reap_probe_error(endpoint, err));
+                    }
+                }
+            };
+
+        collect_probe("/sync", sync_res.as_ref().map(|f| f.diagnostics.as_slice()));
+        collect_probe(
+            "/state",
+            state_res.as_ref().map(|f| f.diagnostics.as_slice()),
+        );
+        collect_probe("/jobs", jobs_res.as_ref().map(|f| f.diagnostics.as_slice()));
+        collect_probe(
+            "/tui-attachment",
+            tui_res.as_ref().map(|f| f.diagnostics.as_slice()),
+        );
+
+        if let Ok(tui_attachment) = &tui_res {
+            if !tui_attachment.value.unknown_fields.is_empty() {
+                let reported_fields: HashSet<&str> = tui_attachment
+                    .diagnostics
+                    .iter()
+                    .flat_map(|d| d.unhandled_field_paths.iter().map(String::as_str))
+                    .collect();
+                let extra_fields: Vec<String> = tui_attachment
+                    .value
+                    .unknown_fields
+                    .keys()
+                    .filter(|k| !reported_fields.contains(k.as_str()))
+                    .map(|k| sanitize_reap_field_path(k))
+                    .collect();
+                if !extra_fields.is_empty() {
+                    wire_diagnostics.push(format!(
+                        "/tui-attachment (unhandled_fields, fields=[{}])",
+                        extra_fields.join(", ")
+                    ));
+                }
+            }
         }
-        if !state.diagnostics.is_empty() {
-            unknown_wire_sources.push(format!("/state ({} unknown field/variant)", state.diagnostics.len()));
-        }
-        if !jobs.diagnostics.is_empty() {
-            unknown_wire_sources.push(format!("/jobs ({} unknown field/variant)", jobs.diagnostics.len()));
-        }
-        if !tui_attachment.diagnostics.is_empty() || !tui_attachment.value.unknown_fields.is_empty() {
-            let count = tui_attachment
-                .diagnostics
-                .len()
-                .max(tui_attachment.value.unknown_fields.len());
-            unknown_wire_sources.push(format!("/tui-attachment ({count} unknown field/variant)"));
-        }
-        if !unknown_wire_sources.is_empty() {
+
+        if !wire_diagnostics.is_empty() {
+            let mut details = wire_diagnostics;
+            details.extend(probe_errors);
             let detail = format!(
-                "idle auto-reap skipped: unrecognized daemon wire fields on {}",
-                unknown_wire_sources.join(", ")
+                "idle auto-reap skipped: wire diagnostic on {}",
+                details.join("; ")
             );
             surface_reap_diagnostic_on_session(
                 inner,
@@ -4289,6 +4413,26 @@ async fn sweep_idle_local_daemons(inner: &Arc<Inner>) -> usize {
             continue;
         }
 
+        let (Ok(sync), Ok(state), Ok(jobs), Ok(tui_attachment)) =
+            (sync_res, state_res, jobs_res, tui_res)
+        else {
+            if !probe_errors.is_empty() {
+                let detail = format!(
+                    "idle auto-reap skipped: pre-reap probe error on {}",
+                    probe_errors.join("; ")
+                );
+                surface_reap_diagnostic_on_session(
+                    inner,
+                    &candidate.session_key,
+                    &candidate.daemon_sig,
+                    &detail,
+                    None,
+                )
+                .await;
+            }
+            continue;
+        };
+
         // Cross-check /sync, /state, and /jobs for active work and require every job/service
         // to have a known terminal status before allowing termination.
         let turn_in_flight = state.value.turn_in_flight
@@ -4299,6 +4443,7 @@ async fn sweep_idle_local_daemons(inner: &Arc<Inner>) -> usize {
                 .is_some_and(|t| t.phase != "idle");
         let waiting_interrogative =
             !sync.value.interrogatives.is_empty() || !state.value.pending_interrogatives.is_empty();
+        let has_queued_inputs = !sync.value.queue.items.is_empty();
 
         let mut has_active_job = false;
         let mut unknown_job_statuses: Vec<String> = Vec::new();
@@ -4337,7 +4482,7 @@ async fn sweep_idle_local_daemons(inner: &Arc<Inner>) -> usize {
             continue;
         }
 
-        if turn_in_flight || waiting_interrogative || has_active_job {
+        if turn_in_flight || waiting_interrogative || has_active_job || has_queued_inputs {
             inner.record_session_busy(&candidate.session_key);
             continue;
         }
@@ -4383,7 +4528,8 @@ async fn sweep_idle_local_daemons(inner: &Arc<Inner>) -> usize {
                             })
                 });
             let not_stopping = !fleet.stopping_sessions.contains_key(&candidate.session_key)
-                && !fleet.is_session_reaping(&candidate.session_key);
+                && !fleet.is_session_reaping(&candidate.session_key)
+                && !inner.is_reap_blocked(&candidate.session_key);
             let check_now = std::time::Instant::now();
             let timestamps_ok = inner
                 .reap_activity
@@ -4945,6 +5091,16 @@ async fn run_polls_and_apply(
                         if !rt.summary.archive_risk.at_risk_items.contains(&item) {
                             rt.summary.archive_risk.at_risk_items.push(item);
                         }
+                    }
+                }
+                if rt.summary.activity.discreet_error.is_none() {
+                    if let Some(reap_diag) = inner
+                        .reap_diagnostics
+                        .lock()
+                        .ok()
+                        .and_then(|diags| diags.get(&outcome.session_key).cloned())
+                    {
+                        rt.summary.activity.discreet_error = Some(reap_diag);
                     }
                 }
             }
@@ -7433,8 +7589,25 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
         } => {
             let gen_before_launch = inner.auto_reload.current_generation();
             let mut local_managed_discovered: Option<DiscoveredSession> = None;
+            let _reap_block = if host_id == "local" {
+                let local_key = format!("local:{session_id}");
+                let guard = acquire_reap_block(inner, &local_key).await;
+                #[cfg(test)]
+                {
+                    let hook = inner
+                        .test_resume_after_reap_block
+                        .lock()
+                        .ok()
+                        .and_then(|slot| slot.clone());
+                    if let Some(hook) = hook {
+                        hook(&local_key).await;
+                    }
+                }
+                Some(guard)
+            } else {
+                None
+            };
             let runtime = if host_id == "local" {
-                wait_for_reap_resolution(inner, &format!("local:{session_id}")).await;
                 let confirmed_stopped = matches!(
                     inner.local.discover_session_by_id(&session_id).await,
                     Ok(Some(d)) if d.summary.lifecycle == SessionLifecycleState::Stopped
@@ -9941,7 +10114,7 @@ async fn archive_session(
     session_key: &str,
     confirmed_active_work: bool,
 ) -> Result<ArchiveSessionResponse, RpcError> {
-    wait_for_reap_resolution(inner, session_key).await;
+    let _reap_block = acquire_reap_block(inner, session_key).await;
     let (runtime, captured_identity) = current_runtime_with_identity(inner, session_key).await?;
     let archived_sig = captured_identity.daemon_sig.clone();
 
@@ -22375,8 +22548,10 @@ mod tests {
                 .idle_reap_diagnostic(&session_key)
                 .expect("unknown /tui-attachment field must record inspectable diagnostic");
             assert!(
-                diag.contains("/tui-attachment"),
-                "expected /tui-attachment in diagnostic, got: {diag}"
+                diag.contains("/tui-attachment")
+                    && diag.contains("unhandled_fields")
+                    && diag.contains("future_lease_mode"),
+                "expected /tui-attachment, unhandled_fields, and future_lease_mode in diagnostic, got: {diag}"
             );
 
             drop(core);
@@ -22406,8 +22581,10 @@ mod tests {
                 .idle_reap_diagnostic(&session_key)
                 .expect("unknown /sync field must record inspectable diagnostic");
             assert!(
-                diag.contains("/sync"),
-                "expected /sync in diagnostic, got: {diag}"
+                diag.contains("/sync")
+                    && diag.contains("unhandled_fields")
+                    && diag.contains("future_activity_flag"),
+                "expected /sync, unhandled_fields, and future_activity_flag in diagnostic, got: {diag}"
             );
 
             drop(core);
@@ -22699,6 +22876,536 @@ mod tests {
                 sub["data"]["daemon_epoch"],
                 json!("stopped"),
                 "subscribe waking after reap should receive Stopped snapshot: {sub}"
+            );
+
+            drop(core);
+            handle.shutdown().await;
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_reap_does_not_reap_daemon_with_queued_inputs_and_resets_idle_timer() {
+        let (tmp, core, handle, session_key) = setup_reap_test_core(
+            "0reapque01",
+            Duration::from_millis(60),
+            Duration::from_secs(60),
+        )
+        .await;
+
+        handle.controller().set_queued_inputs(vec![pt_wire::PublicQueuedInputV1 {
+            queue_item_id: "q-1".to_string(),
+            content_preview: "follow-up prompt".to_string(),
+            image_count: 0,
+            unknown_fields: BTreeMap::new(),
+        }]);
+
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let before_busy = core
+            .inner
+            .reap_activity
+            .lock()
+            .unwrap()
+            .get(&session_key)
+            .expect("reap timestamps tracked")
+            .last_busy_at;
+
+        assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+        assert!(
+            !handle.controller().terminated(),
+            "nonempty prompt queue must prevent auto-reap"
+        );
+
+        let after_busy = core
+            .inner
+            .reap_activity
+            .lock()
+            .unwrap()
+            .get(&session_key)
+            .expect("reap timestamps tracked")
+            .last_busy_at;
+        assert!(
+            after_busy > before_busy,
+            "nonempty prompt queue must reset last_busy_at"
+        );
+
+        // Clearing the queue immediately after the busy reset must not reap until the idle
+        // threshold elapses again.
+        handle.controller().set_queued_inputs(Vec::new());
+        assert_eq!(
+            sweep_idle_local_daemons(&core.inner).await,
+            0,
+            "daemon should remain within the freshly reset idle window"
+        );
+        assert!(!handle.controller().terminated());
+
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(sweep_idle_local_daemons(&core.inner).await, 1);
+        assert!(
+            handle.controller().terminated(),
+            "daemon should be reaped once queue drains and idle threshold elapses"
+        );
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn auto_reap_retains_unknown_wire_field_diagnostic_when_sibling_probe_fails() {
+        let (tmp, core, handle, session_key) = setup_reap_test_core(
+            "0reapsib01",
+            Duration::from_millis(40),
+            Duration::from_secs(60),
+        )
+        .await;
+
+        let mut extra = BTreeMap::new();
+        extra.insert("future_activity_flag".to_string(), json!(true));
+        handle.controller().set_sync_extra_fields(extra);
+        handle.controller().fail_next_tui_attachment_reads(1);
+
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(sweep_idle_local_daemons(&core.inner).await, 0);
+        assert!(
+            !handle.controller().terminated(),
+            "daemon must not be reaped when /sync has unknown fields and /tui-attachment fails"
+        );
+
+        let diag = core
+            .idle_reap_diagnostic(&session_key)
+            .expect("unknown /sync field diagnostic must be retained even when /tui-attachment fails");
+        assert!(
+            diag.contains("/sync")
+                && diag.contains("unhandled_fields")
+                && diag.contains("future_activity_flag")
+                && diag.contains("/tui-attachment"),
+            "expected detailed /sync unknown field and sibling /tui-attachment failure, got: {diag}"
+        );
+
+        let boot = core.rpc(json!({ "type": "get_bootstrap" })).await;
+        assert_eq!(boot["ok"], json!(true));
+        let entry = boot["data"]["sessions"]
+            .as_array()
+            .expect("sessions array")
+            .iter()
+            .find(|s| s["session_key"] == json!(session_key))
+            .expect("session should remain in fleet");
+        let discreet_error = entry["activity"]["discreet_error"]
+            .as_str()
+            .expect("discreet_error should surface wire diagnostic");
+        assert!(
+            discreet_error.contains("future_activity_flag")
+                && discreet_error.contains("/tui-attachment"),
+            "discreet_error should expose both unknown field path and sibling probe error: {discreet_error}"
+        );
+
+        drop(core);
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn auto_reap_coordinates_with_concurrent_archive_both_orderings() {
+        // Case A: archive_session acquires reap block before reaper reserves
+        // -> reaper skips without terminating, archive owns shutdown cleanly.
+        {
+            let (tmp, core, handle, session_key) = setup_reap_test_core(
+                "0reaparc01",
+                Duration::from_millis(40),
+                Duration::from_secs(60),
+            )
+            .await;
+
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+            let release_rx = Arc::new(AsyncMutex::new(Some(release_rx)));
+            *core.inner.test_archive_after_presence_probe.lock().unwrap() =
+                Some(Arc::new(move |_key| {
+                    let entered_tx = Arc::clone(&entered_tx);
+                    let release_rx = Arc::clone(&release_rx);
+                    Box::pin(async move {
+                        if let Some(tx) = entered_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        let rx = release_rx.lock().await.take();
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                    })
+                }));
+
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            let archive_res = {
+                let archive_fut = core.rpc(json!({
+                    "type": "archive_session",
+                    "session_key": session_key,
+                    "confirmed_active_work": false,
+                }));
+                tokio::pin!(archive_fut);
+
+                tokio::select! {
+                    res = &mut archive_fut => panic!("archive should pause in presence hook: {res}"),
+                    _ = entered_rx => {
+                        assert_eq!(
+                            sweep_idle_local_daemons(&core.inner).await,
+                            0,
+                            "reaper must skip session blocked by in-flight archive"
+                        );
+                        assert!(
+                            !handle.controller().terminated(),
+                            "reaper must not terminate while archive holds reap block"
+                        );
+                        let _ = release_tx.send(());
+                        archive_fut.await
+                    }
+                }
+            };
+            assert_eq!(archive_res["ok"], json!(true), "archive should succeed: {archive_res}");
+            assert!(
+                !core.inner.is_reap_blocked(&session_key),
+                "reap block must be released after archive returns"
+            );
+
+            drop(core);
+            handle.shutdown().await;
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        // Case B: reaper reserves `reaping_sessions` before archive_session starts
+        // -> archive waits for reap resolution and observes Stopped session cleanly.
+        {
+            let (tmp, core, handle, session_key) = setup_reap_test_core(
+                "0reaparc02",
+                Duration::from_millis(40),
+                Duration::from_secs(60),
+            )
+            .await;
+
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+            let release_rx = Arc::new(AsyncMutex::new(Some(release_rx)));
+            *core.inner.test_reap_after_reservation.lock().unwrap() = Some(Arc::new(move |_key| {
+                let entered_tx = Arc::clone(&entered_tx);
+                let release_rx = Arc::clone(&release_rx);
+                Box::pin(async move {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = release_rx.lock().await.take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                })
+            }));
+
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            let sweep_inner = Arc::clone(&core.inner);
+            let sweep_task =
+                tokio::spawn(async move { sweep_idle_local_daemons(&sweep_inner).await });
+
+            entered_rx
+                .await
+                .expect("reaper should reach post-reservation hook");
+
+            let archive_res = {
+                let archive_fut = core.rpc(json!({
+                    "type": "archive_session",
+                    "session_key": session_key,
+                    "confirmed_active_work": false,
+                }));
+                tokio::pin!(archive_fut);
+
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(60), &mut archive_fut)
+                        .await
+                        .is_err(),
+                    "archive_session must await active reaping reservation"
+                );
+
+                let _ = release_tx.send(());
+                let reaped = sweep_task.await.expect("sweep task");
+                assert_eq!(reaped, 1, "reaper should complete verified shutdown");
+                archive_fut.await
+            };
+
+            assert_eq!(archive_res["ok"], json!(true), "archive should succeed: {archive_res}");
+            assert_eq!(
+                archive_res["data"]["archived"]["stop_outcome"],
+                json!("stopped"),
+                "archive waking after reap should observe already-stopped daemon: {archive_res}"
+            );
+            assert!(
+                !core.inner.is_reap_blocked(&session_key),
+                "reap block must be released after archive returns"
+            );
+
+            drop(core);
+            handle.shutdown().await;
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_reap_coordinates_with_concurrent_resume_both_orderings() {
+        // Case A: resume_session acquires reap block before reaper reserves
+        // -> reaper skips without terminating, resume returns the live session cleanly.
+        {
+            let session_id = "0reapres01";
+            let tmp = std::env::temp_dir().join(format!(
+                "pt-core-auto-reap-{}-{}",
+                session_id,
+                uuid::Uuid::new_v4().simple()
+            ));
+            let state_dir = tmp.join("state");
+            let data_dir = tmp.join("data");
+            let sessions_v1 = data_dir.join("sessions-v1");
+            let project_dir = tmp.join("project");
+            std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+            std::fs::create_dir_all(&project_dir).expect("project dir");
+
+            let fake_bin = tmp.join("fake-polytoken-ok.sh");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").expect("write fake bin");
+                let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&fake_bin, perms).unwrap();
+            }
+
+            let handle = pt_sim::SimDaemon::start(
+                pt_sim::SimConfig::default()
+                    .with_session_id(session_id)
+                    .with_project_path(project_dir.to_string_lossy())
+                    .with_title("Reap resume race test A"),
+            )
+            .await
+            .expect("start sim");
+            handle
+                .write_session_files(&sessions_v1)
+                .expect("write session files");
+
+            let core = Core::with_options(CoreOptions {
+                state_dir_override: Some(state_dir),
+                polytoken_data_dir_override: Some(data_dir),
+                polytoken_bin_override: Some(fake_bin),
+                idle_daemon_auto_reap_enabled: true,
+                idle_daemon_reap_threshold_override: Some(Duration::from_millis(40)),
+                idle_daemon_reap_interval_override: Some(Duration::from_secs(60)),
+                ..CoreOptions::default()
+            })
+            .await
+            .expect("start core");
+
+            let discovered = core
+                .inner
+                .local
+                .discover_session_by_id(session_id)
+                .await
+                .expect("discover local session")
+                .expect("sim session should be discoverable");
+            core.inner.register_managed_local_daemon(&discovered, 0, None);
+            let session_key = format!("local:{session_id}");
+
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+            let release_rx = Arc::new(AsyncMutex::new(Some(release_rx)));
+            *core.inner.test_resume_after_reap_block.lock().unwrap() =
+                Some(Arc::new(move |_key| {
+                    let entered_tx = Arc::clone(&entered_tx);
+                    let release_rx = Arc::clone(&release_rx);
+                    Box::pin(async move {
+                        if let Some(tx) = entered_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        let rx = release_rx.lock().await.take();
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                    })
+                }));
+
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            let resume_res = {
+                let resume_fut = core.rpc(json!({
+                    "type": "resume_session",
+                    "host_id": "local",
+                    "session_id": "0reapres01",
+                }));
+                tokio::pin!(resume_fut);
+
+                tokio::select! {
+                    res = &mut resume_fut => panic!("resume should pause in reap-block hook: {res}"),
+                    _ = entered_rx => {
+                        assert_eq!(
+                            sweep_idle_local_daemons(&core.inner).await,
+                            0,
+                            "reaper must skip session blocked by in-flight resume"
+                        );
+                        assert!(
+                            !handle.controller().terminated(),
+                            "reaper must not terminate while resume holds reap block"
+                        );
+                        let _ = release_tx.send(());
+                        resume_fut.await
+                    }
+                }
+            };
+            assert_eq!(resume_res["ok"], json!(true), "resume should succeed: {resume_res}");
+            assert_eq!(
+                resume_res["data"]["session"]["lifecycle"],
+                json!("live"),
+                "resumed session should remain live: {resume_res}"
+            );
+            assert!(!handle.controller().terminated());
+            assert!(
+                !core.inner.is_reap_blocked(&session_key),
+                "reap block must be released after resume returns"
+            );
+
+            drop(core);
+            handle.shutdown().await;
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        // Case B: reaper reserves `reaping_sessions` before resume_session starts
+        // -> resume awaits reap resolution before discovering/spawning on the stopped session.
+        {
+            let session_id = "0reapres02";
+            let tmp = std::env::temp_dir().join(format!(
+                "pt-core-auto-reap-{}-{}",
+                session_id,
+                uuid::Uuid::new_v4().simple()
+            ));
+            let state_dir = tmp.join("state");
+            let data_dir = tmp.join("data");
+            let sessions_v1 = data_dir.join("sessions-v1");
+            let project_dir = tmp.join("project");
+            std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+            std::fs::create_dir_all(&project_dir).expect("project dir");
+
+            let marker_path = tmp.join("fake-polytoken-called");
+            let fake_bin = tmp.join("fake-polytoken.sh");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(
+                    &fake_bin,
+                    format!(
+                        "#!/bin/sh\necho called > \"{}\"\nexit 1\n",
+                        marker_path.display()
+                    ),
+                )
+                .expect("write fake bin");
+                let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&fake_bin, perms).unwrap();
+            }
+
+            let handle = pt_sim::SimDaemon::start(
+                pt_sim::SimConfig::default()
+                    .with_session_id(session_id)
+                    .with_project_path(project_dir.to_string_lossy())
+                    .with_title("Reap resume race test"),
+            )
+            .await
+            .expect("start sim");
+            handle
+                .write_session_files(&sessions_v1)
+                .expect("write session files");
+
+            let core = Core::with_options(CoreOptions {
+                state_dir_override: Some(state_dir),
+                polytoken_data_dir_override: Some(data_dir),
+                polytoken_bin_override: Some(fake_bin),
+                idle_daemon_auto_reap_enabled: true,
+                idle_daemon_reap_threshold_override: Some(Duration::from_millis(40)),
+                idle_daemon_reap_interval_override: Some(Duration::from_secs(60)),
+                ..CoreOptions::default()
+            })
+            .await
+            .expect("start core");
+
+            let discovered = core
+                .inner
+                .local
+                .discover_session_by_id(session_id)
+                .await
+                .expect("discover local session")
+                .expect("sim session should be discoverable");
+            core.inner.register_managed_local_daemon(&discovered, 0, None);
+            let session_key = format!("local:{session_id}");
+
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+            let release_rx = Arc::new(AsyncMutex::new(Some(release_rx)));
+            *core.inner.test_reap_after_reservation.lock().unwrap() = Some(Arc::new(move |_key| {
+                let entered_tx = Arc::clone(&entered_tx);
+                let release_rx = Arc::clone(&release_rx);
+                Box::pin(async move {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = release_rx.lock().await.take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                })
+            }));
+
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            let sweep_inner = Arc::clone(&core.inner);
+            let sweep_task =
+                tokio::spawn(async move { sweep_idle_local_daemons(&sweep_inner).await });
+
+            entered_rx
+                .await
+                .expect("reaper should reach post-reservation hook");
+
+            let resume_res = {
+                let resume_fut = core.rpc(json!({
+                    "type": "resume_session",
+                    "host_id": "local",
+                    "session_id": session_id,
+                }));
+                tokio::pin!(resume_fut);
+
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(60), &mut resume_fut)
+                        .await
+                        .is_err(),
+                    "resume_session must await active reaping reservation"
+                );
+                assert!(
+                    !marker_path.exists(),
+                    "resume must not spawn before reap finishes"
+                );
+
+                let _ = release_tx.send(());
+                let reaped = sweep_task.await.expect("sweep task");
+                assert_eq!(reaped, 1, "reaper should complete verified shutdown");
+                resume_fut.await
+            };
+
+            // Resume woke after reap completed, observed Stopped state, and invoked the fake
+            // binary (instead of racing and returning the dying live daemon).
+            assert_eq!(
+                resume_res["ok"],
+                json!(false),
+                "fake binary exits 1 when resuming the post-reap stopped session: {resume_res}"
+            );
+            assert!(
+                marker_path.exists(),
+                "resume waking after reap must observe stopped session and attempt fresh spawn"
+            );
+            assert!(
+                !core.inner.is_reap_blocked(&session_key),
+                "reap block must be released even when resume returns an error"
             );
 
             drop(core);

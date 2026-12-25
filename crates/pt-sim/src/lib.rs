@@ -1513,6 +1513,13 @@ impl SimController {
         st.fail_tui_attachment_gets = count;
     }
 
+    /// Replaces the queued inputs reported by `GET /sync` without starting a turn.
+    pub fn set_queued_inputs(&self, items: Vec<PublicQueuedInputV1>) {
+        let mut st = self.shared.state();
+        st.queue_items = items;
+        st.queue_revision += 1;
+    }
+
     /// Runs a deterministic scripted turn, emitting sync records and live daemon events.
     pub fn run_scripted_turn<T: Into<ScriptedTurn>>(&self, script: T) -> TurnRunResult {
         let script = script.into();
