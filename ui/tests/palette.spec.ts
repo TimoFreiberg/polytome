@@ -308,7 +308,7 @@ test("N1: unified Cmd+K palette groups sessions & A2 actions, fuzzy matches, exe
     await expect(p.locator(".sidebar")).toHaveCount(0);
   });
 
-  test("N1 regression: Tab and Shift+Tab cycle palette sections while keeping focus in input (never Close button or composer)", async ({
+  test("N1 regression: Tab and Shift+Tab cycle palette sections and category tabs without focusing Close button or composer", async ({
     page: p,
   }) => {
     const composer = p.locator("[data-composer]");
@@ -323,6 +323,9 @@ test("N1: unified Cmd+K palette groups sessions & A2 actions, fuzzy matches, exe
 
     const input = palette.getByRole("combobox", { name: "Search" });
     const closeBtn = palette.getByRole("button", { name: "Close" });
+    const allTab = palette
+      .getByRole("tablist", { name: "Search categories" })
+      .getByRole("tab", { name: "All" });
     await expect(input).toBeFocused();
 
     // Initially active item is in the first section (sessions).
@@ -339,7 +342,12 @@ test("N1: unified Cmd+K palette groups sessions & A2 actions, fuzzy matches, exe
       palette.locator('.palette-item[aria-selected="true"]'),
     ).toHaveAttribute("data-palette-kind", "actions");
 
-    // Another Tab wraps back to Sessions, still keeping focus in the input.
+    // Another Tab moves focus to the active category tab, and the next wraps back to input (Sessions).
+    await p.keyboard.press("Tab");
+    await expect(allTab).toBeFocused();
+    await expect(closeBtn).not.toBeFocused();
+    await expect(composer).not.toBeFocused();
+
     await p.keyboard.press("Tab");
     await expect(input).toBeFocused();
     await expect(closeBtn).not.toBeFocused();
@@ -347,7 +355,12 @@ test("N1: unified Cmd+K palette groups sessions & A2 actions, fuzzy matches, exe
       palette.locator('.palette-item[aria-selected="true"]'),
     ).toHaveAttribute("data-palette-kind", "sessions");
 
-    // Shift+Tab cycles backwards to Actions without focusing Close or leaking to composer.
+    // Shift+Tab moves to the active category tab, then back to input (Actions) without focusing Close or composer.
+    await p.keyboard.press("Shift+Tab");
+    await expect(allTab).toBeFocused();
+    await expect(closeBtn).not.toBeFocused();
+    await expect(composer).not.toBeFocused();
+
     await p.keyboard.press("Shift+Tab");
     await expect(input).toBeFocused();
     await expect(closeBtn).not.toBeFocused();
@@ -1794,7 +1807,7 @@ test("REQ-132 regression: combined bounded palette diagnostics keep results and 
   expect(firstItemBox!.y).toBeLessThan(diagBox!.y + diagBox!.height - 8);
 
   // Keyboard Tab from "Hide" focuses the scrollable warning list, Arrow/Page scrolls it,
-  // and Tab moves on without trapping focus.
+  // and Tab moves on through the category tablist and back to input without trapping focus.
   await toggleBtn.focus();
   await p.keyboard.press("Tab");
   await expect(warningsList).toBeFocused();
@@ -1803,6 +1816,10 @@ test("REQ-132 regression: combined bounded palette diagnostics keep results and 
   await p.keyboard.press("ArrowDown");
   const scrollAfter = await warningsList.evaluate((el) => el.scrollTop);
   expect(scrollAfter).toBeGreaterThan(scrollBefore);
+  await p.keyboard.press("Tab");
+  await expect(
+    palette.getByRole("tablist", { name: "Search categories" }).getByRole("tab", { name: "All" }),
+  ).toBeFocused();
   await p.keyboard.press("Tab");
   await expect(input).toBeFocused();
 
@@ -3112,4 +3129,120 @@ test("Cmd+K bottom category tabs filter sections, show tab empty states, keep in
   await expect(palette.locator('[data-palette-section="sessions"]')).toBeVisible();
   await expect(palette.locator('[data-palette-section="files"]')).toBeVisible();
   await expect(palette.locator('[data-palette-section="actions"]')).toBeVisible();
+});
+
+test("Cmd+K category tabs support keyboard-only switching to an empty category and back to All without losing query", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?demo");
+  await expect(p.locator(".operator")).toContainText("startup");
+
+  await p.keyboard.press("Meta+KeyK");
+  const palette = p.locator("[data-command-palette]");
+  await expect(palette).toBeVisible();
+
+  const input = palette.getByRole("combobox", { name: "Search" });
+  const tablist = palette.getByRole("tablist", { name: "Search categories" });
+  const allTab = tablist.getByRole("tab", { name: "All" });
+  const sessionsTab = tablist.getByRole("tab", { name: "Sessions" });
+  const textTab = tablist.getByRole("tab", { name: "Text" });
+  const actionsTab = tablist.getByRole("tab", { name: "Actions" });
+
+  // Roving tabIndex: only the active tab is tabbable.
+  await expect(allTab).toHaveAttribute("tabindex", "0");
+  await expect(sessionsTab).toHaveAttribute("tabindex", "-1");
+  await expect(textTab).toHaveAttribute("tabindex", "-1");
+  await expect(actionsTab).toHaveAttribute("tabindex", "-1");
+
+  // Type a query that matches Actions ("Toggle terminal") but has no Sessions matches.
+  await input.fill("Toggle terminal");
+  await expect(
+    palette.locator('[data-palette-section="actions"] [data-command-id="toggleTerminal"]'),
+  ).toBeVisible();
+
+  // Only Actions section is visible, so Tab moves directly to the active tab ("All").
+  await p.keyboard.press("Tab");
+  await expect(allTab).toBeFocused();
+  await expect(input).toHaveValue("Toggle terminal");
+
+  // ArrowRight moves roving focus and selects Sessions (an empty category for this query).
+  await p.keyboard.press("ArrowRight");
+  await expect(sessionsTab).toBeFocused();
+  await expect(sessionsTab).toHaveAttribute("aria-selected", "true");
+  await expect(sessionsTab).toHaveAttribute("tabindex", "0");
+  await expect(allTab).toHaveAttribute("tabindex", "-1");
+  await expect(palette.locator(".palette-empty")).toHaveText("No matching sessions");
+  await expect(input).toHaveValue("Toggle terminal");
+
+  // Tab returns focus to the search input while preserving the query and empty category.
+  await p.keyboard.press("Tab");
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue("Toggle terminal");
+
+  // Shift+Tab reaches the active empty category tab ("Sessions") again.
+  await p.keyboard.press("Shift+Tab");
+  await expect(sessionsTab).toBeFocused();
+
+  // End jumps to Actions, Home jumps back to All, keeping the query intact.
+  await p.keyboard.press("End");
+  await expect(actionsTab).toBeFocused();
+  await expect(actionsTab).toHaveAttribute("aria-selected", "true");
+  await expect(
+    palette.locator('[data-palette-section="actions"] [data-command-id="toggleTerminal"]'),
+  ).toBeVisible();
+
+  await p.keyboard.press("Home");
+  await expect(allTab).toBeFocused();
+  await expect(allTab).toHaveAttribute("aria-selected", "true");
+  await expect(allTab).toHaveAttribute("tabindex", "0");
+  await expect(actionsTab).toHaveAttribute("tabindex", "-1");
+  await expect(input).toHaveValue("Toggle terminal");
+
+  // ArrowDown from the focused tab returns focus to the input without losing the query.
+  await p.keyboard.press("ArrowDown");
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue("Toggle terminal");
+  await expect(
+    palette.locator('[data-palette-section="actions"] [data-command-id="toggleTerminal"]'),
+  ).toBeVisible();
+});
+
+test("Cmd+K Actions tab falls back to fuzzy matching even when a hidden file has a direct hit", async ({
+  page: p,
+}) => {
+  await setupN2Mock(p, {
+    catalog: {
+      ok: true,
+      entries: [{ rel_path: "trm.txt" }],
+    },
+  });
+
+  await p.keyboard.press("Meta+KeyK");
+  const palette = p.locator("[data-command-palette]");
+  await expect(palette).toBeVisible();
+
+  const input = palette.getByRole("combobox", { name: "Search" });
+  const tablist = palette.getByRole("tablist", { name: "Search categories" });
+  const actionsTab = tablist.getByRole("tab", { name: "Actions" });
+
+  await expect(palette.locator('[data-palette-section="files"]')).toBeVisible();
+
+  // In "All", the direct file hit ("trm.txt") suppresses global subsequence fallback.
+  await input.fill("trm");
+  await expect(
+    palette.locator('[data-palette-section="files"] [data-file-path="trm.txt"]'),
+  ).toBeVisible();
+  await expect(palette.locator('[data-palette-section="actions"]')).toHaveCount(0);
+
+  // Switching to "Actions" evaluates fallback within Actions alone, finding "Toggle terminal".
+  await actionsTab.click();
+  await expect(actionsTab).toHaveAttribute("aria-selected", "true");
+  await expect(
+    palette.locator('[data-palette-section="actions"] [data-command-id="toggleTerminal"]'),
+  ).toBeVisible();
+  await expect(palette.locator(".palette-empty")).toHaveCount(0);
 });

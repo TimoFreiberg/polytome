@@ -497,6 +497,7 @@ export function CommandPalette(props: CommandPaletteProps) {
   let warningWrapEl: HTMLDivElement | undefined;
   let warningsToggleEl: HTMLButtonElement | undefined;
   let warningsListEl: HTMLDivElement | undefined;
+  let tabsEl: HTMLDivElement | undefined;
   let historySeq = 0;
   let filesSeq = 0;
   let textSeq = 0;
@@ -680,10 +681,17 @@ export function CommandPalette(props: CommandPaletteProps) {
 
   const isTextStale = () => textSearching() && textHits().length > 0;
 
-  function localSections(q: string, allowFuzzy: boolean): PaletteSection[] {
+  type LocalSectionId = "sessions" | "files" | "actions";
+
+  function localSections(
+    q: string,
+    allowFuzzy: boolean,
+    onlySection?: LocalSectionId,
+  ): PaletteSection[] {
     const out: PaletteSection[] = [];
 
     // 1. Sessions (live + historical)
+    if (!onlySection || onlySection === "sessions") {
     const liveOrdered = [...props.sessions].sort(
       (a, b) =>
         Number(!!b.waiting) - Number(!!a.waiting) ||
@@ -766,9 +774,14 @@ export function CommandPalette(props: CommandPaletteProps) {
     if (sessionItems.length > 0) {
       out.push({ id: "sessions", title: "Sessions", items: sessionItems });
     }
+    }
 
     // 2. Files (backed by C1 FsCatalog, recently opened first, workspace disambiguated)
-    if (props.onOpenFile && indexedFiles().length > 0) {
+    if (
+      (!onlySection || onlySection === "files") &&
+      props.onOpenFile &&
+      indexedFiles().length > 0
+    ) {
       const rankedFiles = rankCatalogFiles(
         indexedFiles(),
         q,
@@ -830,6 +843,7 @@ export function CommandPalette(props: CommandPaletteProps) {
     }
 
     // 3. Actions (fed directly from A2 command registry + optional shell extras)
+    if (!onlySection || onlySection === "actions") {
     const execCtx: CommandContext = {
       hasSession: props.hasSession,
       inEditable: false,
@@ -910,6 +924,7 @@ export function CommandPalette(props: CommandPaletteProps) {
     if (actionItems.length > 0) {
       out.push({ id: "actions", title: "Actions", items: actionItems });
     }
+    }
 
     if (q.trim()) {
       out.sort((a, b) => b.items[0]!.score - a.items[0]!.score);
@@ -917,11 +932,40 @@ export function CommandPalette(props: CommandPaletteProps) {
     return out;
   }
 
+  const availableTabs = createMemo<
+    readonly { readonly id: PaletteTabId; readonly label: string }[]
+  >(() => {
+    const tabs: { id: PaletteTabId; label: string }[] = [
+      { id: "all", label: "All" },
+      { id: "sessions", label: "Sessions" },
+      { id: "text", label: "Text" },
+    ];
+    if (props.fetchFiles) {
+      tabs.push({ id: "files", label: "Files" });
+    }
+    tabs.push({ id: "actions", label: "Actions" });
+    return tabs;
+  });
+
+  const effectiveTab = createMemo<PaletteTabId>(() => {
+    const tab = activeTab();
+    if (tab === "files" && !props.fetchFiles) return "all";
+    return tab;
+  });
+
   const localSectionsMemo = createMemo<readonly PaletteSection[]>(() => {
+    const tab = effectiveTab();
+    if (tab === "text") return [];
     const q = query();
-    // Only fall back to subsequences if every local section missed.
-    const direct = localSections(q, false);
-    return direct.length || !q.trim() ? direct : localSections(q, true);
+    const onlySection: LocalSectionId | undefined =
+      tab === "all" ? undefined : tab;
+    // In "All", fall back to subsequences only if every local section missed.
+    // In a single category tab, decide fallback using only that category so
+    // hidden direct hits in other categories cannot suppress fuzzy matches.
+    const direct = localSections(q, false, onlySection);
+    return direct.length || !q.trim()
+      ? direct
+      : localSections(q, true, onlySection);
   });
 
   // 4. Text (local SQLite FTS5 cross-session conversation search), memoized separately
@@ -956,37 +1000,18 @@ export function CommandPalette(props: CommandPaletteProps) {
     return { id: "text", title: "Text", items: textItems };
   });
 
-  const availableTabs = createMemo<
-    readonly { readonly id: PaletteTabId; readonly label: string }[]
-  >(() => {
-    const tabs: { id: PaletteTabId; label: string }[] = [
-      { id: "all", label: "All" },
-      { id: "sessions", label: "Sessions" },
-      { id: "text", label: "Text" },
-    ];
-    if (props.fetchFiles) {
-      tabs.push({ id: "files", label: "Files" });
-    }
-    tabs.push({ id: "actions", label: "Actions" });
-    return tabs;
-  });
-
-  const effectiveTab = createMemo<PaletteTabId>(() => {
-    const tab = activeTab();
-    if (tab === "files" && !props.fetchFiles) return "all";
-    return tab;
-  });
-
-  const allSections = createMemo<readonly PaletteSection[]>(() => {
-    const local = localSectionsMemo();
-    const text = textSectionMemo();
-    return text ? [...local, text] : local;
-  });
-
   const sections = createMemo<readonly PaletteSection[]>(() => {
     const tab = effectiveTab();
-    const all = allSections();
-    return tab === "all" ? all : all.filter((section) => section.id === tab);
+    if (tab === "text") {
+      const text = textSectionMemo();
+      return text ? [text] : [];
+    }
+    if (tab === "all") {
+      const local = localSectionsMemo();
+      const text = textSectionMemo();
+      return text ? [...local, text] : local;
+    }
+    return localSectionsMemo();
   });
 
   const warningSummary = createMemo<{
@@ -1018,17 +1043,26 @@ export function CommandPalette(props: CommandPaletteProps) {
     };
   });
 
-  const selectTab = (tab: PaletteTabId) => {
-    if (effectiveTab() === tab) {
-      inputEl?.focus();
-      return;
+  const getActiveTabEl = (tabId: PaletteTabId = effectiveTab()) =>
+    tabsEl?.querySelector<HTMLButtonElement>(`[data-palette-tab="${tabId}"]`) ??
+    null;
+
+  const selectTab = (tab: PaletteTabId, opts?: { focusTab?: boolean }) => {
+    const focusTab = opts?.focusTab ?? false;
+    if (effectiveTab() !== tab) {
+      batch(() => {
+        setActiveTab(tab);
+        setActiveItemId(null);
+      });
+      if (listEl) listEl.scrollTop = 0;
     }
-    batch(() => {
-      setActiveTab(tab);
-      setActiveItemId(null);
-    });
-    if (listEl) listEl.scrollTop = 0;
-    inputEl?.focus();
+    if (focusTab) {
+      const tabEl = getActiveTabEl(tab);
+      tabEl?.focus();
+      tabEl?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    } else {
+      inputEl?.focus();
+    }
   };
 
   const emptyMessage = () => {
@@ -1172,6 +1206,12 @@ export function CommandPalette(props: CommandPaletteProps) {
     const inDiagnostics = Boolean(
       targetEl?.closest?.("[data-palette-diagnostics]"),
     );
+    const inTabs = Boolean(targetEl?.closest?.("[data-palette-tabs]"));
+    const isPlainTab =
+      e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey;
+    const hasWarningsToggle = Boolean(
+      warningsToggleEl && warningsToggleEl.isConnected,
+    );
     if (inDiagnostics && targetEl?.closest?.("[data-palette-warnings-list]")) {
       const scroller = warningsListEl;
       if (scroller && scroller.scrollHeight > scroller.clientHeight) {
@@ -1216,21 +1256,90 @@ export function CommandPalette(props: CommandPaletteProps) {
         }
       }
     }
-    if (inDiagnostics && e.key === "Tab" && !e.shiftKey) {
-      const lastDiagEl =
-        warningsExpanded() && warningsListEl?.isConnected
-          ? warningsListEl
-          : warningsToggleEl;
-      if (lastDiagEl && targetEl === lastDiagEl) {
-        const first = selectableSections()[0]?.items[0];
-        if (first) {
-          setActiveItemId(first.id);
-          const idx = indexById().get(first.id);
-          if (idx !== undefined) scrollActiveIntoView(idx);
-        }
+    if (inDiagnostics && isPlainTab && e.shiftKey && targetEl === warningsToggleEl) {
+      const secs = selectableSections();
+      const lastFirst = secs[secs.length - 1]?.items[0];
+      if (lastFirst) {
+        setActiveItemId(lastFirst.id);
+        const idx = indexById().get(lastFirst.id);
+        if (idx !== undefined) scrollActiveIntoView(idx);
       }
     }
-    if (!inDiagnostics && e.key === "Tab") {
+    if (inTabs) {
+      if (
+        e.key === "ArrowLeft" ||
+        e.key === "ArrowRight" ||
+        e.key === "Home" ||
+        e.key === "End"
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        const tabs = availableTabs();
+        if (tabs.length === 0) return;
+        const curIdx = Math.max(
+          0,
+          tabs.findIndex((t) => t.id === effectiveTab()),
+        );
+        const nextIdx =
+          e.key === "Home"
+            ? 0
+            : e.key === "End"
+              ? tabs.length - 1
+              : (curIdx + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) %
+                tabs.length;
+        selectTab(tabs[nextIdx]!.id, { focusTab: true });
+        return;
+      }
+      if (isPlainTab) {
+        e.preventDefault();
+        e.stopPropagation();
+        keyboardNavigating = true;
+        if (!e.shiftKey) {
+          inputEl?.focus();
+          const first = selectableSections()[0]?.items[0];
+          if (first) {
+            setActiveItemId(first.id);
+            const idx = indexById().get(first.id);
+            if (idx !== undefined) scrollActiveIntoView(idx);
+          }
+          return;
+        }
+        if (hasWarningsToggle) {
+          const diagTarget =
+            warningsExpanded() && warningsListEl?.isConnected
+              ? warningsListEl
+              : warningsToggleEl!;
+          diagTarget.focus();
+          diagTarget.scrollIntoView?.({ block: "nearest" });
+          return;
+        }
+        inputEl?.focus();
+        const secs = selectableSections();
+        const lastFirst = secs[secs.length - 1]?.items[0];
+        if (lastFirst) {
+          setActiveItemId(lastFirst.id);
+          const idx = indexById().get(lastFirst.id);
+          if (idx !== undefined) scrollActiveIntoView(idx);
+        }
+        return;
+      }
+      if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        (e.key === "Backspace" || (e.key.length === 1 && e.key !== " "))
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        const nextQuery =
+          e.key === "Backspace" ? query().slice(0, -1) : query() + e.key;
+        handleInput(nextQuery);
+        inputEl?.focus();
+        inputEl?.setSelectionRange(nextQuery.length, nextQuery.length);
+        return;
+      }
+    }
+    if (!inDiagnostics && !inTabs && isPlainTab) {
       e.preventDefault();
       e.stopPropagation();
       keyboardNavigating = true;
@@ -1238,42 +1347,55 @@ export function CommandPalette(props: CommandPaletteProps) {
       const cur = activeItem();
       const curSecIdx = cur ? secs.findIndex((s) => s.id === cur.section) : 0;
       const resolvedSecIdx = curSecIdx < 0 ? 0 : curSecIdx;
-      const hasWarningsToggle = Boolean(
-        warningsToggleEl && warningsToggleEl.isConnected,
-      );
-      if (
-        !e.shiftKey &&
-        hasWarningsToggle &&
-        (secs.length <= 1 || resolvedSecIdx >= secs.length - 1)
-      ) {
-        warningsToggleEl!.focus();
-        warningsToggleEl!.scrollIntoView?.({ block: "nearest" });
-        return;
-      }
-      if (
-        e.shiftKey &&
-        hasWarningsToggle &&
-        (secs.length <= 1 || resolvedSecIdx <= 0)
-      ) {
-        const diagTarget =
-          warningsExpanded() && warningsListEl?.isConnected
-            ? warningsListEl
-            : warningsToggleEl!;
-        diagTarget.focus();
-        diagTarget.scrollIntoView?.({ block: "nearest" });
-        return;
-      }
-      inputEl?.focus();
-      if (secs.length > 1) {
-        const nextSecIdx =
-          (resolvedSecIdx + (e.shiftKey ? -1 : 1) + secs.length) % secs.length;
-        const nextFirst = secs[nextSecIdx]?.items[0];
-        if (nextFirst) {
-          setActiveItemId(nextFirst.id);
-          const nextFlatIdx = indexById().get(nextFirst.id);
-          if (nextFlatIdx !== undefined) scrollActiveIntoView(nextFlatIdx);
+      const activeTabEl = getActiveTabEl();
+      if (!e.shiftKey) {
+        if (secs.length > 1 && resolvedSecIdx < secs.length - 1) {
+          inputEl?.focus();
+          const nextFirst = secs[resolvedSecIdx + 1]?.items[0];
+          if (nextFirst) {
+            setActiveItemId(nextFirst.id);
+            const nextFlatIdx = indexById().get(nextFirst.id);
+            if (nextFlatIdx !== undefined) scrollActiveIntoView(nextFlatIdx);
+          }
+          return;
+        }
+        if (hasWarningsToggle) {
+          warningsToggleEl!.focus();
+          warningsToggleEl!.scrollIntoView?.({ block: "nearest" });
+          return;
+        }
+        if (activeTabEl) {
+          activeTabEl.focus();
+          activeTabEl.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+          return;
+        }
+      } else {
+        if (secs.length > 1 && resolvedSecIdx > 0) {
+          inputEl?.focus();
+          const prevFirst = secs[resolvedSecIdx - 1]?.items[0];
+          if (prevFirst) {
+            setActiveItemId(prevFirst.id);
+            const prevFlatIdx = indexById().get(prevFirst.id);
+            if (prevFlatIdx !== undefined) scrollActiveIntoView(prevFlatIdx);
+          }
+          return;
+        }
+        if (activeTabEl) {
+          activeTabEl.focus();
+          activeTabEl.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+          return;
+        }
+        if (hasWarningsToggle) {
+          const diagTarget =
+            warningsExpanded() && warningsListEl?.isConnected
+              ? warningsListEl
+              : warningsToggleEl!;
+          diagTarget.focus();
+          diagTarget.scrollIntoView?.({ block: "nearest" });
+          return;
         }
       }
+      inputEl?.focus();
       return;
     }
     if (
@@ -1642,6 +1764,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         </div>
 
         <div
+          ref={tabsEl}
           class="palette-tabs"
           role="tablist"
           aria-label="Search categories"
@@ -1653,7 +1776,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               return (
                 <button
                   type="button"
-                  tabIndex={-1}
+                  tabIndex={selected() ? 0 : -1}
                   role="tab"
                   aria-selected={selected()}
                   aria-controls="palette-listbox"
