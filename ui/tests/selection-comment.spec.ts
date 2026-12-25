@@ -399,7 +399,7 @@ test.describe("FR #12, #13, #14, #26: Selection comment popup & composer scroll"
     await expect(pin).toHaveCount(0);
   });
 
-  test("pressing c opens the floating selection comment editor cleanly, surfaces C in tooltip, and ignores editable inputs and Mod+C", async ({
+  test("pressing c opens the floating selection comment editor cleanly, surfaces C in tooltip, and ignores editable inputs, Mod+C, and Shift+C", async ({
     page,
   }) => {
     page.on("pageerror", (err) => {
@@ -435,6 +435,17 @@ test.describe("FR #12, #13, #14, #26: Selection comment popup & composer scroll"
     await expect(pin).toBeVisible();
     await expect(pin).not.toHaveClass(/pin-editing/);
 
+    // Verify Shift+C does NOT open the comment editor and instead allows normal type-to-focus.
+    const composer = page.locator("[data-composer]");
+    await page.keyboard.press("Shift+C");
+    await expect(page.locator(".pin.pin-editing")).toHaveCount(0);
+    await expect(pin.getByLabel("Reference comment")).toHaveCount(0);
+    await expect(composer).toBeFocused();
+    await expect(composer).toContainText("C");
+    await composer.fill("");
+    await selectParagraphText(page, 0);
+    await expect(pin).toBeVisible();
+
     // 3. Pressing bare c opens the comment editor focused with an empty draft (no stray "c").
     await page.keyboard.press("c");
     await expect(pin).toHaveClass(/pin-editing/);
@@ -452,7 +463,6 @@ test.describe("FR #12, #13, #14, #26: Selection comment popup & composer scroll"
     // 5. Pressing "c" while focused in the composer types "c" normally and does NOT open a comment editor.
     await selectParagraphText(page, 0);
     await expect(pin).toBeVisible();
-    const composer = page.locator("[data-composer]");
     // Focus composer programmatically without clearing the DOM selection / floating pin,
     // to verify the editable guard specifically blocks `c` even if `.pin` is visible.
     await composer.evaluate((el) => (el as HTMLElement).focus());

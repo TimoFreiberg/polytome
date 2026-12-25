@@ -640,6 +640,7 @@ export function Point(p: { client: Live; sessionKey: string }) {
       !e.metaKey &&
       !e.ctrlKey &&
       !e.altKey &&
+      !e.shiftKey &&
       e.key.toLowerCase() === "c" &&
       !isEditableTarget(e.target) &&
       !isEditableTarget(document.activeElement) &&
