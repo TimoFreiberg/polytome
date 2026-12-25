@@ -1435,7 +1435,12 @@ export function SessionFooter(p: {
             onInput={(e) => setGoalDraft(e.currentTarget.value)}
             onKeyDown={(e) => {
               if (isImeEvent(e)) return;
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+              if (
+                e.key === "Enter" &&
+                (e.metaKey || e.ctrlKey) &&
+                !e.shiftKey &&
+                !e.altKey
+              ) {
                 e.preventDefault();
                 submitGoal();
               }

@@ -2149,3 +2149,85 @@ test("Opus WebKit Polish #18: Load older history bar is centered and auto-loads 
   const scrollTopAfter = await thread.evaluate((el) => el.scrollTop);
   expect(scrollTopAfter).toBeGreaterThan(100);
 });
+
+test("compact Steer stays enabled during in-flight draft image upload and preserves pending attachment and draft", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const origArrayBuffer = Blob.prototype.arrayBuffer;
+    const waiters: Array<() => void> = [];
+    (window as unknown as Record<string, unknown>).__holdImagePrep = true;
+    (window as unknown as Record<string, unknown>).__releaseImagePrep = () => {
+      (window as unknown as Record<string, unknown>).__holdImagePrep = false;
+      while (waiters.length) {
+        waiters.shift()?.();
+      }
+    };
+    Blob.prototype.arrayBuffer = async function () {
+      if (
+        this instanceof File &&
+        this.type.startsWith("image/") &&
+        (window as unknown as Record<string, unknown>).__holdImagePrep
+      ) {
+        await new Promise<void>((resolve) => {
+          waiters.push(resolve);
+        });
+      }
+      return origArrayBuffer.call(this);
+    };
+  });
+
+  const { heldRpcs, callsOf } = await setupStopHarness(page, {
+    initialTurnState: "in_progress",
+    queue: [{ id: "q1", preview: "Queued follow-up", queue_revision: 1 }],
+    holdTypes: ["cancel_turn"],
+  });
+
+  const composer = page.locator("[data-composer]");
+  const sendBtn = page.locator("[data-composer-send]");
+  const steerCompact = page.locator("[data-composer-steer-compact]");
+
+  // Type a draft for the next prompt and start an image upload that stays in flight.
+  await setComposerText(page, "Next draft with screenshot");
+  await page.locator('.compose input[type="file"]').setInputFiles({
+    name: "screenshot.png",
+    mimeType: "image/png",
+    buffer: ONE_PX_PNG,
+  });
+
+  await expect(page.locator("[data-composer-image-pending]")).toHaveCount(1);
+  await expect(sendBtn).toBeDisabled();
+  await expect(sendBtn).toHaveAttribute("data-preparing-images", "true");
+
+  // Compact Steer remains enabled despite the unrelated in-flight draft upload.
+  await expect(steerCompact).toBeVisible();
+  await expect(steerCompact).toBeEnabled();
+
+  // Clicking compact Steer interrupts the active turn and disables only while cancel_turn is in flight.
+  await steerCompact.click();
+  await expect(steerCompact).toBeDisabled();
+  await expect.poll(() => heldRpcs.length).toBe(1);
+  expect(heldRpcs[0].req).toMatchObject({
+    type: "cancel_turn",
+    generation: 7,
+    prompt_id: "prompt-42",
+  });
+  expect(callsOf("send_prompt")).toHaveLength(0);
+  heldRpcs[0].resolve({ applied: true });
+  await expect(steerCompact).toBeEnabled();
+
+  // Pending attachment and draft text remain intact and finish preparing cleanly.
+  await expect(page.locator("[data-composer-image-pending]")).toHaveCount(1);
+  await expect(composer).toHaveText("Next draft with screenshot");
+
+  await page.evaluate(() => {
+    (
+      window as unknown as { __releaseImagePrep: () => void }
+    ).__releaseImagePrep();
+  });
+
+  await expect(page.locator("[data-composer-image-pending]")).toHaveCount(0);
+  await expect(page.locator("[data-composer-image]")).toHaveCount(1);
+  await expect(composer).toHaveText("Next draft with screenshot");
+  await expect(sendBtn).toBeEnabled();
+});

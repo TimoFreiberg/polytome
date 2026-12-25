@@ -614,12 +614,10 @@ export function Composer(p: {
   const hasPendingUploads = () => hasPendingImages() || hasPendingFileImports();
   const hasDraft = () => content().trim().length > 0 || images().length > 0;
   const hasDraftOrPendingImages = () => hasDraft() || hasPendingUploads();
+  const isInterruptBlocked = () =>
+    cancelling() || recallingQueue() || sending() || !!activeDialog();
   const isSubmissionBlocked = () =>
-    hasPendingUploads() ||
-    sending() ||
-    recallingQueue() ||
-    cancelling() ||
-    !!activeDialog();
+    hasPendingUploads() || isInterruptBlocked();
   const canSubmit = () => hasDraft() && !isSubmissionBlocked();
   const showStop = () => !hasDraftOrPendingImages() && !!cancellableTurn();
   const willQueueSubmission = () => {
@@ -654,7 +652,7 @@ export function Composer(p: {
   }
   async function cancelActiveTurn(): Promise<boolean> {
     const target = cancellableTurn();
-    if (!target || cancelling() || recallingQueue()) return false;
+    if (!target || isInterruptBlocked()) return false;
     setCancelling(true);
     try {
       await cancelTarget(target);
@@ -3020,7 +3018,7 @@ export function Composer(p: {
   }
 
   async function submitQueuedNow(target: SendTarget) {
-    if (queueBusy() || isSubmissionBlocked()) return;
+    if (isInterruptBlocked()) return;
     if (p.view.queued_inputs.length === 0) return;
     const current = cancellableTurn();
     if (
@@ -5613,8 +5611,7 @@ export function Composer(p: {
                 !e.ctrlKey &&
                 !e.altKey &&
                 p.view.queued_inputs.length > 0 &&
-                !queueBusy() &&
-                !activeDialog()
+                !isInterruptBlocked()
               ) {
                 const target = cancellableTurn();
                 if (target) {
@@ -5676,7 +5673,7 @@ export function Composer(p: {
                           class="compose-stop-compact"
                           data-composer-stop
                           data-composer-stop-compact
-                          disabled={cancelling() || recallingQueue()}
+                          disabled={isInterruptBlocked()}
                           title="Stop (Esc)"
                           aria-label="Stop"
                           onClick={() => void cancelActiveTurn()}
@@ -5690,7 +5687,7 @@ export function Composer(p: {
                         class="compose-steer-compact"
                         data-composer-steer
                         data-composer-steer-compact
-                        disabled={queueBusy() || isSubmissionBlocked()}
+                        disabled={isInterruptBlocked()}
                         title="Steer — interrupt turn and send queued prompt (Esc)"
                         aria-label="Steer"
                         onClick={() => void submitQueuedNow(target())}
@@ -5727,7 +5724,7 @@ export function Composer(p: {
                   type="button"
                   class="primary compose-send compose-stop"
                   data-composer-stop
-                  disabled={cancelling() || recallingQueue()}
+                  disabled={isInterruptBlocked()}
                   title="Stop (Esc)"
                   aria-label="Stop"
                   onClick={() => void cancelActiveTurn()}
@@ -5741,7 +5738,7 @@ export function Composer(p: {
                   type="button"
                   class="compose-steer"
                   data-composer-steer
-                  disabled={queueBusy() || isSubmissionBlocked()}
+                  disabled={isInterruptBlocked()}
                   title="Steer — interrupt turn and send queued prompt (Esc / ⏎)"
                   aria-label="Steer"
                   onClick={() => void submitQueuedNow(target())}

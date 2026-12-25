@@ -518,3 +518,53 @@ test("opening facet popup by shortcut in a fresh draft with an empty catalog foc
   await expect(facetPop).toHaveCount(0);
   await expect(composer).toBeFocused();
 });
+
+test("Meta/Ctrl+Shift+Enter in Goal description triggers zoom without submitting the goal", async ({
+  page,
+}) => {
+  const { rpcCalls } = await setupHarness(page);
+  const isMac = await page.evaluate(() =>
+    /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent),
+  );
+  const mod = isMac ? "Meta" : "Control";
+  const wb = page.locator("[data-workbench]");
+
+  // Open right sidebar so we start in split layout.
+  await page.keyboard.press(`${mod}+Shift+KeyB`);
+  await expect(wb).toHaveAttribute("data-workbench-layout", "split");
+
+  // Open the Goal popup and enter a nonempty unfinished draft.
+  const composer = page.locator("[data-composer]");
+  await composer.fill("/goal");
+  await composer.press("Enter");
+  const goalPop = page.locator('[data-session-popup="goal"]');
+  const goalArea = page.getByLabel("Goal description");
+  await expect(goalPop).toBeVisible();
+  await goalArea.fill("Unfinished goal draft");
+  await expect(goalArea).toBeFocused();
+
+  // Zoom shortcut bubbles to global zoom without submitting or inserting a newline.
+  await page.keyboard.press(`${mod}+Shift+Enter`);
+  await expect(wb).toHaveAttribute("data-workbench-layout", "full");
+  await expect(goalPop).toBeVisible();
+  await expect(goalArea).toHaveValue("Unfinished goal draft");
+  expect(rpcCalls.filter((r) => r.type === "goal_control")).toHaveLength(0);
+
+  // Pressing again restores split layout and still leaves the goal unsubmitted.
+  await page.keyboard.press(`${mod}+Shift+Enter`);
+  await expect(wb).toHaveAttribute("data-workbench-layout", "split");
+  await expect(goalPop).toBeVisible();
+  await expect(goalArea).toHaveValue("Unfinished goal draft");
+  expect(rpcCalls.filter((r) => r.type === "goal_control")).toHaveLength(0);
+
+  // Plain Meta/Ctrl+Enter still submits the goal.
+  await goalArea.focus();
+  await page.keyboard.press(`${mod}+Enter`);
+  await expect
+    .poll(() => rpcCalls.filter((r) => r.type === "goal_control").length)
+    .toBe(1);
+  expect(rpcCalls.find((r) => r.type === "goal_control")).toMatchObject({
+    type: "goal_control",
+    action: { kind: "set", text: "Unfinished goal draft" },
+  });
+});

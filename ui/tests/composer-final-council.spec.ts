@@ -301,7 +301,7 @@ test("blocks Enter, Send button, and queue shortcut while image is preparing and
   await expect(sendBtn).toHaveAttribute("data-preparing-images", "true");
   await expect(sendBtn).toHaveAttribute("aria-label", "Preparing image…");
   await expect(page.locator("[data-composer-steer-compact]")).toBeVisible();
-  await expect(page.locator("[data-composer-steer-compact]")).toBeDisabled();
+  await expect(page.locator("[data-composer-steer-compact]")).toBeEnabled();
 
   // Empty-draft queue shortcut (Enter) must NOT trigger send-now confirmation while image is preparing.
   await composer.click();
