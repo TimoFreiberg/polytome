@@ -4153,6 +4153,22 @@ article img {
   align-items: center;
   flex: none;
 }
+.context-menu-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: calc(11px * var(--pt-font-scale, 1));
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--mut);
+  background: var(--hover);
+  white-space: nowrap;
+}
+.context-menu-chip.is-warn {
+  color: var(--warning, var(--gold));
+  background: color-mix(in srgb, var(--warning, var(--gold)) 14%, transparent);
+}
 .context-menu-item.active {
   font-weight: 550;
 }
@@ -4166,6 +4182,54 @@ article img {
   color: var(--mut);
   background: none;
   border: 0;
+}
+.context-menu-trailing + .context-menu-shortcut {
+  margin-left: 0;
+  padding-left: 6px;
+}
+.context-menu-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  min-height: 30px;
+}
+.context-menu-inline-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: calc(13px * var(--pt-font-scale, 1));
+  color: var(--fg);
+}
+.context-menu-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.context-menu .context-menu-inline-btn {
+  width: auto;
+  padding: 2px 7px;
+  gap: 0;
+  font-size: calc(11.5px * var(--pt-font-scale, 1));
+  line-height: 1.4;
+  text-align: center;
+  border: 1px solid var(--line);
+  border-radius: calc(var(--radius) - 2px);
+  background: transparent;
+  color: var(--mut);
+  flex: none;
+}
+.context-menu .context-menu-inline-btn:hover:not(:disabled),
+.context-menu .context-menu-inline-btn:focus-visible {
+  color: var(--fg);
+  background: var(--hover);
+  border-color: var(--divider);
+}
+.context-menu .context-menu-inline-btn.active {
+  color: var(--fg);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  font-weight: 550;
 }
 .context-menu-sep {
   height: 1px;
@@ -5176,6 +5240,29 @@ input.jj-rev-input,
 .wb-title-actions svg.lucide {
   width: 14px;
   height: 14px;
+}
+.wb-harness-pill {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  margin-left: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+  color: var(--mut);
+  font-size: calc(11px * var(--pt-font-scale, 1));
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: default;
+}
+.wb-harness-pill svg.lucide {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  opacity: 0.85;
 }
 .wb-actions {
   flex: 0 1 auto;

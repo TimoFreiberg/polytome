@@ -127,6 +127,7 @@ export interface SessionSummary {
   started_at?: string | null;
   last_active_at_ms?: number | null;
   latest_fyi?: string | null;
+  harness_type?: string | null;
   lifecycle: "live" | "stopping" | "stopped" | "disconnected" | "error";
   activity: SessionActivitySummary;
   warm_cache: WarmCacheStatus;
@@ -226,6 +227,7 @@ export interface SessionHeaderState {
   notification_autodrain_known?: boolean;
   systemic_failure?: unknown | null;
   reload_status?: SessionReloadStatus | null;
+  harness_type?: string | null;
 }
 
 export interface CatalogModelEntry {

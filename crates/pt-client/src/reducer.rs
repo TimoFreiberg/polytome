@@ -52,6 +52,7 @@ pub struct SessionMetadata {
     pub project_name: String,
     pub started_at: Option<String>,
     pub last_active_at_ms: Option<u64>,
+    pub harness_type: Option<String>,
     pub lifecycle: SessionLifecycleState,
 }
 
@@ -74,6 +75,7 @@ impl SessionMetadata {
             project_name,
             started_at: None,
             last_active_at_ms: None,
+            harness_type: None,
             lifecycle: SessionLifecycleState::Live,
         }
     }
@@ -2971,6 +2973,7 @@ impl SessionReducer {
             notification_autodrain_known: self.notification_autodrain_known,
             systemic_failure,
             reload_status: self.reload_status.clone(),
+            harness_type: self.metadata.harness_type.clone(),
         }
     }
 
@@ -3617,6 +3620,7 @@ impl SessionReducer {
             started_at: self.metadata.started_at.clone(),
             last_active_at_ms,
             latest_fyi: self.latest_fyi(),
+            harness_type: self.metadata.harness_type.clone(),
             lifecycle: self.metadata.lifecycle,
             activity,
             warm_cache: self.warm_cache_status(),
@@ -6829,6 +6833,7 @@ mod tests {
             project_name: "proj".to_string(),
             started_at: None,
             last_active_at_ms: None,
+            harness_type: None,
             lifecycle: SessionLifecycleState::Live,
         });
         assert_eq!(reducer.summary().latest_fyi, None);
@@ -10214,5 +10219,18 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn harness_type_plumbs_through_header_and_summary() {
+        let mut meta = SessionMetadata::local("harness-test", "/tmp/proj");
+        meta.harness_type = Some("tui".to_string());
+        let reducer = SessionReducer::new(meta);
+        assert_eq!(reducer.header().harness_type.as_deref(), Some("tui"));
+        assert_eq!(reducer.summary().harness_type.as_deref(), Some("tui"));
+
+        let default_reducer = SessionReducer::new(SessionMetadata::local("default-test", "/tmp/proj"));
+        assert_eq!(default_reducer.header().harness_type, None);
+        assert_eq!(default_reducer.summary().harness_type, None);
     }
 }

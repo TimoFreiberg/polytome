@@ -16,6 +16,7 @@ import {
   Layers,
   PanelRight,
   Server,
+  Terminal,
   MessageSquare,
   X,
 } from "lucide-solid";
@@ -30,6 +31,7 @@ import type {
 import { binding, isImeEvent, pretty, type Action } from "./keys";
 import {
   conversation,
+  formatNonPolytomeHarness,
   local,
   persist,
   type Client,
@@ -1529,6 +1531,20 @@ export function Workbench(p: {
                   />
                 </Show>
               </button>
+            </Show>
+            <Show when={formatNonPolytomeHarness(p.session.harnessType)}>
+              {(harness) => (
+                <span
+                  class="wb-harness-pill"
+                  data-harness-pill=""
+                  data-harness-type={harness().raw}
+                  title={harness().tooltip}
+                  aria-label={`${harness().label}. ${harness().tooltip}`}
+                >
+                  <Terminal aria-hidden="true" />
+                  <span>{harness().label}</span>
+                </span>
+              )}
             </Show>
           </div>
           <Show when={p.session.reloadStatus}>

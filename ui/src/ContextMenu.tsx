@@ -24,6 +24,17 @@ export type ContextMenuPlacement =
   | "top-start"
   | "top-end";
 
+export interface ContextMenuInlineAction {
+  id?: string;
+  label: string;
+  title?: string;
+  ariaLabel?: string;
+  active?: boolean;
+  disabled?: boolean;
+  attrs?: Record<string, string | undefined>;
+  onSelect: () => void;
+}
+
 export type ContextMenuItem =
   | {
       kind?: "item";
@@ -41,6 +52,14 @@ export type ContextMenuItem =
       title?: string;
       attrs?: Record<string, string | undefined>;
       onSelect: () => void;
+    }
+  | {
+      kind: "inline-group";
+      id?: string;
+      label: string;
+      icon?: () => JSX.Element;
+      attrs?: Record<string, string | undefined>;
+      actions: readonly ContextMenuInlineAction[];
     }
   | {
       kind: "separator";
@@ -174,7 +193,8 @@ export function ContextMenu(p: ContextMenuProps) {
     normalizedItems().some(
       (item) =>
         item.kind !== "separator" &&
-        (!!item.icon || item.role === "menuitemradio"),
+        (!!item.icon ||
+          (item.kind !== "inline-group" && item.role === "menuitemradio")),
     ),
   );
 
@@ -296,8 +316,9 @@ export function ContextMenu(p: ContextMenuProps) {
 
   function scrollItemIntoView(el: HTMLButtonElement) {
     if (!menuEl) return;
-    const itemTop = el.offsetTop;
-    const itemBottom = itemTop + el.offsetHeight;
+    const row = el.closest<HTMLElement>("[data-menu-inline-group]") ?? el;
+    const itemTop = row.offsetTop;
+    const itemBottom = itemTop + row.offsetHeight;
     if (itemTop < menuEl.scrollTop) {
       menuEl.scrollTop = itemTop;
     } else if (itemBottom > menuEl.scrollTop + menuEl.clientHeight) {
@@ -316,11 +337,18 @@ export function ContextMenu(p: ContextMenuProps) {
 
   function getItemLabel(el: HTMLButtonElement): string {
     const labelEl = el.querySelector<HTMLElement>(".context-menu-label");
-    return (labelEl?.textContent ?? el.textContent ?? "").trim().toLowerCase();
+    return (
+      labelEl?.textContent ??
+      el.getAttribute("aria-label") ??
+      el.textContent ??
+      ""
+    )
+      .trim()
+      .toLowerCase();
   }
 
   function getMenuItemId(
-    item: Exclude<ContextMenuItem, { kind: "separator" }>,
+    item: Exclude<ContextMenuItem, { kind: "separator" } | { kind: "inline-group" }>,
   ): string {
     return item.id ?? item.attrs?.["data-menu-item-id"] ?? item.label;
   }
@@ -454,6 +482,38 @@ export function ContextMenu(p: ContextMenuProps) {
         const invoker = resolveInvoker();
         p.onClose();
         moveFocusFromInvoker(invoker, ev.shiftKey);
+        return;
+      }
+      if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+        const active = document.activeElement;
+        if (
+          active instanceof HTMLButtonElement &&
+          menuEl?.contains(active)
+        ) {
+          const groupEl = active.closest<HTMLElement>("[data-menu-inline-group]");
+          if (groupEl) {
+            const groupItems = Array.from(
+              groupEl.querySelectorAll<HTMLButtonElement>(
+                '[role="menuitem"]:not([disabled])',
+              ),
+            );
+            if (groupItems.length > 1) {
+              resetTypeahead();
+              ev.preventDefault();
+              ev.stopPropagation();
+              const curIdx = groupItems.indexOf(active);
+              const nextIdx =
+                ev.key === "ArrowRight"
+                  ? (curIdx + 1) % groupItems.length
+                  : (curIdx - 1 + groupItems.length) % groupItems.length;
+              const nextItem = groupItems[nextIdx];
+              if (nextItem) {
+                nextItem.focus({ preventScroll: true });
+                scrollItemIntoView(nextItem);
+              }
+            }
+          }
+        }
         return;
       }
       if (
@@ -592,79 +652,152 @@ export function ContextMenu(p: ContextMenuProps) {
               when={item().kind !== "separator"}
               fallback={<div class="context-menu-sep" role="separator" />}
             >
-              {(() => {
-                const actionItem = () =>
-                  item() as Exclude<ContextMenuItem, { kind: "separator" }>;
-                return (
-                  <button
-                    type="button"
-                    role={actionItem().role ?? "menuitem"}
-                    aria-checked={
-                      actionItem().role === "menuitemradio"
-                        ? !!actionItem().checked
-                        : undefined
-                    }
-                    class={
-                      actionItem().itemClass
-                        ? `context-menu-item ${actionItem().itemClass}`
-                        : "context-menu-item"
-                    }
-                    classList={{
-                      danger: !!actionItem().danger,
-                      active:
-                        actionItem().role === "menuitemradio" &&
-                        !!actionItem().checked,
-                    }}
-                    disabled={actionItem().disabled}
-                    title={actionItem().title}
-                    data-menu-item-id={getMenuItemId(actionItem())}
-                    {...(actionItem().attrs ?? {})}
-                    onClick={(ev) => {
-                      const current = actionItem();
-                      if (current.disabled) return;
-                      const wasKeyboard = ev.detail === 0;
-                      const invoker = wasKeyboard ? resolveInvoker() : null;
-                      p.onClose();
-                      current.onSelect();
-                      if (
-                        wasKeyboard &&
-                        invoker &&
-                        invoker.isConnected &&
-                        (!document.activeElement ||
-                          document.activeElement === document.body ||
-                          document.activeElement === document.documentElement)
-                      ) {
-                        invoker.focus({ preventScroll: true });
+              <Show
+                when={item().kind === "inline-group"}
+                fallback={(() => {
+                  const actionItem = () =>
+                    item() as Exclude<
+                      ContextMenuItem,
+                      { kind: "separator" } | { kind: "inline-group" }
+                    >;
+                  return (
+                    <button
+                      type="button"
+                      role={actionItem().role ?? "menuitem"}
+                      aria-checked={
+                        actionItem().role === "menuitemradio"
+                          ? !!actionItem().checked
+                          : undefined
                       }
-                    }}
-                  >
-                    <Show when={hasAnyIcon()}>
-                      <span class="context-menu-icon" aria-hidden="true">
-                        {actionItem().icon?.()}
-                      </span>
-                    </Show>
-                    <span
                       class={
-                        actionItem().labelClass
-                          ? `context-menu-label fill truncate ${actionItem().labelClass}`
-                          : "context-menu-label fill truncate"
+                        actionItem().itemClass
+                          ? `context-menu-item ${actionItem().itemClass}`
+                          : "context-menu-item"
                       }
+                      classList={{
+                        danger: !!actionItem().danger,
+                        active:
+                          actionItem().role === "menuitemradio" &&
+                          !!actionItem().checked,
+                      }}
+                      disabled={actionItem().disabled}
+                      title={actionItem().title}
+                      data-menu-item-id={getMenuItemId(actionItem())}
+                      {...(actionItem().attrs ?? {})}
+                      onClick={(ev) => {
+                        const current = actionItem();
+                        if (current.disabled) return;
+                        const wasKeyboard = ev.detail === 0;
+                        const invoker = wasKeyboard ? resolveInvoker() : null;
+                        p.onClose();
+                        current.onSelect();
+                        if (
+                          wasKeyboard &&
+                          invoker &&
+                          invoker.isConnected &&
+                          (!document.activeElement ||
+                            document.activeElement === document.body ||
+                            document.activeElement === document.documentElement)
+                        ) {
+                          invoker.focus({ preventScroll: true });
+                        }
+                      }}
                     >
-                      {actionItem().label}
-                    </span>
-                    <Show when={actionItem().trailing}>
-                      <span class="context-menu-trailing">
-                        {actionItem().trailing?.()}
+                      <Show when={hasAnyIcon()}>
+                        <span class="context-menu-icon" aria-hidden="true">
+                          {actionItem().icon?.()}
+                        </span>
+                      </Show>
+                      <span
+                        class={
+                          actionItem().labelClass
+                            ? `context-menu-label fill truncate ${actionItem().labelClass}`
+                            : "context-menu-label fill truncate"
+                        }
+                      >
+                        {actionItem().label}
                       </span>
-                    </Show>
-                    <Show when={actionItem().shortcut}>
-                      <kbd class="context-menu-shortcut">
-                        {actionItem().shortcut}
-                      </kbd>
-                    </Show>
-                  </button>
-                );
-              })()}
+                      <Show when={actionItem().trailing}>
+                        <span class="context-menu-trailing">
+                          {actionItem().trailing?.()}
+                        </span>
+                      </Show>
+                      <Show when={actionItem().shortcut}>
+                        <kbd class="context-menu-shortcut">
+                          {actionItem().shortcut}
+                        </kbd>
+                      </Show>
+                    </button>
+                  );
+                })()}
+              >
+                {(() => {
+                  const groupItem = () =>
+                    item() as Extract<ContextMenuItem, { kind: "inline-group" }>;
+                  return (
+                    <div
+                      class="context-menu-inline-row"
+                      role="group"
+                      aria-label={groupItem().label}
+                      data-menu-inline-group=""
+                      {...(groupItem().attrs ?? {})}
+                    >
+                      <Show when={hasAnyIcon()}>
+                        <span class="context-menu-icon" aria-hidden="true">
+                          {groupItem().icon?.()}
+                        </span>
+                      </Show>
+                      <span class="context-menu-inline-label">
+                        {groupItem().label}
+                      </span>
+                      <div class="context-menu-inline-actions">
+                        <Index each={groupItem().actions}>
+                          {(act) => (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              class="context-menu-inline-btn"
+                              classList={{ active: !!act().active }}
+                              data-active={act().active ? "true" : undefined}
+                              aria-label={act().ariaLabel ?? act().label}
+                              title={act().title}
+                              disabled={act().disabled}
+                              data-menu-item-id={
+                                act().id ??
+                                `${groupItem().id ?? groupItem().label}:${act().label}`
+                              }
+                              {...(act().attrs ?? {})}
+                              onClick={(ev) => {
+                                const current = act();
+                                if (current.disabled) return;
+                                const wasKeyboard = ev.detail === 0;
+                                const invoker = wasKeyboard
+                                  ? resolveInvoker()
+                                  : null;
+                                p.onClose();
+                                current.onSelect();
+                                if (
+                                  wasKeyboard &&
+                                  invoker &&
+                                  invoker.isConnected &&
+                                  (!document.activeElement ||
+                                    document.activeElement === document.body ||
+                                    document.activeElement ===
+                                      document.documentElement)
+                                ) {
+                                  invoker.focus({ preventScroll: true });
+                                }
+                              }}
+                            >
+                              {act().label}
+                            </button>
+                          )}
+                        </Index>
+                      </div>
+                    </div>
+                  );
+                })()}
+              </Show>
             </Show>
           )}
         </Index>

@@ -77,6 +77,7 @@ export type Session = {
   latestFyi?: string;
   reloadStatus?: SessionReloadStatus | null;
   mcpError?: boolean;
+  harnessType?: string | null;
   attachments: Pane[];
   prompt?: string;
   answer?: string;
@@ -623,6 +624,32 @@ export function shouldShowToolFilterInput(
   return toolCount > 8 || query.length > 0;
 }
 
+export interface McpHealthSummary {
+  total: number;
+  errorCount: number;
+}
+
+export function summarizeMcpHealth(
+  servers?:
+    | ReadonlyArray<{
+        enabled: boolean;
+        state: string;
+        oauth_required?: boolean;
+      }>
+    | null,
+): McpHealthSummary {
+  if (!servers || servers.length === 0) {
+    return { total: 0, errorCount: 0 };
+  }
+  let errorCount = 0;
+  for (const s of servers) {
+    if (mcpStatusTone(s) === "err") {
+      errorCount += 1;
+    }
+  }
+  return { total: servers.length, errorCount };
+}
+
 export function hasMcpServerError(
   servers?:
     | ReadonlyArray<{
@@ -632,8 +659,28 @@ export function hasMcpServerError(
       }>
     | null,
 ): boolean {
-  if (!servers || servers.length === 0) return false;
-  return servers.some((s) => mcpStatusTone(s) === "err");
+  return summarizeMcpHealth(servers).errorCount > 0;
+}
+
+export interface NonPolytomeHarnessBadge {
+  raw: string;
+  label: string;
+  tooltip: string;
+}
+
+export function formatNonPolytomeHarness(
+  harnessType?: string | null,
+): NonPolytomeHarnessBadge | null {
+  const trimmed = harnessType?.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower === "polytome") return null;
+  const label =
+    lower === "cli" || lower === "tui"
+      ? "CLI harness"
+      : `${trimmed} harness`;
+  const tooltip = `Started outside Polytome (${trimmed}). The session may not be aware of full GUI capabilities such as inline <agent-embed> widgets.`;
+  return { raw: trimmed, label, tooltip };
 }
 
 export function formatExactTime(ms: number | null | undefined): string {

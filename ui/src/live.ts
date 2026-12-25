@@ -333,6 +333,7 @@ function row(x: SessionSummary, v?: SessionViewSnapshot): Session {
       : x.latest_fyi?.trim() || undefined,
     reloadStatus: v?.header.reload_status ?? null,
     mcpError: hasMcpServerError(v?.catalog.mcp_servers),
+    harnessType: v?.header.harness_type ?? x.harness_type ?? null,
     attachments: attachments(v),
   };
 }
@@ -2718,12 +2719,16 @@ export async function live(): Promise<Live> {
                 ? (views[id]?.header.reload_status ?? null)
                 : key === "mcpError"
                   ? hasMcpServerError(views[id]?.catalog.mcp_servers)
-                  : row(
-                    current(),
-                    key === "latestFyi" && active() === id
-                      ? views[id]
-                      : undefined,
-                  )[key],
+                  : key === "harnessType"
+                    ? (views[id]?.header.harness_type ??
+                      current().harness_type ??
+                      null)
+                    : row(
+                        current(),
+                        key === "latestFyi" && active() === id
+                          ? views[id]
+                          : undefined,
+                      )[key],
         });
       stable.set(id, record);
     }

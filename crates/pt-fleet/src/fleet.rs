@@ -284,6 +284,7 @@ impl FleetManager {
                     started_at: None,
                     last_active_at_ms: u64::try_from(entry.archived_at_ms).ok(),
                     latest_fyi: None,
+                    harness_type: None,
                     lifecycle: SessionLifecycleState::Stopped,
                     activity: empty_activity(),
                     warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },

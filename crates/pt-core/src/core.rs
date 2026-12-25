@@ -3037,6 +3037,7 @@ fn runtime_from_archived(entry: &ArchivedSessionEntry) -> SessionRuntime {
             started_at: None,
             last_active_at_ms: u64::try_from(entry.archived_at_ms).ok(),
             latest_fyi: None,
+            harness_type: None,
             lifecycle: SessionLifecycleState::Stopped,
             activity: empty_activity(),
             warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
@@ -7238,6 +7239,7 @@ async fn start_live_subscription_claimed(
         project_name: runtime.summary.project_name.clone(),
         started_at: runtime.summary.started_at.clone(),
         last_active_at_ms: runtime.summary.last_active_at_ms,
+        harness_type: runtime.summary.harness_type.clone(),
         lifecycle: runtime.summary.lifecycle,
     };
     let client = connection.client.clone();
@@ -7644,6 +7646,7 @@ fn hydrate_stopped_snapshot(runtime: &SessionRuntime) -> SessionViewSnapshot {
     let mut active_model = String::new();
     let mut active_facet = "execute".to_string();
     let mut cwd = summary.project_path.clone();
+    let mut harness_type = summary.harness_type.clone();
     let mut session_meta: Option<Value> = None;
     if let Some(dir) = &runtime.session_dir {
         if let Ok(raw) = std::fs::read_to_string(dir.join("session.json")) {
@@ -7687,6 +7690,14 @@ fn hydrate_stopped_snapshot(runtime: &SessionRuntime) -> SessionViewSnapshot {
             .filter(|value| !value.is_empty())
         {
             cwd = value.to_string();
+        }
+        if let Some(value) = meta
+            .get("harness_type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            harness_type = Some(value.to_string());
         }
     }
     if active_model.is_empty() {
@@ -7737,6 +7748,7 @@ fn hydrate_stopped_snapshot(runtime: &SessionRuntime) -> SessionViewSnapshot {
                 .as_ref()
                 .map(|msg| Value::String(msg.clone())),
             reload_status: None,
+            harness_type,
         },
         catalog: SessionCatalogState {
             catalog_revision: String::new(),
@@ -7936,7 +7948,12 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             if runtime.summary.lifecycle == SessionLifecycleState::Live {
                 match connect_runtime(inner, &runtime).await {
                     Ok(connection) => {
-                        report_client_context(&connection.client).await;
+                        if let Some(ctx) = report_client_context(&connection.client).await {
+                            let trimmed = ctx.harness_type.trim();
+                            if !trimmed.is_empty() {
+                                runtime.summary.harness_type = Some(trimmed.to_string());
+                            }
+                        }
                         if let Some(effort) = pending_effort {
                             let target_model = match connection.client.get_state().await {
                                 Ok(st) => st.value.active_model.ok_or_else(|| {
@@ -10145,11 +10162,17 @@ fn validate_ssh_hosts(hosts: Vec<SshHostConfig>) -> Result<Vec<SshHostConfig>, R
     Ok(validated)
 }
 
-async fn report_client_context(client: &DaemonClient) {
+async fn report_client_context(client: &DaemonClient) -> Option<pt_wire::ClientContextResponse> {
     match tokio::time::timeout(Duration::from_secs(1), client.set_client_context()).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(err)) => eprintln!("pt-core: failed to report client context: {err}"),
-        Err(_) => eprintln!("pt-core: client context request timed out"),
+        Ok(Ok(ctx)) => Some(ctx),
+        Ok(Err(err)) => {
+            eprintln!("pt-core: failed to report client context: {err}");
+            None
+        }
+        Err(_) => {
+            eprintln!("pt-core: client context request timed out");
+            None
+        }
     }
 }
 
@@ -12624,6 +12647,7 @@ mod tests {
             started_at: None,
             last_active_at_ms: None,
             latest_fyi: None,
+            harness_type: None,
             lifecycle: SessionLifecycleState::Live,
             activity: SessionActivitySummary {
                 turn_in_flight: false,
@@ -12693,6 +12717,7 @@ mod tests {
             started_at: Some("2026-12-20T10:00:00Z".to_string()),
             last_active_at_ms: Some(1_797_760_800_000),
             latest_fyi: None,
+            harness_type: None,
             lifecycle: SessionLifecycleState::Live,
             activity: SessionActivitySummary::default(),
             warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
@@ -12904,6 +12929,7 @@ mod tests {
                 started_at: None,
                 last_active_at_ms: None,
                 latest_fyi: None,
+                harness_type: None,
                 lifecycle: SessionLifecycleState::Live,
                 activity: SessionActivitySummary {
                     turn_in_flight: false,
@@ -12937,6 +12963,7 @@ mod tests {
                 started_at: None,
                 last_active_at_ms: None,
                 latest_fyi: None,
+                harness_type: None,
                 lifecycle: SessionLifecycleState::Live,
                 activity: SessionActivitySummary {
                     turn_in_flight: false,
@@ -13542,6 +13569,7 @@ mod tests {
                 started_at: None,
                 last_active_at_ms: None,
                 latest_fyi: None,
+                harness_type: None,
                 lifecycle: SessionLifecycleState::Live,
                 activity: empty_activity(),
                 warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
@@ -14854,6 +14882,7 @@ mod tests {
                     project_name: "repo".to_string(),
                     started_at: None,
                     last_active_at_ms: None,
+                    harness_type: None,
                     lifecycle: SessionLifecycleState::Live,
                 },
             );
@@ -22525,6 +22554,7 @@ mod tests {
             started_at: None,
             last_active_at_ms: None,
             latest_fyi: None,
+            harness_type: None,
             lifecycle: SessionLifecycleState::Live,
             activity: SessionActivitySummary {
                 turn_in_flight: false,

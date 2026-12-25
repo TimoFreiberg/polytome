@@ -359,6 +359,8 @@ pub struct SessionSummary {
     pub last_active_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_fyi: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_type: Option<String>,
     pub lifecycle: SessionLifecycleState,
     pub activity: SessionActivitySummary,
     pub warm_cache: WarmCacheStatus,
@@ -498,6 +500,8 @@ pub struct SessionHeaderState {
     pub systemic_failure: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reload_status: Option<SessionReloadStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_type: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2950,6 +2954,7 @@ mod tests {
             started_at: Some("2026-12-14T10:45:00Z".to_string()),
             last_active_at_ms: Some(1_765_709_500_000),
             latest_fyi: None,
+            harness_type: None,
             lifecycle: SessionLifecycleState::Live,
             activity: SessionActivitySummary {
                 turn_in_flight: true,
@@ -3727,5 +3732,39 @@ mod tests {
                 status
             );
         }
+    }
+
+    #[test]
+    fn harness_type_round_trips_and_omits_when_none() {
+        let mut summary = sample_session_summary();
+        let encoded_none = serde_json::to_value(&summary).expect("encodes summary without harness_type");
+        assert!(encoded_none.get("harness_type").is_none());
+
+        summary.harness_type = Some("tui".to_string());
+        let encoded_some = serde_json::to_value(&summary).expect("encodes summary with harness_type");
+        assert_eq!(encoded_some.get("harness_type"), Some(&json!("tui")));
+        let decoded: SessionSummary =
+            serde_json::from_value(encoded_some).expect("decodes summary with harness_type");
+        assert_eq!(decoded.harness_type.as_deref(), Some("tui"));
+
+        let header_json = json!({
+            "title": "CLI Session",
+            "title_is_manual": false,
+            "starred": false,
+            "cwd": "/tmp/proj",
+            "project_cwd": "/tmp/proj",
+            "active_facet": "execute",
+            "active_model": "sonnet",
+            "permission_monitor": "default",
+            "notification_autodrain": false,
+            "harness_type": "cli"
+        });
+        let header: SessionHeaderState =
+            serde_json::from_value(header_json).expect("decodes header with harness_type");
+        assert_eq!(header.harness_type.as_deref(), Some("cli"));
+        assert_eq!(
+            serde_json::to_value(&header).expect("encodes header").get("harness_type"),
+            Some(&json!("cli"))
+        );
     }
 }

@@ -741,10 +741,10 @@ test.describe("Astra UI2 audit: draft retargeting, promotion, watch ready, refre
     await page.goto("/?pt_token=test");
     await expect(page.locator(".shell")).toBeVisible();
 
-    // Snooze s1 via context menu -> "Snooze 1 hour".
+    // Snooze s1 via context menu -> compact Snooze 1h quick-pick.
     const s1Row = page.locator('aside.sidebar .session[data-session-id="local:s1"]');
     await s1Row.click({ button: "right" });
-    await page.locator('[role="menuitem"]', { hasText: "Snooze 1 hour" }).click();
+    await page.locator("[data-ctx-snooze-1h]").click();
 
     const snoozedSection = page.locator("[data-snoozed-section]");
     await expect(snoozedSection).toBeVisible();

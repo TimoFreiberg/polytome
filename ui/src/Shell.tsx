@@ -129,6 +129,7 @@ import {
   parseTimestampMs,
   formatRelativeTime,
   formatExactTime,
+  summarizeMcpHealth,
 } from "./model";
 import {
   flushPendingDraftWrites,
@@ -6860,17 +6861,39 @@ export function Shell(p: {
             }
             if (single) {
               const target = single;
+              const mcpServers = c.view?.(target.id)?.catalog.mcp_servers;
+              const mcpHealth = mcpServers
+                ? summarizeMcpHealth(mcpServers)
+                : target.mcpError
+                  ? { total: 1, errorCount: 1 }
+                  : { total: 0, errorCount: 0 };
+              const hasMcpError = mcpHealth.errorCount > 0;
               list.push({
-                label: target.mcpError
-                  ? "Session info · MCP error"
-                  : "Session info",
+                label: "Session info",
                 icon: () => <Info />,
+                trailing:
+                  mcpHealth.total > 0
+                    ? () => (
+                        <span
+                          class="context-menu-chip"
+                          classList={{ "is-warn": hasMcpError }}
+                          data-ctx-mcp-chip=""
+                          data-tone={hasMcpError ? "warn" : "ok"}
+                        >
+                          {hasMcpError
+                            ? mcpHealth.errorCount === 1
+                              ? "1 MCP error"
+                              : `${mcpHealth.errorCount} MCP errors`
+                            : `${mcpHealth.total} MCP`}
+                        </span>
+                      )
+                    : undefined,
                 shortcut: binding("mcpMenu")
                   ? pretty(binding("mcpMenu"))
                   : undefined,
                 attrs: {
                   "data-ctx-session-info": "",
-                  ...(target.mcpError ? { "data-ctx-mcp-error": "true" } : {}),
+                  ...(hasMcpError ? { "data-ctx-mcp-error": "true" } : {}),
                 },
                 onSelect: () => {
                   if (current()?.id !== target.id) {
@@ -6884,35 +6907,89 @@ export function Shell(p: {
             }
             if (single && !single.isDraft) {
               const target = single;
-              if (isSessionSnoozed(target)) {
+              const snoozed = isSessionSnoozed(target);
+              const snoozeEntry = snoozed ? snoozedMap()[target.id] : undefined;
+              const activePreset: "1h" | "tomorrow" | "until_reply" | null =
+                !snoozeEntry
+                  ? null
+                  : snoozeEntry.kind === "until_reply"
+                    ? "until_reply"
+                    : snoozeEntry.label === "Tomorrow"
+                      ? "tomorrow"
+                      : "1h";
+              list.push(
+                { kind: "separator" },
+                {
+                  kind: "inline-group",
+                  id: "snooze-group",
+                  label: "Snooze",
+                  icon: () => <Clock />,
+                  attrs: { "data-ctx-snooze-row": "" },
+                  actions: [
+                    {
+                      id: "snooze-1h",
+                      label: "1h",
+                      ariaLabel:
+                        activePreset === "1h"
+                          ? "Unsnooze (snoozed 1 hour)"
+                          : "Snooze 1 hour",
+                      title:
+                        activePreset === "1h"
+                          ? "Click to unsnooze"
+                          : "Snooze 1 hour",
+                      active: activePreset === "1h",
+                      attrs: { "data-ctx-snooze-1h": "" },
+                      onSelect: () =>
+                        activePreset === "1h"
+                          ? unsnoozeSession(target.id)
+                          : snoozeSession(target, "1h"),
+                    },
+                    {
+                      id: "snooze-tomorrow",
+                      label: "Tmrw",
+                      ariaLabel:
+                        activePreset === "tomorrow"
+                          ? "Unsnooze (snoozed until tomorrow)"
+                          : "Snooze until tomorrow",
+                      title:
+                        activePreset === "tomorrow"
+                          ? "Click to unsnooze"
+                          : "Snooze until tomorrow",
+                      active: activePreset === "tomorrow",
+                      attrs: { "data-ctx-snooze-tomorrow": "" },
+                      onSelect: () =>
+                        activePreset === "tomorrow"
+                          ? unsnoozeSession(target.id)
+                          : snoozeSession(target, "tomorrow"),
+                    },
+                    {
+                      id: "snooze-reply",
+                      label: "Reply",
+                      ariaLabel:
+                        activePreset === "until_reply"
+                          ? "Unsnooze (snoozed until reply)"
+                          : "Snooze until reply",
+                      title:
+                        activePreset === "until_reply"
+                          ? "Click to unsnooze"
+                          : "Snooze until reply",
+                      active: activePreset === "until_reply",
+                      attrs: { "data-ctx-snooze-reply": "" },
+                      onSelect: () =>
+                        activePreset === "until_reply"
+                          ? unsnoozeSession(target.id)
+                          : snoozeSession(target, "until_reply"),
+                    },
+                  ],
+                },
+              );
+              if (snoozed) {
                 list.push({
                   label: "Unsnooze",
                   icon: () => <Bell />,
                   attrs: { "data-ctx-unsnooze": "" },
                   onSelect: () => unsnoozeSession(target.id),
                 });
-              } else {
-                list.push(
-                  { kind: "separator" },
-                  {
-                    label: "Snooze 1 hour",
-                    icon: () => <Clock />,
-                    attrs: { "data-ctx-snooze-1h": "" },
-                    onSelect: () => snoozeSession(target, "1h"),
-                  },
-                  {
-                    label: "Snooze until tomorrow",
-                    icon: () => <BellOff />,
-                    attrs: { "data-ctx-snooze-tomorrow": "" },
-                    onSelect: () => snoozeSession(target, "tomorrow"),
-                  },
-                  {
-                    label: "Snooze until reply",
-                    icon: () => <Clock />,
-                    attrs: { "data-ctx-snooze-reply": "" },
-                    onSelect: () => snoozeSession(target, "until_reply"),
-                  },
-                );
               }
             }
             const showCopyMarkdown = isMarkdownCopyReady(single);

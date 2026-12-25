@@ -55,6 +55,7 @@ pub struct ParsedSessionFile {
     pub starred: bool,
     pub created_at: Option<String>,
     pub last_activity_at: Option<String>,
+    pub harness_type: Option<String>,
 }
 
 fn value_str(value: &Value, key: &str) -> Option<String> {
@@ -102,6 +103,7 @@ pub(crate) fn parse_session_file(value: &Value) -> ParsedSessionFile {
         starred,
         created_at: value_str(value, "created_at"),
         last_activity_at: value_str(value, "last_activity_at"),
+        harness_type: value_str(value, "harness_type"),
     }
 }
 
@@ -211,6 +213,7 @@ pub(crate) fn build_session_summary(
         started_at,
         last_active_at_ms,
         latest_fyi: None,
+        harness_type: session_meta.and_then(|meta| meta.harness_type.clone()),
         lifecycle: if live {
             SessionLifecycleState::Live
         } else {

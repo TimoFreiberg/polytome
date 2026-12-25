@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  formatNonPolytomeHarness,
   hasMcpServerError,
   mcpStatusTone,
   runtimeDiagnosticsKey,
   shouldShowToolFilterInput,
+  summarizeMcpHealth,
 } from "./model";
 
 describe("MCP status tone & error dot detection", () => {
@@ -115,5 +117,55 @@ describe("runtime diagnostics snapshot identity", () => {
       header: { ...view.header, active_model: "id:model" },
     };
     expect(runtimeDiagnosticsKey(first)).not.toBe(runtimeDiagnosticsKey(second));
+  });
+});
+
+describe("MCP health summary for topbar menu chip", () => {
+  it("reports zero when no servers are configured", () => {
+    expect(summarizeMcpHealth(undefined)).toEqual({ total: 0, errorCount: 0 });
+    expect(summarizeMcpHealth([])).toEqual({ total: 0, errorCount: 0 });
+  });
+
+  it("counts healthy and errored servers accurately", () => {
+    expect(
+      summarizeMcpHealth([
+        { enabled: true, state: "connected" },
+        { enabled: true, state: "ready" },
+        { enabled: false, state: "error" },
+      ]),
+    ).toEqual({ total: 3, errorCount: 0 });
+
+    expect(
+      summarizeMcpHealth([
+        { enabled: true, state: "connected" },
+        { enabled: true, state: "failed" },
+        { enabled: true, state: "error: timeout" },
+      ]),
+    ).toEqual({ total: 3, errorCount: 2 });
+  });
+});
+
+describe("non-Polytome harness indicator formatting", () => {
+  it("omits the badge when absent or polytome", () => {
+    expect(formatNonPolytomeHarness(undefined)).toBeNull();
+    expect(formatNonPolytomeHarness(null)).toBeNull();
+    expect(formatNonPolytomeHarness("")).toBeNull();
+    expect(formatNonPolytomeHarness("   ")).toBeNull();
+    expect(formatNonPolytomeHarness("polytome")).toBeNull();
+    expect(formatNonPolytomeHarness("Polytome")).toBeNull();
+  });
+
+  it("formats cli/tui as CLI harness and preserves other harness names", () => {
+    const tui = formatNonPolytomeHarness("tui");
+    expect(tui?.label).toBe("CLI harness");
+    expect(tui?.raw).toBe("tui");
+    expect(tui?.tooltip).toContain("<agent-embed>");
+
+    const cli = formatNonPolytomeHarness("cli");
+    expect(cli?.label).toBe("CLI harness");
+
+    const custom = formatNonPolytomeHarness("claude-code");
+    expect(custom?.label).toBe("claude-code harness");
+    expect(custom?.tooltip).toContain("claude-code");
   });
 });
