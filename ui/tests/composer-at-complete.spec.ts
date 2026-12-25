@@ -1575,3 +1575,105 @@ test("Backspace and Delete remove adjacent chips without consuming styled text",
     await expect(composer).toHaveText(prose);
   }
 });
+
+test("undoing a drag-moved folded paste reverses the move and preserves preceding paste undo", async ({
+  page,
+}) => {
+  const { composer, sentPrompts } = await setupIgnoredMock(page);
+  const prose = "Lead `keep` ";
+  const first = "A".repeat(900);
+  const second = "B".repeat(900);
+  await composer.click();
+  await page.keyboard.insertText(prose);
+  await pasteText(composer, first);
+  await pasteText(composer, second);
+  const chips = composer.locator("[data-paste-chip]");
+  await expect(chips).toHaveCount(2);
+
+  // Drag the second folded paste before the first.
+  await chips.last().dragTo(chips.first(), { targetPosition: { x: 5, y: 8 } });
+  await chips.first().locator("[data-paste-toggle]").click();
+  await expect(chips.first().locator("textarea")).toHaveValue(second);
+  await chips.first().locator("[data-paste-toggle]").click();
+
+  // First Undo reverses only the drag move (restoring [first, second]).
+  await composer.focus();
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(chips).toHaveCount(2);
+  await chips.first().locator("[data-paste-toggle]").click();
+  await expect(chips.first().locator("textarea")).toHaveValue(first);
+  await chips.first().locator("[data-paste-toggle]").click();
+
+  // Second Undo reverses the preceding second paste (leaving prose + first intact).
+  await composer.focus();
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(chips).toHaveCount(1);
+  await chips.first().locator("[data-paste-toggle]").click();
+  await expect(chips.first().locator("textarea")).toHaveValue(first);
+  await chips.first().locator("[data-paste-toggle]").click();
+  await expect(composer.locator(".cm-md-inline-code")).toHaveText("`keep`");
+
+  // Redo restores the second paste and then the drag move.
+  await composer.focus();
+  await page.keyboard.press("ControlOrMeta+Shift+z");
+  await expect(chips).toHaveCount(2);
+  await page.keyboard.press("ControlOrMeta+Shift+z");
+  await expect(chips).toHaveCount(2);
+  await composer.press("Enter");
+  await expect
+    .poll(() => sentPrompts)
+    .toEqual([{ text: prose + second + first }]);
+});
+
+test("IME composition inside a nested textarea does not wedge outer composer highlighting", async ({
+  page,
+}) => {
+  let releaseHighlight!: () => void;
+  const highlightGate = new Promise<void>((resolve) => {
+    releaseHighlight = resolve;
+  });
+  let highlightRequested!: () => void;
+  const highlightRequestedPromise = new Promise<void>((resolve) => {
+    highlightRequested = resolve;
+  });
+  await page.route("**/composerHighlight*", async (route) => {
+    highlightRequested();
+    await highlightGate;
+    await route.continue();
+  });
+
+  const { composer } = await setupIgnoredMock(page);
+  await highlightRequestedPromise;
+  await composer.click();
+  await page.keyboard.insertText("Intro ");
+  await pasteText(composer, "P".repeat(900));
+  const chip = composer.locator("[data-paste-chip]");
+  await expect(chip).toHaveCount(1);
+
+  // Expand the folded paste and start IME composition inside its nested textarea
+  // BEFORE the lazy composerHighlight module resolves.
+  await chip.locator("[data-paste-toggle]").click();
+  const ta = chip.locator("textarea[data-paste-editor]");
+  await expect(ta).toBeVisible();
+  await ta.focus();
+  await ta.dispatchEvent("compositionstart");
+
+  // Resolve the lazy highlight import while the nested textarea is composing.
+  releaseHighlight();
+  await ta.dispatchEvent("compositionend");
+
+  // Collapse and place caret at the end of the outer composer, then type rich Markdown + ref.
+  await chip.locator("[data-paste-toggle]").click();
+  await composer.evaluate((el) => {
+    el.focus();
+    const r = document.createRange();
+    r.selectNodeContents(el);
+    r.collapse(false);
+    const sel = getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(r);
+  });
+  await page.keyboard.insertText(" **bold** @src/main.rs");
+  await expect(composer.locator(".cm-md-strong")).toHaveText("**bold**");
+  await expect(composer.locator(".composer-ref")).toHaveText("@src/main.rs");
+});

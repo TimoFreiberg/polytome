@@ -588,7 +588,24 @@ export function Composer(p: {
       active?.scrollIntoView({ block: "nearest" });
     });
   });
-  let pasteUndoStack: Array<{ before: DraftPayload; after: string }> = [];
+  type ComposerSelectionSnapshot = {
+    anchor: number;
+    focus: number;
+  };
+  type DraftUndoEntry = {
+    before: DraftPayload;
+    beforeSig: string;
+    beforeSelection: ComposerSelectionSnapshot | null;
+    after: DraftPayload;
+    afterSig: string;
+    afterSelection: ComposerSelectionSnapshot | null;
+  };
+  let pasteUndoStack: DraftUndoEntry[] = [];
+  let pasteRedoStack: DraftUndoEntry[] = [];
+  function clearPasteUndoHistory() {
+    pasteUndoStack = [];
+    pasteRedoStack = [];
+  }
   const isComposingOrGrace = () =>
     composing() ||
     (compositionEndedAt > 0 &&
@@ -947,7 +964,7 @@ export function Composer(p: {
       ta.rows = Math.min(14, Math.max(4, entry.lines));
       ta.value = entry.text;
       ta.oninput = () => {
-        pasteUndoStack = [];
+        clearPasteUndoHistory();
         entry.text = ta.value;
         entry.lines = countLines(entry.text);
         updateLabel();
@@ -981,6 +998,7 @@ export function Composer(p: {
       clearTimeout(peekTimer);
       peek("");
       const before = snapshotDraftPayload();
+      const beforeSelection = captureComposerSelection();
       pastes.delete(entry.uid);
       const frag = document.createDocumentFragment();
       let lastInserted: Node | null = null;
@@ -1015,7 +1033,7 @@ export function Composer(p: {
         sel?.addRange(r);
       }
       save();
-      pushPasteUndo(before);
+      pushPasteUndo(before, beforeSelection);
     };
 
     const removeBtn = document.createElement("button");
@@ -1029,10 +1047,11 @@ export function Composer(p: {
       clearTimeout(peekTimer);
       peek("");
       const before = snapshotDraftPayload();
+      const beforeSelection = captureComposerSelection();
       pastes.delete(entry.uid);
       wrap.remove();
       save();
-      pushPasteUndo(before);
+      pushPasteUndo(before, beforeSelection);
     };
 
     head.append(toggle, unfoldBtn, removeBtn);
@@ -1047,9 +1066,153 @@ export function Composer(p: {
       images: [...images()],
     };
   }
-  function pushPasteUndo(before: DraftPayload) {
-    const after = draftSignature(syncContent());
-    pasteUndoStack.push({ before, after });
+  function measureComposerOffset(
+    targetNode: Node,
+    targetOffset: number,
+  ): number | null {
+    if (!el || !el.contains(targetNode)) return null;
+    if (surface) {
+      [targetNode, targetOffset] = surface.sourcePoint(
+        targetNode,
+        targetOffset,
+      );
+    }
+    let total = 0;
+    let found = false;
+    function walk(node: Node): boolean {
+      if (node === targetNode) {
+        if (node.nodeType === Node.TEXT_NODE) {
+          total += Math.min(targetOffset, (node as Text).data.length);
+          found = true;
+          return true;
+        }
+        const limit = Math.min(targetOffset, node.childNodes.length);
+        for (let i = 0; i < limit; i += 1) {
+          if (walk(node.childNodes[i])) return true;
+        }
+        found = true;
+        return true;
+      }
+      if (node.nodeType === Node.TEXT_NODE) {
+        total += (node as Text).data.length;
+        return false;
+      }
+      if (node instanceof HTMLElement) {
+        if (node.matches(".chip, [data-composer-code-block]")) {
+          if (node.contains(targetNode)) return true;
+          total += 1;
+          return false;
+        }
+        if (node.nodeName === "BR") {
+          total += 1;
+          return false;
+        }
+        if (
+          (node.nodeName === "DIV" || node.nodeName === "P") &&
+          total > 0 &&
+          !(
+            node.hasAttribute("data-composer-after-block") &&
+            (node.textContent || "").length === 0 &&
+            !node.querySelector(".chip, [data-composer-code-block]")
+          )
+        ) {
+          total += 1;
+        }
+      }
+      for (let i = 0; i < node.childNodes.length; i += 1) {
+        if (walk(node.childNodes[i])) return true;
+      }
+      return false;
+    }
+    walk(el);
+    return found ? total : null;
+  }
+  function captureComposerSelection(): ComposerSelectionSnapshot | null {
+    if (!el) return null;
+    const sel = getSelection();
+    if (
+      sel &&
+      sel.rangeCount > 0 &&
+      sel.anchorNode &&
+      sel.focusNode &&
+      el.contains(sel.anchorNode) &&
+      el.contains(sel.focusNode)
+    ) {
+      const anchor = measureComposerOffset(sel.anchorNode, sel.anchorOffset);
+      const focus = measureComposerOffset(sel.focusNode, sel.focusOffset);
+      if (anchor !== null && focus !== null) return { anchor, focus };
+    }
+    if (
+      range &&
+      range.startContainer.isConnected &&
+      range.endContainer.isConnected &&
+      el.contains(range.startContainer) &&
+      el.contains(range.endContainer)
+    ) {
+      const anchor = measureComposerOffset(
+        range.startContainer,
+        range.startOffset,
+      );
+      const focus = measureComposerOffset(range.endContainer, range.endOffset);
+      if (anchor !== null && focus !== null) return { anchor, focus };
+    }
+    return null;
+  }
+  function resolveComposerOffset(offset: number): [Node, number] {
+    let rem = Math.max(0, offset);
+    for (let i = 0; i < el.childNodes.length; i += 1) {
+      const child = el.childNodes[i];
+      if (child.nodeType === Node.TEXT_NODE) {
+        const len = (child as Text).data.length;
+        if (rem <= len) return [child, rem];
+        rem -= len;
+      } else if (
+        child instanceof HTMLElement &&
+        child.matches(".chip, [data-composer-code-block]")
+      ) {
+        if (rem === 0) return [el, i];
+        if (rem === 1) return [el, i + 1];
+        rem -= 1;
+      }
+    }
+    return [el, el.childNodes.length];
+  }
+  function restoreComposerSelection(
+    snap: ComposerSelectionSnapshot | null | undefined,
+  ) {
+    if (!snap || !el) return;
+    const [anchorNode, anchorOffset] = resolveComposerOffset(snap.anchor);
+    const [focusNode, focusOffset] = resolveComposerOffset(snap.focus);
+    const sel = getSelection();
+    if (sel) {
+      sel.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+      if (sel.rangeCount) {
+        range = sel.getRangeAt(0).cloneRange();
+      }
+    } else {
+      const r = document.createRange();
+      r.setStart(anchorNode, anchorOffset);
+      r.collapse(true);
+      range = r;
+    }
+  }
+  function pushPasteUndo(
+    before: DraftPayload,
+    beforeSelection: ComposerSelectionSnapshot | null = null,
+  ) {
+    const beforeSig = draftSignature(before);
+    const after = snapshotDraftPayload();
+    const afterSig = draftSignature(after);
+    if (beforeSig === afterSig) return;
+    pasteRedoStack = [];
+    pasteUndoStack.push({
+      before,
+      beforeSig,
+      beforeSelection,
+      after,
+      afterSig,
+      afterSelection: captureComposerSelection(),
+    });
     if (pasteUndoStack.length > 25) pasteUndoStack.shift();
   }
   function placeComposerSelection(
@@ -1253,7 +1416,7 @@ export function Composer(p: {
         "aria-label",
         cleaned ? `${cleaned} code block` : "Code block",
       );
-      pasteUndoStack = [];
+      clearPasteUndoHistory();
       save();
     };
     langInput.onpaste = (ev) => {
@@ -1288,7 +1451,7 @@ export function Composer(p: {
 
     ta.oninput = (ev) => {
       ev.stopPropagation();
-      pasteUndoStack = [];
+      clearPasteUndoHistory();
       resize();
       save();
     };
@@ -2043,7 +2206,7 @@ export function Composer(p: {
     createdRecallStashThisWalk = false;
     setStashedForRecall(null);
     resetReverseSearchState();
-    pasteUndoStack = [];
+    clearPasteUndoHistory();
     setSuppressSuggest(false);
     clearSessionReferences(id);
     pastes.clear();
@@ -2216,7 +2379,7 @@ export function Composer(p: {
         historyIdx = -1;
         createdRecallStashThisWalk = false;
         resetReverseSearchState();
-        pasteUndoStack = [];
+        clearPasteUndoHistory();
         setSuppressSuggest(false);
         applyDraftToDom(next, false);
         syncContent();
@@ -2400,7 +2563,7 @@ export function Composer(p: {
       }
       if (!isDraftGenerationActive(gen)) return [];
       if (added) {
-        pasteUndoStack = [];
+        clearPasteUndoHistory();
         save(gen);
       }
       if (errors.length && !opts?.suppressNotice) {
@@ -2418,18 +2581,20 @@ export function Composer(p: {
     surface?.prepare();
     if (shouldFoldPaste(raw)) {
       const before = snapshotDraftPayload();
+      const beforeSelection = captureComposerSelection();
       insert({
         kind: "paste",
         uid: crypto.randomUUID(),
         text: raw,
         lines: countLines(raw),
       });
-      pushPasteUndo(before);
+      pushPasteUndo(before, beforeSelection);
       return;
     }
     const segments = splitMarkdownCodeBlocks(raw);
     if (segments.some((s) => s.kind === "code")) {
       const before = snapshotDraftPayload();
+      const beforeSelection = captureComposerSelection();
       const prevScrollTop = el.scrollTop;
       const hasValidRange =
         !!range &&
@@ -2473,7 +2638,7 @@ export function Composer(p: {
       }
       el.scrollTop = prevScrollTop;
       save();
-      pushPasteUndo(before);
+      pushPasteUndo(before, beforeSelection);
       return;
     }
     const ok = document.execCommand("insertText", false, raw);
@@ -2729,6 +2894,8 @@ export function Composer(p: {
       if (!(e.target instanceof Element) || !el.contains(e.target)) return;
       const target = e.target.closest(".chip");
       if (target === widget) return;
+      const before = snapshotDraftPayload();
+      const beforeSelection = captureComposerSelection();
       if (target) {
         const rect = target.getBoundingClientRect();
         range = document.createRange();
@@ -2744,6 +2911,7 @@ export function Composer(p: {
       range.collapse(true);
       placeComposerSelection(range.startContainer, range.startOffset, false);
       save();
+      pushPasteUndo(before, beforeSelection);
       return;
     }
     placeCaretAtPoint(e.clientX, e.clientY);
@@ -4329,7 +4497,7 @@ export function Composer(p: {
         historyIdx = -1;
         createdRecallStashThisWalk = false;
         resetReverseSearchState();
-        pasteUndoStack = [];
+        clearPasteUndoHistory();
         if (d.kind === "feedback") {
           info("Report submitted");
         }
@@ -4454,7 +4622,7 @@ export function Composer(p: {
       historyIdx = -1;
       createdRecallStashThisWalk = false;
       resetReverseSearchState();
-      pasteUndoStack = [];
+      clearPasteUndoHistory();
       reconcileAcceptedDraft(id, draft, writeDraftStore);
       if (!text.startsWith("/")) {
         window.dispatchEvent(
@@ -5000,7 +5168,7 @@ export function Composer(p: {
                     onClick={() => {
                       const next = images().filter((x) => x !== img);
                       setImages(next);
-                      pasteUndoStack = [];
+                      clearPasteUndoHistory();
                       save();
                       const openIdx = previewImageIndex();
                       if (openIdx !== null) {
@@ -5339,11 +5507,13 @@ export function Composer(p: {
         }
         aria-label="Message session"
         ref={el}
-        onCompositionStart={() => {
+        onCompositionStart={(e) => {
+          if (e.target !== el) return;
           setComposing(true);
           compositionEndedAt = 0;
         }}
-        onCompositionEnd={() => {
+        onCompositionEnd={(e) => {
+          if (e.target !== el) return;
           setComposing(false);
           compositionEndedAt = performance.now();
         }}
@@ -5356,7 +5526,7 @@ export function Composer(p: {
           dismissedCompletion = null;
           setSuppressSuggest(false);
           if (!applyingHistory) {
-            pasteUndoStack = [];
+            clearPasteUndoHistory();
             if (reverseSearchOpen()) resetReverseSearchState();
             historyIdx = -1;
             createdRecallStashThisWalk = false;
@@ -5496,14 +5666,43 @@ export function Composer(p: {
           ) {
             const top = pasteUndoStack[pasteUndoStack.length - 1];
             const currentSig = draftSignature(syncContent());
-            if (currentSig === top.after) {
+            if (currentSig === top.afterSig) {
               e.preventDefault();
               pasteUndoStack.pop();
+              pasteRedoStack.push(top);
+              if (pasteRedoStack.length > 25) pasteRedoStack.shift();
               applyDraftToDom(top.before, false);
+              restoreComposerSelection(top.beforeSelection);
               save();
               return;
             }
-            pasteUndoStack = [];
+            clearPasteUndoHistory();
+          }
+          if (
+            (((e.metaKey || e.ctrlKey) &&
+              e.shiftKey &&
+              !e.altKey &&
+              e.code === "KeyZ") ||
+              (e.ctrlKey &&
+                !e.metaKey &&
+                !e.shiftKey &&
+                !e.altKey &&
+                e.code === "KeyY")) &&
+            pasteRedoStack.length > 0
+          ) {
+            const top = pasteRedoStack[pasteRedoStack.length - 1];
+            const currentSig = draftSignature(syncContent());
+            if (currentSig === top.beforeSig) {
+              e.preventDefault();
+              pasteRedoStack.pop();
+              pasteUndoStack.push(top);
+              if (pasteUndoStack.length > 25) pasteUndoStack.shift();
+              applyDraftToDom(top.after, false);
+              restoreComposerSelection(top.afterSelection);
+              save();
+              return;
+            }
+            pasteRedoStack = [];
           }
           const sugs = suggestions();
           if (e.key === "Escape") {

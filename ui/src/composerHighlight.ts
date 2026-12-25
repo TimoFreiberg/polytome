@@ -74,6 +74,10 @@ function swapRuns(
   function map(node: Node, offset: number): Point {
     const run = replacements.get(node);
     if (!run) return sourcePoint(node, offset);
+    if (run instanceof Text) {
+      const [, mappedOffset] = sourcePoint(node, offset);
+      return [run, Math.min(mappedOffset, run.data.length)];
+    }
     const walker = document.createTreeWalker(run, NodeFilter.SHOW_TEXT);
     for (
       let child = walker.nextNode() as Text | null;

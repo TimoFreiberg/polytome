@@ -110,3 +110,64 @@ it("maps a saved selection through inline syntax and back to the original text",
   expect(saved.endOffset).toBe(12);
   surface.destroy();
 });
+
+it("preserves a full run selection with endpoints on [data-composer-run] across unwrap", () => {
+  const editor = document.createElement("div");
+  document.body.append(editor);
+  const text = document.createTextNode("**bold** `code` @s:test");
+  editor.append(text);
+  const saved = document.createRange();
+  const surface = mountComposerHighlight(editor, false, () => saved);
+  const run = editor.querySelector("[data-composer-run]")!;
+  expect(run).toBeTruthy();
+  expect(run.childNodes.length).toBeGreaterThan(1);
+
+  saved.setStart(run, 0);
+  saved.setEnd(run, run.childNodes.length);
+  const sel = window.getSelection()!;
+  sel.removeAllRanges();
+  sel.addRange(saved.cloneRange());
+
+  surface.prepare();
+  expect(saved.startContainer).toBe(text);
+  expect(saved.endContainer).toBe(text);
+  expect(saved.startOffset).toBe(0);
+  expect(saved.endOffset).toBe(text.data.length);
+  expect(sel.anchorNode).toBe(text);
+  expect(sel.focusNode).toBe(text);
+  expect(sel.anchorOffset).toBe(0);
+  expect(sel.focusOffset).toBe(text.data.length);
+  expect(sel.toString()).toBe(text.data);
+
+  surface.destroy();
+  editor.remove();
+});
+
+it("ignores composition events from nested textareas", async () => {
+  const editor = document.createElement("div");
+  const text = document.createTextNode("**bold**");
+  const codeBlock = document.createElement("div");
+  codeBlock.setAttribute("data-composer-code-block", "true");
+  const ta = document.createElement("textarea");
+  codeBlock.append(ta);
+  editor.append(text, codeBlock);
+  document.body.append(editor);
+
+  const surface = mountComposerHighlight(editor, false, () => undefined);
+  expect(editor.querySelector(".cm-md-strong")).toBeTruthy();
+
+  ta.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+  expect(editor.querySelector(".cm-md-strong")).toBeTruthy();
+
+  // Mutating outer text while a nested textarea is composing still re-highlights.
+  surface.prepare();
+  text.data = "**bold** `code`";
+  await Promise.resolve();
+  expect(editor.querySelector(".cm-md-inline-code")).toBeTruthy();
+
+  ta.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+  expect(editor.querySelector(".cm-md-inline-code")).toBeTruthy();
+
+  surface.destroy();
+  editor.remove();
+});
