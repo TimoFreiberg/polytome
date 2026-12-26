@@ -120,13 +120,14 @@ impl Server {
             .await
             .unwrap(),
         );
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
         let core_for_updater = Arc::clone(&core);
         let updater = updater::RemoteUpdater::new(
             false,
             Arc::new(move |snap| {
                 core_for_updater.emit_update_state_changed(snap);
             }),
-            Arc::new(tokio::sync::Notify::new()),
+            shutdown_tx,
         );
         let sandbox = format!("http://127.0.0.1:{}", core.sandbox_port());
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -840,4 +841,55 @@ fn sanitize_path_rejects_colon_in_canonical_dir() {
     let out = service::sanitize_path_env(&format!("{}:/usr/bin", link.display())).unwrap();
     assert!(!out.contains("evil"));
     assert!(out.contains("/usr/bin"));
+}
+
+#[tokio::test]
+async fn update_triggered_shutdown_exits_after_drain_deadline_with_inflight_http_request() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let in_flight_entered = Arc::new(tokio::sync::Notify::new());
+    let in_flight_signal = Arc::clone(&in_flight_entered);
+    let router = Router::new().route(
+        "/hang",
+        get(move || {
+            let signal = Arc::clone(&in_flight_signal);
+            async move {
+                signal.notify_one();
+                std::future::pending::<&'static str>().await
+            }
+        }),
+    );
+
+    let drain_timeout = Duration::from_millis(120);
+    let server_task = tokio::spawn(async move {
+        serve_with_update_drain(listener, router, shutdown_rx, drain_timeout).await
+    });
+
+    // Hold an HTTP request open indefinitely while update-triggered shutdown fires.
+    let client = Client::builder().no_proxy().build().unwrap();
+    let req_task = tokio::spawn(async move {
+        let _ = client.get(format!("http://{addr}/hang")).send().await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), in_flight_entered.notified())
+        .await
+        .expect("in-flight HTTP request should reach the handler");
+
+    let triggered_at = std::time::Instant::now();
+    shutdown_tx.send_replace(true);
+
+    let server_res = tokio::time::timeout(Duration::from_secs(2), server_task)
+        .await
+        .expect("server must exit promptly once the drain deadline elapses")
+        .expect("server task should not panic");
+    server_res.expect("serve_with_update_drain should exit cleanly for supervised restart");
+
+    assert!(
+        triggered_at.elapsed() >= Duration::from_millis(100),
+        "server should wait for the bounded drain window before aborting in-flight requests"
+    );
+
+    req_task.abort();
 }

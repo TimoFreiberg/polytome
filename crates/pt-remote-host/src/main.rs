@@ -346,6 +346,10 @@ fn app(
                                 Arc::new(move |req_type, res| {
                                     if req_type == "commit_update_install"
                                         && res.get("ok") == Some(&serde_json::Value::Bool(true))
+                                        && res
+                                            .pointer("/data/status")
+                                            .and_then(serde_json::Value::as_str)
+                                            == Some("installing")
                                     {
                                         updater_for_hook.notify_commit_reply_sent();
                                     }
@@ -488,7 +492,9 @@ fn print_pairing_banner(url: &str, show_qr: bool) {
     println!("Pair once within 10 minutes: {url}");
 }
 
-async fn shutdown_signal(restart_notify: Arc<tokio::sync::Notify>) {
+const UPDATE_RESTART_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+async fn os_shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -506,8 +512,53 @@ async fn shutdown_signal(restart_notify: Arc<tokio::sync::Notify>) {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
-        _ = restart_notify.notified() => {},
     }
+}
+
+async fn serve_with_update_drain(
+    listener: TcpListener,
+    router: Router,
+    mut restart_rx: tokio::sync::watch::Receiver<bool>,
+    drain_timeout: Duration,
+) -> Result<()> {
+    let mut restart_for_drain = restart_rx.clone();
+
+    let graceful = async move {
+        let restart = async move {
+            if restart_rx.wait_for(|&v| v).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = os_shutdown_signal() => {},
+            _ = restart => {},
+        }
+    };
+
+    let server = async {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(graceful)
+            .await
+    };
+
+    let drain_deadline = async move {
+        if restart_for_drain.wait_for(|&v| v).await.is_ok() {
+            tokio::time::sleep(drain_timeout).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    tokio::select! {
+        res = server => {
+            res?;
+        }
+        _ = drain_deadline => {
+            // Drop the server future so lingering HTTP/WS connections cannot block
+            // supervised restart indefinitely after a binary swap.
+        }
+    }
+    Ok(())
 }
 
 async fn run_serve(args: Args) -> Result<()> {
@@ -568,22 +619,19 @@ async fn run_serve(args: Args) -> Result<()> {
         );
     }
 
-    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let core_for_updater = Arc::clone(&core);
     let updater = updater::RemoteUpdater::new(
         service_mode,
         Arc::new(move |snap| {
             core_for_updater.emit_update_state_changed(snap);
         }),
-        Arc::clone(&shutdown_notify),
+        shutdown_tx,
     );
     updater.start_background_checks();
 
     let router = app(policy, core, updater, cfg.dist.as_deref());
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal(shutdown_notify))
-        .await?;
-    Ok(())
+    serve_with_update_drain(listener, router, shutdown_rx, UPDATE_RESTART_DRAIN_TIMEOUT).await
 }
 
 fn validate_setup_ports(port: Option<u16>, artifact_port: Option<u16>) -> Result<()> {

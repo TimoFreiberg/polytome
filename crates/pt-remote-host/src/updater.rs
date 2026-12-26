@@ -859,19 +859,32 @@ impl UpdaterStateMachine {
         None
     }
 
-    fn enter_ready_to_install(&mut self) -> Option<UpdateStateSnapshot> {
+    fn set_install_target(&mut self, target_version: String) -> Option<UpdateStateSnapshot> {
+        if !self.install_in_flight || self.snapshot.status != UpdateStatus::Downloading {
+            return None;
+        }
+        if self.snapshot.target_version.as_deref() == Some(target_version.as_str()) {
+            return None;
+        }
+        self.snapshot.target_version = Some(target_version);
+        self.bump_revision();
+        Some(self.snapshot.clone())
+    }
+
+    fn enter_ready_to_install(&mut self, target_version: String) -> Option<UpdateStateSnapshot> {
         if !self.install_in_flight || self.snapshot.status != UpdateStatus::Downloading {
             return None;
         }
         self.ready_to_install = true;
         self.snapshot.status = UpdateStatus::ReadyToInstall;
+        self.snapshot.target_version = Some(target_version);
         self.snapshot.progress_percent = Some(100);
         self.snapshot.error = None;
         self.bump_revision();
         Some(self.snapshot.clone())
     }
 
-    fn begin_commit_install(&mut self) -> Result<Option<UpdateStateSnapshot>, RpcError> {
+    fn begin_commit_install(&mut self) -> Result<UpdateStateSnapshot, RpcError> {
         if !self.is_enabled() {
             return Err(updater_rpc_error(
                 "updater_disabled",
@@ -879,7 +892,10 @@ impl UpdaterStateMachine {
             ));
         }
         if self.snapshot.status == UpdateStatus::Installing {
-            return Ok(None);
+            return Err(updater_rpc_error(
+                "update_install_in_progress",
+                "An update install is already in progress.",
+            ));
         }
         if !self.ready_to_install || self.snapshot.status != UpdateStatus::ReadyToInstall {
             return Err(updater_rpc_error(
@@ -892,10 +908,10 @@ impl UpdaterStateMachine {
         self.snapshot.progress_percent = Some(100);
         self.snapshot.error = None;
         self.bump_revision();
-        Ok(Some(self.snapshot.clone()))
+        Ok(self.snapshot.clone())
     }
 
-    fn abort_ready_install(&mut self) -> Option<UpdateStateSnapshot> {
+    fn abort_ready_install(&mut self, has_pending_update: bool) -> Option<UpdateStateSnapshot> {
         if !self.ready_to_install || self.snapshot.status != UpdateStatus::ReadyToInstall {
             return None;
         }
@@ -903,11 +919,12 @@ impl UpdaterStateMachine {
         self.ready_to_install = false;
         self.last_emitted_percent = None;
         self.last_emitted_bytes = 0;
-        self.snapshot.status = if self.snapshot.target_version.is_some() {
-            UpdateStatus::Available
+        if has_pending_update && self.snapshot.target_version.is_some() {
+            self.snapshot.status = UpdateStatus::Available;
         } else {
-            UpdateStatus::Idle
-        };
+            self.snapshot.status = UpdateStatus::Idle;
+            self.snapshot.target_version = None;
+        }
         self.snapshot.progress_percent = None;
         self.snapshot.downloaded_bytes = None;
         self.snapshot.total_bytes = None;
@@ -972,12 +989,14 @@ impl RemoteUpdater {
     pub fn new(
         service_mode: bool,
         emit_state: Arc<dyn Fn(UpdateStateSnapshot) + Send + Sync>,
-        shutdown_notify: Arc<tokio::sync::Notify>,
+        shutdown_tx: tokio::sync::watch::Sender<bool>,
     ) -> Arc<Self> {
         Self::with_config(
             UpdaterConfig::from_runtime(service_mode),
             emit_state,
-            Arc::new(move || shutdown_notify.notify_one()),
+            Arc::new(move || {
+                let _ = shutdown_tx.send_replace(true);
+            }),
         )
     }
 
@@ -1283,7 +1302,7 @@ impl RemoteUpdater {
         let (pending, exe_path) = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             guard.staged_binary = None;
-            (guard.pending_update.take(), guard.machine.exe_path())
+            (guard.pending_update.clone(), guard.machine.exe_path())
         };
 
         let Some(exe_path) = exe_path else {
@@ -1304,6 +1323,7 @@ impl RemoteUpdater {
                 Ok(None) => {
                     let snap = {
                         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.pending_update = None;
                         guard.machine.cancel_install_no_update()
                     };
                     (self.emit_state)(snap);
@@ -1319,6 +1339,15 @@ impl RemoteUpdater {
                 }
             },
         };
+
+        let target_snap = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.pending_update = Some(pending.clone());
+            guard.machine.set_install_target(pending.version.clone())
+        };
+        if let Some(snap) = target_snap {
+            (self.emit_state)(snap);
+        }
 
         let archive_bytes = match self.download_archive(&pending).await {
             Ok(bytes) => bytes,
@@ -1348,6 +1377,7 @@ impl RemoteUpdater {
         {
             let snap = {
                 let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                guard.pending_update = None;
                 guard.machine.fail_install(format!("{err:#}"))
             };
             (self.emit_state)(snap);
@@ -1402,8 +1432,9 @@ impl RemoteUpdater {
 
         let ready_snap = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            let snap = guard.machine.enter_ready_to_install();
+            let snap = guard.machine.enter_ready_to_install(pending.version.clone());
             if snap.is_some() {
+                guard.pending_update = Some(pending);
                 guard.staged_binary = Some(StagedBinary {
                     binary_bytes,
                     exe_path,
@@ -1421,7 +1452,7 @@ impl RemoteUpdater {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if guard.machine.snapshot().status != UpdateStatus::ReadyToInstall {
                 let _ = guard.machine.begin_commit_install()?;
-                return Ok(guard.machine.snapshot());
+                unreachable!("begin_commit_install must error when status is not ReadyToInstall");
             }
             if guard.staged_binary.is_none() {
                 let err_snap = guard
@@ -1431,9 +1462,7 @@ impl RemoteUpdater {
                 (self.emit_state)(err_snap.clone());
                 return Ok(err_snap);
             }
-            let Some(snap) = guard.machine.begin_commit_install()? else {
-                return Ok(guard.machine.snapshot());
-            };
+            let snap = guard.machine.begin_commit_install()?;
             let staged = guard.staged_binary.take().expect("checked above");
             (snap, staged)
         };
@@ -1456,6 +1485,7 @@ impl RemoteUpdater {
 
         {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.pending_update = None;
             guard.restart_armed = true;
         }
         // Bounded fallback in case the client disconnects before the bridge flushes the reply.
@@ -1480,7 +1510,8 @@ impl RemoteUpdater {
                     "Updates are disabled in this build.",
                 ));
             }
-            let snap = guard.machine.abort_ready_install();
+            let has_pending = guard.pending_update.is_some();
+            let snap = guard.machine.abort_ready_install(has_pending);
             if snap.is_some() {
                 guard.staged_binary = None;
             }
@@ -1819,6 +1850,336 @@ mod tests {
 
         // Restart must not fire before the commit reply is flushed to the bridge socket.
         assert!(!restarted.load(Ordering::SeqCst));
+        updater.notify_commit_reply_sent();
+        assert!(restarted.load(Ordering::SeqCst));
+
+        server_task.abort();
+    }
+
+    async fn wait_for_status(updater: &RemoteUpdater, expected: UpdateStatus) -> UpdateStateSnapshot {
+        for _ in 0..100 {
+            let snap = updater.get_state();
+            if snap.status == expected {
+                return snap;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!(
+            "timed out waiting for status {:?}; current state={:?}",
+            expected,
+            updater.get_state()
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_retains_manifest_and_recheck_updates_target_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe_path = tmp.path().join("pt-remote-host");
+        fs::write(&exe_path, b"old-binary-v0.1.0").unwrap();
+
+        let (ms_kp, ms_key_id, ms_pub_b64) = make_test_minisign_keypair();
+        let mldsa_sk = SigningKey::<MlDsa65>::generate();
+        let mldsa_pub_b64 = BASE64.encode(mldsa_sk.verifying_key().encode());
+
+        let bin_a = b"signed-binary-v0.2.0";
+        let archive_a = build_tar_gz(&[("pt-remote-host", tar::EntryType::Regular, bin_a, None)]);
+        let ms_sig_a = sign_test_minisign(
+            &ms_kp,
+            ms_key_id,
+            &archive_a,
+            "timestamp:1700000001\tversion:0.2.0",
+        );
+        let mldsa_sig_a = sign_test_mldsa(&mldsa_sk, "0.2.0", &archive_a);
+
+        let bin_b = b"signed-binary-v0.3.0";
+        let archive_b = build_tar_gz(&[("pt-remote-host", tar::EntryType::Regular, bin_b, None)]);
+        let ms_sig_b = sign_test_minisign(
+            &ms_kp,
+            ms_key_id,
+            &archive_b,
+            "timestamp:1700000002\tversion:0.3.0",
+        );
+        let mldsa_sig_b = sign_test_mldsa(&mldsa_sk, "0.3.0", &archive_b);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target = current_platform_target().unwrap().to_string();
+
+        let manifest_a = json!({
+            "version": "0.2.0",
+            "platforms": {
+                target.clone(): {
+                    "url": format!("http://{addr}/release-0.2.0.tar.gz"),
+                    "signature": ms_sig_a,
+                    "ml_dsa_65_signature": mldsa_sig_a,
+                }
+            }
+        })
+        .to_string();
+        let manifest_b = json!({
+            "version": "0.3.0",
+            "platforms": {
+                target.clone(): {
+                    "url": format!("http://{addr}/release-0.3.0.tar.gz"),
+                    "signature": ms_sig_b,
+                    "ml_dsa_65_signature": mldsa_sig_b,
+                }
+            }
+        })
+        .to_string();
+
+        let active_manifest = Arc::new(Mutex::new(manifest_a));
+        let manifest_for_route = Arc::clone(&active_manifest);
+        let archive_a_clone = archive_a.clone();
+        let archive_b_clone = archive_b.clone();
+        let router = Router::new()
+            .route(
+                "/remote-host-latest.json",
+                get(move || {
+                    let body = manifest_for_route.lock().unwrap().clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                "/release-0.2.0.tar.gz",
+                get(move || {
+                    let bytes = archive_a_clone.clone();
+                    async move { bytes }
+                }),
+            )
+            .route(
+                "/release-0.3.0.tar.gz",
+                get(move || {
+                    let bytes = archive_b_clone.clone();
+                    async move { bytes }
+                }),
+            );
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let updater = RemoteUpdater::with_config(
+            UpdaterConfig {
+                current_version: "0.1.0".to_string(),
+                commit_sha: Some("abc1234".to_string()),
+                availability: Ok(exe_path.clone()),
+                endpoint: format!("http://{addr}/remote-host-latest.json"),
+                target: Some(target),
+                minisign_pubkey_b64: ms_pub_b64,
+                mldsa65_pubkey_b64: mldsa_pub_b64,
+            },
+            Arc::new(|_| {}),
+            Arc::new(|| {}),
+        );
+
+        // 1. Check A -> download -> abort
+        updater.check_for_update().unwrap();
+        let avail_a = wait_for_status(&updater, UpdateStatus::Available).await;
+        assert_eq!(avail_a.target_version.as_deref(), Some("0.2.0"));
+
+        updater.install_update().unwrap();
+        let ready_a = wait_for_status(&updater, UpdateStatus::ReadyToInstall).await;
+        assert_eq!(ready_a.target_version.as_deref(), Some("0.2.0"));
+
+        let aborted = updater.abort_update_install(Some("user_cancelled".into())).unwrap();
+        assert_eq!(aborted.status, UpdateStatus::Available);
+        assert_eq!(aborted.target_version.as_deref(), Some("0.2.0"));
+
+        // 2. Upstream now publishes manifest B (0.3.0), but retrying without re-checking
+        // must re-stage the retained manifest A matching the advertised target_version.
+        *active_manifest.lock().unwrap() = manifest_b;
+
+        updater.install_update().unwrap();
+        let ready_retry = wait_for_status(&updater, UpdateStatus::ReadyToInstall).await;
+        assert_eq!(ready_retry.target_version.as_deref(), Some("0.2.0"));
+
+        // 3. Aborting and explicitly re-checking picks up B (0.3.0) and updates target_version.
+        let aborted_again = updater.abort_update_install(None).unwrap();
+        assert_eq!(aborted_again.status, UpdateStatus::Available);
+
+        updater.check_for_update().unwrap();
+        let avail_b = wait_for_status(&updater, UpdateStatus::Available).await;
+        assert_eq!(avail_b.target_version.as_deref(), Some("0.3.0"));
+
+        updater.install_update().unwrap();
+        let ready_b = wait_for_status(&updater, UpdateStatus::ReadyToInstall).await;
+        assert_eq!(ready_b.target_version.as_deref(), Some("0.3.0"));
+
+        updater.commit_update_install().unwrap();
+        assert_eq!(fs::read(&exe_path).unwrap(), bin_b);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_install_without_prior_check_populates_target_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe_path = tmp.path().join("pt-remote-host");
+        fs::write(&exe_path, b"old-binary-v0.1.0").unwrap();
+
+        let (ms_kp, ms_key_id, ms_pub_b64) = make_test_minisign_keypair();
+        let mldsa_sk = SigningKey::<MlDsa65>::generate();
+        let mldsa_pub_b64 = BASE64.encode(mldsa_sk.verifying_key().encode());
+
+        let new_binary = b"direct-install-binary-v0.2.0";
+        let archive = build_tar_gz(&[("pt-remote-host", tar::EntryType::Regular, new_binary, None)]);
+        let ms_sig = sign_test_minisign(
+            &ms_kp,
+            ms_key_id,
+            &archive,
+            "timestamp:1700000003\tversion:0.2.0",
+        );
+        let mldsa_sig = sign_test_mldsa(&mldsa_sk, "0.2.0", &archive);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target = current_platform_target().unwrap().to_string();
+        let manifest = json!({
+            "version": "0.2.0",
+            "platforms": {
+                target.clone(): {
+                    "url": format!("http://{addr}/pt-remote-host-{target}.tar.gz"),
+                    "signature": ms_sig,
+                    "ml_dsa_65_signature": mldsa_sig,
+                }
+            }
+        })
+        .to_string();
+
+        let archive_clone = archive.clone();
+        let router = Router::new()
+            .route(
+                "/remote-host-latest.json",
+                get(move || {
+                    let body = manifest.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                &format!("/pt-remote-host-{target}.tar.gz"),
+                get(move || {
+                    let bytes = archive_clone.clone();
+                    async move { bytes }
+                }),
+            );
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let updater = RemoteUpdater::with_config(
+            UpdaterConfig {
+                current_version: "0.1.0".to_string(),
+                commit_sha: Some("abc1234".to_string()),
+                availability: Ok(exe_path),
+                endpoint: format!("http://{addr}/remote-host-latest.json"),
+                target: Some(target),
+                minisign_pubkey_b64: ms_pub_b64,
+                mldsa65_pubkey_b64: mldsa_pub_b64,
+            },
+            Arc::new(|_| {}),
+            Arc::new(|| {}),
+        );
+
+        assert_eq!(updater.get_state().status, UpdateStatus::Idle);
+        assert_eq!(updater.get_state().target_version, None);
+
+        updater.install_update().unwrap();
+        let ready = wait_for_status(&updater, UpdateStatus::ReadyToInstall).await;
+        assert_eq!(ready.target_version.as_deref(), Some("0.2.0"));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn duplicate_commit_while_installing_errors_and_cannot_consume_restart_hook() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe_path = tmp.path().join("pt-remote-host");
+        fs::write(&exe_path, b"old-binary-v0.1.0").unwrap();
+
+        let (ms_kp, ms_key_id, ms_pub_b64) = make_test_minisign_keypair();
+        let mldsa_sk = SigningKey::<MlDsa65>::generate();
+        let mldsa_pub_b64 = BASE64.encode(mldsa_sk.verifying_key().encode());
+
+        let new_binary = b"signed-binary-v0.2.0";
+        let archive = build_tar_gz(&[("pt-remote-host", tar::EntryType::Regular, new_binary, None)]);
+        let ms_sig = sign_test_minisign(
+            &ms_kp,
+            ms_key_id,
+            &archive,
+            "timestamp:1700000004\tversion:0.2.0",
+        );
+        let mldsa_sig = sign_test_mldsa(&mldsa_sk, "0.2.0", &archive);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target = current_platform_target().unwrap().to_string();
+        let manifest = json!({
+            "version": "0.2.0",
+            "platforms": {
+                target.clone(): {
+                    "url": format!("http://{addr}/pt-remote-host-{target}.tar.gz"),
+                    "signature": ms_sig,
+                    "ml_dsa_65_signature": mldsa_sig,
+                }
+            }
+        })
+        .to_string();
+
+        let archive_clone = archive.clone();
+        let router = Router::new()
+            .route(
+                "/remote-host-latest.json",
+                get(move || {
+                    let body = manifest.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                &format!("/pt-remote-host-{target}.tar.gz"),
+                get(move || {
+                    let bytes = archive_clone.clone();
+                    async move { bytes }
+                }),
+            );
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let restarted = Arc::new(AtomicBool::new(false));
+        let restarted_flag = Arc::clone(&restarted);
+        let updater = RemoteUpdater::with_config(
+            UpdaterConfig {
+                current_version: "0.1.0".to_string(),
+                commit_sha: Some("abc1234".to_string()),
+                availability: Ok(exe_path),
+                endpoint: format!("http://{addr}/remote-host-latest.json"),
+                target: Some(target),
+                minisign_pubkey_b64: ms_pub_b64,
+                mldsa65_pubkey_b64: mldsa_pub_b64,
+            },
+            Arc::new(|_| {}),
+            Arc::new(move || {
+                restarted_flag.store(true, Ordering::SeqCst);
+            }),
+        );
+
+        updater.install_update().unwrap();
+        wait_for_status(&updater, UpdateStatus::ReadyToInstall).await;
+
+        // First commit performs the swap and arms restart, waiting for reply flush.
+        let first = updater.commit_update_install().unwrap();
+        assert_eq!(first.status, UpdateStatus::Installing);
+        assert!(!restarted.load(Ordering::SeqCst));
+
+        // Duplicate commit while Installing must fail with an explicit in-progress error
+        // so a second socket receives ok=false and cannot trigger the restart hook early.
+        let dup_err = updater
+            .commit_update_install()
+            .expect_err("duplicate commit while Installing must return an error");
+        assert_eq!(dup_err.code, "update_install_in_progress");
+        assert!(!restarted.load(Ordering::SeqCst));
+
+        // Only when the initiating request's reply is flushed does restart fire.
         updater.notify_commit_reply_sent();
         assert!(restarted.load(Ordering::SeqCst));
 
