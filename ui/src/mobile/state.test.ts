@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import type { PendingInterrogative, SessionSummary } from "../bridge-contract";
+import { describe, expect, it, vi } from "vitest";
+import type { PendingInterrogative, SessionSummary, UpdateStateSnapshot } from "../bridge-contract";
 import type { Session } from "../model";
 import {
   answerSummary,
@@ -8,10 +8,14 @@ import {
   buildAnswersResponse,
   clearSendError,
   combineFailedPromptText,
+  createHostUpdateController,
   draftAnswersText,
   editedFiles,
   editedLabel,
   filterCounts,
+  formatHostVersion,
+  hostBuildKey,
+  hostUpdateView,
   isAnswered,
   isAtLiveEdge,
   isPermissiveMode,
@@ -36,6 +40,7 @@ import {
   serializeUi,
   setSendError,
   shortAgo,
+  shouldApplyHostUpdate,
   splitContext,
   swipeReduce,
   todoSummary,
@@ -436,5 +441,219 @@ describe("send errors", () => {
     // Explicit user dismiss (no attemptId) always clears the error.
     expect(clearSendError(raced, "local:s1")).toEqual({});
     expect(clearSendError({}, "missing")).toEqual({});
+  });
+});
+
+describe("host updates", () => {
+  const snap = (
+    status: UpdateStateSnapshot["status"],
+    extra: Partial<UpdateStateSnapshot> = {},
+  ): UpdateStateSnapshot => ({
+    state_revision: 1,
+    current_version: "0.1.0",
+    commit_sha: "abc1234deadbeef",
+    status,
+    ...extra,
+  });
+
+  it("bootstraps get_update_state and respects state_revision ordering on update_state_changed", async () => {
+    const observed: (UpdateStateSnapshot | null)[] = [];
+    const call = vi.fn(async () => snap("idle", { state_revision: 2 }));
+    const ctrl = createHostUpdateController({
+      call,
+      isConnected: () => true,
+      onStateChange: (s) => observed.push(s),
+    });
+
+    await ctrl.bootstrap();
+    expect(call).toHaveBeenCalledWith({ type: "get_update_state" });
+    expect(ctrl.getInitialHostBuild()).toBe("0.1.0:abc1234deadbeef");
+    expect(ctrl.getState()?.status).toBe("idle");
+
+    // Stale or duplicate revision is ignored.
+    ctrl.handleBridgeEvent({
+      type: "update_state_changed",
+      state: snap("available", { state_revision: 1, target_version: "0.2.0" }),
+    });
+    ctrl.handleBridgeEvent({
+      type: "update_state_changed",
+      state: snap("available", { state_revision: 2, target_version: "0.2.0" }),
+    });
+    expect(ctrl.getState()?.status).toBe("idle");
+
+    // Higher revision is applied live.
+    ctrl.handleBridgeEvent({
+      type: "update_state_changed",
+      state: snap("available", { state_revision: 3, target_version: "0.2.0" }),
+    });
+    expect(ctrl.getState()?.status).toBe("available");
+    expect(ctrl.getState()?.target_version).toBe("0.2.0");
+    expect(observed).toHaveLength(2);
+
+    // A build change resets revision ordering cleanly.
+    expect(
+      shouldApplyHostUpdate(
+        snap("installing", { state_revision: 9 }),
+        snap("idle", { state_revision: 1, current_version: "0.2.0", commit_sha: "fed9876" }),
+      ),
+    ).toBe(true);
+    expect(hostBuildKey(snap("idle", { commit_sha: null }))).toBe("0.1.0:");
+  });
+
+  it("invokes check_for_update and install_update and guards disconnected or busy states", async () => {
+    let connected = false;
+    const call = vi.fn(async (req: { type: string }) => {
+      if (req.type === "get_update_state") return snap("idle", { state_revision: 1 });
+      if (req.type === "check_for_update") {
+        return snap("available", { state_revision: 2, target_version: "0.2.0" });
+      }
+      if (req.type === "install_update") {
+        return snap("downloading", { state_revision: 3, target_version: "0.2.0", progress_percent: 15 });
+      }
+      if (req.type === "commit_update_install") {
+        return snap("installing", { state_revision: 5, target_version: "0.2.0" });
+      }
+      throw new Error("unexpected");
+    });
+
+    const beforeReload = vi.fn();
+    const ctrl = createHostUpdateController({
+      call,
+      isConnected: () => connected,
+      beforeReload,
+    });
+
+    await ctrl.bootstrap();
+
+    // Disconnected guard blocks both check and install.
+    await ctrl.checkForHostUpdate();
+    await ctrl.installHostUpdate();
+    expect(call).toHaveBeenCalledTimes(1);
+
+    // Connected check transitions to available.
+    connected = true;
+    await ctrl.checkForHostUpdate();
+    expect(call).toHaveBeenLastCalledWith({ type: "check_for_update" });
+    expect(ctrl.getState()?.status).toBe("available");
+
+    // Connected install transitions to downloading and flushes UI state first.
+    await ctrl.installHostUpdate();
+    expect(call).toHaveBeenLastCalledWith({ type: "install_update" });
+    expect(beforeReload).toHaveBeenCalledTimes(1);
+    expect(ctrl.getState()?.status).toBe("downloading");
+
+    // Already downloading/installing blocks duplicate install or check calls.
+    await ctrl.installHostUpdate();
+    await ctrl.checkForHostUpdate();
+    expect(call).toHaveBeenCalledTimes(3);
+
+    // Transitioning to ready_to_install after initiating install commits the install.
+    ctrl.handleBridgeEvent({
+      type: "update_state_changed",
+      state: snap("ready_to_install", { state_revision: 4, target_version: "0.2.0" }),
+    });
+    await Promise.resolve();
+    expect(call).toHaveBeenLastCalledWith({ type: "commit_update_install" });
+    expect(ctrl.getState()?.status).toBe("installing");
+  });
+
+  it("triggers a single clean reload when host version or commit_sha changes on reconnect", async () => {
+    let hostSnap = snap("idle", { state_revision: 1, current_version: "0.1.0", commit_sha: "aaa1111" });
+    const call = vi.fn(async () => hostSnap);
+    const beforeReload = vi.fn();
+    const reloadPage = vi.fn();
+
+    const ctrl = createHostUpdateController({
+      call,
+      isConnected: () => true,
+      beforeReload,
+      reloadPage,
+    });
+
+    await ctrl.bootstrap();
+    expect(reloadPage).not.toHaveBeenCalled();
+
+    // Same version & commit_sha on reconnect does NOT reload.
+    await ctrl.onReconnected();
+    expect(reloadPage).not.toHaveBeenCalled();
+
+    // Different commit_sha (or version) on reconnect flushes state and triggers reload once.
+    hostSnap = snap("idle", { state_revision: 1, current_version: "0.1.0", commit_sha: "bbb2222" });
+    await ctrl.onReconnected();
+    expect(beforeReload).toHaveBeenCalledTimes(1);
+    expect(reloadPage).toHaveBeenCalledTimes(1);
+
+    // Subsequent reconnect doesn't double-reload.
+    await ctrl.onReconnected();
+    expect(reloadPage).toHaveBeenCalledTimes(1);
+  });
+
+  it("tolerates remote_forbidden gracefully on older hosts", async () => {
+    const errors: (string | null)[] = [];
+    const call = vi.fn(async () => {
+      throw { code: "remote_forbidden", message: "updater disabled over remote bridge" };
+    });
+
+    const ctrl = createHostUpdateController({
+      call,
+      isConnected: () => true,
+      onError: (e) => errors.push(e),
+    });
+
+    await expect(ctrl.bootstrap()).resolves.toBeNull();
+    expect(ctrl.getState()).toBeNull();
+    expect(ctrl.getInitialHostBuild()).toBeNull();
+    await expect(ctrl.onReconnected()).resolves.toBeNull();
+    expect(ctrl.getState()).toBeNull();
+    expect(errors).toEqual([]);
+  });
+
+  it("formats version labels and derives status-appropriate host update views", () => {
+    expect(formatHostVersion({ current_version: "0.1.0", commit_sha: "abc123456789" })).toBe(
+      "v0.1.0 (abc1234)",
+    );
+    expect(formatHostVersion({ current_version: "v0.1.0", commit_sha: null })).toBe("v0.1.0");
+
+    expect(hostUpdateView(snap("idle"))).toEqual({
+      version: "v0.1.0 (abc1234)",
+      action: { kind: "check", label: "Check for updates", disabled: false },
+      error: "",
+    });
+    expect(hostUpdateView(snap("checking")).action).toEqual({
+      kind: "status",
+      label: "Checking…",
+      disabled: true,
+    });
+    expect(hostUpdateView(snap("available", { target_version: "0.2.0" })).action).toEqual({
+      kind: "install",
+      label: "Update to v0.2.0",
+      disabled: false,
+      tone: "primary",
+    });
+    expect(hostUpdateView(snap("downloading", { progress_percent: 42 })).action).toEqual({
+      kind: "status",
+      label: "Downloading 42%…",
+      disabled: true,
+    });
+    expect(hostUpdateView(snap("ready_to_install")).action).toEqual({
+      kind: "status",
+      label: "Restarting host…",
+      disabled: true,
+    });
+    expect(hostUpdateView(snap("installing")).action).toEqual({
+      kind: "status",
+      label: "Installing…",
+      disabled: true,
+    });
+    expect(hostUpdateView(snap("error", { error: "Signature mismatch" }))).toEqual({
+      version: "v0.1.0 (abc1234)",
+      action: { kind: "check", label: "Check for updates", disabled: false },
+      error: "Signature mismatch",
+    });
+    expect(hostUpdateView(snap("disabled", { disabled_reason: "dev build" }))).toEqual({
+      version: "v0.1.0 (abc1234)",
+      action: null,
+      error: "",
+    });
   });
 });

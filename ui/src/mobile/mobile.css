@@ -270,6 +270,16 @@ body {
   align-items: center;
   justify-content: center;
 }
+.icon-btn .update-dot {
+  position: absolute;
+  top: 8px;
+  right: 7px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--bg);
+}
 
 /* Filter chips */
 .filter-strip {
@@ -1688,6 +1698,65 @@ body {
 .kv-v {
   font-family: var(--mono);
   word-break: break-all;
+}
+
+.host-update {
+  border-top: 1px solid var(--divider);
+  padding-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.host-update-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.host-update-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.host-update-label {
+  font-size: 12px;
+  color: var(--dim);
+}
+.host-update-version {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.host-update-btn {
+  flex: none;
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--box);
+  color: var(--fg);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.host-update-btn.primary {
+  background: var(--accent);
+  color: #0c1720;
+  border-color: transparent;
+}
+.host-update-btn:disabled {
+  opacity: 0.45;
+}
+.host-update-error {
+  font-size: 12px;
+  color: var(--error);
+  line-height: 1.35;
+  word-break: break-word;
 }
 
 .seg {

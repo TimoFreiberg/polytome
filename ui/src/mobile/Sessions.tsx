@@ -112,11 +112,18 @@ export function SessionsScreen(p: { filter: Filter; setFilter: (f: Filter) => vo
           <button
             type="button"
             class="icon-btn"
-            aria-label="Remote host"
+            aria-label={
+              m.updateState()?.status === "available"
+                ? "Remote host (update available)"
+                : "Remote host"
+            }
             data-host-info
             onClick={() => m.openSheet({ type: "host-info" })}
           >
             ⋯
+            <Show when={m.updateState()?.status === "available"}>
+              <span class="update-dot" data-update-dot aria-hidden="true" />
+            </Show>
           </button>
         </div>
       </div>

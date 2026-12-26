@@ -1,8 +1,8 @@
 import { createContext, useContext } from "solid-js";
-import type { SessionSummary } from "../bridge-contract";
+import type { SessionSummary, UpdateStateSnapshot } from "../bridge-contract";
 import type { Live } from "../live";
 import type { Session } from "../model";
-import type { RowInfo, Screen, SheetState } from "./state";
+import type { HostUpdateBusy, RowInfo, Screen, SheetState } from "./state";
 
 export interface HistoryEntry {
   id: string;
@@ -51,6 +51,11 @@ export interface MobileCtx {
   wrappedCode: Set<string>;
   expandedActivity: () => ReadonlySet<string>;
   toggleActivity: (turnId: string) => void;
+  updateState: () => UpdateStateSnapshot | null;
+  updateBusy: () => HostUpdateBusy;
+  updateError: () => string | null;
+  checkForHostUpdate: () => Promise<UpdateStateSnapshot | null>;
+  installHostUpdate: () => Promise<UpdateStateSnapshot | null>;
 }
 
 export const Ctx = createContext<MobileCtx>();

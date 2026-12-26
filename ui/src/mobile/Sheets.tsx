@@ -19,6 +19,7 @@ import {
   PERMISSION_MODES,
   archiveRiskText,
   fmtDuration,
+  hostUpdateView,
   permissionDetails,
   requestRace,
   type OverviewTab,
@@ -972,6 +973,44 @@ function HostInfo() {
           )}
         </For>
       </div>
+      <Show when={m.updateState()}>
+        {(snap) => {
+          const view = () => hostUpdateView(snap(), m.updateBusy(), m.updateError());
+          return (
+            <div class="host-update" data-host-update data-update-status={snap().status}>
+              <div class="host-update-head">
+                <div class="host-update-meta">
+                  <div class="host-update-label">Host software</div>
+                  <div class="host-update-version" data-host-version>
+                    {view().version}
+                  </div>
+                </div>
+                <Show when={view().action}>
+                  {(action) => (
+                    <button
+                      type="button"
+                      class={"host-update-btn" + (action().tone === "primary" ? " primary" : "")}
+                      data-host-update-action={action().kind}
+                      disabled={m.offline() || action().disabled}
+                      onClick={() => {
+                        if (action().kind === "install") void m.installHostUpdate();
+                        else if (action().kind === "check") void m.checkForHostUpdate();
+                      }}
+                    >
+                      {action().label}
+                    </button>
+                  )}
+                </Show>
+              </div>
+              <Show when={view().error}>
+                <div class="host-update-error" role="alert" data-host-update-error>
+                  {view().error}
+                </div>
+              </Show>
+            </div>
+          );
+        }}
+      </Show>
     </Sheet>
   );
 }

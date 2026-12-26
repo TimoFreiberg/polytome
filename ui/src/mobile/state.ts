@@ -2,13 +2,16 @@
 // tested in state.test.ts; components stay thin wrappers around it.
 import type {
   AskUserQuestionItemWire,
+  BridgeEvent,
   DeterministicActivityGroup,
   JobSummary,
   PendingInterrogative,
   SessionSummary,
   TodoEntry,
   TranscriptItem,
+  UpdateStateSnapshot,
 } from "../bridge-contract";
+import { formatError, formatErrorDetails } from "../formatError";
 import type { Session } from "../model";
 
 // ─── Sessions list ──────────────────────────────────────────────────────────
@@ -782,4 +785,319 @@ export function transferSendError(errors: SendErrors, fromId: string, toId: stri
   const existing = next[toId];
   if (!existing || entry.attemptId > existing.attemptId) next[toId] = entry;
   return next;
+}
+
+// ─── Host updates ───────────────────────────────────────────────────────────
+
+export type HostUpdateBusy = "checking" | "installing" | null;
+
+export interface HostUpdateRpc {
+  (
+    req:
+      | { type: "get_update_state" }
+      | { type: "check_for_update" }
+      | { type: "install_update" }
+      | { type: "commit_update_install" },
+  ): Promise<UpdateStateSnapshot>;
+}
+
+export interface HostUpdateControllerDeps {
+  call: HostUpdateRpc;
+  isConnected: () => boolean;
+  onStateChange?: (state: UpdateStateSnapshot | null) => void;
+  onBusyChange?: (busy: HostUpdateBusy) => void;
+  onError?: (message: string | null) => void;
+  beforeReload?: () => void;
+  reloadPage?: () => void;
+}
+
+export interface HostUpdateController {
+  getState: () => UpdateStateSnapshot | null;
+  getInitialHostBuild: () => string | null;
+  bootstrap: () => Promise<UpdateStateSnapshot | null>;
+  onReconnected: () => Promise<UpdateStateSnapshot | null>;
+  handleBridgeEvent: (event: BridgeEvent) => void;
+  handleUpdateSnapshot: (snap: UpdateStateSnapshot | null | undefined) => void;
+  checkForHostUpdate: () => Promise<UpdateStateSnapshot | null>;
+  installHostUpdate: () => Promise<UpdateStateSnapshot | null>;
+}
+
+export function hostBuildKey(
+  snap: Pick<UpdateStateSnapshot, "current_version" | "commit_sha">,
+): string {
+  return `${snap.current_version}:${snap.commit_sha ?? ""}`;
+}
+
+export function formatHostVersion(
+  snap: Pick<UpdateStateSnapshot, "current_version" | "commit_sha">,
+): string {
+  const raw = snap.current_version.trim();
+  const ver = raw ? (raw.startsWith("v") ? raw : `v${raw}`) : "";
+  const sha = snap.commit_sha?.trim().slice(0, 7) ?? "";
+  if (ver && sha) return `${ver} (${sha})`;
+  return ver || sha;
+}
+
+export function shouldApplyHostUpdate(
+  current: UpdateStateSnapshot | null,
+  next: UpdateStateSnapshot,
+): boolean {
+  if (!current) return true;
+  // A host restart onto a different build resets state_revision.
+  if (hostBuildKey(current) !== hostBuildKey(next)) return true;
+  const curRev = current.state_revision;
+  const nextRev = next.state_revision;
+  const hasCur = typeof curRev === "number" && Number.isFinite(curRev) && curRev > 0;
+  const hasNext = typeof nextRev === "number" && Number.isFinite(nextRev) && nextRev > 0;
+  if (hasCur && hasNext) return nextRev > curRev;
+  if (hasCur && !hasNext) return false;
+  return true;
+}
+
+export function isRemoteForbiddenError(err: unknown): boolean {
+  if (err && typeof err === "object" && (err as { code?: unknown }).code === "remote_forbidden") {
+    return true;
+  }
+  return formatErrorDetails(err, "").code === "remote_forbidden";
+}
+
+export function createHostUpdateController(
+  deps: HostUpdateControllerDeps,
+): HostUpdateController {
+  let state: UpdateStateSnapshot | null = null;
+  let initialHostBuild: string | null = null;
+  let busy: HostUpdateBusy = null;
+  let initiatedInstall = false;
+  let lastCommittedRevision: number | null = null;
+  let reloading = false;
+
+  const setBusy = (next: HostUpdateBusy) => {
+    if (busy === next) return;
+    busy = next;
+    deps.onBusyChange?.(busy);
+  };
+
+  const setState = (next: UpdateStateSnapshot | null) => {
+    state = next;
+    deps.onStateChange?.(state);
+  };
+
+  const applySnapshot = (
+    snap: UpdateStateSnapshot | null | undefined,
+    fromReconnect: boolean,
+  ): boolean => {
+    if (!snap || typeof snap.status !== "string") return false;
+    const build = hostBuildKey(snap);
+    if (initialHostBuild === null) {
+      initialHostBuild = build;
+    } else if (fromReconnect && build !== initialHostBuild) {
+      setState(snap);
+      if (!reloading) {
+        reloading = true;
+        deps.beforeReload?.();
+        const reload =
+          deps.reloadPage ??
+          (() => {
+            if (typeof window !== "undefined") window.location.reload();
+          });
+        reload();
+      }
+      return true;
+    }
+    if (!shouldApplyHostUpdate(state, snap)) return false;
+    setState(snap);
+    if (snap.status !== "error") {
+      deps.onError?.(null);
+    } else {
+      initiatedInstall = false;
+    }
+    if (snap.status === "ready_to_install" && initiatedInstall) {
+      const rev =
+        typeof snap.state_revision === "number" && snap.state_revision > 0
+          ? snap.state_revision
+          : -1;
+      if (lastCommittedRevision !== rev && deps.isConnected()) {
+        lastCommittedRevision = rev;
+        deps.beforeReload?.();
+        void deps
+          .call({ type: "commit_update_install" })
+          .then((committed) => {
+            applySnapshot(committed, false);
+          })
+          .catch(() => {});
+      }
+    }
+    return true;
+  };
+
+  const fetchState = async (fromReconnect: boolean): Promise<UpdateStateSnapshot | null> => {
+    try {
+      const snap = await deps.call({ type: "get_update_state" });
+      applySnapshot(snap, fromReconnect);
+      return state;
+    } catch (err) {
+      if (isRemoteForbiddenError(err)) {
+        setState(null);
+      }
+      return state;
+    }
+  };
+
+  return {
+    getState: () => state,
+    getInitialHostBuild: () => initialHostBuild,
+    bootstrap: () => fetchState(false),
+    onReconnected: () => fetchState(true),
+    handleBridgeEvent: (event) => {
+      if (event.type === "update_state_changed") {
+        applySnapshot(event.state, false);
+      }
+    },
+    handleUpdateSnapshot: (snap) => {
+      applySnapshot(snap, false);
+    },
+    checkForHostUpdate: async () => {
+      if (!deps.isConnected() || busy !== null) return state;
+      const st = state?.status;
+      if (
+        st === "checking" ||
+        st === "downloading" ||
+        st === "ready_to_install" ||
+        st === "installing" ||
+        st === "disabled"
+      ) {
+        return state;
+      }
+      setBusy("checking");
+      deps.onError?.(null);
+      try {
+        const snap = await deps.call({ type: "check_for_update" });
+        applySnapshot(snap, false);
+        return state;
+      } catch (err) {
+        if (isRemoteForbiddenError(err)) {
+          setState(null);
+          deps.onError?.(null);
+        } else {
+          deps.onError?.(formatError(err, "Couldn't check for updates."));
+        }
+        return state;
+      } finally {
+        setBusy(null);
+      }
+    },
+    installHostUpdate: async () => {
+      if (!deps.isConnected() || busy === "installing") return state;
+      const st = state?.status;
+      if (
+        st === "downloading" ||
+        st === "installing" ||
+        st === "disabled" ||
+        st === "checking"
+      ) {
+        return state;
+      }
+      setBusy("installing");
+      initiatedInstall = true;
+      deps.onError?.(null);
+      deps.beforeReload?.();
+      try {
+        const snap = await deps.call(
+          st === "ready_to_install"
+            ? { type: "commit_update_install" }
+            : { type: "install_update" },
+        );
+        applySnapshot(snap, false);
+        return state;
+      } catch (err) {
+        initiatedInstall = false;
+        if (isRemoteForbiddenError(err)) {
+          setState(null);
+          deps.onError?.(null);
+        } else {
+          deps.onError?.(formatError(err, "Update failed."));
+        }
+        return state;
+      } finally {
+        setBusy(null);
+      }
+    },
+  };
+}
+
+export interface HostUpdateActionView {
+  kind: "check" | "install" | "status";
+  label: string;
+  disabled: boolean;
+  tone?: "primary";
+}
+
+export interface HostUpdateView {
+  version: string;
+  action: HostUpdateActionView | null;
+  error: string;
+}
+
+export function hostUpdateView(
+  snap: UpdateStateSnapshot,
+  busy: HostUpdateBusy = null,
+  localError: string | null = null,
+): HostUpdateView {
+  const version = formatHostVersion(snap);
+  if (snap.status === "disabled") {
+    return { version, action: null, error: "" };
+  }
+  if (busy === "installing" || snap.status === "installing") {
+    return {
+      version,
+      action: { kind: "status", label: "Installing…", disabled: true },
+      error: "",
+    };
+  }
+  if (snap.status === "ready_to_install") {
+    return {
+      version,
+      action: { kind: "status", label: "Restarting host…", disabled: true },
+      error: "",
+    };
+  }
+  if (snap.status === "downloading") {
+    const pct = snap.progress_percent;
+    const label =
+      typeof pct === "number" && Number.isFinite(pct)
+        ? `Downloading ${Math.round(pct)}%…`
+        : "Downloading…";
+    return {
+      version,
+      action: { kind: "status", label, disabled: true },
+      error: "",
+    };
+  }
+  if (busy === "checking" || snap.status === "checking") {
+    return {
+      version,
+      action: { kind: "status", label: "Checking…", disabled: true },
+      error: "",
+    };
+  }
+  if (snap.status === "available") {
+    const target = snap.target_version?.trim();
+    const targetLabel = target
+      ? `Update to ${target.startsWith("v") ? target : `v${target}`}`
+      : "Install update";
+    return {
+      version,
+      action: { kind: "install", label: targetLabel, disabled: false, tone: "primary" },
+      error: localError ?? "",
+    };
+  }
+  const error =
+    snap.status === "error"
+      ? (snap.error?.trim() || localError?.trim() || "Update check failed.")
+      : (localError?.trim() ?? "");
+  return {
+    version,
+    action: { kind: "check", label: "Check for updates", disabled: false },
+    error,
+  };
 }

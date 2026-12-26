@@ -14,6 +14,7 @@ import {
 } from "solid-js";
 import { createStore } from "solid-js/store";
 import { connectionState } from "../transport";
+import type { UpdateStateSnapshot } from "../bridge-contract";
 import type { Live } from "../live";
 import {
   dismissFailedPromptDraft,
@@ -29,6 +30,7 @@ import {
   UI_STORAGE_KEY,
   clearSendError as clearSendErrorState,
   combineFailedPromptText,
+  createHostUpdateController,
   draftPartsText,
   openThread,
   parseUi,
@@ -42,6 +44,7 @@ import {
   setSendError as setSendErrorState,
   transferSendError,
   type Filter,
+  type HostUpdateBusy,
   type RowInfo,
   type Screen,
   type SendErrors,
@@ -93,6 +96,11 @@ export function MobileApp(p: { client: Live }) {
   const [justResolved, setJustResolved] = createSignal<string | null>(null);
   const [expanded, setExpanded] = createSignal<ReadonlySet<string>>(new Set());
   const [swipeDx, setSwipeDx] = createSignal<number | null>(null);
+  const [updateState, setUpdateState] = createSignal<UpdateStateSnapshot | null>(
+    client.updateState?.() ?? null,
+  );
+  const [updateBusy, setUpdateBusy] = createSignal<HostUpdateBusy>(null);
+  const [updateError, setUpdateError] = createSignal<string | null>(null);
   const wrappedCode = new Set<string>();
   let appEl!: HTMLDivElement;
   let returnFocusEl: HTMLElement | null = null;
@@ -228,6 +236,31 @@ export function MobileApp(p: { client: Live }) {
     window.removeEventListener("pagehide", flush);
   });
 
+  const hostUpdate = createHostUpdateController({
+    call: (req) => client.call(req),
+    isConnected: () => !offline(),
+    onStateChange: setUpdateState,
+    onBusyChange: setUpdateBusy,
+    onError: setUpdateError,
+    beforeReload: flush,
+  });
+
+  createEffect(() => {
+    const snap = client.updateState?.();
+    if (snap) hostUpdate.handleUpdateSnapshot(snap);
+  });
+
+  createEffect(
+    on(
+      () => connectionState().status,
+      (status, prev) => {
+        if (status === "connected" && prev !== undefined && prev !== "connected") {
+          void hostUpdate.onReconnected();
+        }
+      },
+    ),
+  );
+
   client.onDraftPromoted?.((draftId, realId) => {
     promotedIds.set(draftId, realId);
     setStack((s) => replaceThreadId(s, draftId, realId));
@@ -347,11 +380,19 @@ export function MobileApp(p: { client: Live }) {
         else n.add(turnId);
         return n;
       }),
+    updateState,
+    updateBusy,
+    updateError,
+    checkForHostUpdate: () => hostUpdate.checkForHostUpdate(),
+    installHostUpdate: () => hostUpdate.installHostUpdate(),
   };
 
   onMount(() => {
     const dispose = installViewport(appEl);
     onCleanup(dispose);
+    if (!hostUpdate.getInitialHostBuild()) {
+      void hostUpdate.bootstrap();
+    }
   });
 
   const keys = createMemo(() => stack().map(screenKey));
