@@ -1,54 +1,91 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     process::Command,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TailscaleIdentity {
     pub dns_name: String,
-    pub login_name: String,
+    pub login_name: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct ServeInspection {
-    /// Map of HTTPS port -> map of mount path -> proxy target (if HTTP proxy).
-    pub https_ports: BTreeMap<u16, BTreeMap<String, Option<String>>>,
+    /// All ports present in TCP config -> whether the entry is strictly `{"HTTPS": true}`.
+    pub tcp_https_only: BTreeMap<u16, bool>,
+    /// Map of (host, port) -> map of mount path -> proxy target (None for non-proxy handlers).
+    pub web_handlers: BTreeMap<(String, u16), BTreeMap<String, Option<String>>>,
+    /// Map of (host, port) -> AllowFunnel flag.
+    pub allow_funnel: BTreeMap<(String, u16), bool>,
 }
 
 impl ServeInspection {
-    /// Returns true if `port` has no handlers configured in Tailscale Serve.
-    pub fn is_free(&self, port: u16) -> bool {
-        !self.https_ports.contains_key(&port)
+    fn all_ports(&self) -> BTreeSet<u16> {
+        let mut ports: BTreeSet<u16> = self.tcp_https_only.keys().copied().collect();
+        for &(_, port) in self.web_handlers.keys() {
+            ports.insert(port);
+        }
+        for &(_, port) in self.allow_funnel.keys() {
+            ports.insert(port);
+        }
+        ports
     }
 
-    /// Returns true if `port` is either free OR already exclusively proxies `/` to `expected_target`.
-    pub fn is_available_for(&self, port: u16, expected_target: &str) -> bool {
-        match self.https_ports.get(&port) {
-            None => true,
-            Some(handlers) => {
-                handlers.len() == 1
-                    && handlers
-                        .get("/")
-                        .and_then(|t| t.as_deref())
-                        .is_some_and(|t| t.trim_end_matches('/') == expected_target.trim_end_matches('/'))
+    /// Returns true if `port` has no TCP, Web, or Funnel entries in Tailscale Serve.
+    pub fn is_free(&self, port: u16) -> bool {
+        !self.all_ports().contains(&port)
+    }
+
+    pub fn is_funnel_enabled(&self, port: u16) -> bool {
+        self.allow_funnel
+            .iter()
+            .any(|(&(_, p), &enabled)| p == port && enabled)
+    }
+
+    /// Returns true iff `port` is non-Funnel, HTTPS-only, has no handlers on other hostnames,
+    /// and exclusively proxies `/` on `dns_name` to `expected_target`.
+    pub fn is_exclusively_owned(&self, dns_name: &str, port: u16, expected_target: &str) -> bool {
+        if self.is_funnel_enabled(port) {
+            return false;
+        }
+        if let Some(&https_only) = self.tcp_https_only.get(&port) {
+            if !https_only {
+                return false;
             }
         }
+        // Reject if any other hostname has handlers on this port.
+        let matching_hosts: Vec<_> = self
+            .web_handlers
+            .iter()
+            .filter(|(( _, p), _)| *p == port)
+            .collect();
+        if matching_hosts.len() != 1 {
+            return false;
+        }
+        let ((host, _), handlers) = matching_hosts[0];
+        if !host.eq_ignore_ascii_case(dns_name) {
+            return false;
+        }
+        handlers.len() == 1
+            && handlers
+                .get("/")
+                .and_then(|t| t.as_deref())
+                .is_some_and(|t| {
+                    t.trim_end_matches('/') == expected_target.trim_end_matches('/')
+                })
     }
 
-    /// Finds an already-configured port exclusively proxying `/` to `expected_target`.
-    pub fn existing_port_for(&self, expected_target: &str) -> Option<u16> {
-        self.https_ports.iter().find_map(|(&port, handlers)| {
-            (handlers.len() == 1
-                && handlers
-                    .get("/")
-                    .and_then(|t| t.as_deref())
-                    .is_some_and(|t| {
-                        t.trim_end_matches('/') == expected_target.trim_end_matches('/')
-                    }))
-            .then_some(port)
-        })
+    /// Returns other HTTPS ports on the same MagicDNS hostname not in `ignored_ports`.
+    pub fn other_ports_on_host(&self, dns_name: &str, ignored_ports: &[u16]) -> Vec<u16> {
+        let mut ports = BTreeSet::new();
+        for (host, port) in self.web_handlers.keys() {
+            if host.eq_ignore_ascii_case(dns_name) && !ignored_ports.contains(port) {
+                ports.insert(*port);
+            }
+        }
+        ports.into_iter().collect()
     }
 }
 
@@ -94,17 +131,17 @@ pub fn parse_status_json(raw: &str) -> Result<TailscaleIdentity> {
         .users
         .get(&self_node.user_id.to_string())
         .map(|u| u.login_name.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            anyhow!(
-                "Could not determine Tailscale login name for UserID {}; pass --allow-tailscale-user",
-                self_node.user_id
-            )
-        })?;
+        .filter(|s| !s.is_empty());
     Ok(TailscaleIdentity {
         dns_name,
         login_name,
     })
+}
+
+fn split_host_port(host_port: &str) -> Option<(String, u16)> {
+    let (host, port_str) = host_port.rsplit_once(':')?;
+    let port = port_str.parse::<u16>().ok()?;
+    Some((host.trim_end_matches('.').to_string(), port))
 }
 
 pub fn parse_serve_status_json(raw: &str) -> Result<ServeInspection> {
@@ -114,6 +151,8 @@ pub fn parse_serve_status_json(raw: &str) -> Result<ServeInspection> {
         tcp: HashMap<String, serde_json::Value>,
         #[serde(rename = "Web", default)]
         web: HashMap<String, WebConfig>,
+        #[serde(rename = "AllowFunnel", default)]
+        allow_funnel: HashMap<String, bool>,
     }
     #[derive(Deserialize, Default)]
     struct WebConfig {
@@ -134,47 +173,65 @@ pub fn parse_serve_status_json(raw: &str) -> Result<ServeInspection> {
         serde_json::from_str(trimmed).context("Failed to parse `tailscale serve status --json`")?;
     let mut inspection = ServeInspection::default();
 
-    for port_str in cfg.tcp.keys() {
+    for (port_str, val) in cfg.tcp {
         if let Ok(port) = port_str.parse::<u16>() {
-            inspection.https_ports.entry(port).or_default();
+            let is_https_only = val.as_object().is_some_and(|obj| {
+                obj.len() == 1 && obj.get("HTTPS").and_then(|v| v.as_bool()) == Some(true)
+            });
+            inspection.tcp_https_only.insert(port, is_https_only);
         }
     }
     for (host_port, web) in cfg.web {
-        let Some((_, port_str)) = host_port.rsplit_once(':') else {
+        let Some((host, port)) = split_host_port(&host_port) else {
             continue;
         };
-        let Ok(port) = port_str.parse::<u16>() else {
-            continue;
-        };
-        let entry = inspection.https_ports.entry(port).or_default();
+        let entry = inspection.web_handlers.entry((host, port)).or_default();
         for (mount, handler) in web.handlers {
             entry.insert(mount, handler.proxy);
+        }
+    }
+    for (host_port, enabled) in cfg.allow_funnel {
+        if let Some((host, port)) = split_host_port(&host_port) {
+            inspection.allow_funnel.insert((host, port), enabled);
         }
     }
     Ok(inspection)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn pick_https_ports(
     inspection: &ServeInspection,
+    dns_name: &str,
     app_local_port: u16,
     artifact_local_port: u16,
     preferred_app: Option<u16>,
     preferred_artifact: Option<u16>,
+    prev_app_https: Option<u16>,
+    prev_artifact_https: Option<u16>,
 ) -> Result<(u16, u16)> {
     let app_target = format!("http://127.0.0.1:{app_local_port}");
     let art_target = format!("http://127.0.0.1:{artifact_local_port}");
 
+    let can_use = |port: u16, prev_owned: Option<u16>, target: &str| -> bool {
+        if inspection.is_funnel_enabled(port) {
+            return false;
+        }
+        inspection.is_free(port)
+            || (prev_owned == Some(port)
+                && inspection.is_exclusively_owned(dns_name, port, target))
+    };
+
     let app_port = match preferred_app {
         Some(p) => {
-            if !inspection.is_available_for(p, &app_target) {
+            if !can_use(p, prev_app_https, &app_target) {
                 bail!(
-                    "Tailscale Serve HTTPS port {p} is already in use by another service; pick a different --https-port"
+                    "Tailscale Serve HTTPS port {p} is already in use or Funnel-enabled; pick a different --https-port"
                 );
             }
             p
         }
-        None => inspection
-            .existing_port_for(&app_target)
+        None => prev_app_https
+            .filter(|&p| can_use(p, prev_app_https, &app_target))
             .or_else(|| (8443..=8543).find(|&p| inspection.is_free(p)))
             .ok_or_else(|| anyhow!("No free Tailscale Serve HTTPS port found in 8443..=8543"))?,
     };
@@ -184,19 +241,16 @@ pub fn pick_https_ports(
             if p == app_port {
                 bail!("--artifact-https-port ({p}) must differ from --https-port ({app_port})");
             }
-            if !inspection.is_available_for(p, &art_target) {
+            if !can_use(p, prev_artifact_https, &art_target) {
                 bail!(
-                    "Tailscale Serve HTTPS port {p} is already in use by another service; pick a different --artifact-https-port"
+                    "Tailscale Serve HTTPS port {p} is already in use or Funnel-enabled; pick a different --artifact-https-port"
                 );
             }
             p
         }
-        None => inspection
-            .existing_port_for(&art_target)
-            .filter(|&p| p != app_port)
-            .or_else(|| {
-                (8444..=8544).find(|&p| p != app_port && inspection.is_free(p))
-            })
+        None => prev_artifact_https
+            .filter(|&p| p != app_port && can_use(p, prev_artifact_https, &art_target))
+            .or_else(|| (8444..=8544).find(|&p| p != app_port && inspection.is_free(p)))
             .ok_or_else(|| {
                 anyhow!("No free Tailscale Serve artifact HTTPS port found in 8444..=8544")
             })?,
@@ -267,44 +321,86 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_tailscale_status_and_strips_trailing_dot() {
+    fn parses_tailscale_status_with_optional_login() {
         let raw = r#"{
             "Self": {"DNSName": "mac.tail123.ts.net.", "UserID": 42},
             "User": {"42": {"LoginName": "alice@example.com"}}
         }"#;
         let id = parse_status_json(raw).unwrap();
         assert_eq!(id.dns_name, "mac.tail123.ts.net");
-        assert_eq!(id.login_name, "alice@example.com");
+        assert_eq!(id.login_name.as_deref(), Some("alice@example.com"));
+
+        let no_user = r#"{"Self": {"DNSName": "mac.tail123.ts.net.", "UserID": 99}}"#;
+        let id2 = parse_status_json(no_user).unwrap();
+        assert_eq!(id2.dns_name, "mac.tail123.ts.net");
+        assert_eq!(id2.login_name, None);
     }
 
     #[test]
-    fn avoids_clobbering_foreign_serve_ports_and_reuses_own_ports() {
+    fn enforces_exclusive_ownership_and_rejects_funnel_or_foreign_routes() {
         let raw = r#"{
-            "TCP": {"443": {"HTTPS": true}, "8443": {"HTTPS": true}},
+            "TCP": {
+                "443": {"HTTPS": true},
+                "8443": {"HTTPS": true},
+                "8444": {"HTTPS": true}
+            },
             "Web": {
                 "mac.tail123.ts.net:443": {
                     "Handlers": {"/kellercomm": {"Proxy": "http://127.0.0.1:18080"}}
                 },
                 "mac.tail123.ts.net:8443": {
-                    "Handlers": {"/": {"Proxy": "http://127.0.0.1:9999"}}
+                    "Handlers": {"/": {"Proxy": "http://127.0.0.1:8787"}}
+                },
+                "mac.tail123.ts.net:8444": {
+                    "Handlers": {"/": {"Proxy": "http://127.0.0.1:8788"}}
                 }
+            },
+            "AllowFunnel": {
+                "mac.tail123.ts.net:8444": true
             }
         }"#;
         let insp = parse_serve_status_json(raw).unwrap();
-        assert!(!insp.is_free(443));
-        assert!(!insp.is_free(8443));
-        assert!(insp.is_available_for(8443, "http://127.0.0.1:9999"));
-        assert!(!insp.is_available_for(8443, "http://127.0.0.1:8787"));
+        assert!(insp.is_exclusively_owned("mac.tail123.ts.net", 8443, "http://127.0.0.1:8787"));
+        assert!(!insp.is_exclusively_owned("other.tail123.ts.net", 8443, "http://127.0.0.1:8787"));
+        // Funnel-enabled port is NEVER owned or reusable
+        assert!(!insp.is_exclusively_owned("mac.tail123.ts.net", 8444, "http://127.0.0.1:8788"));
+        assert!(insp.is_funnel_enabled(8444));
+        assert_eq!(
+            insp.other_ports_on_host("mac.tail123.ts.net", &[8443, 8444]),
+            vec![443]
+        );
 
-        // Auto-pick skips occupied 8443 and picks 8444 + 8445
-        let (app, art) = pick_https_ports(&insp, 8787, 8788, None, None).unwrap();
-        assert_eq!((app, art), (8444, 8445));
+        // Without prior ownership tracking, 8443 is NOT adopted even though target matches
+        let (app, art) =
+            pick_https_ports(&insp, "mac.tail123.ts.net", 8787, 8788, None, None, None, None)
+                .unwrap();
+        assert_eq!((app, art), (8445, 8446));
 
-        // Explicit occupied port fails
-        assert!(pick_https_ports(&insp, 8787, 8788, Some(443), None).is_err());
+        // With prior ownership tracking, 8443 IS reused idempotently, while Funnel 8444 is skipped
+        let (app2, art2) = pick_https_ports(
+            &insp,
+            "mac.tail123.ts.net",
+            8787,
+            8788,
+            None,
+            None,
+            Some(8443),
+            Some(8444),
+        )
+        .unwrap();
+        assert_eq!((app2, art2), (8443, 8445));
 
-        // Idempotent reuse when port already points to our local port
-        let (app2, art2) = pick_https_ports(&insp, 9999, 8788, None, None).unwrap();
-        assert_eq!((app2, art2), (8443, 8444));
+        // Explicit Funnel port is rejected
+        assert!(pick_https_ports(
+            &insp,
+            "mac.tail123.ts.net",
+            8787,
+            8788,
+            None,
+            Some(8444),
+            None,
+            Some(8444),
+        )
+        .is_err());
     }
 }

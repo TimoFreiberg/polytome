@@ -53,6 +53,8 @@ Map the two HTTPS origins with **Tailscale Serve only** to
 Keep the original Host and Origin headers. Both endpoints trust Serve to
 replace the Tailscale-User-Login header. Local processes can forge that
 header, so protect the pairing link, logs, control socket, and state directory.
+Use dedicated origins and avoid unrelated services on other ports of the same
+hostname because browsers share cookies across ports (RFC 6265).
 
 ## Pairing and revocation
 

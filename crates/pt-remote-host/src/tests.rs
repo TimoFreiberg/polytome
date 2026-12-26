@@ -40,7 +40,7 @@ fn rejects_insecure_or_ambiguous_origins() {
         ART,
     ] {
         cfg.public_origin = bad.into();
-        assert!(Policy::new(&cfg).is_err(), "{bad}");
+        assert!(Policy::new(&cfg, true).is_err(), "{bad}");
     }
 }
 
@@ -80,7 +80,8 @@ type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 impl Server {
     async fn start(root: &Path) -> Self {
         let cfg = resolved(root);
-        let (policy, token) = Policy::new(&cfg).unwrap();
+        let (policy, token) = Policy::new(&cfg, true).unwrap();
+        let token = token.unwrap();
         let dist = cfg.dist.as_ref().unwrap();
         fs::create_dir_all(dist).unwrap();
         fs::write(dist.join("index.html"), "desktop").unwrap();
@@ -539,7 +540,8 @@ async fn control_socket_mints_pairing_and_reports_status() {
     let state = tmp.path().join("remote");
     fs::create_dir_all(&state).unwrap();
     let cfg = resolved(tmp.path());
-    let (policy, _initial_token) = Policy::new(&cfg).unwrap();
+    let (policy, initial_token) = Policy::new(&cfg, false).unwrap();
+    assert!(initial_token.is_none());
     let _guard = control::start_server(
         &state,
         Arc::new(control::ControlTarget {
@@ -553,7 +555,11 @@ async fn control_socket_mints_pairing_and_reports_status() {
     )
     .unwrap();
 
-    let status_before = control::request_status(&state).await.unwrap();
+    let control::StatusQuery::Running(status_before) =
+        control::query_status(&state).await.unwrap()
+    else {
+        panic!("expected running status");
+    };
     assert_eq!(status_before.public_origin, ORIGIN);
     assert_eq!(status_before.artifact_origin, ART);
     assert_eq!(status_before.paired_devices, 0);
@@ -567,7 +573,11 @@ async fn control_socket_mints_pairing_and_reports_status() {
     assert!(policy.devices.valid(token));
 
     policy.devices.pair(token, &policy.scope).await.unwrap();
-    let status_after = control::request_status(&state).await.unwrap();
+    let control::StatusQuery::Running(status_after) =
+        control::query_status(&state).await.unwrap()
+    else {
+        panic!("expected running status");
+    };
     assert_eq!(status_after.paired_devices, 1);
 }
 
@@ -602,6 +612,7 @@ fn saved_config_loads_and_cli_flags_override() {
         dist: None,
         helper_dir: None,
         no_qr: true,
+        service: true,
     })
     .unwrap();
     assert_eq!(resolved_cfg.port, 9200);
@@ -610,4 +621,67 @@ fn saved_config_loads_and_cli_flags_override() {
     assert_eq!(resolved_cfg.artifact_origin, ART);
     assert_eq!(resolved_cfg.allow_tailscale_user, USER);
     assert_eq!(resolved_cfg.dist, Some(dist));
+}
+
+#[test]
+fn purge_refuses_unmarked_dir_and_preserves_unknown_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let foreign = tmp.path().join("foreign");
+    fs::create_dir_all(&foreign).unwrap();
+    fs::write(foreign.join("notes.txt"), "keep me").unwrap();
+
+    // Missing config.json ownership marker -> refuses to purge
+    assert!(config::purge_owned_state(&foreign).is_err());
+    assert!(foreign.join("notes.txt").exists());
+
+    // Valid owned dir with an extra unrelated file -> removes owned files only
+    let owned = tmp.path().join("owned");
+    let cfg = config::HostConfig {
+        public_origin: ORIGIN.into(),
+        artifact_origin: ART.into(),
+        allow_tailscale_user: USER.into(),
+        port: 8787,
+        artifact_port: 8788,
+        https_port: Some(8443),
+        artifact_https_port: Some(8444),
+        dist: None,
+        helper_dir: None,
+    };
+    config::save_config(&owned, &cfg).unwrap();
+    fs::create_dir_all(owned.join("devices")).unwrap();
+    fs::write(owned.join("devices/dev1"), "").unwrap();
+    fs::write(owned.join("extra-user-file.txt"), "preserve").unwrap();
+
+    config::purge_owned_state(&owned).unwrap();
+    assert!(!owned.join("config.json").exists());
+    assert!(!owned.join("devices").exists());
+    assert!(owned.join("extra-user-file.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn instance_lock_and_symlink_state_dir_guards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("remote");
+    let canon = config::ensure_validated_private_dir(&state, None).unwrap();
+
+    // Exclusive instance lock prevents a second instance from taking over control.sock
+    let lock1 = config::InstanceLock::acquire(&canon).unwrap();
+    assert!(config::InstanceLock::acquire(&canon).is_err());
+    drop(lock1);
+    assert!(config::InstanceLock::acquire(&canon).is_ok());
+
+    // Symlinked state_dir is rejected before any read or chmod
+    let link = tmp.path().join("symlink-state");
+    std::os::unix::fs::symlink(&canon, &link).unwrap();
+    assert!(config::validate_existing_state_dir(&link, None).is_err());
+    assert!(config::ensure_validated_private_dir(&link, None).is_err());
+}
+
+#[test]
+fn setup_rejects_invalid_loopback_ports() {
+    assert!(validate_setup_ports(0, 8788).is_err());
+    assert!(validate_setup_ports(8787, 0).is_err());
+    assert!(validate_setup_ports(8787, 8787).is_err());
+    assert!(validate_setup_ports(8787, 8788).is_ok());
 }

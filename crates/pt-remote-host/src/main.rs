@@ -10,7 +10,7 @@ mod tailscale;
 #[cfg(test)]
 mod tests;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use axum::{
     extract::{Query, Request, State, WebSocketUpgrade},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
@@ -74,17 +74,17 @@ struct PairArgs {
 struct UninstallArgs {
     #[arg(long)]
     state_dir: Option<PathBuf>,
-    /// Also delete state directory (including paired devices and config.json)
+    /// Also delete owned files in the state directory (requires config.json marker)
     #[arg(long)]
     purge: bool,
 }
 
 #[derive(Parser)]
 struct SetupArgs {
-    /// Loopback port for the main app listener
+    /// Loopback port for the main app listener (must be non-zero and distinct from --artifact-port)
     #[arg(long, default_value_t = 8787)]
     port: u16,
-    /// Loopback port for the isolated artifact listener
+    /// Loopback port for the isolated artifact listener (must be non-zero and distinct from --port)
     #[arg(long, default_value_t = 8788)]
     artifact_port: u16,
     /// Tailscale Serve HTTPS port for the main app (auto-picks a free port >= 8443 if omitted)
@@ -104,7 +104,7 @@ struct SetupArgs {
     dist: Option<PathBuf>,
     #[arg(long)]
     helper_dir: Option<PathBuf>,
-    /// Skip installing/starting the launchd or systemd user service
+    /// Save config only; skip installing the user service and publishing Tailscale Serve routes
     #[arg(long)]
     no_service: bool,
     /// Do not print a terminal QR code
@@ -133,6 +133,9 @@ struct Args {
     /// Do not print a terminal QR code on startup
     #[arg(long)]
     no_qr: bool,
+    /// Service mode: do not mint or log a startup pairing token (use `pt-remote-host pair` instead)
+    #[arg(long)]
+    service: bool,
 }
 
 #[derive(Clone)]
@@ -176,31 +179,35 @@ fn validate_origin(origin: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_login(login: &str) -> Result<()> {
+    ensure!(
+        !login.is_empty() && login.bytes().all(|b| b.is_ascii_graphic() && b != b','),
+        "Invalid Tailscale login: {login:?}"
+    );
+    Ok(())
+}
+
 fn exact(h: &HeaderMap, key: &str, value: &str) -> bool {
     let mut values = h.get_all(key).iter();
     values.next().is_some_and(|v| v == value) && values.next().is_none()
 }
 
 impl Policy {
-    fn new(cfg: &ResolvedConfig) -> Result<(Arc<Self>, String)> {
+    fn new(cfg: &ResolvedConfig, mint_initial: bool) -> Result<(Arc<Self>, Option<String>)> {
         validate_origin(&cfg.public_origin)?;
         validate_origin(&cfg.artifact_origin)?;
         ensure!(
             cfg.public_origin != cfg.artifact_origin,
             "Artifacts require a separate origin"
         );
-        let login = &cfg.allow_tailscale_user;
-        ensure!(
-            !login.is_empty() && login.bytes().all(|b| b.is_ascii_graphic() && b != b','),
-            "Invalid login"
-        );
-        let (devices, token) = auth::Devices::new(cfg.state_dir.join("devices"))?;
+        validate_login(&cfg.allow_tailscale_user)?;
+        let (devices, token) = auth::Devices::new(cfg.state_dir.join("devices"), mint_initial)?;
         Ok((
             Arc::new(Self {
                 public: cfg.public_origin.clone(),
                 artifact: cfg.artifact_origin.clone(),
-                login: login.clone(),
-                scope: format!("{}\0{}", cfg.public_origin, login),
+                login: cfg.allow_tailscale_user.clone(),
+                scope: format!("{}\0{}", cfg.public_origin, cfg.allow_tailscale_user),
                 devices: Arc::new(devices),
             }),
             token,
@@ -358,30 +365,11 @@ async fn import_hosts(desktop: &Path, state: &Path) -> Result<()> {
     Ok(())
 }
 
-fn validate_state_dir(state_dir: &Path, dist: Option<&Path>) -> Result<PathBuf> {
-    let desktop = pt_core::default_state_dir();
-    config::ensure_private_dir(state_dir)?;
-    let state = state_dir.canonicalize()?;
-    ensure!(
-        state != desktop && desktop.canonicalize().ok().as_ref() != Some(&state),
-        "Use a private remote state directory (distinct from desktop state)"
-    );
-    if let Some(d) = dist {
-        if let Ok(canon_dist) = d.canonicalize() {
-            ensure!(
-                !state.starts_with(&canon_dist),
-                "State directory cannot be inside the UI dist directory"
-            );
-        }
-    }
-    Ok(state)
-}
-
 fn resolve_dist(explicit: Option<PathBuf>) -> Result<Option<PathBuf>> {
     if let Some(dir) = explicit {
         ensure!(
-            dir.join("index.html").is_file(),
-            "UI dist directory {} is missing index.html (run `cd ui && npm run build`)",
+            assets::resolve_confined_file(&dir, "index.html").is_some(),
+            "UI dist directory {} is missing a safe index.html (run `cd ui && npm run build`)",
             dir.display()
         );
         return Ok(Some(dir));
@@ -390,7 +378,7 @@ fn resolve_dist(explicit: Option<PathBuf>) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     let fallback = PathBuf::from("ui/dist");
-    if fallback.join("index.html").is_file() {
+    if assets::resolve_confined_file(&fallback, "index.html").is_some() {
         return Ok(Some(fallback));
     }
     bail!("Build ui/dist first (`cd ui && npm run build`) or pass --dist <path>")
@@ -398,7 +386,11 @@ fn resolve_dist(explicit: Option<PathBuf>) -> Result<Option<PathBuf>> {
 
 fn resolve_serve_config(args: Args) -> Result<ResolvedConfig> {
     let state_dir = args.state_dir.unwrap_or_else(config::default_state_dir);
-    let saved = config::load_config(&state_dir)?;
+    // Validate state_dir BEFORE reading any files from it.
+    let saved = match config::validate_existing_state_dir(&state_dir, args.dist.as_deref())? {
+        Some(canon) => config::load_config(&canon)?,
+        None => None,
+    };
 
     let port = args
         .port
@@ -408,6 +400,12 @@ fn resolve_serve_config(args: Args) -> Result<ResolvedConfig> {
         .artifact_port
         .or_else(|| saved.as_ref().map(|c| c.artifact_port))
         .unwrap_or(8788);
+    if port != 0 && artifact_port != 0 {
+        ensure!(
+            port != artifact_port,
+            "--port ({port}) and --artifact-port ({artifact_port}) must differ"
+        );
+    }
 
     let mut public_origin = args
         .public_origin
@@ -428,7 +426,9 @@ fn resolve_serve_config(args: Args) -> Result<ResolvedConfig> {
             artifact_origin = Some(tailscale::origin_for(&id.dns_name, 8444));
         }
         if allow_tailscale_user.is_none() {
-            allow_tailscale_user = Some(id.login_name);
+            allow_tailscale_user = Some(id.login_name.ok_or_else(|| {
+                anyhow!("Could not determine Tailscale login name; pass --allow-tailscale-user")
+            })?);
         }
     }
 
@@ -481,11 +481,14 @@ async fn shutdown_signal() {
 
 async fn run_serve(args: Args) -> Result<()> {
     let no_qr = args.no_qr;
+    let service_mode = args.service;
     let mut cfg = resolve_serve_config(args)?;
-    let state = validate_state_dir(&cfg.state_dir, cfg.dist.as_deref())?;
+    let state = config::ensure_validated_private_dir(&cfg.state_dir, cfg.dist.as_deref())?;
     cfg.state_dir = state.clone();
 
-    let (policy, token) = Policy::new(&cfg)?;
+    let _instance_lock = config::InstanceLock::acquire(&state)?;
+
+    let (policy, token) = Policy::new(&cfg, !service_mode)?;
     let listener = TcpListener::bind(("127.0.0.1", cfg.port)).await?;
     let bound_port = listener.local_addr()?.port();
 
@@ -524,8 +527,15 @@ async fn run_serve(args: Args) -> Result<()> {
         "App 127.0.0.1:{bound_port} ({}) | artifacts 127.0.0.1:{bound_artifact_port} ({}) | UI {ui_source}",
         policy.public, policy.artifact
     );
-    let pair_url = format!("{}/pair?token={token}", policy.public);
-    print_pairing_banner(&pair_url, !no_qr);
+    if let Some(tok) = token {
+        let pair_url = format!("{}/pair?token={tok}", policy.public);
+        print_pairing_banner(&pair_url, !no_qr);
+    } else {
+        println!(
+            "Service mode active; run `pt-remote-host pair --state-dir {}` to pair a device.",
+            state.display()
+        );
+    }
 
     let router = app(policy, core, cfg.dist.as_deref());
     axum::serve(listener, router)
@@ -534,37 +544,110 @@ async fn run_serve(args: Args) -> Result<()> {
     Ok(())
 }
 
+fn validate_setup_ports(port: u16, artifact_port: u16) -> Result<()> {
+    ensure!(
+        port != 0 && artifact_port != 0,
+        "--port and --artifact-port must be non-zero in setup"
+    );
+    ensure!(
+        port != artifact_port,
+        "--port ({port}) and --artifact-port ({artifact_port}) must differ"
+    );
+    Ok(())
+}
+
+async fn check_loopback_ports_free(port: u16, artifact_port: u16) -> Result<()> {
+    let l1 = TcpListener::bind(("127.0.0.1", port)).await.with_context(|| {
+        format!(
+            "Loopback port 127.0.0.1:{port} is already in use by another process; pick a different --port"
+        )
+    })?;
+    let l2 = TcpListener::bind(("127.0.0.1", artifact_port))
+        .await
+        .with_context(|| {
+            format!(
+                "Loopback port 127.0.0.1:{artifact_port} is already in use by another process; pick a different --artifact-port"
+            )
+        })?;
+    drop(l2);
+    drop(l1);
+    Ok(())
+}
+
+fn restore_previous_config(state_dir: &Path, prev: Option<&config::HostConfig>) {
+    match prev {
+        Some(old) => {
+            let _ = config::save_config(state_dir, old);
+        }
+        None => {
+            let _ = std::fs::remove_file(state_dir.join(config::CONFIG_FILE));
+        }
+    }
+}
+
 async fn run_setup(args: SetupArgs) -> Result<()> {
+    validate_setup_ports(args.port, args.artifact_port)?;
+
     let state_dir_raw = args.state_dir.unwrap_or_else(config::default_state_dir);
     let dist = resolve_dist(args.dist)?;
     let abs_dist = match dist {
         Some(d) => Some(d.canonicalize()?),
         None => None,
     };
-    let state_dir = validate_state_dir(&state_dir_raw, abs_dist.as_deref())?;
+
+    // Validate state_dir BEFORE reading any existing config or mutating permissions.
+    let prev_cfg = match config::validate_existing_state_dir(&state_dir_raw, abs_dist.as_deref())? {
+        Some(canon) => config::load_config(&canon)?,
+        None => None,
+    };
 
     let identity = tailscale::detect_identity()?;
-    let login = args
-        .allow_tailscale_user
-        .unwrap_or_else(|| identity.login_name.clone());
+    let login = match args.allow_tailscale_user {
+        Some(explicit) => explicit,
+        None => identity.login_name.clone().ok_or_else(|| {
+            anyhow!("Could not determine Tailscale login name; pass --allow-tailscale-user")
+        })?,
+    };
+    validate_login(&login)?;
+
     let serve_inspection = tailscale::inspect_serve()?;
+    let prev_app_https = prev_cfg.as_ref().and_then(|c| c.https_port);
+    let prev_art_https = prev_cfg.as_ref().and_then(|c| c.artifact_https_port);
     let (https_port, artifact_https_port) = tailscale::pick_https_ports(
         &serve_inspection,
+        &identity.dns_name,
         args.port,
         args.artifact_port,
         args.https_port,
         args.artifact_https_port,
+        prev_app_https,
+        prev_art_https,
     )?;
 
     let public_origin = tailscale::origin_for(&identity.dns_name, https_port);
     let artifact_origin = tailscale::origin_for(&identity.dns_name, artifact_https_port);
     validate_origin(&public_origin)?;
     validate_origin(&artifact_origin)?;
+    ensure!(
+        public_origin != artifact_origin,
+        "Artifacts require a separate origin"
+    );
 
-    let cfg = config::HostConfig {
+    let other_ports =
+        serve_inspection.other_ports_on_host(&identity.dns_name, &[https_port, artifact_https_port]);
+    if !other_ports.is_empty() {
+        eprintln!(
+            "Warning: {} also serves HTTPS on port(s) {:?}. Browsers share cookies across ports on the same hostname (RFC 6265); avoid untrusted services on this Tailscale node.",
+            identity.dns_name, other_ports
+        );
+    }
+
+    let state_dir = config::ensure_validated_private_dir(&state_dir_raw, abs_dist.as_deref())?;
+
+    let new_cfg = config::HostConfig {
         public_origin: public_origin.clone(),
         artifact_origin: artifact_origin.clone(),
-        allow_tailscale_user: login.clone(),
+        allow_tailscale_user: login,
         port: args.port,
         artifact_port: args.artifact_port,
         https_port: Some(https_port),
@@ -572,11 +655,123 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         dist: abs_dist,
         helper_dir: args.helper_dir.map(|p| p.canonicalize().unwrap_or(p)),
     };
-    let cfg_path = config::save_config(&state_dir, &cfg)?;
+
+    if args.no_service {
+        let cfg_path = config::save_config(&state_dir, &new_cfg)?;
+        println!("Saved config to {}", cfg_path.display());
+        println!("Skipped service installation and Tailscale Serve publication (--no-service).");
+        println!("Start the host first, then expose it with Tailscale Serve:");
+        println!("  pt-remote-host --state-dir {}", state_dir.display());
+        println!(
+            "  tailscale serve --bg --https={https_port} http://127.0.0.1:{}",
+            args.port
+        );
+        println!(
+            "  tailscale serve --bg --https={artifact_https_port} http://127.0.0.1:{}",
+            args.artifact_port
+        );
+        return Ok(());
+    }
+
+    // Check if an unrelated process already owns either loopback port (ignore if our own host owns it).
+    #[cfg(unix)]
+    let own_running = matches!(
+        control::query_status(&state_dir).await,
+        Ok(control::StatusQuery::Running(_))
+    );
+    #[cfg(not(unix))]
+    let own_running = false;
+    if !own_running {
+        check_loopback_ports_free(args.port, args.artifact_port).await?;
+    }
+
+    let cfg_path = config::save_config(&state_dir, &new_cfg)?;
     println!("Saved config to {}", cfg_path.display());
 
-    tailscale::configure_serve(https_port, args.port)?;
-    tailscale::configure_serve(artifact_https_port, args.artifact_port)?;
+    let exe = std::env::current_exe()
+        .context("Could not determine current executable path")?
+        .canonicalize()
+        .context("Could not canonicalize current executable path")?;
+    let unit_path = match service::install_and_start(&exe, &state_dir) {
+        Ok(p) => p,
+        Err(err) => {
+            restore_previous_config(&state_dir, prev_cfg.as_ref());
+            return Err(err);
+        }
+    };
+    println!("Installed and started user service: {}", unit_path.display());
+
+    // Confirm our service is actually up and owns both loopback listeners BEFORE publishing Serve routes.
+    #[cfg(unix)]
+    {
+        let status = match control::request_status_with_retry(&state_dir, Duration::from_secs(10))
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = service::uninstall(&state_dir);
+                restore_previous_config(&state_dir, prev_cfg.as_ref());
+                bail!(
+                    "Service failed to become ready ({err:#}). {}",
+                    service::diagnostic_hint(&state_dir)
+                );
+            }
+        };
+        if status.port != args.port || status.artifact_port != args.artifact_port {
+            let _ = service::uninstall(&state_dir);
+            restore_previous_config(&state_dir, prev_cfg.as_ref());
+            bail!(
+                "Running service bound unexpected ports ({}, {}) instead of ({}, {})",
+                status.port,
+                status.artifact_port,
+                args.port,
+                args.artifact_port
+            );
+        }
+    }
+
+    // Publish Tailscale Serve routes only after listener ownership is confirmed; roll back on failure.
+    let mut created_ports = Vec::new();
+    let app_was_free = serve_inspection.is_free(https_port);
+    let art_was_free = serve_inspection.is_free(artifact_https_port);
+
+    if let Err(err) = tailscale::configure_serve(https_port, args.port) {
+        let _ = service::uninstall(&state_dir);
+        restore_previous_config(&state_dir, prev_cfg.as_ref());
+        return Err(err);
+    }
+    if app_was_free {
+        created_ports.push(https_port);
+    }
+    if let Err(err) = tailscale::configure_serve(artifact_https_port, args.artifact_port) {
+        for p in created_ports {
+            let _ = tailscale::disable_serve(p);
+        }
+        let _ = service::uninstall(&state_dir);
+        restore_previous_config(&state_dir, prev_cfg.as_ref());
+        return Err(err);
+    }
+    if art_was_free {
+        created_ports.push(artifact_https_port);
+    }
+
+    // Clean up any previously owned HTTPS ports that changed during reconfiguration.
+    if let Some(old) = &prev_cfg {
+        for (old_https, old_local) in [
+            (old.https_port, old.port),
+            (old.artifact_https_port, old.artifact_port),
+        ] {
+            if let Some(p) = old_https {
+                if p != https_port && p != artifact_https_port {
+                    let expected = format!("http://127.0.0.1:{old_local}");
+                    if serve_inspection.is_exclusively_owned(&identity.dns_name, p, &expected) {
+                        let _ = tailscale::disable_serve(p);
+                    }
+                }
+            }
+        }
+    }
+
     println!("Configured Tailscale Serve:");
     println!("  {public_origin} -> http://127.0.0.1:{}", args.port);
     println!(
@@ -584,35 +779,18 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         args.artifact_port
     );
 
-    if args.no_service {
-        println!(
-            "Skipped service installation (--no-service). Start manually with:\n  pt-remote-host --state-dir {}",
-            state_dir.display()
-        );
-        return Ok(());
-    }
-
-    let exe = std::env::current_exe()
-        .context("Could not determine current executable path")?
-        .canonicalize()
-        .context("Could not canonicalize current executable path")?;
-    let unit_path = service::install_and_start(&exe, &state_dir)?;
-    println!("Installed and started user service: {}", unit_path.display());
-
     #[cfg(unix)]
     {
-        match control::request_pair(&state_dir, Duration::from_secs(10)).await {
-            Ok(url) => {
-                print_pairing_banner(&url, !args.no_qr);
-                println!("Open the link on your phone (on Tailscale), tap Pair, then Share -> Add to Home Screen.");
-            }
-            Err(err) => {
-                eprintln!(
-                    "Service started, but could not fetch pairing token yet ({err:#}).\nCheck {} and run `pt-remote-host pair`.",
-                    state_dir.join("remote-host.log").display()
-                );
-            }
-        }
+        let url = control::request_pair(&state_dir, Duration::from_secs(5))
+            .await
+            .with_context(|| {
+                format!(
+                    "Service started, but pairing token request failed. {}",
+                    service::diagnostic_hint(&state_dir)
+                )
+            })?;
+        print_pairing_banner(&url, !args.no_qr);
+        println!("Open the link on your phone (on Tailscale), tap Pair, then Share -> Add to Home Screen.");
     }
 
     Ok(())
@@ -620,25 +798,33 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
 
 async fn run_pair(args: PairArgs) -> Result<()> {
     let state_dir = args.state_dir.unwrap_or_else(config::default_state_dir);
+    let canon = config::validate_existing_state_dir(&state_dir, None)?
+        .ok_or_else(|| anyhow!("State directory {} does not exist", state_dir.display()))?;
     #[cfg(unix)]
     {
-        let url = control::request_pair(&state_dir, Duration::from_secs(2)).await?;
+        let url = control::request_pair(&canon, Duration::from_secs(2)).await?;
         print_pairing_banner(&url, !args.no_qr);
         Ok(())
     }
     #[cfg(not(unix))]
     {
-        let _ = (state_dir, args.no_qr);
+        let _ = (canon, args.no_qr);
         bail!("`pt-remote-host pair` requires Unix domain sockets")
     }
 }
 
 async fn run_status(args: StateDirArg) -> Result<()> {
     let state_dir = args.state_dir.unwrap_or_else(config::default_state_dir);
+    let canon = config::validate_existing_state_dir(&state_dir, None)?;
+    let Some(canon) = canon else {
+        println!("Status:    stopped (not configured)");
+        println!("State dir: {}", state_dir.display());
+        return Ok(());
+    };
     #[cfg(unix)]
     {
-        match control::request_status(&state_dir).await {
-            Ok(s) => {
+        match control::query_status(&canon).await? {
+            control::StatusQuery::Running(s) => {
                 println!("Status:          running (pid {})", s.pid);
                 println!("Version:         {}", s.version);
                 println!("Public origin:   {} (127.0.0.1:{})", s.public_origin, s.port);
@@ -648,12 +834,12 @@ async fn run_status(args: StateDirArg) -> Result<()> {
                 );
                 println!("Tailscale user:  {}", s.allow_tailscale_user);
                 println!("Paired devices:  {}", s.paired_devices);
-                println!("State dir:       {}", state_dir.display());
+                println!("State dir:       {}", canon.display());
             }
-            Err(_) => {
+            control::StatusQuery::Stopped => {
                 println!("Status:    stopped");
-                println!("State dir: {}", state_dir.display());
-                if let Some(cfg) = config::load_config(&state_dir)? {
+                println!("State dir: {}", canon.display());
+                if let Some(cfg) = config::load_config(&canon)? {
                     println!("Configured public origin:   {}", cfg.public_origin);
                     println!("Configured artifact origin: {}", cfg.artifact_origin);
                 }
@@ -663,31 +849,74 @@ async fn run_status(args: StateDirArg) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let _ = state_dir;
+        let _ = canon;
         bail!("`pt-remote-host status` requires Unix domain sockets")
     }
 }
 
-fn run_uninstall(args: UninstallArgs) -> Result<()> {
+async fn run_uninstall(args: UninstallArgs) -> Result<()> {
     let state_dir = args.state_dir.unwrap_or_else(config::default_state_dir);
-    if let Some(removed) = service::uninstall()? {
-        println!("Removed user service: {}", removed.display());
-    } else {
-        println!("No installed user service found.");
-    }
+    let canon = config::validate_existing_state_dir(&state_dir, None)?;
 
-    if let Some(cfg) = config::load_config(&state_dir)? {
-        for port in [cfg.https_port, cfg.artifact_https_port].into_iter().flatten() {
-            match tailscale::disable_serve(port) {
-                Ok(()) => println!("Disabled Tailscale Serve on HTTPS port {port}"),
-                Err(err) => eprintln!("Warning: could not disable Tailscale Serve port {port}: {err:#}"),
+    if let Some(dir) = &canon {
+        if let Some(removed) = service::uninstall(dir)? {
+            println!("Removed user service: {}", removed.display());
+        } else {
+            println!("No installed user service found.");
+        }
+
+        // Verify the host is actually stopped before disabling routes or purging state.
+        #[cfg(unix)]
+        {
+            if let control::StatusQuery::Running(s) = control::query_status(dir).await? {
+                bail!(
+                    "pt-remote-host (pid {}) is still running for {}; stop it before uninstalling",
+                    s.pid,
+                    dir.display()
+                );
             }
         }
-    }
 
-    if args.purge && state_dir.exists() {
-        std::fs::remove_dir_all(&state_dir)?;
-        println!("Purged state directory: {}", state_dir.display());
+        if let Some(cfg) = config::load_config(dir)? {
+            // Re-inspect Tailscale Serve right before removal and disable ONLY exclusively owned ports.
+            let dns_name = url::Url::parse(&cfg.public_origin)
+                .ok()
+                .and_then(|u| u.domain().map(str::to_string));
+            match (dns_name, tailscale::inspect_serve()) {
+                (Some(host), Ok(insp)) => {
+                    for (https_opt, local_port) in [
+                        (cfg.https_port, cfg.port),
+                        (cfg.artifact_https_port, cfg.artifact_port),
+                    ] {
+                        let Some(port) = https_opt else { continue };
+                        let expected_target = format!("http://127.0.0.1:{local_port}");
+                        if insp.is_exclusively_owned(&host, port, &expected_target) {
+                            tailscale::disable_serve(port)?;
+                            println!("Disabled Tailscale Serve on HTTPS port {port}");
+                        } else if !insp.is_free(port) {
+                            eprintln!(
+                                "Preserving Tailscale Serve port {port}: route is no longer exclusively owned by {host} -> {expected_target}"
+                            );
+                        }
+                    }
+                }
+                (_, Err(err)) => {
+                    eprintln!(
+                        "Warning: could not inspect Tailscale Serve ({err:#}); leaving Serve routes untouched."
+                    );
+                }
+                (None, _) => {
+                    eprintln!("Warning: could not parse hostname from config.json; leaving Serve routes untouched.");
+                }
+            }
+        }
+
+        if args.purge {
+            config::purge_owned_state(dir)?;
+            println!("Purged owned files in state directory: {}", dir.display());
+        }
+    } else {
+        println!("State directory {} does not exist.", state_dir.display());
     }
     Ok(())
 }
@@ -705,6 +934,6 @@ fn main() -> Result<()> {
         Some(Command::Setup(args)) => rt.block_on(run_setup(args)),
         Some(Command::Pair(args)) => rt.block_on(run_pair(args)),
         Some(Command::Status(args)) => rt.block_on(run_status(args)),
-        Some(Command::Uninstall(args)) => run_uninstall(args),
+        Some(Command::Uninstall(args)) => rt.block_on(run_uninstall(args)),
     }
 }

@@ -27,8 +27,14 @@ pub enum PairError {
     Persist,
 }
 
+struct PairingState {
+    generation: u64,
+    active: Option<(String, Instant)>,
+}
+
 struct PairingClaim<'a> {
     devices: &'a Devices,
+    generation: u64,
     entry: Option<(String, Instant)>,
 }
 
@@ -42,9 +48,10 @@ impl Drop for PairingClaim<'_> {
     fn drop(&mut self) {
         if let Some((hash, deadline)) = self.entry.take() {
             if Instant::now() < deadline {
-                let mut pair = self.devices.pairing.lock().unwrap();
-                if pair.is_none() {
-                    *pair = Some((hash, deadline));
+                let mut state = self.devices.pairing.lock().unwrap();
+                // Restore only if no newer pairing token has been minted since this claim.
+                if state.generation == self.generation && state.active.is_none() {
+                    state.active = Some((hash, deadline));
                 }
             }
         }
@@ -53,28 +60,32 @@ impl Drop for PairingClaim<'_> {
 
 pub struct Devices {
     directory: PathBuf,
-    pairing: Mutex<Option<(String, Instant)>>,
+    pairing: Mutex<PairingState>,
 }
 
 impl Devices {
-    pub fn new(directory: PathBuf) -> std::io::Result<(Self, String)> {
+    pub fn new(directory: PathBuf, mint_initial: bool) -> std::io::Result<(Self, Option<String>)> {
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.recursive(true).create(&directory)?;
         let devices = Self {
             directory,
-            pairing: Mutex::new(None),
+            pairing: Mutex::new(PairingState {
+                generation: 0,
+                active: None,
+            }),
         };
-        let token = devices.mint_pairing();
+        let token = mint_initial.then(|| devices.mint_pairing());
         Ok((devices, token))
     }
 
-    /// Mints a fresh 10-minute one-time pairing token, replacing any previous unconsumed token.
+    /// Mints a fresh 10-minute one-time pairing token, invalidating any previous unconsumed token.
     pub fn mint_pairing(&self) -> String {
         let token = secret();
-        let mut pair = self.pairing.lock().unwrap();
-        *pair = Some((digest(&token), Instant::now() + PAIR_TTL));
+        let mut state = self.pairing.lock().unwrap();
+        state.generation = state.generation.wrapping_add(1);
+        state.active = Some((digest(&token), Instant::now() + PAIR_TTL));
         token
     }
 
@@ -90,22 +101,27 @@ impl Devices {
     }
 
     pub fn valid(&self, token: &str) -> bool {
-        let pair = self.pairing.lock().unwrap();
-        pair.as_ref()
+        let state = self.pairing.lock().unwrap();
+        state
+            .active
+            .as_ref()
             .is_some_and(|(hash, deadline)| Instant::now() < *deadline && *hash == digest(token))
     }
 
     fn claim(&self, token: &str) -> Option<PairingClaim<'_>> {
-        let mut pair = self.pairing.lock().unwrap();
-        if !pair
+        let mut state = self.pairing.lock().unwrap();
+        if !state
+            .active
             .as_ref()
             .is_some_and(|(hash, deadline)| Instant::now() < *deadline && *hash == digest(token))
         {
             return None;
         }
-        let entry = pair.take();
+        let entry = state.active.take();
+        let generation = state.generation;
         Some(PairingClaim {
             devices: self,
+            generation,
             entry,
         })
     }
@@ -156,16 +172,18 @@ mod tests {
     #[test]
     fn expired_pairing_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        let (devices, token) = Devices::new(dir.path().into()).unwrap();
-        devices.pairing.lock().unwrap().as_mut().unwrap().1 = Instant::now();
+        let (devices, token) = Devices::new(dir.path().into(), true).unwrap();
+        let token = token.unwrap();
+        devices.pairing.lock().unwrap().active.as_mut().unwrap().1 = Instant::now();
         assert!(!devices.valid(&token));
         assert!(devices.claim(&token).is_none());
     }
 
     #[test]
-    fn claim_blocks_concurrent_use_and_restores_only_if_unexpired() {
+    fn claim_blocks_concurrent_use_and_restores_only_if_unexpired_and_latest_generation() {
         let dir = tempfile::tempdir().unwrap();
-        let (devices, token) = Devices::new(dir.path().into()).unwrap();
+        let (devices, token) = Devices::new(dir.path().into(), true).unwrap();
+        let token = token.unwrap();
 
         let claim = devices.claim(&token).unwrap();
         assert!(!devices.valid(&token));
@@ -173,9 +191,21 @@ mod tests {
         drop(claim);
         assert!(devices.valid(&token));
 
-        let mut claim = devices.claim(&token).unwrap();
-        claim.entry.as_mut().unwrap().1 = Instant::now();
-        drop(claim);
+        // If a newer token B is minted and consumed while claim A is in flight,
+        // dropping claim A must NOT resurrect token A.
+        let claim_a = devices.claim(&token).unwrap();
+        let token_b = devices.mint_pairing();
+        let claim_b = devices.claim(&token_b).unwrap();
+        claim_b.commit();
+        drop(claim_a);
         assert!(!devices.valid(&token));
+        assert!(!devices.valid(&token_b));
+
+        // Expired claim must not be restored.
+        let token_c = devices.mint_pairing();
+        let mut claim_c = devices.claim(&token_c).unwrap();
+        claim_c.entry.as_mut().unwrap().1 = Instant::now();
+        drop(claim_c);
+        assert!(!devices.valid(&token_c));
     }
 }

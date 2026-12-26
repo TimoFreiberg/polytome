@@ -5,25 +5,33 @@ use std::{
 };
 
 fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
+    let entries = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", dir.display()));
     let mut paths: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
+        .map(|e| e.expect("Failed to read dir entry").path())
         .collect();
     paths.sort();
     for path in paths {
-        if path.is_dir() {
+        let meta = fs::symlink_metadata(&path)
+            .unwrap_or_else(|e| panic!("Failed to stat {}: {e}", path.display()));
+        if meta.file_type().is_symlink() {
+            panic!(
+                "Refusing to embed symlink inside ui/dist: {}",
+                path.display()
+            );
+        }
+        if meta.is_dir() {
             collect_files(root, &path, out);
-        } else if path.is_file() {
-            if let Ok(rel) = path.strip_prefix(root) {
-                let rel_str = rel
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                out.push((rel_str, path));
-            }
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or_else(|e| panic!("Path {} outside root: {e}", path.display()));
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((rel_str, path));
         }
     }
 }
@@ -39,10 +47,22 @@ fn main() {
         .ok()
         .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "no"));
 
-    if !disable && dist_dir.is_dir() && dist_dir.join("index.html").is_file() {
-        collect_files(&dist_dir, &dist_dir, &mut files);
-        for (_, path) in &files {
-            println!("cargo:rerun-if-changed={}", path.display());
+    if !disable {
+        if let Ok(meta) = fs::symlink_metadata(&dist_dir) {
+            if meta.file_type().is_symlink() {
+                panic!(
+                    "Refusing to embed symlinked ui/dist directory: {}",
+                    dist_dir.display()
+                );
+            }
+            if meta.is_dir() && dist_dir.join("index.html").is_file() {
+                collect_files(&dist_dir, &dist_dir, &mut files);
+                // Sort by flattened URL key so binary_search in assets.rs is always valid.
+                files.sort_by(|a, b| a.0.cmp(&b.0));
+                for (_, path) in &files {
+                    println!("cargo:rerun-if-changed={}", path.display());
+                }
+            }
         }
     }
 
