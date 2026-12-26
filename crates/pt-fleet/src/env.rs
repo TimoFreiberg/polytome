@@ -74,8 +74,9 @@ impl LoginShellPathCache {
         }
     }
 
-    fn get_or_probe<F>(&self, now: Instant, cooldown: Duration, probe: F) -> Vec<PathBuf>
+    fn get_or_probe<N, F>(&self, now: N, cooldown: Duration, probe: F) -> Vec<PathBuf>
     where
+        N: Fn() -> Instant,
         F: FnOnce() -> ProbeOutcome,
     {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -87,7 +88,7 @@ impl LoginShellPathCache {
                 return Vec::new();
             }
             if let Some(failed_at) = guard.last_failure {
-                if now.saturating_duration_since(failed_at) < cooldown {
+                if now().saturating_duration_since(failed_at) < cooldown {
                     return Vec::new();
                 }
             }
@@ -130,7 +131,7 @@ impl LoginShellPathCache {
             }
             ProbeOutcome::TransientFailure => {
                 if guard.resolved.is_none() {
-                    guard.last_failure = Some(now);
+                    guard.last_failure = Some(now());
                 }
                 guard.resolved.clone().unwrap_or_default()
             }
@@ -400,7 +401,7 @@ fn cached_login_shell_path() -> Vec<PathBuf> {
 
         static CACHE: LoginShellPathCache = LoginShellPathCache::new();
 
-        CACHE.get_or_probe(Instant::now(), LOGIN_SHELL_PROBE_RETRY_COOLDOWN, || {
+        CACHE.get_or_probe(Instant::now, LOGIN_SHELL_PROBE_RETRY_COOLDOWN, || {
             let shell = default_login_shell();
             probe_login_shell_path_with(
                 &shell,
@@ -1267,31 +1268,45 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn login_shell_path_cache_retries_after_transient_failure_cooldown() {
+        use std::cell::Cell;
+
         let cache = LoginShellPathCache::new();
         let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let now = || clock.get();
         let cooldown = Duration::from_secs(30);
 
-        let first = cache.get_or_probe(t0, cooldown, || ProbeOutcome::TransientFailure);
+        // Simulate a slow probe that takes 5s before failing transiently; the 30s cooldown
+        // must be measured from when failure is observed (t0 + 5s), not when the probe started.
+        let first = cache.get_or_probe(now, cooldown, || {
+            clock.set(t0 + Duration::from_secs(5));
+            ProbeOutcome::TransientFailure
+        });
         assert!(first.is_empty());
 
-        // Within cooldown: does not re-probe.
+        // Within cooldown measured from completion (t0 + 34s = 29s after failure at t0 + 5s):
+        // must not re-probe even though 34s have elapsed since the probe started.
+        clock.set(t0 + Duration::from_secs(34));
         let mut called = false;
-        let second = cache.get_or_probe(t0 + Duration::from_secs(5), cooldown, || {
+        let second = cache.get_or_probe(now, cooldown, || {
             called = true;
             ProbeOutcome::Resolved(vec![PathBuf::from("/opt/bin")])
         });
         assert!(!called);
         assert!(second.is_empty());
 
-        // After cooldown: retries and caches the resolved result.
-        let third = cache.get_or_probe(t0 + Duration::from_secs(31), cooldown, || {
+        // After cooldown measured from completion (t0 + 35s = 30s after failure at t0 + 5s):
+        // retries and caches the resolved result.
+        clock.set(t0 + Duration::from_secs(35));
+        let third = cache.get_or_probe(now, cooldown, || {
             ProbeOutcome::Resolved(vec![PathBuf::from("/opt/bin")])
         });
         assert_eq!(third, vec![PathBuf::from("/opt/bin")]);
 
         // Subsequent calls return cached result without re-probing.
+        clock.set(t0 + Duration::from_secs(100));
         let mut called_again = false;
-        let fourth = cache.get_or_probe(t0 + Duration::from_secs(100), cooldown, || {
+        let fourth = cache.get_or_probe(now, cooldown, || {
             called_again = true;
             ProbeOutcome::TransientFailure
         });
@@ -1321,7 +1336,7 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    cache.get_or_probe(t0, cooldown, || {
+                    cache.get_or_probe(|| t0, cooldown, || {
                         probe_calls.fetch_add(1, AtomicOrdering::SeqCst);
                         std::thread::sleep(Duration::from_millis(50));
                         ProbeOutcome::Resolved(expected)
@@ -1387,9 +1402,10 @@ mod tests {
         );
 
         // 3. Background job inheriting stdout must NOT cause a timeout or survive cleanup.
-        // Verify termination via a fixture-owned FIFO whose write end is held open by the
-        // background `sleep` child: EOF on the read end proves the grandchild terminated
-        // even in containers where PID 1 does not reap orphaned zombies.
+        // Keep the grandchild's stdout inherited from the probe pipe (so stdout does NOT
+        // reach EOF when the shell exits) while also holding a fixture-owned FIFO write end
+        // on fd 3: EOF on the FIFO read end proves the grandchild terminated even in
+        // containers where PID 1 does not reap orphaned zombies.
         let bg_fifo = root.join("bg.fifo");
         let bg_fifo_c = std::ffi::CString::new(bg_fifo.as_os_str().as_encoded_bytes())
             .expect("fifo path cstring");
@@ -1415,7 +1431,7 @@ mod tests {
         std::fs::write(
             &fake_bg_bash,
             format!(
-                "#!/bin/sh\nexec 3>'{}'\nprintf 'x' >&3\nsleep 30 <&- >&3 &\nexec 3>&-\nprintf '\\n__PT_PATH_START__/bg/ok/bin__PT_PATH_END__\\n'\nexit 0\n",
+                "#!/bin/sh\nexec 3>'{}'\nprintf 'x' >&3\nsleep 30 <&- 3>&3 &\nexec 3>&-\nprintf '\\n__PT_PATH_START__/bg/ok/bin__PT_PATH_END__\\n'\nexit 0\n",
                 bg_fifo.display()
             ),
         )
