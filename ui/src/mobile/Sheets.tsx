@@ -19,6 +19,7 @@ import {
   PERMISSION_MODES,
   archiveRiskText,
   fmtDuration,
+  hostReloadView,
   hostUpdateView,
   permissionDetails,
   requestRace,
@@ -1017,19 +1018,6 @@ function HostInfo() {
                   )}
                 </Show>
               </div>
-              <Show when={m.reloadPending()}>
-                <div class="host-update-reload">
-                  <span>Host updated.</span>
-                  <button
-                    type="button"
-                    class="host-update-btn primary"
-                    data-host-update-reload
-                    onClick={() => m.reloadForHostUpdate()}
-                  >
-                    Reload
-                  </button>
-                </div>
-              </Show>
               <Show when={view().error}>
                 <div class="host-update-error" role="alert" data-host-update-error>
                   {view().error}
@@ -1038,6 +1026,32 @@ function HostInfo() {
             </div>
           );
         }}
+      </Show>
+      <Show when={hostReloadView(m.reloadPending(), m.reloadError(), m.offline()).visible}>
+        {(() => {
+          const reload = () => hostReloadView(m.reloadPending(), m.reloadError(), m.offline());
+          return (
+            <div class="host-update" data-host-update-reload-section>
+              <div class="host-update-reload">
+                <span>{reload().message}</span>
+                <button
+                  type="button"
+                  class="host-update-btn primary"
+                  data-host-update-reload
+                  disabled={reload().disabled}
+                  onClick={() => m.reloadForHostUpdate()}
+                >
+                  {reload().actionLabel}
+                </button>
+              </div>
+              <Show when={reload().error}>
+                <div class="host-update-error" role="alert" data-host-update-reload-error>
+                  {reload().error}
+                </div>
+              </Show>
+            </div>
+          );
+        })()}
       </Show>
     </Sheet>
   );

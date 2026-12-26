@@ -1747,6 +1747,8 @@ export async function live(): Promise<Live> {
   >([]);
   const [updateState, setUpdateState] =
     createSignal<UpdateStateSnapshot | null>(null);
+  let inFlightUpdateStateFetch: Promise<UpdateStateSnapshot> | null = null;
+  let inFlightUpdateStateAuthoritative = false;
   function applyUpdateState(
     snap: UpdateStateSnapshot | null | undefined,
     authoritative = false,
@@ -1755,6 +1757,29 @@ export async function live(): Promise<Live> {
     setUpdateState((prev) =>
       authoritative || shouldApplyUpdateState(prev, snap) ? snap : prev,
     );
+  }
+  function fetchUpdateState(
+    authoritative = false,
+  ): Promise<UpdateStateSnapshot> {
+    if (authoritative) inFlightUpdateStateAuthoritative = true;
+    if (inFlightUpdateStateFetch) return inFlightUpdateStateFetch;
+    if (!rpcRef) {
+      inFlightUpdateStateAuthoritative = false;
+      return Promise.reject(new Error("Not connected to bridge."));
+    }
+    const shared = rpcRef({ type: "get_update_state" })
+      .then((snap) => {
+        applyUpdateState(snap, inFlightUpdateStateAuthoritative);
+        return snap;
+      })
+      .finally(() => {
+        if (inFlightUpdateStateFetch === shared) {
+          inFlightUpdateStateFetch = null;
+          inFlightUpdateStateAuthoritative = false;
+        }
+      });
+    inFlightUpdateStateFetch = shared;
+    return shared;
   }
   let hostsEventEpoch = 0;
   let configWatcherEventEpoch = 0;
@@ -2142,11 +2167,7 @@ export async function live(): Promise<Live> {
         const targetGen = generation;
 
         try {
-          void rpcRef({ type: "get_update_state" })
-            .then((snap) => {
-              applyUpdateState(snap, true);
-            })
-            .catch(() => {});
+          void fetchUpdateState(true).catch(() => {});
           if (target && !target.startsWith("new:")) {
             await subscribeWithEventReplay(
               target,
@@ -2669,11 +2690,7 @@ export async function live(): Promise<Live> {
     rawPutStoreEntry("dirty_buffers", key, snapshot),
   );
   hydrateDirtyBuffers(boot.client_store?.dirty_buffers);
-  void call({ type: "get_update_state" })
-    .then((snap) => {
-      applyUpdateState(snap);
-    })
-    .catch(() => {});
+  void fetchUpdateState(false).catch(() => {});
   const putStore: Live["putStore"] = (namespace, key, value) =>
     enqueueStoreWrite(namespace, key, value);
   const savePrefs: Live["savePrefs"] = async (patch) => {
@@ -3883,11 +3900,7 @@ export async function live(): Promise<Live> {
       await drainAllPendingPersistence(timeoutMs, Boolean(opts?.retryFailedWrites));
     },
     updateState,
-    getUpdateState: async () => {
-      const snap = await call({ type: "get_update_state" });
-      applyUpdateState(snap);
-      return snap;
-    },
+    getUpdateState: () => fetchUpdateState(true),
     checkForUpdate: async () => {
       const snap = await call({ type: "check_for_update" });
       applyUpdateState(snap);

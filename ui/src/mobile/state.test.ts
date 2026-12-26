@@ -15,6 +15,7 @@ import {
   filterCounts,
   formatHostVersion,
   hostBuildKey,
+  hostReloadView,
   hostUpdateView,
   isAnswered,
   isAtLiveEdge,
@@ -703,5 +704,234 @@ describe("host updates", () => {
     ctrl.reloadNow();
     expect(reloaded).toBe(1);
     expect(ctrl.isReloadPending()).toBe(false);
+  });
+
+  it("aborts auto-reload when transient input opens or connectivity drops during persistence drain and disables reload while offline", async () => {
+    let nextSnap = snap("idle", { current_version: "0.1.0", commit_sha: "aaa1111", state_revision: 1 });
+    let canAuto = true;
+    let connected = true;
+    let reloaded = 0;
+    let resolveDrain!: () => void;
+    const beforeReload = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDrain = resolve;
+        }),
+    );
+
+    const ctrl = createHostUpdateController({
+      call: async () => nextSnap,
+      isConnected: () => connected,
+      canAutoReload: () => canAuto,
+      beforeReload,
+      reloadPage: () => {
+        reloaded += 1;
+      },
+    });
+
+    await ctrl.bootstrap();
+
+    // Build changes while canAutoReload is initially true -> starts async persistence drain.
+    nextSnap = snap("idle", { current_version: "0.2.0", commit_sha: "bbb2222", state_revision: 1 });
+    await ctrl.onReconnected();
+    expect(beforeReload).toHaveBeenCalledTimes(1);
+    expect(reloaded).toBe(0);
+
+    // User opens a clarification sheet and types during the drain.
+    canAuto = false;
+    resolveDrain();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Auto-reload must abort and leave reloadPending true instead of wiping the reply.
+    expect(reloaded).toBe(0);
+    expect(ctrl.isReloadPending()).toBe(true);
+
+    // Offline state disables manual Reload button view and blocks reloadNow().
+    connected = false;
+    expect(hostReloadView(ctrl.isReloadPending(), ctrl.getReloadError(), !connected)).toEqual({
+      visible: true,
+      message: "Host updated.",
+      actionLabel: "Reload",
+      disabled: true,
+      error: "",
+    });
+    ctrl.reloadNow();
+    expect(beforeReload).toHaveBeenCalledTimes(1);
+    expect(reloaded).toBe(0);
+
+    // Coming back online enables manual Reload and completes reload after drain.
+    connected = true;
+    expect(hostReloadView(ctrl.isReloadPending(), ctrl.getReloadError(), !connected).disabled).toBe(
+      false,
+    );
+    ctrl.reloadNow();
+    expect(beforeReload).toHaveBeenCalledTimes(2);
+    resolveDrain();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(reloaded).toBe(1);
+    expect(ctrl.isReloadPending()).toBe(false);
+  });
+
+  it("serializes commit drain, lets Cancel invalidate a queued commit, and prevents duplicate Restart commits", async () => {
+    const busyTransitions: (string | null)[] = [];
+    let resolveDrain!: () => void;
+    let drainPending = false;
+    const beforeReload = vi.fn(() => {
+      if (!drainPending) return;
+      return new Promise<void>((resolve) => {
+        resolveDrain = resolve;
+      });
+    });
+
+    const call = vi.fn(async (req: { type: string }) => {
+      if (req.type === "get_update_state") return snap("available", { state_revision: 1, target_version: "0.2.0" });
+      if (req.type === "install_update") return snap("downloading", { state_revision: 2, target_version: "0.2.0" });
+      if (req.type === "abort_update_install") return snap("available", { state_revision: 4, target_version: "0.2.0" });
+      if (req.type === "commit_update_install") return snap("installing", { state_revision: 6, target_version: "0.2.0" });
+      throw new Error(`unexpected ${req.type}`);
+    });
+
+    const ctrl = createHostUpdateController({
+      call,
+      isConnected: () => true,
+      beforeReload,
+      onBusyChange: (b) => busyTransitions.push(b),
+    });
+
+    await ctrl.bootstrap();
+    await ctrl.installHostUpdate();
+    expect(ctrl.getState()?.status).toBe("downloading");
+
+    // Download completes -> ready_to_install starts draining and immediately marks busy.
+    drainPending = true;
+    busyTransitions.length = 0;
+    ctrl.handleBridgeEvent({
+      type: "update_state_changed",
+      state: snap("ready_to_install", { state_revision: 3, target_version: "0.2.0" }),
+    });
+    expect(busyTransitions[0]).toBe("installing");
+
+    // Clicking Restart while draining must not start a duplicate drain or commit.
+    await ctrl.installHostUpdate();
+    expect(call.mock.calls.filter(([r]) => r.type === "commit_update_install")).toHaveLength(0);
+
+    // Clicking Cancel during drain invalidates the queued commit and aborts cleanly.
+    const abortPromise = ctrl.abortHostUpdate();
+    resolveDrain();
+    await abortPromise;
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(call.mock.calls.filter(([r]) => r.type === "commit_update_install")).toHaveLength(0);
+    expect(call.mock.calls.filter(([r]) => r.type === "abort_update_install")).toHaveLength(1);
+    expect(ctrl.getState()?.status).toBe("available");
+    expect(busyTransitions.at(-1)).toBeNull();
+
+    // Re-entering ready_to_install and clicking Restart twice only sends one commit_update_install.
+    ctrl.handleBridgeEvent({
+      type: "update_state_changed",
+      state: snap("ready_to_install", { state_revision: 5, target_version: "0.2.0" }),
+    });
+    const firstRestart = ctrl.installHostUpdate();
+    const secondRestart = ctrl.installHostUpdate();
+    resolveDrain();
+    await Promise.all([firstRestart, secondRestart]);
+    expect(call.mock.calls.filter(([r]) => r.type === "commit_update_install")).toHaveLength(1);
+    expect(ctrl.getState()?.status).toBe("installing");
+  });
+
+  it("recovers build-change reload after a transient reconnect RPC failure and surfaces persistent errors", async () => {
+    const errors: (string | null)[] = [];
+    let reloaded = 0;
+    let failReconnect = true;
+    let canAuto = false;
+
+    const call = vi.fn(async (req: { type: string }) => {
+      if (req.type === "get_update_state") {
+        if (failReconnect && call.mock.calls.length > 1) {
+          throw new Error("bridge temporarily unavailable");
+        }
+        return snap("idle", { current_version: "0.1.0", commit_sha: "aaa1111", state_revision: 4 });
+      }
+      throw new Error(`unexpected ${req.type}`);
+    });
+
+    const ctrl = createHostUpdateController({
+      call,
+      isConnected: () => true,
+      canAutoReload: () => canAuto,
+      onError: (e) => errors.push(e),
+      reloadPage: () => {
+        reloaded += 1;
+      },
+      reconnectMaxRetries: 0,
+    });
+
+    await ctrl.bootstrap();
+    expect(errors).toEqual([]);
+
+    // Transient reconnect RPC failure surfaces the error instead of silently dropping it.
+    await ctrl.onReconnected();
+    expect(errors.at(-1)).toContain("bridge temporarily unavailable");
+    expect(ctrl.isReloadPending()).toBe(false);
+
+    // Live recovery delivers the post-reconnect snapshot with a new build -> clears error and offers reload.
+    ctrl.handleUpdateSnapshot(
+      snap("idle", { current_version: "0.2.0", commit_sha: "bbb2222", state_revision: 1 }),
+    );
+    expect(errors.at(-1)).toBeNull();
+    expect(ctrl.isReloadPending()).toBe(true);
+    expect(reloaded).toBe(0);
+    ctrl.dispose();
+  });
+
+  it("blocks reload on persistence drain failure, surfaces the save error, and allows retrying", async () => {
+    const reloadErrors: (string | null)[] = [];
+    let nextSnap = snap("idle", { current_version: "0.1.0", commit_sha: "aaa1111", state_revision: 1 });
+    let shouldFailSave = true;
+    let reloaded = 0;
+
+    const ctrl = createHostUpdateController({
+      call: async () => nextSnap,
+      isConnected: () => true,
+      beforeReload: async () => {
+        if (shouldFailSave) {
+          throw new Error("disk full while flushing drafts");
+        }
+      },
+      onReloadErrorChange: (err) => reloadErrors.push(err),
+      reloadPage: () => {
+        reloaded += 1;
+      },
+    });
+
+    await ctrl.bootstrap();
+
+    // New build triggers auto-reload, but persistence drain fails -> reload stays blocked with error.
+    nextSnap = snap("disabled", { current_version: "0.2.0", commit_sha: "bbb2222", state_revision: 1 });
+    await ctrl.onReconnected();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(reloaded).toBe(0);
+    expect(ctrl.isReloadPending()).toBe(true);
+    expect(ctrl.getReloadError()).toContain("disk full while flushing drafts");
+    expect(reloadErrors.at(-1)).toContain("disk full while flushing drafts");
+    expect(hostReloadView(ctrl.isReloadPending(), ctrl.getReloadError(), false)).toEqual({
+      visible: true,
+      message: "Couldn't reload yet.",
+      actionLabel: "Retry",
+      disabled: false,
+      error: "disk full while flushing drafts",
+    });
+
+    // Once persistence succeeds, retrying clears the error and completes reload.
+    shouldFailSave = false;
+    ctrl.reloadNow();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(ctrl.getReloadError()).toBeNull();
+    expect(ctrl.isReloadPending()).toBe(false);
+    expect(reloaded).toBe(1);
   });
 });

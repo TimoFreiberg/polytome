@@ -55,6 +55,7 @@ export interface MobileCtx {
   updateBusy: () => HostUpdateBusy;
   updateError: () => string | null;
   reloadPending: () => boolean;
+  reloadError: () => string | null;
   reloadForHostUpdate: () => void;
   checkForHostUpdate: () => Promise<UpdateStateSnapshot | null>;
   installHostUpdate: () => Promise<UpdateStateSnapshot | null>;

@@ -239,7 +239,9 @@ export function MobileApp(p: { client: Live }) {
   });
 
   const [reloadPending, setReloadPending] = createSignal(false);
+  const [reloadError, setReloadError] = createSignal<string | null>(null);
   const canAutoReload = () => {
+    if (offline()) return false;
     const activeSheet = sheet();
     if (activeSheet && activeSheet.type === "request") return false;
     const topScreen = stack()[stack().length - 1];
@@ -257,15 +259,20 @@ export function MobileApp(p: { client: Live }) {
   };
 
   const hostUpdate = createHostUpdateController({
-    call: (req) => client.call(req),
+    call: (req) =>
+      req.type === "get_update_state" && client.getUpdateState
+        ? client.getUpdateState()
+        : client.call(req),
     isConnected: () => !offline(),
     onStateChange: setUpdateState,
     onBusyChange: setUpdateBusy,
     onError: setUpdateError,
     onReloadPendingChange: setReloadPending,
+    onReloadErrorChange: setReloadError,
     canAutoReload,
     beforeReload: persistBeforeReload,
   });
+  onCleanup(() => hostUpdate.dispose());
 
   createEffect(() => {
     const snap = client.updateState?.();
@@ -406,6 +413,7 @@ export function MobileApp(p: { client: Live }) {
     updateBusy,
     updateError,
     reloadPending,
+    reloadError,
     reloadForHostUpdate: () => hostUpdate.reloadNow(),
     checkForHostUpdate: () => hostUpdate.checkForHostUpdate(),
     installHostUpdate: () => hostUpdate.installHostUpdate(),

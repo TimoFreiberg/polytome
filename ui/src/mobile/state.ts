@@ -809,15 +809,19 @@ export interface HostUpdateControllerDeps {
   onBusyChange?: (busy: HostUpdateBusy) => void;
   onError?: (message: string | null) => void;
   onReloadPendingChange?: (pending: boolean) => void;
+  onReloadErrorChange?: (message: string | null) => void;
   canAutoReload?: () => boolean;
   beforeReload?: () => void | Promise<void>;
   reloadPage?: () => void;
+  reconnectRetryDelayMs?: number;
+  reconnectMaxRetries?: number;
 }
 
 export interface HostUpdateController {
   getState: () => UpdateStateSnapshot | null;
   getInitialHostBuild: () => string | null;
   isReloadPending: () => boolean;
+  getReloadError: () => string | null;
   bootstrap: () => Promise<UpdateStateSnapshot | null>;
   onReconnected: () => Promise<UpdateStateSnapshot | null>;
   handleBridgeEvent: (event: BridgeEvent) => void;
@@ -826,6 +830,7 @@ export interface HostUpdateController {
   installHostUpdate: () => Promise<UpdateStateSnapshot | null>;
   abortHostUpdate: () => Promise<UpdateStateSnapshot | null>;
   reloadNow: () => void;
+  dispose: () => void;
 }
 
 export function hostBuildKey(
@@ -870,13 +875,31 @@ export function isRemoteForbiddenError(err: unknown): boolean {
 export function createHostUpdateController(
   deps: HostUpdateControllerDeps,
 ): HostUpdateController {
+  const reconnectRetryDelayMs = deps.reconnectRetryDelayMs ?? 1500;
+  const reconnectMaxRetries = deps.reconnectMaxRetries ?? 2;
+
   let state: UpdateStateSnapshot | null = null;
   let initialHostBuild: string | null = null;
   let busy: HostUpdateBusy = null;
+  let lastError: string | null = null;
   let initiatedInstall = false;
   let lastCommittedRevision: number | null = null;
+  let commitGeneration = 0;
+  let commitPhase: "idle" | "draining" | "committing" = "idle";
   let reloading = false;
   let reloadPending = false;
+  let reloadError: string | null = null;
+  let pendingReconnectCheck = false;
+  let reconnectEpoch = 0;
+  let reconnectRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+
+  const clearReconnectRetry = () => {
+    if (reconnectRetryTimer !== null) {
+      clearTimeout(reconnectRetryTimer);
+      reconnectRetryTimer = null;
+    }
+  };
 
   const setBusy = (next: HostUpdateBusy) => {
     if (busy === next) return;
@@ -895,11 +918,62 @@ export function createHostUpdateController(
     deps.onReloadPendingChange?.(reloadPending);
   };
 
-  const triggerReload = () => {
-    if (reloading) return;
+  const setReloadError = (next: string | null) => {
+    if (reloadError === next) return;
+    reloadError = next;
+    deps.onReloadErrorChange?.(reloadError);
+  };
+
+  const setError = (next: string | null) => {
+    if (lastError === next) return;
+    lastError = next;
+    deps.onError?.(lastError);
+  };
+
+  const invalidateCommit = () => {
+    commitGeneration += 1;
+    if (commitPhase !== "idle") {
+      commitPhase = "idle";
+      setBusy(null);
+    }
+  };
+
+  const isBuildMismatched = () =>
+    initialHostBuild !== null && state !== null && hostBuildKey(state) !== initialHostBuild;
+
+  const triggerReload = (auto: boolean) => {
+    if (disposed || reloading) return;
+    if (!isBuildMismatched()) {
+      setReloadPending(false);
+      setReloadError(null);
+      return;
+    }
+    if (!deps.isConnected()) {
+      setReloadPending(true);
+      return;
+    }
+    if (auto && deps.canAutoReload && !deps.canAutoReload()) {
+      setReloadPending(true);
+      return;
+    }
     reloading = true;
     setReloadPending(false);
-    const doReload = () => {
+    setReloadError(null);
+    const finishReload = () => {
+      if (disposed) {
+        reloading = false;
+        return;
+      }
+      if (!isBuildMismatched()) {
+        reloading = false;
+        setReloadPending(false);
+        return;
+      }
+      if (!deps.isConnected() || (auto && deps.canAutoReload && !deps.canAutoReload())) {
+        reloading = false;
+        setReloadPending(true);
+        return;
+      }
       const reload =
         deps.reloadPage ??
         (() => {
@@ -907,43 +981,103 @@ export function createHostUpdateController(
         });
       reload();
     };
+    const failReload = (err: unknown) => {
+      reloading = false;
+      setReloadPending(true);
+      setReloadError(formatError(err, "Couldn't save local changes before reloading."));
+    };
     try {
       const res = deps.beforeReload?.();
       if (res && typeof (res as Promise<void>).then === "function") {
-        void (res as Promise<void>).then(doReload, () => {
-          reloading = false;
-          setReloadPending(true);
-        });
+        void (res as Promise<void>).then(finishReload, failReload);
         return;
       }
-    } catch {
-      reloading = false;
-      setReloadPending(true);
+    } catch (err) {
+      failReload(err);
       return;
     }
-    doReload();
+    finishReload();
+  };
+
+  const runCommitInstall = async (
+    expectedRevision: number | null,
+    isAuto: boolean,
+  ): Promise<UpdateStateSnapshot | null> => {
+    if (disposed || !deps.isConnected() || busy !== null || commitPhase !== "idle") return state;
+    if (state?.status !== "ready_to_install") return state;
+    const gen = ++commitGeneration;
+    commitPhase = "draining";
+    setBusy("installing");
+    setError(null);
+    if (expectedRevision !== null) {
+      lastCommittedRevision = expectedRevision;
+    }
+    try {
+      await deps.beforeReload?.();
+      if (
+        disposed ||
+        gen !== commitGeneration ||
+        !deps.isConnected() ||
+        state?.status !== "ready_to_install" ||
+        (isAuto && !initiatedInstall)
+      ) {
+        if (gen === commitGeneration) {
+          lastCommittedRevision = null;
+          if (isAuto) initiatedInstall = false;
+        }
+        return state;
+      }
+      commitPhase = "committing";
+      const committed = await deps.call({ type: "commit_update_install" });
+      if (!disposed && gen === commitGeneration) {
+        applySnapshot(committed, false);
+      }
+      return state;
+    } catch (err) {
+      if (!disposed && gen === commitGeneration) {
+        lastCommittedRevision = null;
+        initiatedInstall = false;
+        if (isRemoteForbiddenError(err)) {
+          setState(null);
+          setError(null);
+        } else {
+          setError(formatError(err, "Couldn't restart host for update."));
+        }
+      }
+      return state;
+    } finally {
+      if (gen === commitGeneration) {
+        commitPhase = "idle";
+        setBusy(null);
+      }
+    }
   };
 
   const applySnapshot = (
     snap: UpdateStateSnapshot | null | undefined,
     fromReconnect: boolean,
   ): boolean => {
-    if (!snap || typeof snap.status !== "string") return false;
+    if (disposed || !snap || typeof snap.status !== "string") return false;
+    const authoritative = fromReconnect || pendingReconnectCheck;
     const build = hostBuildKey(snap);
+    if (authoritative) {
+      pendingReconnectCheck = false;
+      clearReconnectRetry();
+    }
     if (initialHostBuild === null) {
       initialHostBuild = build;
-    } else if (fromReconnect && build !== initialHostBuild) {
+    } else if (build !== initialHostBuild) {
       setState(snap);
-      if (deps.canAutoReload && !deps.canAutoReload()) {
-        setReloadPending(true);
-      } else {
-        triggerReload();
+      if (snap.status !== "error") {
+        setError(null);
       }
+      triggerReload(true);
       return true;
     }
     // Authoritative reconnect snapshot overrides stale pre-restart state_revision even on same-build restarts.
-    if (!fromReconnect && !shouldApplyHostUpdate(state, snap)) return false;
-    if (fromReconnect) {
+    if (!authoritative && !shouldApplyHostUpdate(state, snap)) return false;
+    if (authoritative) {
+      invalidateCommit();
       lastCommittedRevision = null;
       if (
         snap.status !== "downloading" &&
@@ -955,7 +1089,7 @@ export function createHostUpdateController(
     }
     setState(snap);
     if (snap.status !== "error") {
-      deps.onError?.(null);
+      setError(null);
     } else {
       initiatedInstall = false;
     }
@@ -964,32 +1098,49 @@ export function createHostUpdateController(
         typeof snap.state_revision === "number" && snap.state_revision > 0
           ? snap.state_revision
           : -1;
-      if (lastCommittedRevision !== rev && deps.isConnected()) {
-        lastCommittedRevision = rev;
-        void Promise.resolve()
-          .then(() => deps.beforeReload?.())
-          .then(() => deps.call({ type: "commit_update_install" }))
-          .then((committed) => {
-            applySnapshot(committed, false);
-          })
-          .catch((err) => {
-            lastCommittedRevision = null;
-            initiatedInstall = false;
-            deps.onError?.(formatError(err, "Couldn't restart host for update."));
-          });
+      if (
+        lastCommittedRevision !== rev &&
+        deps.isConnected() &&
+        busy === null &&
+        commitPhase === "idle"
+      ) {
+        void runCommitInstall(rev, true);
       }
     }
     return true;
   };
 
-  const fetchState = async (fromReconnect: boolean): Promise<UpdateStateSnapshot | null> => {
+  const fetchState = async (
+    fromReconnect: boolean,
+    epoch = reconnectEpoch,
+    attempt = 0,
+  ): Promise<UpdateStateSnapshot | null> => {
     try {
       const snap = await deps.call({ type: "get_update_state" });
+      if (disposed || (fromReconnect && epoch !== reconnectEpoch)) return state;
       applySnapshot(snap, fromReconnect);
       return state;
     } catch (err) {
+      if (disposed || (fromReconnect && epoch !== reconnectEpoch)) return state;
       if (isRemoteForbiddenError(err)) {
+        pendingReconnectCheck = false;
+        clearReconnectRetry();
         setState(null);
+        setError(null);
+        return state;
+      }
+      if (fromReconnect && pendingReconnectCheck) {
+        setError(formatError(err, "Couldn't refresh host update status."));
+        if (attempt < reconnectMaxRetries && deps.isConnected()) {
+          clearReconnectRetry();
+          reconnectRetryTimer = setTimeout(() => {
+            reconnectRetryTimer = null;
+            if (disposed || epoch !== reconnectEpoch || !pendingReconnectCheck || !deps.isConnected()) {
+              return;
+            }
+            void fetchState(true, epoch, attempt + 1);
+          }, reconnectRetryDelayMs);
+        }
       }
       return state;
     }
@@ -999,8 +1150,15 @@ export function createHostUpdateController(
     getState: () => state,
     getInitialHostBuild: () => initialHostBuild,
     isReloadPending: () => reloadPending,
+    getReloadError: () => reloadError,
     bootstrap: () => fetchState(false),
-    onReconnected: () => fetchState(true),
+    onReconnected: () => {
+      clearReconnectRetry();
+      const epoch = ++reconnectEpoch;
+      pendingReconnectCheck = true;
+      invalidateCommit();
+      return fetchState(true, epoch, 0);
+    },
     handleBridgeEvent: (event) => {
       if (event.type === "update_state_changed") {
         applySnapshot(event.state, false);
@@ -1010,10 +1168,16 @@ export function createHostUpdateController(
       applySnapshot(snap, false);
     },
     reloadNow: () => {
-      triggerReload();
+      triggerReload(false);
+    },
+    dispose: () => {
+      disposed = true;
+      clearReconnectRetry();
+      reconnectEpoch += 1;
+      commitGeneration += 1;
     },
     checkForHostUpdate: async () => {
-      if (!deps.isConnected() || busy !== null) return state;
+      if (disposed || !deps.isConnected() || busy !== null) return state;
       const st = state?.status;
       if (
         st === "checking" ||
@@ -1025,7 +1189,7 @@ export function createHostUpdateController(
         return state;
       }
       setBusy("checking");
-      deps.onError?.(null);
+      setError(null);
       try {
         const snap = await deps.call({ type: "check_for_update" });
         applySnapshot(snap, false);
@@ -1033,9 +1197,9 @@ export function createHostUpdateController(
       } catch (err) {
         if (isRemoteForbiddenError(err)) {
           setState(null);
-          deps.onError?.(null);
+          setError(null);
         } else {
-          deps.onError?.(formatError(err, "Couldn't check for updates."));
+          setError(formatError(err, "Couldn't check for updates."));
         }
         return state;
       } finally {
@@ -1043,7 +1207,7 @@ export function createHostUpdateController(
       }
     },
     installHostUpdate: async () => {
-      if (!deps.isConnected() || busy === "installing") return state;
+      if (disposed || !deps.isConnected() || busy !== null || commitPhase !== "idle") return state;
       const st = state?.status;
       if (
         st === "downloading" ||
@@ -1053,52 +1217,76 @@ export function createHostUpdateController(
       ) {
         return state;
       }
+      if (st === "ready_to_install") {
+        const rev =
+          typeof state?.state_revision === "number" && state.state_revision > 0
+            ? state.state_revision
+            : -1;
+        initiatedInstall = true;
+        return runCommitInstall(rev, false);
+      }
+      const gen = ++commitGeneration;
       setBusy("installing");
       initiatedInstall = true;
-      deps.onError?.(null);
+      setError(null);
       try {
         await deps.beforeReload?.();
-        const snap = await deps.call(
-          st === "ready_to_install"
-            ? { type: "commit_update_install" }
-            : { type: "install_update" },
-        );
-        applySnapshot(snap, false);
+        if (disposed || gen !== commitGeneration || !deps.isConnected()) {
+          return state;
+        }
+        const snap = await deps.call({ type: "install_update" });
+        if (!disposed && gen === commitGeneration) {
+          setBusy(null);
+          applySnapshot(snap, false);
+        }
         return state;
       } catch (err) {
-        initiatedInstall = false;
-        if (isRemoteForbiddenError(err)) {
-          setState(null);
-          deps.onError?.(null);
-        } else {
-          deps.onError?.(formatError(err, "Update failed."));
+        if (!disposed && gen === commitGeneration) {
+          initiatedInstall = false;
+          if (isRemoteForbiddenError(err)) {
+            setState(null);
+            setError(null);
+          } else {
+            setError(formatError(err, "Update failed."));
+          }
         }
         return state;
       } finally {
-        setBusy(null);
+        if (gen === commitGeneration && commitPhase === "idle") {
+          setBusy(null);
+        }
       }
     },
     abortHostUpdate: async () => {
-      if (!deps.isConnected() || busy !== null) return state;
+      if (disposed || !deps.isConnected()) return state;
+      if (busy !== null && commitPhase !== "draining") return state;
       if (state?.status !== "ready_to_install") return state;
+      const gen = ++commitGeneration;
+      commitPhase = "idle";
       setBusy("installing");
       initiatedInstall = false;
       lastCommittedRevision = null;
-      deps.onError?.(null);
+      setError(null);
       try {
         const snap = await deps.call({ type: "abort_update_install" });
-        applySnapshot(snap, false);
+        if (!disposed && gen === commitGeneration) {
+          applySnapshot(snap, false);
+        }
         return state;
       } catch (err) {
-        if (isRemoteForbiddenError(err)) {
-          setState(null);
-          deps.onError?.(null);
-        } else {
-          deps.onError?.(formatError(err, "Couldn't cancel staged update."));
+        if (!disposed && gen === commitGeneration) {
+          if (isRemoteForbiddenError(err)) {
+            setState(null);
+            setError(null);
+          } else {
+            setError(formatError(err, "Couldn't cancel staged update."));
+          }
         }
         return state;
       } finally {
-        setBusy(null);
+        if (gen === commitGeneration) {
+          setBusy(null);
+        }
       }
     },
   };
@@ -1189,6 +1377,29 @@ export function hostUpdateView(
     version,
     action: { kind: "check", label: "Check for updates", disabled: false },
     secondaryAction: null,
+    error,
+  };
+}
+
+export interface HostReloadView {
+  visible: boolean;
+  message: string;
+  actionLabel: string;
+  disabled: boolean;
+  error: string;
+}
+
+export function hostReloadView(
+  reloadPending: boolean,
+  reloadError: string | null,
+  offline: boolean,
+): HostReloadView {
+  const error = (reloadError ?? "").trim();
+  return {
+    visible: reloadPending || error.length > 0,
+    message: error ? "Couldn't reload yet." : "Host updated.",
+    actionLabel: error ? "Retry" : "Reload",
+    disabled: offline,
     error,
   };
 }
