@@ -484,7 +484,7 @@ def ed25519_verify(pub_bytes, message, sig_bytes):
     return _ed_point_equal(lhs, rhs)
 
 
-def verify_minisign(pubkey_b64, archive_bytes, sig_b64, expected_version):
+def verify_minisign(pubkey_b64, archive_bytes, sig_b64, expected_version, expected_file):
     try:
         pub_text = base64.b64decode(pubkey_b64.strip(), validate=True).decode("utf-8").strip()
     except Exception as exc:
@@ -540,6 +540,12 @@ def verify_minisign(pubkey_b64, archive_bytes, sig_b64, expected_version):
     if len(version_fields) != 1 or version_fields[0] != f"version:{expected_version}":
         raise ValueError(
             f"Minisign trusted comment must contain exact version:{expected_version} "
+            f"(got: {trusted_comment!r})"
+        )
+    file_fields = [field for field in trusted_fields if field.startswith("file:")]
+    if len(file_fields) != 1 or file_fields[0] != f"file:{expected_file}":
+        raise ValueError(
+            f"Minisign trusted comment must contain exact file:{expected_file} "
             f"(got: {trusted_comment!r})"
         )
 
@@ -839,7 +845,8 @@ def main():
     if len(archive_bytes) > MAX_ARCHIVE_BYTES:
         raise ValueError(f"Archive exceeds maximum allowed size ({MAX_ARCHIVE_BYTES} bytes)")
 
-    verify_minisign(updater_pub, archive_bytes, minisign_sig, version)
+    expected_archive_name = f"pt-remote-host-{platform}.tar.gz"
+    verify_minisign(updater_pub, archive_bytes, minisign_sig, version, expected_archive_name)
     verify_mldsa65(mldsa_pub, version, archive_bytes, mldsa_sig)
 
 
@@ -1001,9 +1008,12 @@ def _open_validated_install_dir(raw_install_dir):
                     os.mkdir(seg, 0o755, dir_fd=cur_fd)
                 except FileExistsError:
                     pass
-                child_fd = os.open(seg, open_flags, dir_fd=cur_fd)
-                # Ensure umask (e.g. 0002) never leaves newly created dirs group-writable.
-                os.fchmod(child_fd, 0o755)
+                try:
+                    child_fd = os.open(seg, open_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise RuntimeError(f"Refusing symlink in install directory path: {next_path!r}")
+                    raise
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
                     raise RuntimeError(f"Refusing symlink in install directory path: {next_path!r}")
@@ -1233,6 +1243,15 @@ def main():
                         f"Error: Rollback failed ({restore_exc}); previous pt-remote-host preserved at {recovery_path}",
                         file=sys.stderr,
                     )
+            elif staged_identity is not None:
+                try:
+                    cur_st = os.lstat(TARGET_FILENAME, dir_fd=dir_fd)
+                    if (cur_st.st_dev, cur_st.st_ino) == staged_identity:
+                        os.unlink(TARGET_FILENAME, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
         elif backup_name is not None:
             _unlink_quiet(backup_name, dir_fd)
 

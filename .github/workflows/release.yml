@@ -216,17 +216,35 @@ jobs:
           PY
 
       - name: Package pt-remote-host (${{ matrix.platform }})
+        env:
+          APP_VERSION: ${{ needs.prepare-release.outputs.version }}
         run: |
           mkdir -p "$RUNNER_TEMP/dist"
           tar -czf "$RUNNER_TEMP/dist/pt-remote-host-${{ matrix.platform }}.tar.gz" \
             -C target/release \
             pt-remote-host
+          python3 - "$RUNNER_TEMP/dist/pt-remote-host-${{ matrix.platform }}.metadata.json" "${{ matrix.platform }}" <<'PY'
+          import json, os, sys
+
+          out_path, platform = sys.argv[1:3]
+          metadata = {
+              "platform": platform,
+              "version": os.environ["APP_VERSION"].strip(),
+              "updater_pubkey": os.environ["EFFECTIVE_UPDATER_PUBKEY"].strip(),
+              "mldsa65_pubkey": os.environ["EFFECTIVE_MLDSA65_PUBKEY"].strip(),
+          }
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(metadata, f, indent=2)
+              f.write("\n")
+          PY
 
       - name: Upload Linux pt-remote-host artifact
         uses: actions/upload-artifact@v4
         with:
           name: pt-remote-host-${{ matrix.platform }}
-          path: ${{ runner.temp }}/dist/pt-remote-host-${{ matrix.platform }}.tar.gz
+          path: |
+            ${{ runner.temp }}/dist/pt-remote-host-${{ matrix.platform }}.tar.gz
+            ${{ runner.temp }}/dist/pt-remote-host-${{ matrix.platform }}.metadata.json
           if-no-files-found: error
 
   release-macos-arm64:
@@ -453,6 +471,63 @@ jobs:
           path: ${{ runner.temp }}/linux-remote-host
           merge-multiple: true
 
+      - name: Verify Linux pt-remote-host artifacts match effective release keys
+        env:
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          python3 - "$RUNNER_TEMP/linux-remote-host" "$VERSION" <<'PY'
+          import json, os, pathlib, sys, tarfile
+
+          linux_dir = pathlib.Path(sys.argv[1])
+          expected_version = sys.argv[2].strip()
+          expected_updater_pub = os.environ.get("EFFECTIVE_UPDATER_PUBKEY", "").strip()
+          expected_mldsa_pub = os.environ.get("EFFECTIVE_MLDSA65_PUBKEY", "").strip()
+          if not expected_updater_pub or not expected_mldsa_pub:
+              sys.exit("ERROR: Effective updater public keys are empty in publisher job.")
+
+          for platform in ("linux-x86_64", "linux-aarch64"):
+              archive_path = linux_dir / f"pt-remote-host-{platform}.tar.gz"
+              meta_path = linux_dir / f"pt-remote-host-{platform}.metadata.json"
+              if not archive_path.is_file():
+                  sys.exit(f"ERROR: Missing Linux artifact archive: {archive_path}")
+              if not meta_path.is_file():
+                  sys.exit(f"ERROR: Missing Linux artifact build metadata: {meta_path}")
+
+              meta = json.loads(meta_path.read_text(encoding="utf-8"))
+              if meta.get("platform") != platform:
+                  sys.exit(f"ERROR: {meta_path.name} platform mismatch: {meta.get('platform')!r} != {platform!r}")
+              if meta.get("version") != expected_version:
+                  sys.exit(f"ERROR: {meta_path.name} version mismatch: {meta.get('version')!r} != {expected_version!r}")
+              if meta.get("updater_pubkey") != expected_updater_pub:
+                  sys.exit(
+                      f"ERROR: {platform} build metadata minisign updater public key does not match publisher effective key."
+                  )
+              if meta.get("mldsa65_pubkey") != expected_mldsa_pub:
+                  sys.exit(
+                      f"ERROR: {platform} build metadata ML-DSA-65 public key does not match publisher effective key."
+                  )
+
+              with tarfile.open(archive_path, "r:gz") as tf:
+                  members = tf.getmembers()
+                  file_members = [m for m in members if m.isfile()]
+                  if len(file_members) != 1 or file_members[0].name.lstrip("./") != "pt-remote-host":
+                      sys.exit(f"ERROR: Unexpected archive contents in {archive_path.name}: {[m.name for m in members]}")
+                  fobj = tf.extractfile(file_members[0])
+                  if fobj is None:
+                      sys.exit(f"ERROR: Could not extract pt-remote-host from {archive_path.name}")
+                  binary = fobj.read()
+
+              if expected_updater_pub.encode("utf-8") not in binary:
+                  sys.exit(
+                      f"ERROR: Downloaded {platform} pt-remote-host binary does not embed the publisher's effective minisign updater public key."
+                  )
+              if expected_mldsa_pub.encode("utf-8") not in binary:
+                  sys.exit(
+                      f"ERROR: Downloaded {platform} pt-remote-host binary does not embed the publisher's effective ML-DSA-65 public key."
+                  )
+              print(f"Verified {platform} pt-remote-host binary and metadata match publisher effective release keys.")
+          PY
+
       - name: Archive and sign updater bundle
         env:
           VERSION: ${{ needs.prepare-release.outputs.version }}
@@ -602,17 +677,18 @@ jobs:
           cp "$RUNNER_TEMP/linux-remote-host/pt-remote-host-linux-aarch64.tar.gz" "$DIST_DIR/"
 
           for PLATFORM in darwin-aarch64 linux-x86_64 linux-aarch64; do
-            REMOTE_HOST_ARCHIVE="$DIST_DIR/pt-remote-host-${PLATFORM}.tar.gz"
+            EXPECTED_ARCHIVE_NAME="pt-remote-host-${PLATFORM}.tar.gz"
+            REMOTE_HOST_ARCHIVE="$DIST_DIR/${EXPECTED_ARCHIVE_NAME}"
 
             npx --yes @tauri-apps/cli@2 signer sign \
               --app-version "$VERSION" \
               "$REMOTE_HOST_ARCHIVE"
 
-            node - "$EFFECTIVE_UPDATER_PUBKEY" "$REMOTE_HOST_ARCHIVE" "$REMOTE_HOST_ARCHIVE.sig" "$VERSION" <<'NODE'
+            node - "$EFFECTIVE_UPDATER_PUBKEY" "$REMOTE_HOST_ARCHIVE" "$REMOTE_HOST_ARCHIVE.sig" "$VERSION" "$EXPECTED_ARCHIVE_NAME" <<'NODE'
             const crypto = require("node:crypto");
             const fs = require("node:fs");
 
-            const [pubkeyB64, archivePath, sigPath, expectedVersion] = process.argv.slice(2);
+            const [pubkeyB64, archivePath, sigPath, expectedVersion, expectedFile] = process.argv.slice(2);
             const pubLines = Buffer.from(pubkeyB64.trim(), "base64").toString("utf8").trim().split(/\r?\n/);
             const pubRaw = Buffer.from(pubLines[1].trim(), "base64");
             const pubKeyId = pubRaw.subarray(2, 10);
@@ -657,11 +733,18 @@ jobs:
             if (!crypto.verify(null, globalPayload, pubKeyObj, globalSigBytes)) {
               throw new Error("pt-remote-host trusted comment global signature verification failed");
             }
-            const versionFields = trustedComment.trim().split(/\s+/).filter((f) => f.startsWith("version:"));
+            const trustedFields = trustedComment.trim().split(/\s+/).filter(Boolean);
+            const versionFields = trustedFields.filter((f) => f.startsWith("version:"));
             if (versionFields.length !== 1 || versionFields[0] !== `version:${expectedVersion}`) {
               throw new Error(`pt-remote-host trusted comment missing exact version:${expectedVersion}`);
             }
-            console.log(`Verified ${archivePath} minisign signature for v${expectedVersion}.`);
+            const fileFields = trustedFields.filter((f) => f.startsWith("file:"));
+            if (fileFields.length !== 1 || fileFields[0] !== `file:${expectedFile}`) {
+              throw new Error(
+                `pt-remote-host trusted comment missing exact file:${expectedFile} (got: ${trustedComment})`
+              );
+            }
+            console.log(`Verified ${archivePath} minisign signature for v${expectedVersion} (${expectedFile}).`);
           NODE
 
             target/release/pt-mldsa-signer sign \

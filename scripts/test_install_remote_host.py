@@ -90,6 +90,7 @@ def _generate_minisign_keypair_and_sign(
     node_code = r"""
 const crypto = require("node:crypto");
 const fs = require("node:fs");
+const path = require("node:path");
 
 const [archivePath, version, alg, customTrustedComment] = process.argv.slice(1);
 const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
@@ -110,7 +111,7 @@ const toSign = alg === "ED"
 const sigBytes = crypto.sign(null, toSign, privateKey);
 const sigPayload = Buffer.concat([Buffer.from(alg, "ascii"), keyId, sigBytes]);
 const trustedComment =
-  customTrustedComment || `timestamp:1700000000\tfile:pt-remote-host.tar.gz\tversion:${version}`;
+  customTrustedComment || `timestamp:1700000000\tfile:${path.basename(archivePath)}\tversion:${version}`;
 const globalSig = crypto.sign(
   null,
   Buffer.concat([sigBytes, Buffer.from(trustedComment, "utf8")]),
@@ -808,6 +809,199 @@ class TestInstallRemoteHost(unittest.TestCase):
 
             self.assertEqual(target.read_text(encoding="utf-8"), "v0.2.1\n")
             self.assertEqual(list(install_dir.glob(".pt-remote-host.*")), [])
+
+    def test_rejects_swapped_platform_manifest_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            # Build a validly signed linux-x86_64 archive and transpose it into darwin-aarch64's manifest entry.
+            linux_fixture = self._prepare_fixture(
+                tmp / "linux",
+                version="0.2.0",
+                binary_body="#!/usr/bin/env bash\necho linux-binary\n",
+                sysname="Linux",
+                machine="x86_64",
+                platform="linux-x86_64",
+            )
+            linux_manifest = json.loads(Path(linux_fixture["manifest"]).read_text(encoding="utf-8"))
+            linux_entry = linux_manifest["platforms"]["linux-x86_64"]
+
+            # Create a darwin-aarch64 manifest pointing to the linux-x86_64 archive + signatures.
+            darwin_dir = tmp / "darwin"
+            darwin_dir.mkdir()
+            manifest_path = darwin_dir / "remote-host-latest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "version": "0.2.0",
+                        "platforms": {
+                            "darwin-aarch64": linux_entry,
+                        },
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            bin_dir = darwin_dir / "bin"
+            bin_dir.mkdir()
+            _write_mock_uname(bin_dir, "Darwin", "arm64")
+            _write_mock_curl(
+                bin_dir,
+                manifest_path,
+                Path(linux_fixture["archive"]),
+                "pt-remote-host-linux-x86_64.tar.gz",
+            )
+
+            install_dir = darwin_dir / "local-bin"
+            install_dir.mkdir(mode=0o755)
+            existing = install_dir / "pt-remote-host"
+            existing.write_text("trusted-existing-darwin\n", encoding="utf-8")
+            existing.chmod(0o755)
+
+            swapped_fixture = {
+                "script": linux_fixture["script"],
+                "bin_dir": bin_dir,
+                "install_dir": install_dir,
+            }
+            res = self._run_installer(swapped_fixture)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("file:pt-remote-host-darwin-aarch64.tar.gz", res.stderr)
+            self.assertEqual(existing.read_text(encoding="utf-8"), "trusted-existing-darwin\n")
+
+    def test_umask_0077_preserves_restrictive_dir_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            f = self._prepare_fixture(tmp / "u0077", version="0.2.0")
+            base = tmp / "u0077" / "nested"
+            nested_install = base / "local" / "bin"
+            f["install_dir"] = nested_install
+
+            env = os.environ.copy()
+            env["PATH"] = f"{f['bin_dir']}:{env['PATH']}"
+            env["INSTALL_DIR"] = str(nested_install)
+            res = subprocess.run(
+                ["bash", "-c", 'umask 0077 && exec bash "$1"', "_", str(f["script"])],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+            self.assertTrue((nested_install / "pt-remote-host").is_file())
+            for created_dir in (base, base / "local", nested_install):
+                self.assertEqual(
+                    stat.S_IMODE(created_dir.stat().st_mode),
+                    0o700,
+                    msg=f"expected {created_dir} to stay 0o700 under umask 0077",
+                )
+
+    def test_concurrent_dir_creator_not_chmodded_and_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+
+            # Subcase A: concurrent creator creates a group-writable (0o775) directory.
+            # _open_validated_install_dir must reject it and leave its mode untouched.
+            mod_a = _load_install_module()
+            target_writable = tmp / "concurrent-writable"
+            real_mkdir = os.mkdir
+
+            def racing_mkdir_writable(path, mode=0o777, *, dir_fd=None):
+                real_mkdir(path, 0o755, dir_fd=dir_fd)
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                try:
+                    os.fchmod(fd, 0o775)
+                finally:
+                    os.close(fd)
+                raise FileExistsError(errno.EEXIST, "File exists", path)
+
+            orig_os_mkdir = mod_a["os"].mkdir
+            mod_a["os"].mkdir = racing_mkdir_writable
+            try:
+                with self.assertRaisesRegex(RuntimeError, "group/world-writable"):
+                    mod_a["_open_validated_install_dir"](str(target_writable))
+            finally:
+                mod_a["os"].mkdir = orig_os_mkdir
+            self.assertEqual(stat.S_IMODE(target_writable.stat().st_mode), 0o775)
+
+            # Subcase B: concurrent creator creates a restrictive (0o700) directory.
+            # _open_validated_install_dir must accept it and not widen its mode to 0o755.
+            mod_b = _load_install_module()
+            target_private = tmp / "concurrent-private"
+
+            def racing_mkdir_private(path, mode=0o777, *, dir_fd=None):
+                real_mkdir(path, 0o700, dir_fd=dir_fd)
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                try:
+                    os.fchmod(fd, 0o700)
+                finally:
+                    os.close(fd)
+                raise FileExistsError(errno.EEXIST, "File exists", path)
+
+            orig_os_mkdir_b = mod_b["os"].mkdir
+            mod_b["os"].mkdir = racing_mkdir_private
+            try:
+                _canon, dir_fd = mod_b["_open_validated_install_dir"](str(target_private))
+                os.close(dir_fd)
+            finally:
+                mod_b["os"].mkdir = orig_os_mkdir_b
+            self.assertEqual(stat.S_IMODE(target_private.stat().st_mode), 0o700)
+
+    def test_no_previous_target_rollback_unlinks_only_matching_inode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            archive_path = tmp / "pt-remote-host.tar.gz"
+            _make_remote_host_tarball(archive_path, "new-v0.2.0\n")
+
+            # Case 1: Fresh install fails sanity check while target still has staged_identity -> unlinked.
+            install_dir_1 = tmp / "fresh-matching"
+            install_dir_1.mkdir(mode=0o755)
+            target_1 = install_dir_1 / "pt-remote-host"
+
+            mod1 = _load_install_module()
+            real_replace1 = mod1["_replace_file"]
+
+            def hooked_replace_chmod_nonexec(src, dst, dir_fd):
+                real_replace1(src, dst, dir_fd)
+                # Strip execute bit so sanity check fails while (st_dev, st_ino) still matches.
+                os.chmod(dst, 0o644, dir_fd=dir_fd)
+
+            mod1["_replace_file"] = hooked_replace_chmod_nonexec
+            orig_argv = sys.argv
+            try:
+                sys.argv = ["install", str(archive_path), str(install_dir_1)]
+                with self.assertRaisesRegex(RuntimeError, "post-install sanity check"):
+                    mod1["main"]()
+            finally:
+                sys.argv = orig_argv
+
+            self.assertFalse(target_1.exists(), "unvalidated first-install binary should be unlinked")
+            self.assertEqual(list(install_dir_1.glob(".pt-remote-host.*")), [])
+
+            # Case 2: Fresh install fails sanity check after target was replaced by a different inode -> NOT unlinked.
+            install_dir_2 = tmp / "fresh-different-inode"
+            install_dir_2.mkdir(mode=0o755)
+            target_2 = install_dir_2 / "pt-remote-host"
+
+            mod2 = _load_install_module()
+            real_replace2 = mod2["_replace_file"]
+
+            def hooked_replace_swap_inode(src, dst, dir_fd):
+                real_replace2(src, dst, dir_fd)
+                other_path = install_dir_2 / ".other-binary"
+                other_path.write_text("concurrent-other-binary\n", encoding="utf-8")
+                other_path.chmod(0o755)
+                os.replace(other_path, target_2)
+
+            mod2["_replace_file"] = hooked_replace_swap_inode
+            try:
+                sys.argv = ["install", str(archive_path), str(install_dir_2)]
+                with self.assertRaisesRegex(RuntimeError, "post-install sanity check"):
+                    mod2["main"]()
+            finally:
+                sys.argv = orig_argv
+
+            self.assertTrue(target_2.is_file(), "different-inode target must not be unlinked")
+            self.assertEqual(target_2.read_text(encoding="utf-8"), "concurrent-other-binary\n")
+            self.assertEqual(list(install_dir_2.glob(".pt-remote-host.*")), [])
 
 
 if __name__ == "__main__":

@@ -11,8 +11,15 @@ Install the latest signed release (macOS arm64, Linux x86_64, Linux aarch64) to
 `~/.local/bin/pt-remote-host` (verifies both Ed25519 minisign and FIPS 204
 ML-DSA-65 signatures):
 
-```sh
-curl -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/TimoFreiberg/polytome/main/scripts/install-remote-host.sh | bash -s -- --setup
+```bash
+(
+  set -euo pipefail
+  tmp="$(mktemp -t polytome-remote-host-install.XXXXXX)"
+  trap 'rm -f "$tmp"' EXIT
+  curl -q --globoff -fsSL --proto '=https' --proto-redir '=https' \
+    https://raw.githubusercontent.com/TimoFreiberg/polytome/main/scripts/install-remote-host.sh -o "$tmp"
+  bash "$tmp" --setup
+)
 ```
 
 Omit `--setup` to install without running setup immediately, or set
