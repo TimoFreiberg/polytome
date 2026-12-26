@@ -1006,24 +1006,35 @@ async fn mid_removal_failure_restores_prev_config_and_republishes_removed_route(
     // Route 1 was disabled in live state before route 2 failed.
     assert_eq!(*live.borrow(), vec![(8444, 8788)]);
 
-    // Rollback must restore immutable prev_cfg and republish route 1.
+    // Rollback must keep immutable prev_cfg intact, verify listeners, and republish route 1.
+    let wait_ready_called = std::cell::Cell::new(false);
     let mut inspect_for_rb = || snapshot();
     let mut configure = |https_port: u16, local_port: u16| -> Result<()> {
+        assert!(
+            wait_ready_called.get(),
+            "wait_ready must run before republishing routes"
+        );
         live.borrow_mut().push((https_port, local_port));
         Ok(())
     };
     rollback_config_service_and_routes(
         &state_dir,
         Some(&prev_cfg),
+        false,
         None,
         &removed,
         |_, _| panic!("service was not modified before mid-removal failure"),
-        |_, _| async { Ok(()) },
+        |_, cfg| {
+            assert_eq!(cfg, prev_cfg);
+            wait_ready_called.set(true);
+            async { Ok(()) }
+        },
         &mut inspect_for_rb,
         &mut configure,
     )
     .await
     .unwrap();
+    assert!(wait_ready_called.get());
 
     // Immutable prev_cfg is still intact on disk with both managed routes.
     assert_eq!(config::load_config(&state_dir).unwrap().unwrap(), prev_cfg);
@@ -1082,6 +1093,7 @@ async fn failed_readiness_rollback_restores_config_service_listeners_then_routes
     rollback_config_service_and_routes(
         &state_dir,
         Some(&prev_cfg),
+        true,
         Some(&installed),
         &[r1.clone(), r2.clone()],
         |_inst, dir| {
@@ -1149,6 +1161,7 @@ async fn rollback_reports_incomplete_recovery_when_listeners_unhealthy_or_port_t
     let err = rollback_config_service_and_routes(
         &state_dir,
         Some(&prev_cfg),
+        true,
         Some(&installed),
         &[r1.clone(), r2.clone()],
         |_, _| Ok(()),
@@ -1179,6 +1192,7 @@ async fn rollback_reports_incomplete_recovery_when_listeners_unhealthy_or_port_t
     let err2 = rollback_config_service_and_routes(
         &state_dir,
         Some(&prev_cfg),
+        true,
         Some(&installed),
         &[r1, r2],
         |_, _| Ok(()),
@@ -1301,4 +1315,229 @@ async fn run_uninstall_handles_missing_state_dir_and_checks_service_ownership() 
     .unwrap_err();
     assert!(err2.to_string().contains("Preserving"));
     assert!(plist_path.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_config_save_rollback_skips_rewrite_verifies_listeners_and_republishes_routes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = config::ensure_validated_private_dir(&tmp.path().join("remote"), None).unwrap();
+
+    let r1 = config::ManagedRoute {
+        dns_name: HOST.into(),
+        https_port: 8443,
+        local_port: 8787,
+    };
+    let r2 = config::ManagedRoute {
+        dns_name: HOST.into(),
+        https_port: 8444,
+        local_port: 8788,
+    };
+    let prev_cfg = sample_host_config(8787, 8788, vec![r1.clone(), r2.clone()]);
+    config::save_config(&state_dir, &prev_cfg).unwrap();
+    let new_cfg = sample_host_config(9787, 9788, vec![]);
+
+    // Make state_dir read-only so `config::save_config` fails before replacing config.json.
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let save_err = config::save_config(&state_dir, &new_cfg);
+    assert!(save_err.is_err(), "save_config should fail on read-only state_dir");
+    // Atomic save leaves the original config.json intact on disk.
+    assert_eq!(config::load_config(&state_dir).unwrap().unwrap(), prev_cfg);
+
+    let events = std::cell::RefCell::new(Vec::<String>::new());
+    let live = std::cell::RefCell::new(Vec::<(u16, u16)>::new());
+    let mut inspect = || {
+        let entries: Vec<(u16, &str, Vec<(&str, String)>)> = live
+            .borrow()
+            .iter()
+            .map(|&(hp, lp)| (hp, HOST, vec![("/", format!("http://127.0.0.1:{lp}"))]))
+            .collect();
+        Ok(serve_inspection_from_routes(&entries))
+    };
+    let mut configure = |https_port: u16, local_port: u16| -> Result<()> {
+        events
+            .borrow_mut()
+            .push(format!("republish:{https_port}->{local_port}"));
+        live.borrow_mut().push((https_port, local_port));
+        Ok(())
+    };
+
+    // Rollback with `config_replaced = false` MUST skip rewriting config.json (which would fail
+    // on the read-only directory), verify the old listeners, and republish the removed routes.
+    let rb_res = rollback_config_service_and_routes(
+        &state_dir,
+        Some(&prev_cfg),
+        false,
+        None,
+        &[r1, r2],
+        |_, _| panic!("service was not modified when config save failed"),
+        |_dir, cfg| {
+            events
+                .borrow_mut()
+                .push(format!("wait_ready:{}/{}", cfg.port, cfg.artifact_port));
+            async { Ok(()) }
+        },
+        &mut inspect,
+        &mut configure,
+    )
+    .await;
+
+    // Restore write permission before assertions so tempdir cleanup always succeeds.
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    rb_res.unwrap();
+    assert_eq!(config::load_config(&state_dir).unwrap().unwrap(), prev_cfg);
+    assert_eq!(
+        *events.borrow(),
+        vec![
+            "wait_ready:8787/8788",
+            "republish:8443->8787",
+            "republish:8444->8788",
+        ]
+    );
+    assert_eq!(*live.borrow(), vec![(8443, 8787), (8444, 8788)]);
+}
+
+#[tokio::test]
+async fn early_rollback_without_service_change_verifies_listeners_before_republishing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = config::ensure_validated_private_dir(&tmp.path().join("remote"), None).unwrap();
+
+    let r1 = config::ManagedRoute {
+        dns_name: HOST.into(),
+        https_port: 8443,
+        local_port: 8787,
+    };
+    let prev_cfg = sample_host_config(8787, 8788, vec![r1.clone()]);
+    config::save_config(&state_dir, &prev_cfg).unwrap();
+
+    let mut republish_called = false;
+    let mut inspect = || Ok(tailscale::ServeInspection::default());
+    let mut configure = |_, _| {
+        republish_called = true;
+        Ok(())
+    };
+
+    // Early rollback (`installed == None`) where old listeners are not healthy MUST NOT republish
+    // removed routes and MUST report incomplete recovery.
+    let err = rollback_config_service_and_routes(
+        &state_dir,
+        Some(&prev_cfg),
+        false,
+        None,
+        &[r1],
+        |_, _| panic!("service was not modified"),
+        |_, cfg| {
+            assert_eq!(cfg, prev_cfg);
+            async { bail!("previous service exited") }
+        },
+        &mut inspect,
+        &mut configure,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(!republish_called);
+    assert!(err.to_string().contains("incomplete rollback recovery"));
+    assert!(err.to_string().contains("8443"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn uninstall_missing_state_dir_respects_symlinks_and_rejects_ambiguous_parent_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let canon_tmp = fs::canonicalize(tmp.path()).unwrap();
+
+    // Set up `/a/link -> /b/sub` and a live installation at `/a/state`, while `/b/state` is missing.
+    let dir_a = tmp.path().join("a");
+    let dir_b_sub = tmp.path().join("b").join("sub");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b_sub).unwrap();
+    let link = dir_a.join("link");
+    std::os::unix::fs::symlink(&dir_b_sub, &link).unwrap();
+
+    let live_a_state = config::ensure_validated_private_dir(&dir_a.join("state"), None).unwrap();
+    let missing_b_state_via_link = link.join("..").join("state");
+    let expected_b_state_canon = canon_tmp.join("b").join("state");
+    assert!(!expected_b_state_canon.exists());
+
+    // 1. `resolve_missing_state_dir("/a/link/../state")` MUST resolve to `/b/state`, NOT `/a/state`.
+    let resolved = resolve_missing_state_dir(&missing_b_state_via_link).unwrap();
+    assert_eq!(resolved, expected_b_state_canon);
+    assert_ne!(resolved, live_a_state);
+
+    let plist_path = tmp.path().join("dev.polytome.remote-host.plist");
+    let live_a_plist = service::render_launchd_plist(
+        Path::new("/usr/bin/pt-remote-host"),
+        &live_a_state,
+        "/usr/bin",
+        "/Users/alice",
+    )
+    .unwrap();
+    fs::write(&plist_path, &live_a_plist).unwrap();
+
+    // 2. Uninstalling `/a/link/../state` MUST NOT match or stop the live service at `/a/state`.
+    let booted = std::cell::Cell::new(false);
+    let err = run_uninstall_with(
+        missing_b_state_via_link.clone(),
+        false,
+        |_| panic!("verify_owned should not run for missing /b/state"),
+        |expected| {
+            assert_eq!(expected, expected_b_state_canon);
+            service::uninstall_launchd_with(
+                &plist_path,
+                expected,
+                "gui/501/dev.polytome.remote-host",
+                |_| service::LaunchdState::Loaded { pid: Some(1234) },
+                |_| {
+                    booted.set(true);
+                    Ok(())
+                },
+            )
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("different --state-dir"));
+    assert!(!booted.get());
+    assert!(plist_path.exists());
+
+    // 3. A missing suffix containing `..` (e.g. `/a/missing/../state`) MUST be rejected as ambiguous.
+    let ambiguous_path = dir_a.join("missing").join("..").join("state");
+    let amb_err = resolve_missing_state_dir(&ambiguous_path).unwrap_err();
+    assert!(amb_err.to_string().contains(".."));
+    let amb_uninstall_err = run_uninstall_with(
+        ambiguous_path,
+        false,
+        |_| panic!("should fail before ownership check"),
+        |_| panic!("should fail before uninstalling any service"),
+    )
+    .await
+    .unwrap_err();
+    assert!(amb_uninstall_err.to_string().contains(".."));
+    assert!(plist_path.exists());
+
+    // 4. When `/b/state` actually exists on disk, `/a/link/../state` MUST take the normal
+    //    existing-dir uninstall path (calling `verify_owned`) rather than the missing-state shortcut.
+    let existing_b_state =
+        config::ensure_validated_private_dir(&tmp.path().join("b").join("state"), None).unwrap();
+    assert_eq!(existing_b_state, expected_b_state_canon);
+    let verified_dir = std::cell::RefCell::new(None);
+    run_uninstall_with(
+        missing_b_state_via_link,
+        false,
+        |dir| {
+            *verified_dir.borrow_mut() = Some(dir.to_path_buf());
+            Ok(())
+        },
+        |expected| {
+            assert_eq!(expected, expected_b_state_canon);
+            Ok(None)
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(*verified_dir.borrow(), Some(expected_b_state_canon));
 }

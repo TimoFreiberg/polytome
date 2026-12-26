@@ -1032,6 +1032,7 @@ fn format_route_list(routes: &[config::ManagedRoute]) -> String {
 async fn rollback_config_service_and_routes<FR, FW, Fut, FI, FC>(
     state_dir: &Path,
     prev_cfg: Option<&config::HostConfig>,
+    config_replaced: bool,
     installed: Option<&service::InstalledService>,
     removed_routes: &[config::ManagedRoute],
     restore_service: FR,
@@ -1046,50 +1047,68 @@ where
     FI: FnMut() -> Result<tailscale::ServeInspection>,
     FC: FnMut(u16, u16) -> Result<()>,
 {
-    // 1. Always restore previous config BEFORE touching the service or republishing routes.
-    if let Err(err) = restore_previous_config(state_dir, prev_cfg) {
-        if removed_routes.is_empty() {
-            return Err(err).context("failed to restore previous config.json; skipping service restart");
+    // 1. Restore previous config BEFORE touching the service or republishing routes,
+    //    but only when this setup attempt actually replaced config.json on disk.
+    if config_replaced {
+        if let Err(err) = restore_previous_config(state_dir, prev_cfg) {
+            if removed_routes.is_empty() {
+                return Err(err)
+                    .context("failed to restore previous config.json; skipping service restart");
+            }
+            bail!(
+                "incomplete rollback recovery: failed to restore previous config.json ({err:#}); skipped service restore and republishing removed Tailscale Serve route(s) [{}]",
+                format_route_list(removed_routes)
+            );
         }
-        bail!(
-            "incomplete rollback recovery: failed to restore previous config.json ({err:#}); skipped service restore and republishing removed Tailscale Serve route(s) [{}]",
-            format_route_list(removed_routes)
-        );
     }
 
-    // 2. Restore the previous service unit and verify healthy listeners before republishing routes.
+    // 2. Restore the previous service unit when modified.
     if let Some(inst) = installed {
         if let Err(err) = restore_service(inst, state_dir) {
             if removed_routes.is_empty() {
                 return Err(err).context("failed to restore previous service state");
             }
+            let cfg_status = if config_replaced {
+                "restored previous config.json"
+            } else {
+                "kept previous config.json intact"
+            };
             bail!(
-                "incomplete rollback recovery: restored previous config.json, but failed to restore previous service state ({err:#}); skipped republishing removed Tailscale Serve route(s) [{}]",
+                "incomplete rollback recovery: {cfg_status}, but failed to restore previous service state ({err:#}); skipped republishing removed Tailscale Serve route(s) [{}]",
                 format_route_list(removed_routes)
             );
         }
-        if !removed_routes.is_empty() {
-            match (inst.previous_unit.is_some() && inst.previous_was_running, prev_cfg) {
-                (true, Some(prev)) => {
-                    if let Err(err) = wait_ready(state_dir.to_path_buf(), prev.clone()).await {
-                        bail!(
-                            "incomplete rollback recovery: restored previous config.json and service unit, but previous listeners did not become healthy ({err:#}); skipped republishing removed Tailscale Serve route(s) [{}]",
-                            format_route_list(removed_routes)
-                        );
-                    }
-                }
-                _ => {
+    }
+
+    // 3. Before republishing any removed Serve routes, always verify that the previous
+    //    service listeners are healthy and match `prev_cfg` (including when `installed` is None).
+    if !removed_routes.is_empty() {
+        let can_expect_running = installed
+            .map(|inst| inst.previous_unit.is_some() && inst.previous_was_running)
+            .unwrap_or(true);
+        match (can_expect_running, prev_cfg) {
+            (true, Some(prev)) => {
+                if let Err(err) = wait_ready(state_dir.to_path_buf(), prev.clone()).await {
+                    let prefix = if installed.is_some() {
+                        "restored previous config.json and service unit"
+                    } else if config_replaced {
+                        "restored previous config.json"
+                    } else {
+                        "kept previous config.json intact"
+                    };
                     bail!(
-                        "incomplete rollback recovery: restored previous config.json and service state, but previous service is not running; skipped republishing removed Tailscale Serve route(s) [{}]",
+                        "incomplete rollback recovery: {prefix}, but previous listeners did not become healthy ({err:#}); skipped republishing removed Tailscale Serve route(s) [{}]",
                         format_route_list(removed_routes)
                     );
                 }
             }
+            _ => {
+                bail!(
+                    "incomplete rollback recovery: restored previous config.json and service state, but previous service is not running; skipped republishing removed Tailscale Serve route(s) [{}]",
+                    format_route_list(removed_routes)
+                );
+            }
         }
-    }
-
-    // 3. Republish any departing Serve routes that were actually disabled during this attempt.
-    if !removed_routes.is_empty() {
         republish_removed_routes(removed_routes, inspect, configure)?;
     }
 
@@ -1099,6 +1118,7 @@ where
 async fn rollback_config_and_service(
     state_dir: &Path,
     prev_cfg: Option<&config::HostConfig>,
+    config_replaced: bool,
     installed: Option<&service::InstalledService>,
     removed_routes: &[config::ManagedRoute],
 ) -> Result<()> {
@@ -1107,6 +1127,7 @@ async fn rollback_config_and_service(
     rollback_config_service_and_routes(
         state_dir,
         prev_cfg,
+        config_replaced,
         installed,
         removed_routes,
         service::restore_or_remove,
@@ -1264,6 +1285,7 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
     preflight_departing_routes(&departing_routes, tailscale::inspect_serve)?;
     let mut inspect_for_removal = tailscale::inspect_serve;
     let mut disable_for_removal = tailscale::disable_serve;
+    let mut config_replaced = false;
     let removed_routes = match remove_departing_routes(
         &departing_routes,
         &mut new_cfg,
@@ -1272,8 +1294,14 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
     ) {
         Ok(removed) => removed,
         Err((err, removed)) => {
-            if let Err(rb_err) =
-                rollback_config_and_service(&state_dir, prev_cfg.as_ref(), None, &removed).await
+            if let Err(rb_err) = rollback_config_and_service(
+                &state_dir,
+                prev_cfg.as_ref(),
+                config_replaced,
+                None,
+                &removed,
+            )
+            .await
             {
                 bail!("{err:#} (additionally, {rb_err:#})");
             }
@@ -1282,11 +1310,19 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
     };
 
     let cfg_path = match config::save_config(&state_dir, &new_cfg) {
-        Ok(path) => path,
+        Ok(path) => {
+            config_replaced = true;
+            path
+        }
         Err(err) => {
-            if let Err(rb_err) =
-                rollback_config_and_service(&state_dir, prev_cfg.as_ref(), None, &removed_routes)
-                    .await
+            if let Err(rb_err) = rollback_config_and_service(
+                &state_dir,
+                prev_cfg.as_ref(),
+                config_replaced,
+                None,
+                &removed_routes,
+            )
+            .await
             {
                 bail!("{err:#} (additionally, {rb_err:#})");
             }
@@ -1303,9 +1339,14 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         }) {
         Ok(exe) => exe,
         Err(err) => {
-            if let Err(rb_err) =
-                rollback_config_and_service(&state_dir, prev_cfg.as_ref(), None, &removed_routes)
-                    .await
+            if let Err(rb_err) = rollback_config_and_service(
+                &state_dir,
+                prev_cfg.as_ref(),
+                config_replaced,
+                None,
+                &removed_routes,
+            )
+            .await
             {
                 bail!("{err:#} (additionally, {rb_err:#})");
             }
@@ -1318,6 +1359,7 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
             if let Err(rb_err) = rollback_config_and_service(
                 &state_dir,
                 prev_cfg.as_ref(),
+                config_replaced,
                 partial.as_ref(),
                 &removed_routes,
             )
@@ -1342,6 +1384,7 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
             let rb = rollback_config_and_service(
                 &state_dir,
                 prev_cfg.as_ref(),
+                config_replaced,
                 Some(&installed),
                 &removed_routes,
             )
@@ -1418,6 +1461,7 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
             if let Err(rb_err) = rollback_config_and_service(
                 &state_dir,
                 prev_cfg.as_ref(),
+                config_replaced,
                 Some(&installed),
                 &removed_routes,
             )
@@ -1458,6 +1502,7 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         if let Err(rb_err) = rollback_config_and_service(
             &state_dir,
             prev_cfg.as_ref(),
+            config_replaced,
             Some(&installed),
             &removed_routes,
         )
@@ -1584,35 +1629,65 @@ fn resolve_missing_state_dir(path: &Path) -> Result<PathBuf> {
             .context("Could not determine current working directory")?
             .join(path)
     };
-    let mut normalized = PathBuf::new();
+
+    let mut resolved = PathBuf::new();
+    let mut in_missing_suffix = false;
+
     for comp in abs.components() {
         match comp {
+            std::path::Component::Prefix(prefix) => {
+                resolved.push(prefix.as_os_str());
+            }
+            std::path::Component::RootDir => {
+                resolved.push(comp.as_os_str());
+            }
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                normalized.pop();
+                if in_missing_suffix {
+                    bail!(
+                        "Cannot safely resolve missing state directory {}: path contains `..` after a missing component; pass an explicit path without `..`",
+                        path.display()
+                    );
+                }
+                let candidate = resolved.join(comp.as_os_str());
+                match std::fs::canonicalize(&candidate) {
+                    Ok(canon) => resolved = canon,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        bail!(
+                            "Cannot safely resolve missing state directory {}: path contains `..` that cannot be resolved on disk; pass an explicit path without `..`",
+                            path.display()
+                        );
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("Failed to resolve path component in {}", path.display())
+                        });
+                    }
+                }
             }
-            other => normalized.push(other.as_os_str()),
+            std::path::Component::Normal(seg) => {
+                if in_missing_suffix {
+                    resolved.push(seg);
+                    continue;
+                }
+                let candidate = resolved.join(seg);
+                match std::fs::canonicalize(&candidate) {
+                    Ok(canon) => resolved = canon,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        in_missing_suffix = true;
+                        resolved = candidate;
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("Failed to resolve path component in {}", path.display())
+                        });
+                    }
+                }
+            }
         }
     }
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = normalized.as_path();
-    loop {
-        if let Ok(canon) = std::fs::canonicalize(cur) {
-            let mut resolved = canon;
-            for seg in tail.into_iter().rev() {
-                resolved.push(seg);
-            }
-            return Ok(resolved);
-        }
-        let Some(name) = cur.file_name() else {
-            return Ok(normalized);
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            return Ok(normalized);
-        };
-        cur = parent;
-    }
+
+    Ok(resolved)
 }
 
 async fn run_uninstall_with<FV, FU>(
@@ -1625,7 +1700,23 @@ where
     FV: FnOnce(&Path) -> Result<()>,
     FU: FnOnce(&Path) -> Result<Option<PathBuf>>,
 {
-    let canon = config::validate_existing_state_dir(&state_dir, None)?;
+    let (canon, missing_resolved) = match config::validate_existing_state_dir(&state_dir, None)? {
+        Some(dir) => (Some(dir), None),
+        None => {
+            let resolved = resolve_missing_state_dir(&state_dir)?;
+            match std::fs::symlink_metadata(&resolved) {
+                Ok(_) => match config::validate_existing_state_dir(&resolved, None)? {
+                    Some(dir) => (Some(dir), None),
+                    None => (None, Some(resolved)),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, Some(resolved)),
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("Failed to inspect {}", resolved.display()));
+                }
+            }
+        }
+    };
 
     if let Some(dir) = &canon {
         // Read-only ownership preflight BEFORE touching any Tailscale Serve routes so a
@@ -1690,7 +1781,8 @@ where
     } else {
         // State directory is already missing, but a per-user service unit may still be installed
         // and restarting the host. Check ownership independently and remove it when safe.
-        let resolved = resolve_missing_state_dir(&state_dir)?;
+        let resolved = missing_resolved
+            .expect("missing_resolved is always set when canon is None");
         if let Some(removed) = uninstall_service(&resolved)? {
             println!(
                 "State directory {} does not exist; removed matching user service: {}",
