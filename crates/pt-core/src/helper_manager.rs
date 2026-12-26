@@ -288,6 +288,14 @@ struct RemotePtyEntry {
     resync_in_flight: bool,
     resync_buffer: std::collections::VecDeque<(u64, Vec<u8>)>,
     resync_buffer_bytes: usize,
+    deferred_exit_reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResyncRetryState {
+    Stop,
+    RetryAlive,
+    RetryExited,
 }
 
 impl RemotePtyEntry {
@@ -517,7 +525,7 @@ impl RemotePtyRegistry {
             }
             let trigger_resync = if existing.resync_needed
                 && !existing.resync_in_flight
-                && existing.alive
+                && (existing.alive || existing.deferred_exit_reason.is_some())
             {
                 existing.resync_in_flight = true;
                 true
@@ -549,6 +557,7 @@ impl RemotePtyRegistry {
             resync_in_flight: trigger_resync,
             resync_buffer: std::collections::VecDeque::new(),
             resync_buffer_bytes: 0,
+            deferred_exit_reason: None,
         };
         let info = entry.info();
         state.terminals.insert(tid, entry);
@@ -609,6 +618,7 @@ impl RemotePtyRegistry {
                     resync_in_flight: false,
                     resync_buffer: std::collections::VecDeque::new(),
                     resync_buffer_bytes: 0,
+                    deferred_exit_reason: None,
                 },
             );
         }
@@ -749,6 +759,7 @@ impl RemotePtyRegistry {
                     resync_in_flight: false,
                     resync_buffer: std::collections::VecDeque::new(),
                     resync_buffer_bytes: 0,
+                    deferred_exit_reason: None,
                 },
             );
         }
@@ -759,12 +770,15 @@ impl RemotePtyRegistry {
             return;
         }
         entry.alive = false;
-        entry.resync_needed = false;
-        if !entry.resync_in_flight {
+        if entry.is_resyncing() {
+            if entry.deferred_exit_reason.is_none() {
+                entry.deferred_exit_reason = Some(reason);
+            }
+        } else {
             entry.clear_resync_buffer();
+            self.streams
+                .terminal_eof(&entry.stream_name, reason, &entry.terminating);
         }
-        self.streams
-            .terminal_eof(&entry.stream_name, reason, &entry.terminating);
     }
 
     fn mark_host_ptys_for_resync(
@@ -816,11 +830,10 @@ impl RemotePtyRegistry {
         let Some(entry) = state.terminals.get_mut(terminal_id) else {
             return false;
         };
-        if entry.host_id != host_id
-            || entry.connection_gen != connection_gen
-            || !entry.registered
-            || !entry.alive
-        {
+        if entry.host_id != host_id || entry.connection_gen != connection_gen {
+            return false;
+        }
+        if !entry.registered || (!entry.alive && entry.deferred_exit_reason.is_none()) {
             entry.resync_needed = false;
             entry.resync_in_flight = false;
             entry.clear_resync_buffer();
@@ -851,7 +864,7 @@ impl RemotePtyRegistry {
         if entry.host_id != host_id || entry.connection_gen != connection_gen {
             return false;
         }
-        let local_seq = if entry.alive {
+        let local_seq = if entry.alive || entry.deferred_exit_reason.is_some() {
             self.streams
                 .push_terminal_overflow(&entry.stream_name, 1, &entry.terminating)
                 .map(|stats| stats.seq)
@@ -878,6 +891,24 @@ impl RemotePtyRegistry {
                     .unwrap_or(0)
                     .max(max_replayed_seq),
             );
+        }
+        if let Some(reason) = entry.deferred_exit_reason.take() {
+            if entry.resync_needed && terminal.alive {
+                entry.deferred_exit_reason = Some(reason);
+                entry
+                    .resync_buffer
+                    .retain(|(seq, _)| *seq > remote_scrollback_seq);
+                entry.resync_buffer_bytes =
+                    entry.resync_buffer.iter().map(|(_, b)| b.len()).sum();
+                return true;
+            }
+            entry.alive = false;
+            entry.resync_needed = false;
+            entry.resync_in_flight = false;
+            entry.clear_resync_buffer();
+            self.streams
+                .terminal_eof(&entry.stream_name, reason, &entry.terminating);
+            return false;
         }
         if !terminal.alive && entry.alive {
             entry.alive = false;
@@ -921,10 +952,12 @@ impl RemotePtyRegistry {
         entry.resync_needed = false;
         entry.resync_in_flight = false;
         entry.clear_resync_buffer();
-        if entry.alive {
+        let deferred = entry.deferred_exit_reason.take();
+        if entry.alive || deferred.is_some() {
             entry.alive = false;
+            let eof_reason = deferred.unwrap_or_else(|| reason.to_string());
             self.streams
-                .terminal_eof(&entry.stream_name, reason.to_string(), &entry.terminating);
+                .terminal_eof(&entry.stream_name, eof_reason, &entry.terminating);
         }
     }
 
@@ -933,27 +966,30 @@ impl RemotePtyRegistry {
         host_id: &str,
         connection_gen: u64,
         terminal_id: &str,
-    ) -> bool {
+    ) -> ResyncRetryState {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(entry) = state.terminals.get_mut(terminal_id) else {
-            return false;
+            return ResyncRetryState::Stop;
         };
-        if entry.host_id != host_id
-            || entry.connection_gen != connection_gen
-            || !entry.registered
-            || !entry.alive
-        {
+        if entry.host_id != host_id || entry.connection_gen != connection_gen {
+            return ResyncRetryState::Stop;
+        }
+        if !entry.registered || (!entry.alive && entry.deferred_exit_reason.is_none()) {
             entry.resync_needed = false;
             entry.resync_in_flight = false;
             entry.clear_resync_buffer();
-            return false;
+            return ResyncRetryState::Stop;
         }
         entry.resync_needed = true;
         entry.resync_in_flight = true;
-        true
+        if entry.alive {
+            ResyncRetryState::RetryAlive
+        } else {
+            ResyncRetryState::RetryExited
+        }
     }
 
     fn clear_resync_in_flight(&self, host_id: &str, connection_gen: u64, terminal_id: &str) {
@@ -964,7 +1000,12 @@ impl RemotePtyRegistry {
         if let Some(entry) = state.terminals.get_mut(terminal_id) {
             if entry.host_id == host_id && entry.connection_gen == connection_gen {
                 entry.resync_in_flight = false;
-                if !entry.resync_needed {
+                if let Some(reason) = entry.deferred_exit_reason.take() {
+                    entry.resync_needed = false;
+                    entry.clear_resync_buffer();
+                    self.streams
+                        .terminal_eof(&entry.stream_name, reason, &entry.terminating);
+                } else if !entry.resync_needed {
                     entry.clear_resync_buffer();
                 }
             }
@@ -982,13 +1023,16 @@ impl RemotePtyRegistry {
                 entry.resync_needed = false;
                 entry.resync_in_flight = false;
                 entry.clear_resync_buffer();
+                let deferred = entry.deferred_exit_reason.take();
                 if !entry.registered {
                     stale_unregistered.push(id.clone());
-                } else if entry.alive {
+                } else if entry.alive || deferred.is_some() {
                     entry.alive = false;
+                    let eof_reason =
+                        deferred.unwrap_or_else(|| "helper_disconnected".to_string());
                     self.streams.terminal_eof(
                         &entry.stream_name,
-                        "helper_disconnected".to_string(),
+                        eof_reason,
                         &entry.terminating,
                     );
                 }
@@ -3975,13 +4019,22 @@ async fn resync_remote_pty(
 ) {
     const INITIAL_RETRY_BACKOFF: Duration = Duration::from_millis(50);
     const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+    const MAX_EXITED_RESYNC_RETRIES: usize = 5;
+    const MAX_EXITED_RESYNC_WINDOW: Duration = Duration::from_secs(5);
     let mut retry_backoff = INITIAL_RETRY_BACKOFF;
+    let mut exited_retry_started: Option<tokio::time::Instant> = None;
+    let mut exited_retry_attempts: usize = 0;
 
     loop {
         let Some(manager) = weak.upgrade() else {
             return;
         };
         if manager.shutting_down.load(Ordering::Acquire) {
+            manager.remote_ptys.clear_resync_in_flight(
+                &host_id,
+                connection_gen,
+                &terminal_id,
+            );
             return;
         }
         if !manager
@@ -4037,12 +4090,28 @@ async fn resync_remote_pty(
             }
             Err(HelperClientError::TooManyInFlight { .. })
             | Err(HelperClientError::Timeout { .. }) => {
-                if !manager.remote_ptys.mark_resync_retry_pending(
+                match manager.remote_ptys.mark_resync_retry_pending(
                     &host_id,
                     connection_gen,
                     &terminal_id,
                 ) {
-                    return;
+                    ResyncRetryState::Stop => return,
+                    ResyncRetryState::RetryAlive => {}
+                    ResyncRetryState::RetryExited => {
+                        let started =
+                            *exited_retry_started.get_or_insert_with(tokio::time::Instant::now);
+                        exited_retry_attempts += 1;
+                        if exited_retry_attempts > MAX_EXITED_RESYNC_RETRIES
+                            || started.elapsed() >= MAX_EXITED_RESYNC_WINDOW
+                        {
+                            manager.remote_ptys.clear_resync_in_flight(
+                                &host_id,
+                                connection_gen,
+                                &terminal_id,
+                            );
+                            return;
+                        }
+                    }
                 }
                 tokio::time::sleep(retry_backoff).await;
                 retry_backoff = (retry_backoff * 2).min(MAX_RETRY_BACKOFF);
@@ -6894,6 +6963,405 @@ mod tests {
         .expect("resync worker must retry after TooManyInFlight and catch dropped exit");
 
         assert_eq!(attach_count.load(Ordering::SeqCst), 1);
+        mgr.shutdown_all();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn exit_before_attach_reply_defers_eof_until_repair_overflow_lands() {
+        let streams = StreamHub::new();
+        let reg = Arc::new(RemotePtyRegistry::new(streams.clone()));
+        let info = TerminalInfo {
+            terminal_id: "term-exit-defer".to_string(),
+            stream_name: "terminal:term-exit-defer".to_string(),
+            cwd: "/proj".to_string(),
+            cols: 80,
+            rows: 24,
+            alive: true,
+        };
+        reg.register_terminal(
+            "ssh:devbox",
+            1,
+            "sess-exit-defer",
+            info.clone(),
+            Some(904),
+            0,
+        )
+        .unwrap();
+
+        // Frame 1 arrives, then frame 3 arrives (gap at 2) -> triggers resync.
+        assert!(!reg.on_pty_output("ssh:devbox", 1, "term-exit-defer", 1, b"one|"));
+        assert!(reg.on_pty_output("ssh:devbox", 1, "term-exit-defer", 3, b"three|"));
+        assert!(reg.prepare_resync_pass("ssh:devbox", 1, "term-exit-defer"));
+
+        // Subscriber reattaches early on the initial overflow, reading incomplete scrollback.
+        let early_attach = reg.attach("term-exit-defer").unwrap();
+        assert!(early_attach.terminal.alive);
+        assert_eq!(
+            BASE64.decode(&early_attach.scrollback_base64).unwrap(),
+            b"one|three|"
+        );
+        let mut sub = streams.subscribe(&info.stream_name);
+
+        // Frame 4 and nonzero PtyExit arrive BEFORE the in-flight PtyAttach reply.
+        assert!(!reg.on_pty_output("ssh:devbox", 1, "term-exit-defer", 4, b"four-tail|"));
+        reg.on_pty_exit("ssh:devbox", 1, "term-exit-defer", Some(7));
+
+        // Subscriber receives frame 4 data, but EOF must still be deferred until repair lands.
+        let data_frame = tokio::time::timeout(Duration::from_millis(200), sub.recv())
+            .await
+            .expect("frame 4 data must arrive")
+            .expect("stream open");
+        match data_frame {
+            pt_bridge::StreamFrame::Bytes { data_base64, .. } => {
+                assert_eq!(BASE64.decode(&data_base64).unwrap(), b"four-tail|");
+            }
+            other => panic!("expected Bytes frame for frame 4, got {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), sub.recv())
+                .await
+                .is_err(),
+            "EOF must remain deferred while attach resync is in flight"
+        );
+
+        // Late PtyAttach reply lands with snapshot N=3 (captured before frame 4 & exit).
+        let needs_more = reg.apply_attach_resync(
+            "ssh:devbox",
+            1,
+            "term-exit-defer",
+            info,
+            b"one|two|three|",
+            3,
+        );
+        assert!(!needs_more);
+
+        // Subscriber MUST receive repair Overflow BEFORE Closed (EOF) with preserved exit code.
+        let overflow_frame = tokio::time::timeout(Duration::from_millis(200), sub.recv())
+            .await
+            .expect("repair overflow must arrive")
+            .expect("stream open for repair overflow");
+        let overflow_seq = match overflow_frame {
+            pt_bridge::StreamFrame::Overflow { seq, .. } => {
+                assert!(seq > early_attach.scrollback_seq);
+                seq
+            }
+            other => panic!("expected repair Overflow before Closed, got {other:?}"),
+        };
+
+        let closed_frame = tokio::time::timeout(Duration::from_millis(200), sub.recv())
+            .await
+            .expect("deferred closed frame must arrive")
+            .expect("stream delivers closed frame");
+        match closed_frame {
+            pt_bridge::StreamFrame::Closed { seq, reason } => {
+                assert!(seq > overflow_seq);
+                assert_eq!(reason.as_deref(), Some("exit:7"));
+            }
+            other => panic!("expected Closed after Overflow, got {other:?}"),
+        }
+
+        // Reattaching on the repair overflow sees alive=false and merged scrollback.
+        let repaired = reg.attach("term-exit-defer").unwrap();
+        assert!(!repaired.terminal.alive);
+        assert_eq!(repaired.scrollback_seq, overflow_seq);
+        assert_eq!(
+            BASE64.decode(&repaired.scrollback_base64).unwrap(),
+            b"one|two|three|four-tail|"
+        );
+    }
+
+    #[tokio::test]
+    async fn exit_during_resync_backoff_completes_final_attach_and_emits_overflow_before_eof() {
+        use pt_host::{
+            write_ready_marker, FrameWriter, HelperClientConfig, WireTerminalAttachResponse,
+            WireTerminalInfo,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        let (client_read, mut server_write) = tokio::io::duplex(256 * 1024);
+        let (mut server_read, client_write) = tokio::io::duplex(256 * 1024);
+
+        let (ping_seen_tx, ping_seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_ping_tx, release_ping_rx) = tokio::sync::oneshot::channel::<()>();
+        let attach_count = Arc::new(AtomicUsize::new(0));
+        let attach_count_server = Arc::clone(&attach_count);
+
+        let server_task = tokio::spawn(async move {
+            write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION)
+                .await
+                .unwrap();
+            let (writer, _wh) = FrameWriter::spawn(server_write, MAX_FRAME_BYTES);
+            let mut ping_seen_tx = Some(ping_seen_tx);
+            let mut release_ping_rx = Some(release_ping_rx);
+
+            while let Ok(Some(frame)) = read_frame(&mut server_read, MAX_FRAME_BYTES).await {
+                if frame.kind != FrameKind::ControlRequest {
+                    continue;
+                }
+                let req: ControlRequest = serde_json::from_slice(&frame.payload).unwrap();
+                match req {
+                    ControlRequest::Ping { nonce } => {
+                        let writer_clone = writer.clone();
+                        let frame_id = frame.id;
+                        if let Some(tx) = ping_seen_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release_ping_rx.take() {
+                            tokio::spawn(async move {
+                                let _ = rx.await;
+                                let resp = ControlResponse::Pong { nonce };
+                                let _ = writer_clone
+                                    .send_high(
+                                        Frame::json(FrameKind::ControlResponse, frame_id, &resp)
+                                            .unwrap(),
+                                    )
+                                    .await;
+                            });
+                        }
+                    }
+                    ControlRequest::PtyAttach { terminal_id } => {
+                        attach_count_server.fetch_add(1, Ordering::SeqCst);
+                        let resp = ControlResponse::PtyAttach(WireTerminalAttachResponse {
+                            terminal: WireTerminalInfo {
+                                terminal_id,
+                                stream_name: "terminal:term-exit-backoff".to_string(),
+                                cwd: "/proj".to_string(),
+                                cols: 80,
+                                rows: 24,
+                                alive: false,
+                            },
+                            scrollback_base64: BASE64.encode(b"one|two|three|"),
+                            scrollback_seq: 3,
+                        });
+                        let _ = writer
+                            .send_high(
+                                Frame::json(FrameKind::ControlResponse, frame.id, &resp).unwrap(),
+                            )
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let client = HelperClient::connect_with_config(
+            client_read,
+            client_write,
+            HelperClientConfig {
+                max_in_flight: 1,
+                ..HelperClientConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let streams = StreamHub::new();
+        let mgr = Arc::new(HelperManager::new(
+            Arc::new(UnusedSshRunner),
+            streams.clone(),
+        ));
+        let cfg = host_cfg("devbox", None);
+        mgr.register_client("ssh:devbox", client.clone(), None, Some(cfg))
+            .await;
+
+        let info = TerminalInfo {
+            terminal_id: "term-exit-backoff".to_string(),
+            stream_name: "terminal:term-exit-backoff".to_string(),
+            cwd: "/proj".to_string(),
+            cols: 80,
+            rows: 24,
+            alive: true,
+        };
+        mgr.remote_ptys
+            .register_terminal("ssh:devbox", 1, "sess-exit-backoff", info.clone(), Some(905), 0)
+            .unwrap();
+
+        // Occupy the single in-flight slot so the first PtyAttach attempt hits TooManyInFlight.
+        let ping_req = client
+            .start_request(ControlRequest::Ping { nonce: 2 })
+            .await
+            .unwrap();
+        ping_seen_rx.await.unwrap();
+
+        // Frame 1 then frame 3 (gap at 2) triggers resync while slot is occupied.
+        assert!(!mgr.remote_ptys.on_pty_output("ssh:devbox", 1, "term-exit-backoff", 1, b"one|"));
+        assert!(mgr.remote_ptys.on_pty_output("ssh:devbox", 1, "term-exit-backoff", 3, b"three|"));
+        mgr.spawn_remote_pty_resync("ssh:devbox", 1, "term-exit-backoff");
+
+        // Early subscriber attaches before repair completes.
+        let early_attach = mgr.remote_pty_attach("term-exit-backoff").unwrap();
+        assert_eq!(
+            BASE64.decode(&early_attach.scrollback_base64).unwrap(),
+            b"one|three|"
+        );
+        let mut sub = streams.subscribe(&info.stream_name);
+
+        // Wait for the first PtyAttach attempt to hit TooManyInFlight and enter backoff.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(attach_count.load(Ordering::SeqCst), 0);
+
+        // Deliver frame 4 and PtyExit DURING resync backoff, with no subsequent output.
+        assert!(!mgr.remote_ptys.on_pty_output(
+            "ssh:devbox",
+            1,
+            "term-exit-backoff",
+            4,
+            b"four-tail|",
+        ));
+        mgr.remote_ptys
+            .on_pty_exit("ssh:devbox", 1, "term-exit-backoff", Some(9));
+
+        // Drain frame 4 data; EOF must still be deferred.
+        let data_frame = tokio::time::timeout(Duration::from_millis(200), sub.recv())
+            .await
+            .expect("frame 4 data must arrive")
+            .expect("stream open");
+        assert!(matches!(data_frame, pt_bridge::StreamFrame::Bytes { .. }));
+
+        // Release the occupied slot with no further output; backoff retry must complete final attach.
+        release_ping_tx.send(()).unwrap();
+        ping_req.wait().await.unwrap();
+
+        let overflow_frame = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("repair overflow must arrive after backoff retry")
+            .expect("stream open for repair overflow");
+        let overflow_seq = match overflow_frame {
+            pt_bridge::StreamFrame::Overflow { seq, .. } => {
+                assert!(seq > early_attach.scrollback_seq);
+                seq
+            }
+            other => panic!("expected repair Overflow before Closed, got {other:?}"),
+        };
+
+        let closed_frame = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("deferred closed frame must arrive after repair overflow")
+            .expect("stream delivers closed frame");
+        match closed_frame {
+            pt_bridge::StreamFrame::Closed { seq, reason } => {
+                assert!(seq > overflow_seq);
+                assert_eq!(reason.as_deref(), Some("exit:9"));
+            }
+            other => panic!("expected Closed after Overflow, got {other:?}"),
+        }
+
+        let final_attach = mgr.remote_pty_attach("term-exit-backoff").unwrap();
+        assert!(!final_attach.terminal.alive);
+        assert_eq!(final_attach.scrollback_seq, overflow_seq);
+        assert_eq!(
+            BASE64.decode(&final_attach.scrollback_base64).unwrap(),
+            b"one|two|three|four-tail|"
+        );
+        assert_eq!(attach_count.load(Ordering::SeqCst), 1);
+
+        mgr.shutdown_all();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn exited_resync_flushes_deferred_eof_when_retries_exhausted() {
+        use pt_host::{write_ready_marker, FrameWriter, HelperClientConfig};
+
+        let (client_read, mut server_write) = tokio::io::duplex(256 * 1024);
+        let (mut server_read, client_write) = tokio::io::duplex(256 * 1024);
+
+        let (ping_seen_tx, ping_seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let (_hold_ping_tx, hold_ping_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION)
+                .await
+                .unwrap();
+            let (_writer, _wh) = FrameWriter::spawn(server_write, MAX_FRAME_BYTES);
+            let mut ping_seen_tx = Some(ping_seen_tx);
+            let mut hold_ping_rx = Some(hold_ping_rx);
+
+            while let Ok(Some(frame)) = read_frame(&mut server_read, MAX_FRAME_BYTES).await {
+                if frame.kind != FrameKind::ControlRequest {
+                    continue;
+                }
+                let req: ControlRequest = serde_json::from_slice(&frame.payload).unwrap();
+                if matches!(req, ControlRequest::Ping { .. }) {
+                    if let Some(tx) = ping_seen_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = hold_ping_rx.take() {
+                        let _ = rx.await;
+                    }
+                }
+            }
+        });
+
+        let client = HelperClient::connect_with_config(
+            client_read,
+            client_write,
+            HelperClientConfig {
+                max_in_flight: 1,
+                ..HelperClientConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let streams = StreamHub::new();
+        let mgr = Arc::new(HelperManager::new(
+            Arc::new(UnusedSshRunner),
+            streams.clone(),
+        ));
+        let cfg = host_cfg("devbox", None);
+        mgr.register_client("ssh:devbox", client.clone(), None, Some(cfg))
+            .await;
+
+        let info = TerminalInfo {
+            terminal_id: "term-exit-bounded".to_string(),
+            stream_name: "terminal:term-exit-bounded".to_string(),
+            cwd: "/proj".to_string(),
+            cols: 80,
+            rows: 24,
+            alive: true,
+        };
+        mgr.remote_ptys
+            .register_terminal(
+                "ssh:devbox",
+                1,
+                "sess-exit-bounded",
+                info.clone(),
+                Some(906),
+                0,
+            )
+            .unwrap();
+
+        // Keep the single in-flight slot occupied indefinitely so all retries fail with TooManyInFlight.
+        let _ping_req = client
+            .start_request(ControlRequest::Ping { nonce: 3 })
+            .await
+            .unwrap();
+        ping_seen_rx.await.unwrap();
+
+        assert!(mgr.remote_ptys.on_pty_output(
+            "ssh:devbox",
+            1,
+            "term-exit-bounded",
+            2,
+            b"gap|",
+        ));
+        let mut sub = streams.subscribe(&info.stream_name);
+        mgr.spawn_remote_pty_resync("ssh:devbox", 1, "term-exit-bounded");
+        mgr.remote_ptys
+            .on_pty_exit("ssh:devbox", 1, "term-exit-bounded", Some(13));
+
+        // Even though TooManyInFlight never clears, bounded retries must flush deferred EOF.
+        let closed_frame = tokio::time::timeout(Duration::from_secs(4), sub.recv())
+            .await
+            .expect("bounded retry exhaustion must flush deferred EOF")
+            .expect("stream delivers closed frame");
+        match closed_frame {
+            pt_bridge::StreamFrame::Closed { reason, .. } => {
+                assert_eq!(reason.as_deref(), Some("exit:13"));
+            }
+            other => panic!("expected Closed after retry exhaustion, got {other:?}"),
+        }
+
         mgr.shutdown_all();
         server_task.abort();
     }
