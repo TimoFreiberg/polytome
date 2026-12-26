@@ -139,18 +139,27 @@ def validate_url(raw_url):
     return raw_url
 
 
-def extract_location(headers_path):
+def parse_headers(headers_path):
+    status = None
     location = None
     with open(headers_path, "r", encoding="latin-1") as f:
         for line in f:
             stripped = line.strip()
             if not stripped:
                 continue
-            if ":" in stripped:
+            if stripped.upper().startswith("HTTP/"):
+                parts = stripped.split()
+                if len(parts) >= 2:
+                    try:
+                        status = int(parts[1])
+                        location = None
+                    except ValueError:
+                        pass
+            elif ":" in stripped:
                 name, val = stripped.split(":", 1)
                 if name.strip().lower() == "location":
                     location = val.strip()
-    return location
+    return status, location
 
 
 def main():
@@ -164,7 +173,7 @@ def main():
             if os.path.lexists(path):
                 os.unlink(path)
 
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [
                 "curl",
                 "-q",
@@ -176,31 +185,60 @@ def main():
                 str(max_bytes),
                 "-D",
                 headers_path,
-                "-o",
-                out_path,
-                "-w",
-                "%{http_code}",
                 current_url,
             ],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
-        if proc.returncode != 0:
+        total = 0
+        exceeded = False
+        try:
+            with open(out_path, "wb") as out_f:
+                assert proc.stdout is not None
+                while True:
+                    chunk = proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        exceeded = True
+                        proc.terminate()
+                        break
+                    out_f.write(chunk)
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+        if proc.stderr is not None:
+            proc.stderr.close()
+        try:
+            rc = proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            rc = proc.wait()
+
+        if exceeded:
             if os.path.lexists(out_path):
                 os.unlink(out_path)
-            detail = (proc.stderr or proc.stdout).strip()
-            raise RuntimeError(f"curl failed (exit {proc.returncode}) for {current_url}: {detail}")
+            raise RuntimeError(
+                f"Downloaded file exceeds maximum allowed size (>{max_bytes} bytes)"
+            )
 
-        status_text = proc.stdout.strip()
-        try:
-            status = int(status_text)
-        except ValueError:
-            raise RuntimeError(f"Unexpected HTTP status from curl: {status_text!r}")
+        if rc != 0:
+            if os.path.lexists(out_path):
+                os.unlink(out_path)
+            detail = stderr_bytes.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"curl failed (exit {rc}) for {current_url}: {detail}")
+
+        status, loc = parse_headers(headers_path)
+        if status is None:
+            if os.path.lexists(out_path):
+                os.unlink(out_path)
+            raise RuntimeError(f"Missing HTTP status header from curl for {current_url}")
 
         if status in (301, 302, 303, 307, 308):
             if hop >= MAX_REDIRECTS:
                 raise RuntimeError(f"Too many redirects (>{MAX_REDIRECTS}) while fetching {url}")
-            loc = extract_location(headers_path)
             if not loc:
                 raise RuntimeError(f"HTTP {status} redirect missing Location header for {current_url}")
             next_url = urljoin(current_url, loc)
@@ -817,6 +855,7 @@ echo "==> Signatures verified for pt-remote-host v${VERSION} (${PLATFORM}). Inst
 python3 -I - "$ARCHIVE_PATH" "$INSTALL_DIR" "$VERSION" "$RUN_SETUP_FLAG" <<'PY'
 import errno
 import fcntl
+import gzip
 import os
 import posixpath
 import secrets
@@ -827,6 +866,7 @@ import sys
 import tarfile
 
 MAX_EXTRACTED_BINARY_BYTES = 256 * 1024 * 1024  # 256 MiB
+MAX_DECOMPRESSED_BYTES = MAX_EXTRACTED_BINARY_BYTES + (1024 * 1024)
 MAX_TAR_ENTRIES = 16
 CHUNK_SIZE = 64 * 1024
 LOCK_FILENAME = "pt-remote-host.update.lock"
@@ -841,94 +881,150 @@ signal.signal(signal.SIGINT, _handle_signal)
 signal.signal(signal.SIGTERM, _handle_signal)
 
 
+class _BoundedReader:
+    def __init__(self, raw, limit):
+        self._raw = raw
+        self._limit = limit
+        self._read = 0
+
+    def read(self, size=-1):
+        remaining = self._limit - self._read
+        if remaining < 0:
+            raise RuntimeError("Decompressed archive exceeds maximum allowed size")
+        if size is None or size < 0:
+            to_read = remaining + 1
+        else:
+            to_read = min(size, remaining + 1)
+        data = self._raw.read(to_read)
+        self._read += len(data)
+        if self._read > self._limit:
+            raise RuntimeError("Decompressed archive exceeds maximum allowed size")
+        return data
+
+
 def _extract_verified_binary(archive_path):
     binary_bytes = None
     entry_count = 0
-    with tarfile.open(archive_path, "r:gz") as tf:
-        while True:
-            member = tf.next()
-            if member is None:
-                break
-            entry_count += 1
-            if entry_count > MAX_TAR_ENTRIES:
-                raise RuntimeError(f"Refusing archive with more than {MAX_TAR_ENTRIES} entries")
-            name = member.name
-            if not name or name.startswith("/"):
-                raise RuntimeError(f"Refusing archive with absolute path: {name!r}")
-            raw_parts = name.split("/")
-            if ".." in raw_parts:
-                raise RuntimeError(f"Refusing archive with path traversal: {name!r}")
-            norm = posixpath.normpath(name)
-            if norm == ".." or norm.startswith("../"):
-                raise RuntimeError(f"Refusing archive with path traversal: {name!r}")
-            if member.isdir() and norm == ".":
-                continue
-            if member.issym() or member.islnk():
-                raise RuntimeError(
-                    f"Refusing archive with forbidden link entry: {name!r} -> {member.linkname!r}"
-                )
-            if not member.isreg():
-                raise RuntimeError(f"Refusing archive with non-file entry: {name!r}")
-            if norm != TARGET_FILENAME:
-                raise RuntimeError(f"Refusing archive with unexpected entry: {name!r}")
-            if binary_bytes is not None:
-                raise RuntimeError("Archive contains multiple pt-remote-host entries")
-            if member.size <= 0:
-                raise RuntimeError("Extracted pt-remote-host binary is empty")
-            if member.size > MAX_EXTRACTED_BINARY_BYTES:
-                raise RuntimeError("Extracted pt-remote-host binary exceeds maximum allowed size")
-            fobj = tf.extractfile(member)
-            if fobj is None:
-                raise RuntimeError("Failed to read pt-remote-host from archive")
-            buf = bytearray()
+    with gzip.GzipFile(filename=archive_path, mode="rb") as gz:
+        bounded = _BoundedReader(gz, MAX_DECOMPRESSED_BYTES)
+        with tarfile.open(fileobj=bounded, mode="r|") as tf:
             while True:
-                remaining = (MAX_EXTRACTED_BINARY_BYTES + 1) - len(buf)
-                if remaining <= 0:
+                member = tf.next()
+                if member is None:
                     break
-                chunk = fobj.read(min(CHUNK_SIZE, remaining))
-                if not chunk:
-                    break
-                buf.extend(chunk)
-            if len(buf) > MAX_EXTRACTED_BINARY_BYTES:
-                raise RuntimeError("Extracted pt-remote-host binary exceeds maximum allowed size")
-            if not buf:
-                raise RuntimeError("Extracted pt-remote-host binary is empty")
-            binary_bytes = bytes(buf)
+                entry_count += 1
+                if entry_count > MAX_TAR_ENTRIES:
+                    raise RuntimeError(f"Refusing archive with more than {MAX_TAR_ENTRIES} entries")
+                name = member.name
+                if not name or name.startswith("/"):
+                    raise RuntimeError(f"Refusing archive with absolute path: {name!r}")
+                raw_parts = name.split("/")
+                if ".." in raw_parts:
+                    raise RuntimeError(f"Refusing archive with path traversal: {name!r}")
+                norm = posixpath.normpath(name)
+                if norm == ".." or norm.startswith("../"):
+                    raise RuntimeError(f"Refusing archive with path traversal: {name!r}")
+                if member.isdir() and norm == ".":
+                    continue
+                if member.issym() or member.islnk():
+                    raise RuntimeError(
+                        f"Refusing archive with forbidden link entry: {name!r} -> {member.linkname!r}"
+                    )
+                if not member.isreg():
+                    raise RuntimeError(f"Refusing archive with non-file entry: {name!r}")
+                if norm != TARGET_FILENAME:
+                    raise RuntimeError(f"Refusing archive with unexpected entry: {name!r}")
+                if binary_bytes is not None:
+                    raise RuntimeError("Archive contains multiple pt-remote-host entries")
+                if member.size <= 0:
+                    raise RuntimeError("Extracted pt-remote-host binary is empty")
+                if member.size > MAX_EXTRACTED_BINARY_BYTES:
+                    raise RuntimeError("Extracted pt-remote-host binary exceeds maximum allowed size")
+                fobj = tf.extractfile(member)
+                if fobj is None:
+                    raise RuntimeError("Failed to read pt-remote-host from archive")
+                buf = bytearray()
+                while True:
+                    remaining = (MAX_EXTRACTED_BINARY_BYTES + 1) - len(buf)
+                    if remaining <= 0:
+                        break
+                    chunk = fobj.read(min(CHUNK_SIZE, remaining))
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                if len(buf) > MAX_EXTRACTED_BINARY_BYTES:
+                    raise RuntimeError("Extracted pt-remote-host binary exceeds maximum allowed size")
+                if not buf:
+                    raise RuntimeError("Extracted pt-remote-host binary is empty")
+                binary_bytes = bytes(buf)
     if binary_bytes is None:
         raise RuntimeError("Archive did not contain pt-remote-host")
     return binary_bytes
 
 
-def _validate_install_dir(raw_install_dir):
-    if os.path.islink(raw_install_dir):
-        raise RuntimeError(f"Refusing symlinked install directory: {raw_install_dir!r}")
-    if not os.path.exists(raw_install_dir):
-        os.makedirs(raw_install_dir, mode=0o755, exist_ok=True)
+def _check_dir_stat(st, path_label, euid, *, allow_root_sticky):
+    if not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"Install directory component is not a directory: {path_label!r}")
+    if st.st_uid not in (0, euid):
+        raise RuntimeError(
+            f"Refusing install directory component {path_label!r} owned by uid {st.st_uid} (expected root or {euid})"
+        )
+    if (st.st_mode & 0o022) != 0:
+        if allow_root_sticky and st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX):
+            return
+        raise RuntimeError(
+            f"Refusing group/world-writable install directory component {path_label!r} (mode {oct(stat.S_IMODE(st.st_mode))})"
+        )
+
+
+def _open_validated_install_dir(raw_install_dir):
     if os.path.islink(raw_install_dir):
         raise RuntimeError(f"Refusing symlinked install directory: {raw_install_dir!r}")
 
-    canon_dir = os.path.realpath(raw_install_dir)
+    abs_dir = os.path.abspath(raw_install_dir)
+    canon_dir = os.path.realpath(abs_dir)
+    segments = [seg for seg in canon_dir.split("/") if seg]
     euid = os.geteuid()
-    cur = canon_dir
-    while True:
-        st = os.lstat(cur)
-        if stat.S_ISLNK(st.st_mode):
-            raise RuntimeError(f"Refusing symlink in install directory ancestor chain: {cur!r}")
-        if not stat.S_ISDIR(st.st_mode):
-            raise RuntimeError(f"Install directory ancestor is not a directory: {cur!r}")
-        if st.st_uid not in (0, euid):
-            raise RuntimeError(
-                f"Refusing install directory ancestor {cur!r} owned by uid {st.st_uid} (expected root or {euid})"
-            )
-        if (st.st_mode & 0o022) != 0:
-            raise RuntimeError(
-                f"Refusing group/world-writable install directory ancestor {cur!r} (mode {oct(stat.S_IMODE(st.st_mode))})"
-            )
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        cur = parent
-    return canon_dir
+    open_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+    cur_fd = os.open("/", open_flags)
+    cur_path = "/"
+    try:
+        _check_dir_stat(os.fstat(cur_fd), cur_path, euid, allow_root_sticky=True)
+        for idx, seg in enumerate(segments):
+            is_leaf = idx == len(segments) - 1
+            next_path = "/" + seg if cur_path == "/" else cur_path + "/" + seg
+            try:
+                child_fd = os.open(seg, open_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(seg, 0o755, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                child_fd = os.open(seg, open_flags, dir_fd=cur_fd)
+                # Ensure umask (e.g. 0002) never leaves newly created dirs group-writable.
+                os.fchmod(child_fd, 0o755)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise RuntimeError(f"Refusing symlink in install directory path: {next_path!r}")
+                raise
+            try:
+                _check_dir_stat(
+                    os.fstat(child_fd),
+                    next_path,
+                    euid,
+                    allow_root_sticky=not is_leaf,
+                )
+            except BaseException:
+                os.close(child_fd)
+                raise
+            os.close(cur_fd)
+            cur_fd = child_fd
+            cur_path = next_path
+    except BaseException:
+        os.close(cur_fd)
+        raise
+    return canon_dir, cur_fd
 
 
 def _replace_file(src_name, dst_name, dir_fd):
@@ -990,8 +1086,8 @@ def _is_truthy(val):
     return str(val).strip().lower() in ("1", "true", "yes", "on")
 
 
-def _run_verified_setup(dest_path, expected_identity):
-    st = os.lstat(dest_path)
+def _run_verified_setup(dest_path, dir_fd, expected_identity):
+    st = os.lstat(TARGET_FILENAME, dir_fd=dir_fd)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise RuntimeError(f"Installed binary {dest_path!r} changed before running setup")
     if (st.st_dev, st.st_ino) != expected_identity:
@@ -999,7 +1095,7 @@ def _run_verified_setup(dest_path, expected_identity):
 
     print(f"==> Running {dest_path} setup...", flush=True)
     if sys.platform.startswith("linux") and os.path.isdir("/proc/self/fd"):
-        bin_fd = os.open(dest_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        bin_fd = os.open(TARGET_FILENAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
         try:
             fst = os.fstat(bin_fd)
             if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != expected_identity:
@@ -1024,16 +1120,14 @@ def main():
     run_setup_flag = sys.argv[4] if len(sys.argv) > 4 else "0"
 
     binary_bytes = _extract_verified_binary(archive_path)
-    canon_install_dir = _validate_install_dir(raw_install_dir)
+    canon_install_dir, dir_fd = _open_validated_install_dir(raw_install_dir)
 
-    open_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    dir_fd = os.open(canon_install_dir, open_flags)
     lock_fd = None
     stage_name = None
     backup_name = None
     replaced = False
     validated = False
-    installed_identity = None
+    staged_identity = None
 
     try:
         lock_fd = os.open(
@@ -1062,6 +1156,8 @@ def main():
                 f.flush()
                 os.fsync(f.fileno())
                 os.fchmod(f.fileno(), 0o755)
+                st_stage = os.fstat(f.fileno())
+                staged_identity = (st_stage.st_dev, st_stage.st_ino)
         except BaseException:
             _unlink_quiet(stage_name, dir_fd)
             stage_name = None
@@ -1076,20 +1172,24 @@ def main():
                 check=False,
             )
 
-        _replace_file(stage_name, TARGET_FILENAME, dir_fd)
-        replaced = True
-        stage_name = None
+        blocked_sigs = {signal.SIGINT, signal.SIGTERM}
+        signal.pthread_sigmask(signal.SIG_BLOCK, blocked_sigs)
+        try:
+            _replace_file(stage_name, TARGET_FILENAME, dir_fd)
+            replaced = True
+            stage_name = None
+        finally:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, blocked_sigs)
 
         ok = False
         try:
             st = os.lstat(TARGET_FILENAME, dir_fd=dir_fd)
             ok = (
                 stat.S_ISREG(st.st_mode)
+                and (st.st_dev, st.st_ino) == staged_identity
                 and st.st_size == len(binary_bytes)
                 and bool(st.st_mode & 0o100)
             )
-            if ok:
-                installed_identity = (st.st_dev, st.st_ino)
         except OSError:
             ok = False
 
@@ -1097,6 +1197,27 @@ def main():
             raise RuntimeError("Installed pt-remote-host failed post-install sanity check")
 
         validated = True
+
+        target_bin = os.path.join(canon_install_dir, TARGET_FILENAME)
+        if version:
+            print(f"==> Installed pt-remote-host v{version} to {target_bin}", flush=True)
+        else:
+            print(f"==> Installed pt-remote-host to {target_bin}", flush=True)
+
+        path_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+        on_path = raw_install_dir in path_entries or canon_install_dir in path_entries
+        if not on_path:
+            print(f"Note: {raw_install_dir} is not on your PATH. Add it with:", flush=True)
+            print(f'  export PATH="{raw_install_dir}:$PATH"', flush=True)
+
+        if _is_truthy(run_setup_flag):
+            # Hold pt-remote-host.update.lock through verified setup execution.
+            _run_verified_setup(target_bin, dir_fd, staged_identity)
+        else:
+            if on_path:
+                print("Next step: pt-remote-host setup", flush=True)
+            else:
+                print(f'Next step: "{target_bin}" setup', flush=True)
     finally:
         if stage_name is not None:
             _unlink_quiet(stage_name, dir_fd)
@@ -1121,26 +1242,6 @@ def main():
             finally:
                 os.close(lock_fd)
         os.close(dir_fd)
-
-    target_bin = os.path.join(canon_install_dir, TARGET_FILENAME)
-    if version:
-        print(f"==> Installed pt-remote-host v{version} to {target_bin}")
-    else:
-        print(f"==> Installed pt-remote-host to {target_bin}")
-
-    path_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
-    on_path = raw_install_dir in path_entries or canon_install_dir in path_entries
-    if not on_path:
-        print(f"Note: {raw_install_dir} is not on your PATH. Add it with:")
-        print(f'  export PATH="{raw_install_dir}:$PATH"')
-
-    if _is_truthy(run_setup_flag):
-        _run_verified_setup(target_bin, installed_identity)
-    else:
-        if on_path:
-            print("Next step: pt-remote-host setup")
-        else:
-            print(f'Next step: "{target_bin}" setup')
 
 
 if __name__ == "__main__":

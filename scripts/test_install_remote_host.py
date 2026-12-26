@@ -165,11 +165,12 @@ def _write_mock_curl(
     archive_path: Path,
     expected_archive_suffix: str,
     redirect_map: dict[str, str] | None = None,
+    oversized_manifest: bool = False,
 ) -> None:
     curl_path = bin_dir / "curl"
     curl_path.write_text(
         f"""#!/usr/bin/env python3
-import shutil, sys
+import sys
 
 args = sys.argv[1:]
 if "-q" not in args or "--globoff" not in args:
@@ -181,18 +182,14 @@ if "--proto" not in args or "=https" not in args:
 if "--max-filesize" not in args:
     sys.exit("mock curl: missing --max-filesize")
 
-out_path = None
 headers_path = None
 url = None
 i = 0
 while i < len(args):
-    if args[i] == "-o":
-        out_path = args[i + 1]
-        i += 2
-    elif args[i] == "-D":
+    if args[i] == "-D":
         headers_path = args[i + 1]
         i += 2
-    elif args[i] in ("--proto", "--max-filesize", "-w"):
+    elif args[i] in ("--proto", "--max-filesize"):
         i += 2
     elif args[i].startswith("http://") or args[i].startswith("https://"):
         url = args[i]
@@ -200,8 +197,8 @@ while i < len(args):
     else:
         i += 1
 
-if not url or not out_path or not headers_path:
-    sys.exit(f"mock curl: missing url, -o, or -D in {{args}}")
+if not url or not headers_path:
+    sys.exit(f"mock curl: missing url or -D in {{args}}")
 if not url.startswith("https://"):
     sys.exit(f"mock curl: non-https url {{url}}")
 
@@ -210,20 +207,21 @@ if url in redirect_map:
     with open(headers_path, "w", encoding="utf-8") as hf:
         hf.write("HTTP/2 302\\r\\n")
         hf.write(f"Location: {{redirect_map[url]}}\\r\\n\\r\\n")
-    with open(out_path, "wb") as of:
-        pass
-    sys.stdout.write("302")
     sys.exit(0)
 
 with open(headers_path, "w", encoding="utf-8") as hf:
     hf.write("HTTP/2 200\\r\\n\\r\\n")
 
 if url.endswith("remote-host-latest.json"):
-    shutil.copyfile({str(manifest_path)!r}, out_path)
-    sys.stdout.write("200")
+    if {oversized_manifest!r}:
+        sys.stdout.buffer.write(b"x" * (1024 * 1024 + 4096))
+        sys.stdout.buffer.flush()
+    else:
+        with open({str(manifest_path)!r}, "rb") as mf:
+            sys.stdout.buffer.write(mf.read())
 elif url.endswith({expected_archive_suffix!r}):
-    shutil.copyfile({str(archive_path)!r}, out_path)
-    sys.stdout.write("200")
+    with open({str(archive_path)!r}, "rb") as af:
+        sys.stdout.buffer.write(af.read())
 else:
     sys.exit(f"mock curl: unexpected url {{url}}")
 """,
@@ -261,6 +259,7 @@ class TestInstallRemoteHost(unittest.TestCase):
         platform: str = "darwin-aarch64",
         url_override: str | None = None,
         redirect_map: dict[str, str] | None = None,
+        oversized_manifest: bool = False,
     ) -> dict[str, Path | str]:
         tmp.mkdir(parents=True, exist_ok=True)
         archive_name = f"pt-remote-host-{platform}.tar.gz"
@@ -322,7 +321,14 @@ class TestInstallRemoteHost(unittest.TestCase):
         bin_dir = tmp / "bin"
         bin_dir.mkdir()
         _write_mock_uname(bin_dir, sysname, machine)
-        _write_mock_curl(bin_dir, manifest_path, archive_path, archive_name, redirect_map=redirect_map)
+        _write_mock_curl(
+            bin_dir,
+            manifest_path,
+            archive_path,
+            archive_name,
+            redirect_map=redirect_map,
+            oversized_manifest=oversized_manifest,
+        )
 
         install_dir = tmp / "local-bin"
         return {
@@ -477,6 +483,32 @@ class TestInstallRemoteHost(unittest.TestCase):
             self.assertEqual(res2.returncode, 0, msg=res2.stderr + res2.stdout)
             self.assertIn("v0.2.1-ran:setup", res2.stdout)
             self.assertEqual(list(Path(f1["install_dir"]).glob(".pt-remote-host.*")), [])
+
+    def test_umask_0002_fresh_install_dir_creation_and_streaming_download_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            f = self._prepare_fixture(tmp / "umask", version="0.2.0")
+            nested_install = tmp / "umask" / "nested" / "local" / "bin"
+            f["install_dir"] = nested_install
+
+            env = os.environ.copy()
+            env["PATH"] = f"{f['bin_dir']}:{env['PATH']}"
+            env["INSTALL_DIR"] = str(nested_install)
+            res = subprocess.run(
+                ["bash", "-c", 'umask 0002 && exec bash "$1"', "_", str(f["script"])],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+            self.assertTrue((nested_install / "pt-remote-host").is_file())
+            self.assertEqual(stat.S_IMODE(nested_install.stat().st_mode) & 0o022, 0)
+
+            # Streaming download cap rejects oversized manifest even if curl ignores --max-filesize
+            f_big = self._prepare_fixture(tmp / "big", version="0.2.0", oversized_manifest=True)
+            res_big = self._run_installer(f_big)
+            self.assertNotEqual(res_big.returncode, 0)
+            self.assertIn("maximum allowed size", res_big.stderr.lower())
 
     def test_rejects_symlinked_or_writable_install_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
