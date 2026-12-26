@@ -1250,8 +1250,12 @@ def main():
                         os.unlink(TARGET_FILENAME, dir_fd=dir_fd)
                 except FileNotFoundError:
                     pass
-                except OSError:
-                    pass
+                except OSError as cleanup_exc:
+                    target_path = os.path.join(canon_install_dir, TARGET_FILENAME)
+                    print(
+                        f"Warning: Rollback failed ({cleanup_exc}); unvalidated pt-remote-host may remain at {target_path}",
+                        file=sys.stderr,
+                    )
         elif backup_name is not None:
             _unlink_quiet(backup_name, dir_fd)
 

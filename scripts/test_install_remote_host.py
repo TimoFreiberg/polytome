@@ -1003,6 +1003,105 @@ class TestInstallRemoteHost(unittest.TestCase):
             self.assertEqual(target_2.read_text(encoding="utf-8"), "concurrent-other-binary\n")
             self.assertEqual(list(install_dir_2.glob(".pt-remote-host.*")), [])
 
+    def test_first_install_rollback_warns_on_unlink_failure_and_preserves_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            archive_path = tmp / "pt-remote-host.tar.gz"
+            _make_remote_host_tarball(archive_path, "new-v0.2.0\n")
+
+            # Case 1: Post-install sanity check fails and rollback unlink fails with EACCES.
+            install_dir_1 = tmp / "fresh-unlink-fail"
+            install_dir_1.mkdir(mode=0o755)
+            target_1 = install_dir_1 / "pt-remote-host"
+            canon_target_1 = os.path.realpath(target_1)
+
+            mod1 = _load_install_module()
+            real_replace1 = mod1["_replace_file"]
+            orig_unlink = mod1["os"].unlink
+
+            def hooked_replace_nonexec(src, dst, dir_fd):
+                real_replace1(src, dst, dir_fd)
+                os.chmod(dst, 0o644, dir_fd=dir_fd)
+
+            def failing_unlink(path, *, dir_fd=None):
+                if path == "pt-remote-host":
+                    raise PermissionError(errno.EACCES, "Permission denied", path)
+                return orig_unlink(path, dir_fd=dir_fd)
+
+            mod1["_replace_file"] = hooked_replace_nonexec
+            mod1["os"].unlink = failing_unlink
+            stderr_buf_1 = io.StringIO()
+            orig_argv = sys.argv
+            try:
+                sys.argv = ["install", str(archive_path), str(install_dir_1)]
+                with contextlib.redirect_stderr(stderr_buf_1):
+                    with self.assertRaisesRegex(RuntimeError, "post-install sanity check"):
+                        mod1["main"]()
+            finally:
+                mod1["os"].unlink = orig_unlink
+                sys.argv = orig_argv
+
+            stderr_1 = stderr_buf_1.getvalue()
+            self.assertIn("Warning: Rollback failed", stderr_1)
+            self.assertIn("Permission denied", stderr_1)
+            self.assertIn("unvalidated", stderr_1)
+            self.assertIn(canon_target_1, stderr_1)
+            self.assertTrue(target_1.is_file(), "unvalidated binary remains when rollback unlink fails")
+
+            # Case 2: Signal/SystemExit failure during post-install check preserves exit status
+            # even when rollback unlink fails with EACCES.
+            install_dir_2 = tmp / "fresh-signal-unlink-fail"
+            install_dir_2.mkdir(mode=0o755)
+            target_2 = install_dir_2 / "pt-remote-host"
+            canon_target_2 = os.path.realpath(target_2)
+
+            mod2 = _load_install_module()
+            real_replace2 = mod2["_replace_file"]
+            orig_lstat = mod2["os"].lstat
+            orig_unlink_2 = mod2["os"].unlink
+            replaced_called = False
+            post_replace_lstat_calls = 0
+
+            def tracking_replace(src, dst, dir_fd):
+                nonlocal replaced_called
+                real_replace2(src, dst, dir_fd)
+                replaced_called = True
+
+            def interrupting_lstat(path, *, dir_fd=None):
+                nonlocal post_replace_lstat_calls
+                if replaced_called and path == "pt-remote-host":
+                    post_replace_lstat_calls += 1
+                    if post_replace_lstat_calls == 1:
+                        raise SystemExit(143)
+                return orig_lstat(path, dir_fd=dir_fd)
+
+            def failing_unlink_2(path, *, dir_fd=None):
+                if path == "pt-remote-host":
+                    raise PermissionError(errno.EACCES, "Permission denied", path)
+                return orig_unlink_2(path, dir_fd=dir_fd)
+
+            mod2["_replace_file"] = tracking_replace
+            mod2["os"].lstat = interrupting_lstat
+            mod2["os"].unlink = failing_unlink_2
+            stderr_buf_2 = io.StringIO()
+            try:
+                sys.argv = ["install", str(archive_path), str(install_dir_2)]
+                with contextlib.redirect_stderr(stderr_buf_2):
+                    with self.assertRaises(SystemExit) as cm:
+                        mod2["main"]()
+            finally:
+                mod2["os"].lstat = orig_lstat
+                mod2["os"].unlink = orig_unlink_2
+                sys.argv = orig_argv
+
+            self.assertEqual(cm.exception.code, 143)
+            stderr_2 = stderr_buf_2.getvalue()
+            self.assertIn("Warning: Rollback failed", stderr_2)
+            self.assertIn("Permission denied", stderr_2)
+            self.assertIn("unvalidated", stderr_2)
+            self.assertIn(canon_target_2, stderr_2)
+            self.assertTrue(target_2.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
