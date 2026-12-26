@@ -832,7 +832,7 @@ impl RemotePtyRegistry {
                 let deadline = tokio::time::Instant::now() + self.exit_resync_deadline;
                 entry.deferred_exit_reason = Some(reason);
                 entry.deferred_exit_deadline = Some(deadline);
-                let _ = entry.exit_deadline_tx.send(Some(deadline));
+                let _ = entry.exit_deadline_tx.send_replace(Some(deadline));
                 return Some(deadline);
             }
             None
@@ -7885,6 +7885,152 @@ mod tests {
             BASE64.decode(&final_attach.scrollback_base64).unwrap(),
             b"one|three|"
         );
+
+        mgr.shutdown_all();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn pty_exit_before_resync_subscribe_aborts_hung_attach_at_deadline_without_closing_client()
+    {
+        use pt_host::{write_ready_marker, FrameWriter, HelperClientConfig};
+
+        let (client_read, mut server_write) = tokio::io::duplex(256 * 1024);
+        let (mut server_read, client_write) = tokio::io::duplex(256 * 1024);
+
+        let (attach_seen_tx, attach_seen_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION)
+                .await
+                .unwrap();
+            let (writer, _wh) = FrameWriter::spawn(server_write, MAX_FRAME_BYTES);
+            let mut attach_seen_tx = Some(attach_seen_tx);
+
+            while let Ok(Some(frame)) = read_frame(&mut server_read, MAX_FRAME_BYTES).await {
+                if frame.kind != FrameKind::ControlRequest {
+                    continue;
+                }
+                let req: ControlRequest = serde_json::from_slice(&frame.payload).unwrap();
+                match req {
+                    ControlRequest::PtyAttach { .. } => {
+                        // Deliberately withhold the PtyAttach reply past the client's
+                        // request_timeout so an un-aborted RPC would close the transport.
+                        if let Some(tx) = attach_seen_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    ControlRequest::Ping { nonce } => {
+                        let resp = ControlResponse::Pong { nonce };
+                        let _ = writer
+                            .send_high(
+                                Frame::json(FrameKind::ControlResponse, frame.id, &resp).unwrap(),
+                            )
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let client = HelperClient::connect_with_config(
+            client_read,
+            client_write,
+            HelperClientConfig {
+                request_timeout: Some(Duration::from_millis(250)),
+                ..HelperClientConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let streams = StreamHub::new();
+        let mgr = Arc::new(HelperManager::with_timeouts(
+            Arc::new(UnusedSshRunner),
+            streams.clone(),
+            HelperManagerTimeouts {
+                pty_exit_resync_deadline: Duration::from_millis(80),
+                ..HelperManagerTimeouts::default()
+            },
+        ));
+        let cfg = host_cfg("devbox", None);
+        mgr.register_client("ssh:devbox", client.clone(), None, Some(cfg))
+            .await;
+
+        let info = TerminalInfo {
+            terminal_id: "term-early-exit".to_string(),
+            stream_name: "terminal:term-early-exit".to_string(),
+            cwd: "/proj".to_string(),
+            cols: 80,
+            rows: 24,
+            alive: true,
+        };
+        mgr.remote_ptys
+            .register_terminal(
+                "ssh:devbox",
+                1,
+                "sess-early-exit",
+                info.clone(),
+                Some(909),
+                0,
+            )
+            .unwrap();
+        let mut sub = streams.subscribe(&info.stream_name);
+
+        // Schedule resync on sequence gap (1 -> 3), but do NOT spawn the resync worker yet.
+        assert!(!mgr.remote_ptys.on_pty_output(
+            "ssh:devbox",
+            1,
+            "term-early-exit",
+            1,
+            b"one|",
+        ));
+        assert!(mgr.remote_ptys.on_pty_output(
+            "ssh:devbox",
+            1,
+            "term-early-exit",
+            3,
+            b"three|",
+        ));
+
+        // Deliver PtyExit while zero watch receivers exist (worker has not subscribed yet).
+        mgr.handle_remote_pty_exit("ssh:devbox", 1, "term-early-exit", Some(23));
+
+        // Now start the resync worker before the 80ms deadline expires.
+        mgr.spawn_remote_pty_resync("ssh:devbox", 1, "term-early-exit");
+        tokio::time::timeout(Duration::from_millis(200), attach_seen_rx)
+            .await
+            .expect("resync worker must issue PtyAttach before deadline")
+            .expect("attach_seen channel open");
+
+        // Drain initial Bytes ("one|"), Overflow, and Bytes ("three|").
+        for _ in 0..3 {
+            let _ = tokio::time::timeout(Duration::from_millis(200), sub.recv())
+                .await
+                .expect("initial frame must arrive")
+                .expect("stream open");
+        }
+
+        // EOF must flush at the 80ms deadline.
+        let closed_frame = tokio::time::timeout(Duration::from_millis(500), sub.recv())
+            .await
+            .expect("deferred EOF must flush at exit deadline")
+            .expect("stream delivers closed frame");
+        match closed_frame {
+            pt_bridge::StreamFrame::Closed { reason, .. } => {
+                assert_eq!(reason.as_deref(), Some("exit:23"));
+            }
+            other => panic!("expected Closed at deadline, got {other:?}"),
+        }
+
+        // Wait past the 250ms request_timeout: if the hung PtyAttach had NOT been aborted
+        // at the 80ms exit deadline, HelperClient would time out and close the shared transport.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let pong = client
+            .request(ControlRequest::Ping { nonce: 99 })
+            .await
+            .expect("shared HelperClient must remain open after aborted hung PtyAttach");
+        assert!(matches!(pong, ControlResponse::Pong { nonce: 99 }));
 
         mgr.shutdown_all();
         server_task.abort();
