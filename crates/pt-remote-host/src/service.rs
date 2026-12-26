@@ -16,6 +16,8 @@ pub struct InstalledService {
     pub path: PathBuf,
     pub previous_unit: Option<String>,
     pub previous_was_running: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub previous_was_enabled: bool,
 }
 
 /// Per-user lock anchored next to the global per-user service unit, serializing `setup` and
@@ -84,9 +86,11 @@ fn validated_canonical_path_dir(entry: &str) -> Option<String> {
     }
     let canon = fs::canonicalize(entry).ok()?;
     let canon_str = canon.to_str()?;
-    if canon_str.bytes().any(|b| {
-        b < 0x20 || b == 0x7f || b == b'"' || b == b'\'' || b == b'%' || b == b'$'
-    }) {
+    if canon_str.contains(':')
+        || canon_str.bytes().any(|b| {
+            b < 0x20 || b == 0x7f || b == b'"' || b == b'\'' || b == b'%' || b == b'$'
+        })
+    {
         return None;
     }
     #[cfg(unix)]
@@ -462,6 +466,27 @@ pub fn running_service_pid() -> Option<u32> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn is_systemd_enabled() -> bool {
+    Command::new("systemctl")
+        .args(["--user", "is-enabled", "--quiet", SYSTEMD_UNIT])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "linux")]
+fn run_systemctl(args: &[&str]) -> Result<()> {
+    let out = Command::new("systemctl")
+        .args(args)
+        .output()
+        .with_context(|| format!("Failed to run `systemctl {}`", args.join(" ")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("`systemctl {}` failed: {}", args.join(" "), stderr.trim());
+    }
+    Ok(())
+}
+
 /// Verifies no conflicting service exists, writes the unit atomically, and starts it.
 /// Does NOT restart a previous unit on failure so the caller can restore config.json first.
 pub fn install_and_start(
@@ -496,6 +521,7 @@ pub fn install_and_start(
             path: plist_path.clone(),
             previous_unit,
             previous_was_running,
+            previous_was_enabled: previous_was_running,
         };
         if let Err(err) = reload_launchd(&plist_path) {
             return Err((err, Some(installed)));
@@ -511,6 +537,7 @@ pub fn install_and_start(
             Err(e) => return Err((e, None)),
         };
         let previous_was_running = running_service_pid().is_some();
+        let previous_was_enabled = is_systemd_enabled();
         let previous_unit = match read_existing_owned_unit(&unit_path, state_dir) {
             Ok(u) => u,
             Err(e) => return Err((e, None)),
@@ -526,6 +553,7 @@ pub fn install_and_start(
             path: unit_path,
             previous_unit,
             previous_was_running,
+            previous_was_enabled,
         };
         if let Err(err) = reload_systemd() {
             return Err((err, Some(installed)));
@@ -543,31 +571,47 @@ pub fn install_and_start(
     }
 }
 
-/// Restores a previously installed unit (restarting it ONLY if it was previously running),
+/// Restores a previously installed unit (restoring enabled and running states independently),
 /// or uninstalls if there was no prior unit.
 pub fn restore_or_remove(installed: &InstalledService, expected_state_dir: &Path) -> Result<()> {
     match installed.previous_unit.as_deref() {
         Some(prev) => {
             atomic_write_service_file(&installed.path, prev)?;
-            if installed.previous_was_running {
-                #[cfg(target_os = "macos")]
-                reload_launchd(&installed.path)?;
-                #[cfg(target_os = "linux")]
-                reload_systemd()?;
-            } else {
-                #[cfg(target_os = "macos")]
-                if let Ok(uid) = current_uid() {
+            #[cfg(target_os = "macos")]
+            {
+                if installed.previous_was_running {
+                    reload_launchd(&installed.path)?;
+                } else {
+                    let uid = current_uid()?;
                     let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
-                    let _ = Command::new("launchctl").args(["bootout", &target]).output();
+                    let loaded = Command::new("launchctl")
+                        .args(["print", &target])
+                        .output()
+                        .is_ok_and(|o| o.status.success());
+                    if loaded {
+                        let out = Command::new("launchctl")
+                            .args(["bootout", &target])
+                            .output()
+                            .context("Failed to run `launchctl bootout` during rollback")?;
+                        if !out.status.success() {
+                            let stderr = String::from_utf8_lossy(&out.stderr);
+                            bail!("`launchctl bootout {target}` failed: {}", stderr.trim());
+                        }
+                    }
                 }
-                #[cfg(target_os = "linux")]
-                {
-                    let _ = Command::new("systemctl")
-                        .args(["--user", "disable", "--now", SYSTEMD_UNIT])
-                        .output();
-                    let _ = Command::new("systemctl")
-                        .args(["--user", "daemon-reload"])
-                        .output();
+            }
+            #[cfg(target_os = "linux")]
+            {
+                run_systemctl(&["--user", "daemon-reload"])?;
+                if installed.previous_was_enabled {
+                    run_systemctl(&["--user", "enable", SYSTEMD_UNIT])?;
+                } else {
+                    run_systemctl(&["--user", "disable", SYSTEMD_UNIT])?;
+                }
+                if installed.previous_was_running {
+                    run_systemctl(&["--user", "restart", SYSTEMD_UNIT])?;
+                } else {
+                    run_systemctl(&["--user", "stop", SYSTEMD_UNIT])?;
                 }
             }
             Ok(())

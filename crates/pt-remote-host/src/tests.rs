@@ -705,3 +705,66 @@ fn setup_rejects_invalid_loopback_ports() {
     assert!(validate_setup_ports(8787, 8787).is_err());
     assert!(validate_setup_ports(8787, 8788).is_ok());
 }
+
+#[test]
+fn legacy_serve_managed_without_routes_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("legacy");
+    config::ensure_validated_private_dir(&state, None).unwrap();
+    let cfg_path = state.join(config::CONFIG_FILE);
+    fs::write(
+        &cfg_path,
+        json!({
+            "public_origin": ORIGIN,
+            "artifact_origin": ART,
+            "allow_tailscale_user": USER,
+            "port": 8787,
+            "artifact_port": 8788,
+            "https_port": 8443,
+            "artifact_https_port": 8444,
+            "serve_managed": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(config::load_config(&state).is_err());
+}
+
+#[test]
+fn shared_port_proxy_is_detected_separately_from_exclusive_ownership() {
+    let raw = r#"{
+        "TCP": {"8443": {"HTTPS": true}},
+        "Web": {
+            "mac.tail123.ts.net:8443": {
+                "Handlers": {
+                    "/": {"Proxy": "http://127.0.0.1:8787"},
+                    "/other": {"Proxy": "http://127.0.0.1:9999"}
+                }
+            }
+        }
+    }"#;
+    let insp = tailscale::parse_serve_status_json(raw).unwrap();
+    assert!(!insp.is_exclusively_owned("mac.tail123.ts.net", 8443, "http://127.0.0.1:8787"));
+    assert!(insp.contains_root_proxy("mac.tail123.ts.net", 8443, "http://127.0.0.1:8787"));
+    assert!(!insp.contains_root_proxy("mac.tail123.ts.net", 8443, "http://127.0.0.1:9999"));
+}
+
+#[cfg(unix)]
+#[test]
+fn sanitize_path_rejects_colon_in_canonical_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let colon_dir = tmp.path().join("bin:evil");
+    fs::create_dir(&colon_dir).unwrap();
+    fs::set_permissions(&colon_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let link = tmp.path().join("safe-looking");
+    std::os::unix::fs::symlink(&colon_dir, &link).unwrap();
+    let out = service::sanitize_path_env(&format!("{}:/usr/bin", link.display())).unwrap();
+    assert!(!out.contains("evil"));
+    assert!(out.contains("/usr/bin"));
+}

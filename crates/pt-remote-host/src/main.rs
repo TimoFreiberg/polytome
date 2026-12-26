@@ -874,34 +874,22 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         Ok(was_free)
     };
 
-    let build_rollback_cfg = |base: &config::HostConfig,
-                              retain_routes: &[&config::ManagedRoute]|
-     -> Option<config::HostConfig> {
-        let mut cfg = prev_cfg.clone();
-        for &r in retain_routes {
-            if let Some(ref mut c) = cfg {
-                if !c.managed_routes.contains(r) {
-                    c.managed_routes.push(r.clone());
-                }
-            } else {
-                let mut minimal = base.clone();
-                minimal.managed_routes = vec![r.clone()];
-                cfg = Some(minimal);
-            }
-        }
-        cfg
-    };
-
     let app_created = match publish_route(&app_route) {
         Ok(created) => created,
         Err(err) => {
-            let mut retained = Vec::new();
-            if new_cfg.managed_routes.contains(&app_route) {
-                retained.push(&app_route);
+            let still_exposed = new_cfg.managed_routes.contains(&app_route);
+            if still_exposed {
+                // Keep the running service bound to its loopback listener so a live Serve proxy
+                // never points at an abandoned port; ownership remains recorded in config.json.
+                let _ = config::save_config(&state_dir, &new_cfg);
+                bail!(
+                    "{err:#} (Tailscale Serve port {} may still be active; keeping the service running and ownership recorded in config.json — run `pt-remote-host uninstall --state-dir {}` to clean up)",
+                    app_route.https_port,
+                    state_dir.display()
+                );
             }
-            let rollback_cfg = build_rollback_cfg(&new_cfg, &retained);
             if let Err(rb_err) =
-                rollback_config_and_service(&state_dir, rollback_cfg.as_ref(), Some(&installed))
+                rollback_config_and_service(&state_dir, prev_cfg.as_ref(), Some(&installed))
             {
                 bail!("{err:#} (additionally, {rb_err:#})");
             }
@@ -917,15 +905,26 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
             match remove_managed_route_with_fresh_inspect(&app_route) {
                 Ok(RouteRemoval::Cleared) => {
                     new_cfg.managed_routes.retain(|r| r != &app_route);
+                    let _ = config::save_config(&state_dir, &new_cfg);
                 }
                 Ok(RouteRemoval::StillExposedOnSharedPort) | Err(_) => {
                     retained.push(&app_route);
                 }
             }
         }
-        let rollback_cfg = build_rollback_cfg(&new_cfg, &retained);
+        if !retained.is_empty() {
+            // Keep the running service bound to its loopback listeners while any live Serve proxy
+            // may still point to them; ownership stays recorded in config.json.
+            let _ = config::save_config(&state_dir, &new_cfg);
+            let ports: Vec<String> = retained.iter().map(|r| r.https_port.to_string()).collect();
+            bail!(
+                "{err:#} (Tailscale Serve port(s) {} may still be active; keeping the service running and ownership recorded in config.json — run `pt-remote-host uninstall --state-dir {}` to clean up)",
+                ports.join(", "),
+                state_dir.display()
+            );
+        }
         if let Err(rb_err) =
-            rollback_config_and_service(&state_dir, rollback_cfg.as_ref(), Some(&installed))
+            rollback_config_and_service(&state_dir, prev_cfg.as_ref(), Some(&installed))
         {
             bail!("{err:#} (additionally, {rb_err:#})");
         }
@@ -1049,23 +1048,9 @@ async fn run_uninstall(args: UninstallArgs) -> Result<()> {
     let canon = config::validate_existing_state_dir(&state_dir, None)?;
 
     if let Some(dir) = &canon {
-        if let Some(removed) = service::uninstall(dir)? {
-            println!("Removed user service: {}", removed.display());
-        } else {
-            println!("No installed user service found.");
-        }
-
-        // Acquire and hold the exclusive instance lock through route cleanup and purge,
-        // guaranteeing no running or starting host can race with teardown.
-        let lock = config::InstanceLock::acquire_with_retry(dir, Duration::from_secs(3))
-            .await
-            .with_context(|| {
-                format!(
-                    "pt-remote-host appears to still be running for {}; stop it before uninstalling",
-                    dir.display()
-                )
-            })?;
-
+        // Preflight config and remove managed Tailscale Serve proxies FIRST, while the host
+        // still owns its loopback listeners. If cleanup fails or a proxy remains active on a
+        // shared port, abort BEFORE stopping the service so loopback ports are never abandoned.
         if let Some(mut cfg) = config::load_config(dir)? {
             let routes = cfg.managed_routes.clone();
             let mut unresolved = Vec::new();
@@ -1083,14 +1068,36 @@ async fn run_uninstall(args: UninstallArgs) -> Result<()> {
             if !unresolved.is_empty() {
                 let ports: Vec<String> = unresolved
                     .iter()
-                    .map(|r| format!("https://{}:{} -> http://127.0.0.1:{}", r.dns_name, r.https_port, r.local_port))
+                    .map(|r| {
+                        format!(
+                            "https://{}:{} -> http://127.0.0.1:{}",
+                            r.dns_name, r.https_port, r.local_port
+                        )
+                    })
                     .collect();
                 bail!(
-                    "Managed Tailscale Serve proxy is still active on a shared/modified port ({}); remove the `/` handler manually (`tailscale serve --https=<port> / off`) and re-run uninstall. Ownership records were retained in config.json.",
+                    "Managed Tailscale Serve proxy is still active on a shared/modified port ({}); remove the `/` handler manually (`tailscale serve --https=<port> / off`) and re-run uninstall. Service was kept running and ownership records were retained in config.json.",
                     ports.join(", ")
                 );
             }
         }
+
+        if let Some(removed) = service::uninstall(dir)? {
+            println!("Removed user service: {}", removed.display());
+        } else {
+            println!("No installed user service found.");
+        }
+
+        // Acquire and hold the exclusive instance lock through purge, guaranteeing no running
+        // or starting host can race with state deletion.
+        let lock = config::InstanceLock::acquire_with_retry(dir, Duration::from_secs(3))
+            .await
+            .with_context(|| {
+                format!(
+                    "pt-remote-host appears to still be running for {}; stop it before uninstalling",
+                    dir.display()
+                )
+            })?;
 
         if args.purge {
             config::purge_owned_state(dir, &lock)?;
