@@ -219,6 +219,8 @@ pub fn pick_https_ports(
     artifact_local_port: u16,
     preferred_app: Option<u16>,
     preferred_artifact: Option<u16>,
+    prev_app_https: Option<u16>,
+    prev_art_https: Option<u16>,
     managed_routes: &[crate::config::ManagedRoute],
 ) -> Result<(u16, u16)> {
     let app_target = format!("http://127.0.0.1:{app_local_port}");
@@ -241,14 +243,15 @@ pub fn pick_https_ports(
                 && inspection.is_exclusively_owned(dns_name, port, target))
     };
 
-    let existing_managed_port = |local_port: u16, target: &str, exclude: Option<u16>| -> Option<u16> {
-        managed_routes.iter().find_map(|r| {
-            (r.local_port == local_port
-                && r.dns_name.eq_ignore_ascii_case(dns_name)
-                && Some(r.https_port) != exclude
-                && can_use(r.https_port, local_port, target))
-            .then_some(r.https_port)
-        })
+    let role_prev_port = |prev_role_port: Option<u16>,
+                          other_role_port: Option<u16>,
+                          local_port: u16,
+                          target: &str,
+                          exclude: Option<u16>|
+     -> Option<u16> {
+        prev_role_port
+            .filter(|&p| Some(p) != exclude && Some(p) != other_role_port)
+            .filter(|&p| can_use(p, local_port, target))
     };
 
     let app_port = match preferred_app {
@@ -260,7 +263,7 @@ pub fn pick_https_ports(
             }
             p
         }
-        None => existing_managed_port(app_local_port, &app_target, None)
+        None => role_prev_port(prev_app_https, prev_art_https, app_local_port, &app_target, None)
             .or_else(|| (8443..=8543).find(|&p| inspection.is_free(p)))
             .ok_or_else(|| anyhow!("No free Tailscale Serve HTTPS port found in 8443..=8543"))?,
     };
@@ -277,11 +280,17 @@ pub fn pick_https_ports(
             }
             p
         }
-        None => existing_managed_port(artifact_local_port, &art_target, Some(app_port))
-            .or_else(|| (8444..=8544).find(|&p| p != app_port && inspection.is_free(p)))
-            .ok_or_else(|| {
-                anyhow!("No free Tailscale Serve artifact HTTPS port found in 8444..=8544")
-            })?,
+        None => role_prev_port(
+            prev_art_https,
+            prev_app_https,
+            artifact_local_port,
+            &art_target,
+            Some(app_port),
+        )
+        .or_else(|| (8444..=8544).find(|&p| p != app_port && inspection.is_free(p)))
+        .ok_or_else(|| {
+            anyhow!("No free Tailscale Serve artifact HTTPS port found in 8444..=8544")
+        })?,
     };
 
     Ok((app_port, artifact_port))
@@ -399,8 +408,18 @@ mod tests {
         );
 
         // Without prior ownership tracking, 8443 is NOT adopted even though target matches
-        let (app, art) =
-            pick_https_ports(&insp, "mac.tail123.ts.net", 8787, 8788, None, None, &[]).unwrap();
+        let (app, art) = pick_https_ports(
+            &insp,
+            "mac.tail123.ts.net",
+            8787,
+            8788,
+            None,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
         assert_eq!((app, art), (8445, 8446));
 
         // With prior exact route ownership tracking, 8443 IS reused idempotently, while Funnel 8444 is skipped
@@ -416,15 +435,33 @@ mod tests {
                 local_port: 8788,
             },
         ];
-        let (app2, art2) =
-            pick_https_ports(&insp, "mac.tail123.ts.net", 8787, 8788, None, None, &tracked)
-                .unwrap();
+        let (app2, art2) = pick_https_ports(
+            &insp,
+            "mac.tail123.ts.net",
+            8787,
+            8788,
+            None,
+            None,
+            Some(8443),
+            Some(8444),
+            &tracked,
+        )
+        .unwrap();
         assert_eq!((app2, art2), (8443, 8445));
 
         // If local_port changed, 8443 is NOT reused as-is (requires exact route match)
-        let (app3, art3) =
-            pick_https_ports(&insp, "mac.tail123.ts.net", 9787, 8788, None, None, &tracked)
-                .unwrap();
+        let (app3, art3) = pick_https_ports(
+            &insp,
+            "mac.tail123.ts.net",
+            9787,
+            8788,
+            None,
+            None,
+            Some(8443),
+            Some(8444),
+            &tracked,
+        )
+        .unwrap();
         assert_eq!((app3, art3), (8445, 8446));
 
         // Explicit Funnel port is rejected
@@ -434,6 +471,8 @@ mod tests {
             8787,
             8788,
             None,
+            Some(8444),
+            Some(8443),
             Some(8444),
             &tracked,
         )

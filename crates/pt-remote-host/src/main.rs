@@ -476,7 +476,7 @@ fn print_pairing_banner(url: &str, show_qr: bool) {
     println!("Pair once within 10 minutes: {url}");
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(restart_notify: Arc<tokio::sync::Notify>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -494,6 +494,7 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+        _ = restart_notify.notified() => {},
     }
 }
 
@@ -555,18 +556,20 @@ async fn run_serve(args: Args) -> Result<()> {
         );
     }
 
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
     let core_for_updater = Arc::clone(&core);
     let updater = updater::RemoteUpdater::new(
         service_mode,
         Arc::new(move |snap| {
             core_for_updater.emit_update_state_changed(snap);
         }),
+        Arc::clone(&shutdown_notify),
     );
     updater.start_background_checks();
 
     let router = app(policy, core, updater, cfg.dist.as_deref());
     axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(shutdown_notify))
         .await?;
     Ok(())
 }
@@ -615,13 +618,29 @@ async fn pick_loopback_ports(
         None => {
             let reusable = prev_cfg
                 .map(|c| c.port)
-                .filter(|&p| {
-                    p != 0
-                        && preferred_artifact_port != Some(p)
-                        && owned_running_ports.is_some_and(|(rp, _)| rp == p)
-                });
+                .filter(|&p| p != 0 && preferred_artifact_port != Some(p));
             if let Some(p) = reusable {
-                (p, None)
+                if owned_running_ports.is_some_and(|(rp, _)| rp == p) {
+                    (p, None)
+                } else if let Ok(l) = TcpListener::bind(("127.0.0.1", p)).await {
+                    (p, Some(l))
+                } else {
+                    let mut found = None;
+                    for candidate in LOOPBACK_PORT_SCAN_START..=LOOPBACK_PORT_SCAN_END {
+                        if preferred_artifact_port == Some(candidate) {
+                            continue;
+                        }
+                        if let Ok(l) = TcpListener::bind(("127.0.0.1", candidate)).await {
+                            found = Some((candidate, Some(l)));
+                            break;
+                        }
+                    }
+                    found.ok_or_else(|| {
+                        anyhow!(
+                            "No free loopback port found in {LOOPBACK_PORT_SCAN_START}..={LOOPBACK_PORT_SCAN_END}; pass --port explicitly"
+                        )
+                    })?
+                }
             } else {
                 let mut found = None;
                 for candidate in LOOPBACK_PORT_SCAN_START..=LOOPBACK_PORT_SCAN_END {
@@ -662,13 +681,29 @@ async fn pick_loopback_ports(
         None => {
             let reusable = prev_cfg
                 .map(|c| c.artifact_port)
-                .filter(|&a| {
-                    a != 0
-                        && a != port
-                        && owned_running_ports.is_some_and(|(_, ra)| ra == a)
-                });
+                .filter(|&a| a != 0 && a != port);
             if let Some(a) = reusable {
-                (a, None)
+                if owned_running_ports.is_some_and(|(_, ra)| ra == a) {
+                    (a, None)
+                } else if let Ok(l) = TcpListener::bind(("127.0.0.1", a)).await {
+                    (a, Some(l))
+                } else {
+                    let mut found = None;
+                    for candidate in LOOPBACK_PORT_SCAN_START..=LOOPBACK_PORT_SCAN_END {
+                        if candidate == port {
+                            continue;
+                        }
+                        if let Ok(l) = TcpListener::bind(("127.0.0.1", candidate)).await {
+                            found = Some((candidate, Some(l)));
+                            break;
+                        }
+                    }
+                    found.ok_or_else(|| {
+                        anyhow!(
+                            "No free loopback artifact port found in {LOOPBACK_PORT_SCAN_START}..={LOOPBACK_PORT_SCAN_END}; pass --artifact-port explicitly"
+                        )
+                    })?
+                }
             } else {
                 let mut found = None;
                 for candidate in LOOPBACK_PORT_SCAN_START..=LOOPBACK_PORT_SCAN_END {
@@ -821,6 +856,8 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         .as_ref()
         .map(|c| c.managed_routes.clone())
         .unwrap_or_default();
+    let prev_app_https = prev_cfg.as_ref().and_then(|c| c.https_port);
+    let prev_art_https = prev_cfg.as_ref().and_then(|c| c.artifact_https_port);
     let (https_port, artifact_https_port) = tailscale::pick_https_ports(
         &initial_inspection,
         &identity.dns_name,
@@ -828,6 +865,8 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         artifact_port,
         args.https_port,
         args.artifact_https_port,
+        prev_app_https,
+        prev_art_https,
         &prev_routes,
     )?;
 

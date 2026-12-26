@@ -617,6 +617,7 @@ describe("host updates", () => {
     expect(hostUpdateView(snap("idle"))).toEqual({
       version: "v0.1.0 (abc1234)",
       action: { kind: "check", label: "Check for updates", disabled: false },
+      secondaryAction: null,
       error: "",
     });
     expect(hostUpdateView(snap("checking")).action).toEqual({
@@ -635,10 +636,16 @@ describe("host updates", () => {
       label: "Downloading 42%…",
       disabled: true,
     });
-    expect(hostUpdateView(snap("ready_to_install")).action).toEqual({
-      kind: "status",
-      label: "Restarting host…",
-      disabled: true,
+    expect(hostUpdateView(snap("ready_to_install"))).toEqual({
+      version: "v0.1.0 (abc1234)",
+      action: {
+        kind: "install",
+        label: "Restart to update",
+        disabled: false,
+        tone: "primary",
+      },
+      secondaryAction: { kind: "abort", label: "Cancel", disabled: false },
+      error: "",
     });
     expect(hostUpdateView(snap("installing")).action).toEqual({
       kind: "status",
@@ -648,12 +655,53 @@ describe("host updates", () => {
     expect(hostUpdateView(snap("error", { error: "Signature mismatch" }))).toEqual({
       version: "v0.1.0 (abc1234)",
       action: { kind: "check", label: "Check for updates", disabled: false },
+      secondaryAction: null,
       error: "Signature mismatch",
     });
     expect(hostUpdateView(snap("disabled", { disabled_reason: "dev build" }))).toEqual({
       version: "v0.1.0 (abc1234)",
       action: null,
+      secondaryAction: null,
       error: "",
     });
+  });
+
+  it("accepts authoritative lower state_revision on same-build reconnect and defers reload when transient input is open", async () => {
+    let nextSnap = snap("downloading", { state_revision: 5, progress_percent: 60 });
+    let reloaded = 0;
+    let canAuto = false;
+    const ctrl = createHostUpdateController({
+      call: async (req) => {
+        if (req.type === "abort_update_install") {
+          return snap("available", { state_revision: 6, target_version: "0.2.0" });
+        }
+        return nextSnap;
+      },
+      isConnected: () => true,
+      canAutoReload: () => canAuto,
+      reloadPage: () => {
+        reloaded += 1;
+      },
+    });
+
+    await ctrl.bootstrap();
+    expect(ctrl.getState()?.status).toBe("downloading");
+
+    // Same-build restart resets state_revision back to 1 -> must still be accepted on reconnect.
+    nextSnap = snap("idle", { state_revision: 1 });
+    await ctrl.onReconnected();
+    expect(ctrl.getState()?.status).toBe("idle");
+    expect(ctrl.getState()?.state_revision).toBe(1);
+    expect(reloaded).toBe(0);
+
+    // Build change with transient input open defers reload instead of wiping input.
+    nextSnap = snap("idle", { current_version: "0.2.0", commit_sha: "def5678", state_revision: 1 });
+    await ctrl.onReconnected();
+    expect(reloaded).toBe(0);
+    expect(ctrl.isReloadPending()).toBe(true);
+
+    ctrl.reloadNow();
+    expect(reloaded).toBe(1);
+    expect(ctrl.isReloadPending()).toBe(false);
   });
 });

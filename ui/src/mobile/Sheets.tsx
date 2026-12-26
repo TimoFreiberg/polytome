@@ -987,21 +987,49 @@ function HostInfo() {
                 </div>
                 <Show when={view().action}>
                   {(action) => (
-                    <button
-                      type="button"
-                      class={"host-update-btn" + (action().tone === "primary" ? " primary" : "")}
-                      data-host-update-action={action().kind}
-                      disabled={m.offline() || action().disabled}
-                      onClick={() => {
-                        if (action().kind === "install") void m.installHostUpdate();
-                        else if (action().kind === "check") void m.checkForHostUpdate();
-                      }}
-                    >
-                      {action().label}
-                    </button>
+                    <div class="host-update-actions">
+                      <Show when={view().secondaryAction}>
+                        {(sec) => (
+                          <button
+                            type="button"
+                            class="host-update-btn"
+                            data-host-update-action={sec().kind}
+                            disabled={m.offline() || sec().disabled}
+                            onClick={() => void m.abortHostUpdate()}
+                          >
+                            {sec().label}
+                          </button>
+                        )}
+                      </Show>
+                      <button
+                        type="button"
+                        class={"host-update-btn" + (action().tone === "primary" ? " primary" : "")}
+                        data-host-update-action={action().kind}
+                        disabled={m.offline() || action().disabled}
+                        onClick={() => {
+                          if (action().kind === "install") void m.installHostUpdate();
+                          else if (action().kind === "check") void m.checkForHostUpdate();
+                        }}
+                      >
+                        {action().label}
+                      </button>
+                    </div>
                   )}
                 </Show>
               </div>
+              <Show when={m.reloadPending()}>
+                <div class="host-update-reload">
+                  <span>Host updated.</span>
+                  <button
+                    type="button"
+                    class="host-update-btn primary"
+                    data-host-update-reload
+                    onClick={() => m.reloadForHostUpdate()}
+                  >
+                    Reload
+                  </button>
+                </div>
+              </Show>
               <Show when={view().error}>
                 <div class="host-update-error" role="alert" data-host-update-error>
                   {view().error}

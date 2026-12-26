@@ -450,6 +450,9 @@ jobs:
             throw new Error("Invalid minisign signature format");
           }
           const sigRaw = Buffer.from(sigLines[1].trim(), "base64");
+          if (sigRaw.length !== 74) {
+            throw new Error(`Unexpected pt-remote-host signature length: ${sigRaw.length}`);
+          }
           const alg = sigRaw.subarray(0, 2).toString("ascii");
           const sigKeyId = sigRaw.subarray(2, 10);
           const sigBytes = sigRaw.subarray(10, 74);
@@ -457,9 +460,14 @@ jobs:
             throw new Error("pt-remote-host signature key ID mismatch");
           }
           const archiveBytes = fs.readFileSync(archivePath);
-          const payloadToVerify = alg === "ED"
-            ? crypto.createHash("blake2b512").update(archiveBytes).digest()
-            : archiveBytes;
+          let payloadToVerify;
+          if (alg === "ED") {
+            payloadToVerify = crypto.createHash("blake2b512").update(archiveBytes).digest();
+          } else if (alg === "Ed") {
+            payloadToVerify = archiveBytes;
+          } else {
+            throw new Error(`Unsupported pt-remote-host minisign algorithm: ${alg}`);
+          }
           if (!crypto.verify(null, payloadToVerify, pubKeyObj, sigBytes)) {
             throw new Error("pt-remote-host archive signature verification failed");
           }

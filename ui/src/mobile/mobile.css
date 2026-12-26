@@ -2102,3 +2102,17 @@ body {
   font-family: var(--mono);
   word-break: break-all;
 }
+.host-update-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.host-update-reload {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 13px;
+  color: var(--mut);
+}

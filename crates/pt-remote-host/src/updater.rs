@@ -142,12 +142,26 @@ pub fn evaluate_updater_availability(
     Ok(exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf()))
 }
 
-fn validate_update_url(raw: &str) -> Result<url::Url> {
+const APPROVED_UPDATE_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+    "codeload.github.com",
+];
+
+fn validate_update_url_with_allowed_host(raw: &str, custom_host: Option<&str>) -> Result<url::Url> {
     let parsed = url::Url::parse(raw).with_context(|| format!("Invalid update URL: {raw:?}"))?;
     match parsed.scheme() {
         "https" => {
-            if parsed.host_str().is_none() {
+            let Some(host) = parsed.host_str() else {
                 bail!("Update URL is missing host: {raw:?}");
+            };
+            let host_lower = host.to_ascii_lowercase();
+            let allowed = APPROVED_UPDATE_HOSTS.contains(&host_lower.as_str())
+                || custom_host.is_some_and(|ch| ch.eq_ignore_ascii_case(&host_lower));
+            if !allowed {
+                bail!("Refusing unapproved update host {host:?}: {raw:?}");
             }
             Ok(parsed)
         }
@@ -157,12 +171,19 @@ fn validate_update_url(raw: &str) -> Result<url::Url> {
     }
 }
 
-fn build_http_client() -> Result<reqwest::Client> {
-    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+#[cfg(test)]
+fn validate_update_url(raw: &str) -> Result<url::Url> {
+    validate_update_url_with_allowed_host(raw, None)
+}
+
+fn build_http_client(custom_host: Option<String>) -> Result<reqwest::Client> {
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error("too many redirects");
         }
-        if let Err(err) = validate_update_url(attempt.url().as_str()) {
+        if let Err(err) =
+            validate_update_url_with_allowed_host(attempt.url().as_str(), custom_host.as_deref())
+        {
             return attempt.error(err.to_string());
         }
         attempt.follow()
@@ -196,7 +217,7 @@ pub fn is_newer_version(current: &str, candidate: &str) -> Result<bool> {
         .with_context(|| format!("Invalid current SemVer: {current:?}"))?;
     let next = semver::Version::parse(candidate.trim())
         .with_context(|| format!("Invalid candidate SemVer: {candidate:?}"))?;
-    Ok(next > cur)
+    Ok(next.cmp_precedence(&cur).is_gt())
 }
 
 pub fn verify_minisign_signature(
@@ -385,7 +406,31 @@ pub fn extract_remote_host_binary(archive_bytes: &[u8]) -> Result<Vec<u8>> {
     extracted.ok_or_else(|| anyhow!("Archive does not contain a pt-remote-host executable"))
 }
 
-pub fn install_binary_atomically(exe_path: &Path, binary_bytes: &[u8]) -> Result<()> {
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExeIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+fn capture_exe_identity(exe_path: &Path) -> Option<ExeIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(exe_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    Some(ExeIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+fn install_binary_atomically_checked(
+    exe_path: &Path,
+    binary_bytes: &[u8],
+    #[cfg(unix)] expected_identity: Option<ExeIdentity>,
+) -> Result<()> {
     let parent = exe_path.parent().ok_or_else(|| {
         anyhow!(
             "Executable path {} has no parent directory",
@@ -398,6 +443,59 @@ pub fn install_binary_atomically(exe_path: &Path, binary_bytes: &[u8]) -> Result
             exe_path.display()
         )
     })?;
+
+    // Serialize binary replacement per executable path using an exclusive sidecar lock.
+    let mut lock_name = file_name.to_os_string();
+    lock_name.push(".update.lock");
+    let lock_path = parent.join(lock_name);
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!(
+                "Update lock path {} must be a regular file",
+                lock_path.display()
+            );
+        }
+    }
+    let mut lock_opts = fs::OpenOptions::new();
+    lock_opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_opts.mode(0o600);
+        lock_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let lock_file = lock_opts
+        .open(&lock_path)
+        .with_context(|| format!("Failed to open update lock {}", lock_path.display()))?;
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            bail!(
+                "Another update installation is already in progress for {}",
+                exe_path.display()
+            );
+        }
+        Err(fs::TryLockError::Error(e)) => {
+            return Err(e)
+                .with_context(|| format!("Failed to lock {}", lock_path.display()));
+        }
+    }
+
+    #[cfg(unix)]
+    if let Some(expected) = expected_identity {
+        let current = capture_exe_identity(exe_path).ok_or_else(|| {
+            anyhow!(
+                "Executable {} no longer exists or became a symlink; aborting update",
+                exe_path.display()
+            )
+        })?;
+        if current != expected {
+            bail!(
+                "Executable {} was modified or replaced externally while update was staged; refusing to overwrite",
+                exe_path.display()
+            );
+        }
+    }
 
     let tmp_path = parent.join(format!(
         ".pt-remote-host.update.{}.tmp",
@@ -851,6 +949,8 @@ struct UpdaterInner {
 
 pub struct RemoteUpdater {
     config: UpdaterConfig,
+    #[cfg(unix)]
+    initial_exe_identity: Option<ExeIdentity>,
     inner: Mutex<UpdaterInner>,
     emit_state: Arc<dyn Fn(UpdateStateSnapshot) + Send + Sync>,
     on_restart: Arc<dyn Fn() + Send + Sync>,
@@ -860,11 +960,12 @@ impl RemoteUpdater {
     pub fn new(
         service_mode: bool,
         emit_state: Arc<dyn Fn(UpdateStateSnapshot) + Send + Sync>,
+        shutdown_notify: Arc<tokio::sync::Notify>,
     ) -> Arc<Self> {
         Self::with_config(
             UpdaterConfig::from_runtime(service_mode),
             emit_state,
-            Arc::new(|| std::process::exit(0)),
+            Arc::new(move || shutdown_notify.notify_one()),
         )
     }
 
@@ -873,6 +974,12 @@ impl RemoteUpdater {
         emit_state: Arc<dyn Fn(UpdateStateSnapshot) + Send + Sync>,
         on_restart: Arc<dyn Fn() + Send + Sync>,
     ) -> Arc<Self> {
+        #[cfg(unix)]
+        let initial_exe_identity = config
+            .availability
+            .as_ref()
+            .ok()
+            .and_then(|p| capture_exe_identity(p));
         let machine = UpdaterStateMachine::new(
             config.current_version.clone(),
             config.commit_sha.clone(),
@@ -880,6 +987,8 @@ impl RemoteUpdater {
         );
         Arc::new(Self {
             config,
+            #[cfg(unix)]
+            initial_exe_identity,
             inner: Mutex::new(UpdaterInner {
                 machine,
                 pending_update: None,
@@ -888,6 +997,15 @@ impl RemoteUpdater {
             emit_state,
             on_restart,
         })
+    }
+
+    fn custom_endpoint_host(&self) -> Option<String> {
+        if self.config.endpoint == DEFAULT_UPDATE_ENDPOINT {
+            return None;
+        }
+        url::Url::parse(&self.config.endpoint)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -961,8 +1079,10 @@ impl RemoteUpdater {
             .target
             .as_deref()
             .ok_or_else(|| anyhow!("Unsupported platform for remote host updates"))?;
-        let endpoint = validate_update_url(&self.config.endpoint)?;
-        let client = build_http_client()?;
+        let custom_host = self.custom_endpoint_host();
+        let endpoint =
+            validate_update_url_with_allowed_host(&self.config.endpoint, custom_host.as_deref())?;
+        let client = build_http_client(custom_host)?;
         let resp = client
             .get(endpoint)
             .send()
@@ -996,7 +1116,9 @@ impl RemoteUpdater {
         let Some(entry) = manifest.platforms.get(target) else {
             return Ok(None);
         };
-        let download_url = validate_update_url(entry.url.trim())?;
+        let custom_host = self.custom_endpoint_host();
+        let download_url =
+            validate_update_url_with_allowed_host(entry.url.trim(), custom_host.as_deref())?;
         let minisign_signature = entry.signature.trim().to_string();
         if minisign_signature.is_empty() {
             bail!("Update manifest is missing minisign signature for {target}");
@@ -1068,8 +1190,9 @@ impl RemoteUpdater {
     }
 
     async fn download_archive(&self, pending: &PendingUpdate) -> Result<Vec<u8>> {
-        let url = validate_update_url(&pending.url)?;
-        let client = build_http_client()?;
+        let custom_host = self.custom_endpoint_host();
+        let url = validate_update_url_with_allowed_host(&pending.url, custom_host.as_deref())?;
+        let client = build_http_client(custom_host)?;
         let resp = client
             .get(url)
             .send()
@@ -1276,7 +1399,12 @@ impl RemoteUpdater {
 
         (self.emit_state)(installing_snap.clone());
 
-        if let Err(err) = install_binary_atomically(&staged.exe_path, &staged.binary_bytes) {
+        if let Err(err) = install_binary_atomically_checked(
+            &staged.exe_path,
+            &staged.binary_bytes,
+            #[cfg(unix)]
+            self.initial_exe_identity,
+        ) {
             let err_snap = {
                 let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 guard.machine.fail_install(format!("{err:#}"))

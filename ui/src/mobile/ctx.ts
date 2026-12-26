@@ -54,8 +54,11 @@ export interface MobileCtx {
   updateState: () => UpdateStateSnapshot | null;
   updateBusy: () => HostUpdateBusy;
   updateError: () => string | null;
+  reloadPending: () => boolean;
+  reloadForHostUpdate: () => void;
   checkForHostUpdate: () => Promise<UpdateStateSnapshot | null>;
   installHostUpdate: () => Promise<UpdateStateSnapshot | null>;
+  abortHostUpdate: () => Promise<UpdateStateSnapshot | null>;
 }
 
 export const Ctx = createContext<MobileCtx>();

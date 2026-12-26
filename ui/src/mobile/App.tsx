@@ -18,6 +18,7 @@ import type { UpdateStateSnapshot } from "../bridge-contract";
 import type { Live } from "../live";
 import {
   dismissFailedPromptDraft,
+  flushPendingDraftWrites,
   getPromptDraft,
   hasUnsentDraft,
   restoreFailedPromptDraft,
@@ -217,6 +218,7 @@ export function MobileApp(p: { client: Live }) {
   });
   const flush = () => {
     clearTimeout(saveTimer);
+    flushPendingDraftWrites();
     try {
       sessionStorage.setItem(
         UI_STORAGE_KEY,
@@ -236,12 +238,25 @@ export function MobileApp(p: { client: Live }) {
     window.removeEventListener("pagehide", flush);
   });
 
+  const [reloadPending, setReloadPending] = createSignal(false);
+  const canAutoReload = () => {
+    const activeSheet = sheet();
+    if (activeSheet && activeSheet.type === "request") return false;
+    const topScreen = stack()[stack().length - 1];
+    if (topScreen && (topScreen.kind === "interview" || topScreen.kind === "context")) {
+      return false;
+    }
+    return true;
+  };
+
   const hostUpdate = createHostUpdateController({
     call: (req) => client.call(req),
     isConnected: () => !offline(),
     onStateChange: setUpdateState,
     onBusyChange: setUpdateBusy,
     onError: setUpdateError,
+    onReloadPendingChange: setReloadPending,
+    canAutoReload,
     beforeReload: flush,
   });
 
@@ -383,8 +398,11 @@ export function MobileApp(p: { client: Live }) {
     updateState,
     updateBusy,
     updateError,
+    reloadPending,
+    reloadForHostUpdate: () => hostUpdate.reloadNow(),
     checkForHostUpdate: () => hostUpdate.checkForHostUpdate(),
     installHostUpdate: () => hostUpdate.installHostUpdate(),
+    abortHostUpdate: () => hostUpdate.abortHostUpdate(),
   };
 
   onMount(() => {

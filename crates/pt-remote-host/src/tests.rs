@@ -126,6 +126,7 @@ impl Server {
             Arc::new(move |snap| {
                 core_for_updater.emit_update_state_changed(snap);
             }),
+            Arc::new(tokio::sync::Notify::new()),
         );
         let sandbox = format!("http://127.0.0.1:{}", core.sandbox_port());
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

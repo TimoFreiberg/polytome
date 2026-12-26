@@ -797,7 +797,8 @@ export interface HostUpdateRpc {
       | { type: "get_update_state" }
       | { type: "check_for_update" }
       | { type: "install_update" }
-      | { type: "commit_update_install" },
+      | { type: "commit_update_install" }
+      | { type: "abort_update_install" },
   ): Promise<UpdateStateSnapshot>;
 }
 
@@ -807,19 +808,24 @@ export interface HostUpdateControllerDeps {
   onStateChange?: (state: UpdateStateSnapshot | null) => void;
   onBusyChange?: (busy: HostUpdateBusy) => void;
   onError?: (message: string | null) => void;
-  beforeReload?: () => void;
+  onReloadPendingChange?: (pending: boolean) => void;
+  canAutoReload?: () => boolean;
+  beforeReload?: () => void | Promise<void>;
   reloadPage?: () => void;
 }
 
 export interface HostUpdateController {
   getState: () => UpdateStateSnapshot | null;
   getInitialHostBuild: () => string | null;
+  isReloadPending: () => boolean;
   bootstrap: () => Promise<UpdateStateSnapshot | null>;
   onReconnected: () => Promise<UpdateStateSnapshot | null>;
   handleBridgeEvent: (event: BridgeEvent) => void;
   handleUpdateSnapshot: (snap: UpdateStateSnapshot | null | undefined) => void;
   checkForHostUpdate: () => Promise<UpdateStateSnapshot | null>;
   installHostUpdate: () => Promise<UpdateStateSnapshot | null>;
+  abortHostUpdate: () => Promise<UpdateStateSnapshot | null>;
+  reloadNow: () => void;
 }
 
 export function hostBuildKey(
@@ -870,6 +876,7 @@ export function createHostUpdateController(
   let initiatedInstall = false;
   let lastCommittedRevision: number | null = null;
   let reloading = false;
+  let reloadPending = false;
 
   const setBusy = (next: HostUpdateBusy) => {
     if (busy === next) return;
@@ -882,6 +889,41 @@ export function createHostUpdateController(
     deps.onStateChange?.(state);
   };
 
+  const setReloadPending = (next: boolean) => {
+    if (reloadPending === next) return;
+    reloadPending = next;
+    deps.onReloadPendingChange?.(reloadPending);
+  };
+
+  const triggerReload = () => {
+    if (reloading) return;
+    reloading = true;
+    setReloadPending(false);
+    const doReload = () => {
+      const reload =
+        deps.reloadPage ??
+        (() => {
+          if (typeof window !== "undefined") window.location.reload();
+        });
+      reload();
+    };
+    try {
+      const res = deps.beforeReload?.();
+      if (res && typeof (res as Promise<void>).then === "function") {
+        void (res as Promise<void>).then(doReload, () => {
+          reloading = false;
+          setReloadPending(true);
+        });
+        return;
+      }
+    } catch {
+      reloading = false;
+      setReloadPending(true);
+      return;
+    }
+    doReload();
+  };
+
   const applySnapshot = (
     snap: UpdateStateSnapshot | null | undefined,
     fromReconnect: boolean,
@@ -892,19 +934,25 @@ export function createHostUpdateController(
       initialHostBuild = build;
     } else if (fromReconnect && build !== initialHostBuild) {
       setState(snap);
-      if (!reloading) {
-        reloading = true;
-        deps.beforeReload?.();
-        const reload =
-          deps.reloadPage ??
-          (() => {
-            if (typeof window !== "undefined") window.location.reload();
-          });
-        reload();
+      if (deps.canAutoReload && !deps.canAutoReload()) {
+        setReloadPending(true);
+      } else {
+        triggerReload();
       }
       return true;
     }
-    if (!shouldApplyHostUpdate(state, snap)) return false;
+    // Authoritative reconnect snapshot overrides stale pre-restart state_revision even on same-build restarts.
+    if (!fromReconnect && !shouldApplyHostUpdate(state, snap)) return false;
+    if (fromReconnect) {
+      lastCommittedRevision = null;
+      if (
+        snap.status !== "downloading" &&
+        snap.status !== "ready_to_install" &&
+        snap.status !== "installing"
+      ) {
+        initiatedInstall = false;
+      }
+    }
     setState(snap);
     if (snap.status !== "error") {
       deps.onError?.(null);
@@ -918,13 +966,17 @@ export function createHostUpdateController(
           : -1;
       if (lastCommittedRevision !== rev && deps.isConnected()) {
         lastCommittedRevision = rev;
-        deps.beforeReload?.();
+        void deps.beforeReload?.();
         void deps
           .call({ type: "commit_update_install" })
           .then((committed) => {
             applySnapshot(committed, false);
           })
-          .catch(() => {});
+          .catch((err) => {
+            lastCommittedRevision = null;
+            initiatedInstall = false;
+            deps.onError?.(formatError(err, "Couldn't restart host for update."));
+          });
       }
     }
     return true;
@@ -946,6 +998,7 @@ export function createHostUpdateController(
   return {
     getState: () => state,
     getInitialHostBuild: () => initialHostBuild,
+    isReloadPending: () => reloadPending,
     bootstrap: () => fetchState(false),
     onReconnected: () => fetchState(true),
     handleBridgeEvent: (event) => {
@@ -955,6 +1008,9 @@ export function createHostUpdateController(
     },
     handleUpdateSnapshot: (snap) => {
       applySnapshot(snap, false);
+    },
+    reloadNow: () => {
+      triggerReload();
     },
     checkForHostUpdate: async () => {
       if (!deps.isConnected() || busy !== null) return state;
@@ -1000,7 +1056,7 @@ export function createHostUpdateController(
       setBusy("installing");
       initiatedInstall = true;
       deps.onError?.(null);
-      deps.beforeReload?.();
+      void deps.beforeReload?.();
       try {
         const snap = await deps.call(
           st === "ready_to_install"
@@ -1022,6 +1078,29 @@ export function createHostUpdateController(
         setBusy(null);
       }
     },
+    abortHostUpdate: async () => {
+      if (!deps.isConnected() || busy !== null) return state;
+      if (state?.status !== "ready_to_install") return state;
+      setBusy("installing");
+      initiatedInstall = false;
+      lastCommittedRevision = null;
+      deps.onError?.(null);
+      try {
+        const snap = await deps.call({ type: "abort_update_install" });
+        applySnapshot(snap, false);
+        return state;
+      } catch (err) {
+        if (isRemoteForbiddenError(err)) {
+          setState(null);
+          deps.onError?.(null);
+        } else {
+          deps.onError?.(formatError(err, "Couldn't cancel staged update."));
+        }
+        return state;
+      } finally {
+        setBusy(null);
+      }
+    },
   };
 }
 
@@ -1035,6 +1114,7 @@ export interface HostUpdateActionView {
 export interface HostUpdateView {
   version: string;
   action: HostUpdateActionView | null;
+  secondaryAction: { kind: "abort"; label: string; disabled: boolean } | null;
   error: string;
 }
 
@@ -1045,20 +1125,27 @@ export function hostUpdateView(
 ): HostUpdateView {
   const version = formatHostVersion(snap);
   if (snap.status === "disabled") {
-    return { version, action: null, error: "" };
+    return { version, action: null, secondaryAction: null, error: "" };
   }
   if (busy === "installing" || snap.status === "installing") {
     return {
       version,
       action: { kind: "status", label: "Installing…", disabled: true },
+      secondaryAction: null,
       error: "",
     };
   }
   if (snap.status === "ready_to_install") {
     return {
       version,
-      action: { kind: "status", label: "Restarting host…", disabled: true },
-      error: "",
+      action: {
+        kind: "install",
+        label: "Restart to update",
+        disabled: false,
+        tone: "primary",
+      },
+      secondaryAction: { kind: "abort", label: "Cancel", disabled: false },
+      error: (localError ?? snap.error ?? "").trim(),
     };
   }
   if (snap.status === "downloading") {
@@ -1070,6 +1157,7 @@ export function hostUpdateView(
     return {
       version,
       action: { kind: "status", label, disabled: true },
+      secondaryAction: null,
       error: "",
     };
   }
@@ -1077,6 +1165,7 @@ export function hostUpdateView(
     return {
       version,
       action: { kind: "status", label: "Checking…", disabled: true },
+      secondaryAction: null,
       error: "",
     };
   }
@@ -1088,6 +1177,7 @@ export function hostUpdateView(
     return {
       version,
       action: { kind: "install", label: targetLabel, disabled: false, tone: "primary" },
+      secondaryAction: null,
       error: localError ?? "",
     };
   }
@@ -1098,6 +1188,7 @@ export function hostUpdateView(
   return {
     version,
     action: { kind: "check", label: "Check for updates", disabled: false },
+    secondaryAction: null,
     error,
   };
 }
