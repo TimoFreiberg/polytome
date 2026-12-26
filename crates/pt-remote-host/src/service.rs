@@ -466,12 +466,91 @@ pub fn running_service_pid() -> Option<u32> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn query_launchd_running() -> Result<bool> {
+    let uid = current_uid()?;
+    let service_target = format!("gui/{uid}/{LAUNCHD_LABEL}");
+    let out = Command::new("launchctl")
+        .args(["print", &service_target])
+        .output()
+        .context("Failed to execute `launchctl print`")?;
+    if out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return Ok(stdout.lines().any(|l| {
+            l.trim()
+                .strip_prefix("pid = ")
+                .and_then(|rest| rest.trim().parse::<u32>().ok())
+                .is_some_and(|pid| pid > 0)
+        }));
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("Could not find service") || out.status.code() == Some(113) {
+        return Ok(false);
+    }
+    bail!(
+        "Could not determine launchd service state for {service_target}: {}",
+        stderr.trim()
+    )
+}
+
 #[cfg(target_os = "linux")]
-fn is_systemd_enabled() -> bool {
-    Command::new("systemctl")
-        .args(["--user", "is-enabled", "--quiet", SYSTEMD_UNIT])
-        .status()
-        .is_ok_and(|s| s.success())
+fn query_systemd_enabled() -> Result<bool> {
+    let out = Command::new("systemctl")
+        .args(["--user", "is-enabled", SYSTEMD_UNIT])
+        .output()
+        .context("Failed to execute `systemctl --user is-enabled`")?;
+    let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    match state.as_str() {
+        "enabled" | "enabled-runtime" => Ok(true),
+        "disabled" | "static" | "indirect" | "masked" | "not-found" => Ok(false),
+        _ => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            bail!(
+                "Could not determine systemd enabled state for {SYSTEMD_UNIT} (stdout={state:?}, stderr={:?})",
+                stderr.trim()
+            )
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_systemd_running() -> Result<bool> {
+    let out = Command::new("systemctl")
+        .args(["--user", "is-active", SYSTEMD_UNIT])
+        .output()
+        .context("Failed to execute `systemctl --user is-active`")?;
+    let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    match state.as_str() {
+        "active" | "activating" | "reloading" => Ok(true),
+        "inactive" | "failed" | "deactivating" => Ok(false),
+        _ => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            bail!(
+                "Could not determine systemd active state for {SYSTEMD_UNIT} (stdout={state:?}, stderr={:?})",
+                stderr.trim()
+            )
+        }
+    }
+}
+
+/// Read-only preflight check: if a per-user service unit is installed, verifies it belongs
+/// to `expected_state_dir` (refusing symlinks or units owned by another state dir).
+pub fn verify_owned_if_installed(expected_state_dir: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let plist_path = launchd_plist_path()?;
+        let _ = read_existing_owned_unit(&plist_path, expected_state_dir)?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let unit_path = systemd_unit_path()?;
+        let _ = read_existing_owned_unit(&unit_path, expected_state_dir)?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = expected_state_dir;
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -505,10 +584,17 @@ pub fn install_and_start(
             Ok(p) => p,
             Err(e) => return Err((e, None)),
         };
-        let previous_was_running = running_service_pid().is_some();
         let previous_unit = match read_existing_owned_unit(&plist_path, state_dir) {
             Ok(u) => u,
             Err(e) => return Err((e, None)),
+        };
+        let previous_was_running = if previous_unit.is_some() {
+            match query_launchd_running() {
+                Ok(r) => r,
+                Err(e) => return Err((e, None)),
+            }
+        } else {
+            false
         };
         let body = match render_launchd_plist(exe, state_dir, &path_env, &home_env) {
             Ok(b) => b,
@@ -536,11 +622,22 @@ pub fn install_and_start(
             Ok(p) => p,
             Err(e) => return Err((e, None)),
         };
-        let previous_was_running = running_service_pid().is_some();
-        let previous_was_enabled = is_systemd_enabled();
         let previous_unit = match read_existing_owned_unit(&unit_path, state_dir) {
             Ok(u) => u,
             Err(e) => return Err((e, None)),
+        };
+        let (previous_was_running, previous_was_enabled) = if previous_unit.is_some() {
+            let running = match query_systemd_running() {
+                Ok(r) => r,
+                Err(e) => return Err((e, None)),
+            };
+            let enabled = match query_systemd_enabled() {
+                Ok(en) => en,
+                Err(e) => return Err((e, None)),
+            };
+            (running, enabled)
+        } else {
+            (false, false)
         };
         let body = match render_systemd_unit(exe, state_dir, &path_env) {
             Ok(b) => b,

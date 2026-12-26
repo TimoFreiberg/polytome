@@ -649,7 +649,8 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
     let abs_dist = resolve_dist(args.dist)?;
 
     // Validate state_dir BEFORE reading any existing config or mutating permissions.
-    let prev_cfg = match config::validate_existing_state_dir(&state_dir_raw, abs_dist.as_deref())? {
+    let mut prev_cfg = match config::validate_existing_state_dir(&state_dir_raw, abs_dist.as_deref())?
+    {
         Some(canon) => config::load_config(&canon)?,
         None => None,
     };
@@ -740,6 +741,9 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         return Ok(());
     }
 
+    // Refuse if a conflicting service owns the global per-user unit before mutating any routes.
+    service::verify_owned_if_installed(&state_dir)?;
+
     // Refuse if a foreground (non-service) pt-remote-host is already running for this state dir,
     // or if an unrelated process already owns either loopback port.
     #[cfg(unix)]
@@ -754,6 +758,35 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
             }
         } else {
             check_loopback_ports_free(args.port, args.artifact_port).await?;
+        }
+    }
+
+    // If reconfiguration changes local loopback ports, preflight and remove any managed Serve
+    // proxies targeting the old local ports BEFORE restarting the service so no live proxy can
+    // ever point at an abandoned loopback port.
+    let departing_routes: Vec<config::ManagedRoute> = new_cfg
+        .managed_routes
+        .iter()
+        .filter(|r| r.local_port != args.port && r.local_port != args.artifact_port)
+        .cloned()
+        .collect();
+    for old_route in departing_routes {
+        match remove_managed_route_with_fresh_inspect(&old_route)? {
+            RouteRemoval::Cleared => {
+                new_cfg.managed_routes.retain(|r| r != &old_route);
+                if let Some(ref mut prev) = prev_cfg {
+                    prev.managed_routes.retain(|r| r != &old_route);
+                    config::save_config(&state_dir, prev)?;
+                }
+            }
+            RouteRemoval::StillExposedOnSharedPort => {
+                bail!(
+                    "Cannot change local loopback ports while Tailscale Serve port {} still proxies `/` to 127.0.0.1:{} alongside other handlers; remove that handler first (`tailscale serve --https={} / off`) and re-run setup",
+                    old_route.https_port,
+                    old_route.local_port,
+                    old_route.https_port
+                );
+            }
         }
     }
 
@@ -1048,6 +1081,10 @@ async fn run_uninstall(args: UninstallArgs) -> Result<()> {
     let canon = config::validate_existing_state_dir(&state_dir, None)?;
 
     if let Some(dir) = &canon {
+        // Read-only ownership preflight BEFORE touching any Tailscale Serve routes so a
+        // copied/stale config for another state dir cannot disable a live installation's routes.
+        service::verify_owned_if_installed(dir)?;
+
         // Preflight config and remove managed Tailscale Serve proxies FIRST, while the host
         // still owns its loopback listeners. If cleanup fails or a proxy remains active on a
         // shared port, abort BEFORE stopping the service so loopback ports are never abandoned.
