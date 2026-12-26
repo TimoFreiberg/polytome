@@ -11,6 +11,13 @@ pub const CONFIG_FILE: &str = "config.json";
 pub const LOCK_FILE: &str = "host.lock";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManagedRoute {
+    pub dns_name: String,
+    pub https_port: u16,
+    pub local_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostConfig {
     pub public_origin: String,
     pub artifact_origin: String,
@@ -21,9 +28,10 @@ pub struct HostConfig {
     pub https_port: Option<u16>,
     #[serde(default)]
     pub artifact_https_port: Option<u16>,
-    /// True only when `setup` actually published and owns `https_port` / `artifact_https_port`.
+    /// Exact Tailscale Serve routes actively owned by this installation (persisted before publication
+    /// and cleared only after each individual route is disabled).
     #[serde(default)]
-    pub serve_managed: bool,
+    pub managed_routes: Vec<ManagedRoute>,
     #[serde(default)]
     pub dist: Option<PathBuf>,
     #[serde(default)]

@@ -17,6 +17,53 @@ pub struct InstalledService {
     pub previous_unit: Option<String>,
 }
 
+/// Per-user lock serializing `setup` and `uninstall` operations across all state directories.
+pub struct LifecycleLock {
+    _file: fs::File,
+}
+
+impl LifecycleLock {
+    pub fn acquire() -> Result<Self> {
+        let lock_dir = if let Some(xdg) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+            PathBuf::from(xdg)
+        } else {
+            home_dir()?.join(".local/state")
+        };
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.recursive(true).create(&lock_dir)?;
+        let lock_path = lock_dir.join("pt-remote-host.lifecycle.lock");
+        if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_file(),
+                "Lifecycle lock {} must be a regular file",
+                lock_path.display()
+            );
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts
+            .open(&lock_path)
+            .with_context(|| format!("Failed to open {}", lock_path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => {
+                bail!("Another pt-remote-host setup or uninstall is already in progress")
+            }
+            Err(fs::TryLockError::Error(e)) => {
+                Err(e).with_context(|| format!("Failed to lock {}", lock_path.display()))
+            }
+        }
+    }
+}
+
 fn ensure_no_control_chars(label: &str, value: &str) -> Result<()> {
     ensure!(
         !value.bytes().any(|b| b < 0x20 || b == 0x7f),
@@ -34,33 +81,46 @@ fn is_safe_path_dir(entry: &str) -> bool {
     {
         return false;
     }
-    let Ok(meta) = fs::symlink_metadata(entry) else {
+    let Ok(canon) = fs::canonicalize(entry) else {
         return false;
     };
-    if !meta.is_dir() && !meta.file_type().is_symlink() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // Reject world-writable directories (and check target if symlinked standard dir like /usr/local/bin).
-        let Ok(target_meta) = fs::metadata(entry) else {
-            return false;
-        };
-        if !target_meta.is_dir() || (target_meta.mode() & 0o002) != 0 {
-            return false;
+        let euid = unsafe { libc::geteuid() };
+        // Verify directory and every ancestor up to `/` is owned by root or current euid
+        // and is neither group-writable nor world-writable.
+        let mut cur = Some(canon.as_path());
+        while let Some(dir) = cur {
+            let Ok(meta) = fs::symlink_metadata(dir) else {
+                return false;
+            };
+            if !meta.is_dir() {
+                return false;
+            }
+            if (meta.uid() != 0 && meta.uid() != euid) || (meta.mode() & 0o022) != 0 {
+                return false;
+            }
+            cur = dir.parent();
         }
     }
     true
 }
 
-/// Filters PATH down to existing, non-world-writable, absolute, control-char-free directory entries.
+/// Filters PATH down to existing, owner-trusted, non-group/world-writable absolute directories.
 pub fn sanitize_path_env(raw: &str) -> String {
     let filtered: Vec<&str> = raw.split(':').filter(|e| is_safe_path_dir(e)).collect();
-    if filtered.is_empty() {
-        "/usr/local/bin:/usr/bin:/bin".to_string()
+    if !filtered.is_empty() {
+        return filtered.join(":");
+    }
+    let fallback: Vec<&str> = ["/usr/local/bin", "/usr/bin", "/bin"]
+        .into_iter()
+        .filter(|e| is_safe_path_dir(e))
+        .collect();
+    if fallback.is_empty() {
+        "/usr/bin:/bin".to_string()
     } else {
-        filtered.join(":")
+        fallback.join(":")
     }
 }
 
@@ -390,47 +450,80 @@ pub fn running_service_pid() -> Option<u32> {
     }
 }
 
-pub fn install_and_start(exe: &Path, state_dir: &Path) -> Result<InstalledService> {
+/// Verifies no conflicting service exists, writes the unit atomically, and starts it.
+/// Does NOT restart a previous unit on failure so the caller can restore config.json first.
+pub fn install_and_start(
+    exe: &Path,
+    state_dir: &Path,
+) -> std::result::Result<InstalledService, (anyhow::Error, Option<InstalledService>)> {
     let path_env = env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string());
-    let home_env = home_dir()?.display().to_string();
+    let home_env = match home_dir() {
+        Ok(h) => h.display().to_string(),
+        Err(e) => return Err((e, None)),
+    };
 
     #[cfg(target_os = "macos")]
     {
-        let plist_path = launchd_plist_path()?;
-        let previous_unit = read_existing_owned_unit(&plist_path, state_dir)?;
-        let body = render_launchd_plist(exe, state_dir, &path_env, &home_env)?;
-        atomic_write_service_file(&plist_path, &body)?;
-        if let Err(err) = reload_launchd(&plist_path) {
-            let _ = restore_or_remove(&plist_path, previous_unit.as_deref(), state_dir);
-            return Err(err);
+        let plist_path = match launchd_plist_path() {
+            Ok(p) => p,
+            Err(e) => return Err((e, None)),
+        };
+        let previous_unit = match read_existing_owned_unit(&plist_path, state_dir) {
+            Ok(u) => u,
+            Err(e) => return Err((e, None)),
+        };
+        let body = match render_launchd_plist(exe, state_dir, &path_env, &home_env) {
+            Ok(b) => b,
+            Err(e) => return Err((e, None)),
+        };
+        if let Err(e) = atomic_write_service_file(&plist_path, &body) {
+            return Err((e, None));
         }
-        Ok(InstalledService {
-            path: plist_path,
+        let installed = InstalledService {
+            path: plist_path.clone(),
             previous_unit,
-        })
+        };
+        if let Err(err) = reload_launchd(&plist_path) {
+            return Err((err, Some(installed)));
+        }
+        Ok(installed)
     }
 
     #[cfg(target_os = "linux")]
     {
         let _ = home_env;
-        let unit_path = systemd_unit_path()?;
-        let previous_unit = read_existing_owned_unit(&unit_path, state_dir)?;
-        let body = render_systemd_unit(exe, state_dir, &path_env)?;
-        atomic_write_service_file(&unit_path, &body)?;
-        if let Err(err) = reload_systemd() {
-            let _ = restore_or_remove(&unit_path, previous_unit.as_deref(), state_dir);
-            return Err(err);
+        let unit_path = match systemd_unit_path() {
+            Ok(p) => p,
+            Err(e) => return Err((e, None)),
+        };
+        let previous_unit = match read_existing_owned_unit(&unit_path, state_dir) {
+            Ok(u) => u,
+            Err(e) => return Err((e, None)),
+        };
+        let body = match render_systemd_unit(exe, state_dir, &path_env) {
+            Ok(b) => b,
+            Err(e) => return Err((e, None)),
+        };
+        if let Err(e) = atomic_write_service_file(&unit_path, &body) {
+            return Err((e, None));
         }
-        Ok(InstalledService {
+        let installed = InstalledService {
             path: unit_path,
             previous_unit,
-        })
+        };
+        if let Err(err) = reload_systemd() {
+            return Err((err, Some(installed)));
+        }
+        Ok(installed)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (exe, state_dir, path_env, home_env);
-        bail!("Service installation is supported on macOS (launchd) and Linux (systemd --user)")
+        Err((
+            anyhow!("Service installation is supported on macOS (launchd) and Linux (systemd --user)"),
+            None,
+        ))
     }
 }
 

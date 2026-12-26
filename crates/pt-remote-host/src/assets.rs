@@ -13,6 +13,8 @@ use std::{
 
 include!(concat!(env!("OUT_DIR"), "/embedded_dist.rs"));
 
+const MAX_STATIC_ASSET_BYTES: u64 = 32 * 1024 * 1024;
+
 pub fn has_embedded_dist() -> bool {
     !EMBEDDED_DIST.is_empty()
 }
@@ -87,28 +89,37 @@ pub fn pin_asset_root(root: &Path) -> Option<PathBuf> {
     root.canonicalize().ok()
 }
 
-/// Resolves `rel` strictly inside an already-pinned canonical `canon_root`, rejecting
-/// `..`, absolute paths, encoded separators, and any symlink component.
-pub fn resolve_confined_file(canon_root: &Path, rel: &str) -> Option<PathBuf> {
+fn parse_normal_segments(rel: &str) -> Option<Vec<String>> {
     let decoded = decode_url_path(rel)?;
-    let rel_path = Path::new(&decoded);
-    let mut current = canon_root.to_path_buf();
-    let mut saw_component = false;
-    for comp in rel_path.components() {
+    let mut segs = Vec::new();
+    for comp in Path::new(&decoded).components() {
         match comp {
             Component::Normal(seg) => {
-                saw_component = true;
-                current.push(seg);
-                let meta = fs::symlink_metadata(&current).ok()?;
-                if meta.file_type().is_symlink() {
+                let s = seg.to_str()?;
+                if s.is_empty() || s.contains('\0') {
                     return None;
                 }
+                segs.push(s.to_string());
             }
             _ => return None,
         }
     }
-    if !saw_component {
+    if segs.is_empty() {
         return None;
+    }
+    Some(segs)
+}
+
+/// Validates that `rel` refers to a regular non-symlink file inside `canon_root`.
+pub fn resolve_confined_file(canon_root: &Path, rel: &str) -> Option<PathBuf> {
+    let segs = parse_normal_segments(rel)?;
+    let mut current = canon_root.to_path_buf();
+    for seg in &segs {
+        current.push(seg);
+        let meta = fs::symlink_metadata(&current).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
     }
     let meta = fs::symlink_metadata(&current).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -121,33 +132,140 @@ pub fn resolve_confined_file(canon_root: &Path, rel: &str) -> Option<PathBuf> {
     Some(canon)
 }
 
-fn read_confined_file_nofollow(canon_root: &Path, rel: &str) -> Option<(String, Vec<u8>)> {
-    let path = resolve_confined_file(canon_root, rel)?;
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(&path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(meta.len().min(32 * 1024 * 1024) as usize);
-    file.read_to_end(&mut bytes).ok()?;
-    let mime = mime_guess::from_path(&path)
-        .first_or_octet_stream()
-        .as_ref()
-        .to_string();
-    Some((mime, bytes))
+enum AssetReadError {
+    NotFound,
+    TooLarge,
 }
 
-async fn disk_response(canon_root: Arc<PathBuf>, rel: String) -> Response {
-    match tokio::task::spawn_blocking(move || read_confined_file_nofollow(&canon_root, &rel)).await
-    {
-        Ok(Some((mime, bytes))) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
+#[cfg(unix)]
+struct PinnedRoot {
+    dir_fd: std::os::fd::OwnedFd,
+}
+
+#[cfg(unix)]
+impl PinnedRoot {
+    fn open(root: &Path) -> Option<Self> {
+        use std::ffi::CString;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+
+        let pinned = pin_asset_root(root)?;
+        let c_path = CString::new(pinned.as_os_str().as_bytes()).ok()?;
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        Some(Self {
+            dir_fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+        })
+    }
+
+    /// Descriptor-relative traversal with `O_NOFOLLOW` on every intermediate directory and the target file.
+    fn open_file(&self, rel: &str) -> Option<fs::File> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let segs = parse_normal_segments(rel)?;
+        let mut current_fd: Option<OwnedFd> = None;
+
+        for (idx, seg) in segs.iter().enumerate() {
+            let parent_raw = current_fd
+                .as_ref()
+                .map_or_else(|| self.dir_fd.as_raw_fd(), |f| f.as_raw_fd());
+            let c_seg = CString::new(seg.as_bytes()).ok()?;
+            let is_last = idx + 1 == segs.len();
+            let flags = if is_last {
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+            } else {
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+            };
+            let next_raw = unsafe { libc::openat(parent_raw, c_seg.as_ptr(), flags) };
+            if next_raw < 0 {
+                return None;
+            }
+            let owned = unsafe { OwnedFd::from_raw_fd(next_raw) };
+            if is_last {
+                let file = fs::File::from(owned);
+                let meta = file.metadata().ok()?;
+                if !meta.is_file() {
+                    return None;
+                }
+                return Some(file);
+            }
+            current_fd = Some(owned);
+        }
+        None
+    }
+
+    fn read_asset(&self, rel: &str) -> Result<(String, Vec<u8>), AssetReadError> {
+        let file = self.open_file(rel).ok_or(AssetReadError::NotFound)?;
+        let meta = file.metadata().map_err(|_| AssetReadError::NotFound)?;
+        if meta.len() > MAX_STATIC_ASSET_BYTES {
+            return Err(AssetReadError::TooLarge);
+        }
+        let mut bytes = Vec::with_capacity(meta.len().min(MAX_STATIC_ASSET_BYTES) as usize);
+        file.take(MAX_STATIC_ASSET_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| AssetReadError::NotFound)?;
+        if bytes.len() as u64 > MAX_STATIC_ASSET_BYTES {
+            return Err(AssetReadError::TooLarge);
+        }
+        let mime = mime_guess::from_path(rel)
+            .first_or_octet_stream()
+            .as_ref()
+            .to_string();
+        Ok((mime, bytes))
+    }
+}
+
+#[cfg(not(unix))]
+struct PinnedRoot {
+    canon_root: PathBuf,
+}
+
+#[cfg(not(unix))]
+impl PinnedRoot {
+    fn open(root: &Path) -> Option<Self> {
+        Some(Self {
+            canon_root: pin_asset_root(root)?,
+        })
+    }
+
+    fn open_file(&self, rel: &str) -> Option<fs::File> {
+        let path = resolve_confined_file(&self.canon_root, rel)?;
+        fs::File::open(path).ok()
+    }
+
+    fn read_asset(&self, rel: &str) -> Result<(String, Vec<u8>), AssetReadError> {
+        let file = self.open_file(rel).ok_or(AssetReadError::NotFound)?;
+        let meta = file.metadata().map_err(|_| AssetReadError::NotFound)?;
+        if meta.len() > MAX_STATIC_ASSET_BYTES {
+            return Err(AssetReadError::TooLarge);
+        }
+        let mut bytes = Vec::with_capacity(meta.len().min(MAX_STATIC_ASSET_BYTES) as usize);
+        file.take(MAX_STATIC_ASSET_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| AssetReadError::NotFound)?;
+        if bytes.len() as u64 > MAX_STATIC_ASSET_BYTES {
+            return Err(AssetReadError::TooLarge);
+        }
+        let mime = mime_guess::from_path(rel)
+            .first_or_octet_stream()
+            .as_ref()
+            .to_string();
+        Ok((mime, bytes))
+    }
+}
+
+async fn disk_response(root: Arc<PinnedRoot>, rel: String) -> Response {
+    match tokio::task::spawn_blocking(move || root.read_asset(&rel)).await {
+        Ok(Ok((mime, bytes))) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
+        Ok(Err(AssetReadError::TooLarge)) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -157,8 +275,12 @@ where
     S: Clone + Send + Sync + 'static,
 {
     if let Some(dir) = dist {
-        let pinned = pin_asset_root(dir).unwrap_or_else(|| dir.to_path_buf());
-        let root: Arc<PathBuf> = Arc::new(pinned);
+        let Some(pinned) = PinnedRoot::open(dir) else {
+            return router
+                .route("/mobile", get(|| async { StatusCode::NOT_FOUND }))
+                .fallback(|| async { StatusCode::NOT_FOUND });
+        };
+        let root = Arc::new(pinned);
         let mobile_root = root.clone();
         let fallback_root = root;
         router
@@ -170,7 +292,7 @@ where
                         let candidate = tokio::task::spawn_blocking({
                             let root = root.clone();
                             move || {
-                                if resolve_confined_file(&root, "mobile.html").is_some() {
+                                if root.open_file("mobile.html").is_some() {
                                     "mobile.html"
                                 } else {
                                     "index.html"
@@ -216,27 +338,27 @@ mod tests {
         let secret = tmp.path().join("secret.txt");
         fs::write(&secret, "top-secret").unwrap();
 
-        let root = pin_asset_root(&dist).unwrap();
-        assert!(resolve_confined_file(&root, "index.html").is_some());
-        assert!(resolve_confined_file(&root, "assets/my%20file.js").is_some());
-        assert!(resolve_confined_file(&root, "../secret.txt").is_none());
-        assert!(resolve_confined_file(&root, "assets/%2e%2e/%2e%2e/secret.txt").is_none());
-        assert!(resolve_confined_file(&root, "assets/..%2fsecret.txt").is_none());
+        let root = PinnedRoot::open(&dist).unwrap();
+        assert!(root.read_asset("index.html").is_ok());
+        assert!(root.read_asset("assets/my%20file.js").is_ok());
+        assert!(root.read_asset("../secret.txt").is_err());
+        assert!(root.read_asset("assets/%2e%2e/%2e%2e/secret.txt").is_err());
+        assert!(root.read_asset("assets/..%2fsecret.txt").is_err());
 
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&secret, dist.join("leak.txt")).unwrap();
-            assert!(resolve_confined_file(&root, "leak.txt").is_none());
+            assert!(root.read_asset("leak.txt").is_err());
 
             let outside_dir = tmp.path().join("outside");
             fs::create_dir_all(&outside_dir).unwrap();
             fs::write(outside_dir.join("x.js"), "x").unwrap();
             std::os::unix::fs::symlink(&outside_dir, dist.join("linked")).unwrap();
-            assert!(resolve_confined_file(&root, "linked/x.js").is_none());
+            assert!(root.read_asset("linked/x.js").is_err());
 
             let link_root = tmp.path().join("dist-link");
             std::os::unix::fs::symlink(&dist, &link_root).unwrap();
-            assert!(pin_asset_root(&link_root).is_none());
+            assert!(PinnedRoot::open(&link_root).is_none());
         }
     }
 }

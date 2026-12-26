@@ -582,18 +582,71 @@ async fn check_loopback_ports_free(port: u16, artifact_port: u16) -> Result<()> 
     Ok(())
 }
 
-fn restore_previous_config(state_dir: &Path, prev: Option<&config::HostConfig>) {
+fn restore_previous_config(state_dir: &Path, prev: Option<&config::HostConfig>) -> Result<()> {
     match prev {
         Some(old) => {
-            let _ = config::save_config(state_dir, old);
+            config::save_config(state_dir, old)?;
         }
         None => {
-            let _ = std::fs::remove_file(state_dir.join(config::CONFIG_FILE));
+            let path = state_dir.join(config::CONFIG_FILE);
+            if path.exists() {
+                std::fs::remove_file(&path)?;
+            }
         }
+    }
+    Ok(())
+}
+
+fn rollback_config_and_service(
+    state_dir: &Path,
+    prev_cfg: Option<&config::HostConfig>,
+    installed: Option<&service::InstalledService>,
+) -> Result<()> {
+    let mut errs = Vec::new();
+    // Always restore config BEFORE restarting the previous service unit.
+    if let Err(e) = restore_previous_config(state_dir, prev_cfg) {
+        errs.push(format!("restore config: {e:#}"));
+    }
+    if let Some(inst) = installed {
+        if let Err(e) =
+            service::restore_or_remove(&inst.path, inst.previous_unit.as_deref(), state_dir)
+        {
+            errs.push(format!("restore service: {e:#}"));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        bail!("rollback errors: {}", errs.join("; "))
+    }
+}
+
+fn disable_managed_route_with_fresh_inspect(route: &config::ManagedRoute) -> Result<bool> {
+    let insp = tailscale::inspect_serve().with_context(|| {
+        format!(
+            "Could not inspect Tailscale Serve before removing port {}",
+            route.https_port
+        )
+    })?;
+    let expected_target = format!("http://127.0.0.1:{}", route.local_port);
+    if insp.is_exclusively_owned(&route.dns_name, route.https_port, &expected_target) {
+        tailscale::disable_serve(route.https_port)?;
+        Ok(true)
+    } else if insp.is_free(route.https_port) {
+        // Already absent; safe to clear ownership record.
+        Ok(true)
+    } else {
+        eprintln!(
+            "Preserving Tailscale Serve port {}: route is no longer exclusively owned by {} -> {}",
+            route.https_port, route.dns_name, expected_target
+        );
+        // Foreign/modified route: stop claiming ownership so we never remove it later.
+        Ok(false)
     }
 }
 
 async fn run_setup(args: SetupArgs) -> Result<()> {
+    let _lifecycle_lock = service::LifecycleLock::acquire()?;
     validate_setup_ports(args.port, args.artifact_port)?;
 
     let state_dir_raw = args.state_dir.unwrap_or_else(config::default_state_dir);
@@ -605,6 +658,17 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         None => None,
     };
 
+    if args.no_service
+        && prev_cfg
+            .as_ref()
+            .is_some_and(|c| !c.managed_routes.is_empty())
+    {
+        bail!(
+            "Existing installation has active managed Tailscale Serve routes; run `pt-remote-host uninstall --state-dir {}` before switching to `--no-service`",
+            state_dir_raw.display()
+        );
+    }
+
     let identity = tailscale::detect_identity()?;
     let login = match args.allow_tailscale_user {
         Some(explicit) => explicit,
@@ -615,9 +679,10 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
     validate_login(&login)?;
 
     let initial_inspection = tailscale::inspect_serve()?;
-    let prev_managed = prev_cfg.as_ref().filter(|c| c.serve_managed);
-    let prev_app_https = prev_managed.and_then(|c| c.https_port);
-    let prev_art_https = prev_managed.and_then(|c| c.artifact_https_port);
+    let prev_routes: Vec<config::ManagedRoute> = prev_cfg
+        .as_ref()
+        .map(|c| c.managed_routes.clone())
+        .unwrap_or_default();
     let (https_port, artifact_https_port) = tailscale::pick_https_ports(
         &initial_inspection,
         &identity.dns_name,
@@ -625,8 +690,7 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         args.artifact_port,
         args.https_port,
         args.artifact_https_port,
-        prev_app_https,
-        prev_art_https,
+        &prev_routes,
     )?;
 
     let public_origin = tailscale::origin_for(&identity.dns_name, https_port);
@@ -657,7 +721,7 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         artifact_port: args.artifact_port,
         https_port: Some(https_port),
         artifact_https_port: Some(artifact_https_port),
-        serve_managed: false,
+        managed_routes: prev_routes.clone(),
         dist: abs_dist,
         helper_dir: args.helper_dir.map(|p| p.canonicalize().unwrap_or(p)),
     };
@@ -705,8 +769,12 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         .context("Could not canonicalize current executable path")?;
     let installed = match service::install_and_start(&exe, &state_dir) {
         Ok(s) => s,
-        Err(err) => {
-            restore_previous_config(&state_dir, prev_cfg.as_ref());
+        Err((err, partial)) => {
+            if let Err(rb_err) =
+                rollback_config_and_service(&state_dir, prev_cfg.as_ref(), partial.as_ref())
+            {
+                bail!("{err:#} (additionally, {rb_err:#})");
+            }
             return Err(err);
         }
     };
@@ -715,116 +783,158 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         installed.path.display()
     );
 
-    let rollback_service = |state_dir: &Path,
-                            prev_cfg: Option<&config::HostConfig>,
-                            installed: &service::InstalledService| {
-        restore_previous_config(state_dir, prev_cfg);
-        let _ = service::restore_or_remove(
-            &installed.path,
-            installed.previous_unit.as_deref(),
-            state_dir,
-        );
-    };
-
-    // Confirm the managed service is actually up and owns the exact origins, login, ports, and PID.
+    // Confirm the managed service is actually up with a POSITIVE PID match, plus exact origins, login, and ports.
     #[cfg(unix)]
     {
-        let status =
-            match control::request_status_with_retry(&state_dir, Duration::from_secs(10)).await {
-                Ok(s) => s,
-                Err(err) => {
-                    rollback_service(&state_dir, prev_cfg.as_ref(), &installed);
-                    bail!(
-                        "Service failed to become ready ({err:#}). {}",
-                        service::diagnostic_hint(&state_dir)
-                    );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let verified = loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break Err(anyhow!(
+                    "Timed out verifying managed service PID and configuration"
+                ));
+            }
+            match control::request_status_with_retry(&state_dir, remaining).await {
+                Ok(status) => {
+                    let managed_pid = service::running_service_pid();
+                    if managed_pid == Some(status.pid)
+                        && status.port == args.port
+                        && status.artifact_port == args.artifact_port
+                        && status.public_origin == public_origin
+                        && status.artifact_origin == artifact_origin
+                        && status.allow_tailscale_user == login
+                    {
+                        break Ok(status);
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        break Err(anyhow!(
+                            "Running service identity/PID mismatch (control pid={}, manager pid={:?}, ports={}/{})",
+                            status.pid,
+                            managed_pid,
+                            status.port,
+                            status.artifact_port
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
                 }
-            };
-        let pid_ok = service::running_service_pid().is_none_or(|svc_pid| svc_pid == status.pid);
-        if !pid_ok
-            || status.port != args.port
-            || status.artifact_port != args.artifact_port
-            || status.public_origin != public_origin
-            || status.artifact_origin != artifact_origin
-            || status.allow_tailscale_user != login
-        {
-            rollback_service(&state_dir, prev_cfg.as_ref(), &installed);
-            bail!(
-                "Running service identity/ports did not match requested setup (pid={}, ports={}/{})",
-                status.pid,
-                status.port,
-                status.artifact_port
-            );
+                Err(err) => break Err(err),
+            }
+        };
+        if let Err(err) = verified {
+            let rb = rollback_config_and_service(&state_dir, prev_cfg.as_ref(), Some(&installed));
+            let hint = service::diagnostic_hint(&state_dir);
+            if let Err(rb_err) = rb {
+                bail!("Service failed readiness check ({err:#}; {rb_err:#}). {hint}");
+            }
+            bail!("Service failed readiness check ({err:#}). {hint}");
         }
     }
 
-    // Re-inspect Tailscale Serve immediately before publishing each route; roll back safely on failure.
-    let app_target = format!("http://127.0.0.1:{}", args.port);
-    let art_target = format!("http://127.0.0.1:{}", args.artifact_port);
+    let app_route = config::ManagedRoute {
+        dns_name: identity.dns_name.clone(),
+        https_port,
+        local_port: args.port,
+    };
+    let art_route = config::ManagedRoute {
+        dns_name: identity.dns_name.clone(),
+        https_port: artifact_https_port,
+        local_port: args.artifact_port,
+    };
 
-    let publish_route = |https_p: u16, local_p: u16, prev_owned: Option<u16>, target: &str| -> Result<bool> {
+    // Persist intended ownership BEFORE publishing each route so interruptions never orphan routes.
+    let mut publish_route = |route: &config::ManagedRoute| -> Result<bool> {
         let fresh = tailscale::inspect_serve()?;
-        if fresh.is_funnel_enabled(https_p) {
-            bail!("Refusing to publish to Funnel-enabled Tailscale Serve port {https_p}");
+        if fresh.is_funnel_enabled(route.https_port) {
+            bail!(
+                "Refusing to publish to Funnel-enabled Tailscale Serve port {}",
+                route.https_port
+            );
         }
-        let was_free = fresh.is_free(https_p);
-        let reuse_ok = prev_owned == Some(https_p)
-            && fresh.is_exclusively_owned(&identity.dns_name, https_p, target);
+        let target = format!("http://127.0.0.1:{}", route.local_port);
+        let was_free = fresh.is_free(route.https_port);
+        let already_owned = prev_routes.contains(route)
+            && fresh.is_exclusively_owned(&route.dns_name, route.https_port, &target);
         ensure!(
-            was_free || reuse_ok,
-            "Tailscale Serve HTTPS port {https_p} changed before publication; aborting to avoid clobbering a foreign route"
+            was_free || already_owned,
+            "Tailscale Serve HTTPS port {} changed before publication; aborting to avoid clobbering a foreign route",
+            route.https_port
         );
-        tailscale::configure_serve(https_p, local_p)?;
+        if !new_cfg.managed_routes.contains(route) {
+            new_cfg.managed_routes.push(route.clone());
+            config::save_config(&state_dir, &new_cfg)?;
+        }
+        if let Err(err) = tailscale::configure_serve(route.https_port, route.local_port) {
+            if was_free {
+                new_cfg.managed_routes.retain(|r| r != route);
+                let _ = config::save_config(&state_dir, &new_cfg);
+            }
+            return Err(err);
+        }
         Ok(was_free)
     };
 
-    let safe_rollback_port = |https_p: u16, target: &str| {
-        if let Ok(fresh) = tailscale::inspect_serve() {
-            if fresh.is_exclusively_owned(&identity.dns_name, https_p, target) {
-                let _ = tailscale::disable_serve(https_p);
-            }
-        }
-    };
-
-    let app_created = match publish_route(https_port, args.port, prev_app_https, &app_target) {
+    let app_created = match publish_route(&app_route) {
         Ok(created) => created,
         Err(err) => {
-            rollback_service(&state_dir, prev_cfg.as_ref(), &installed);
+            if let Err(rb_err) =
+                rollback_config_and_service(&state_dir, prev_cfg.as_ref(), Some(&installed))
+            {
+                bail!("{err:#} (additionally, {rb_err:#})");
+            }
             return Err(err);
         }
     };
-    if let Err(err) = publish_route(
-        artifact_https_port,
-        args.artifact_port,
-        prev_art_https,
-        &art_target,
-    ) {
+    if let Err(err) = publish_route(&art_route) {
+        let mut retained_app = false;
         if app_created {
-            safe_rollback_port(https_port, &app_target);
+            match disable_managed_route_with_fresh_inspect(&app_route) {
+                Ok(_) => {
+                    new_cfg.managed_routes.retain(|r| r != &app_route);
+                }
+                Err(_) => {
+                    retained_app = true;
+                }
+            }
         }
-        rollback_service(&state_dir, prev_cfg.as_ref(), &installed);
+        // If rolling back the newly created app route failed, retain it in prev_cfg so it stays tracked.
+        let mut rollback_cfg = prev_cfg.clone();
+        if retained_app {
+            if let Some(ref mut c) = rollback_cfg {
+                if !c.managed_routes.contains(&app_route) {
+                    c.managed_routes.push(app_route.clone());
+                }
+            } else {
+                new_cfg.managed_routes = vec![app_route.clone()];
+                rollback_cfg = Some(new_cfg.clone());
+            }
+        }
+        if let Err(rb_err) =
+            rollback_config_and_service(&state_dir, rollback_cfg.as_ref(), Some(&installed))
+        {
+            bail!("{err:#} (additionally, {rb_err:#})");
+        }
         return Err(err);
     }
 
-    // Record serve_managed = true only after both routes are confirmed published.
-    new_cfg.serve_managed = true;
-    config::save_config(&state_dir, &new_cfg)?;
-
-    // Re-inspect before cleaning up any previously managed HTTPS ports that changed.
-    if let Some(old) = prev_managed {
-        if let Ok(fresh) = tailscale::inspect_serve() {
-            for (old_https, old_local) in [
-                (old.https_port, old.port),
-                (old.artifact_https_port, old.artifact_port),
-            ] {
-                if let Some(p) = old_https {
-                    if p != https_port && p != artifact_https_port {
-                        let expected = format!("http://127.0.0.1:{old_local}");
-                        if fresh.is_exclusively_owned(&identity.dns_name, p, &expected) {
-                            let _ = tailscale::disable_serve(p);
-                        }
-                    }
-                }
+    // Re-inspect immediately before disabling each obsolete previously-managed route,
+    // clearing each from config.json only after removal succeeds.
+    let stale_routes: Vec<config::ManagedRoute> = new_cfg
+        .managed_routes
+        .iter()
+        .filter(|r| *r != &app_route && *r != &art_route)
+        .cloned()
+        .collect();
+    for old_route in stale_routes {
+        match disable_managed_route_with_fresh_inspect(&old_route) {
+            Ok(_) => {
+                new_cfg.managed_routes.retain(|r| r != &old_route);
+                config::save_config(&state_dir, &new_cfg)?;
+            }
+            Err(err) => {
+                eprintln!(
+                    "Warning: could not disable obsolete Serve port {} ({err:#}); retaining ownership record in config.json for future cleanup.",
+                    old_route.https_port
+                );
             }
         }
     }
@@ -912,6 +1022,7 @@ async fn run_status(args: StateDirArg) -> Result<()> {
 }
 
 async fn run_uninstall(args: UninstallArgs) -> Result<()> {
+    let _lifecycle_lock = service::LifecycleLock::acquire()?;
     let state_dir = args.state_dir.unwrap_or_else(config::default_state_dir);
     let canon = config::validate_existing_state_dir(&state_dir, None)?;
 
@@ -933,34 +1044,17 @@ async fn run_uninstall(args: UninstallArgs) -> Result<()> {
                 )
             })?;
 
-        if let Some(cfg) = config::load_config(dir)? {
-            if cfg.serve_managed {
-                let host = url::Url::parse(&cfg.public_origin)
-                    .ok()
-                    .and_then(|u| u.domain().map(str::to_string))
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Could not parse hostname from config.json; retaining ownership record so Serve routes are not orphaned"
-                        )
-                    })?;
-                let insp = tailscale::inspect_serve().context(
-                    "Could not inspect Tailscale Serve; retaining config.json so managed Serve routes can be cleaned up later",
-                )?;
-                for (https_opt, local_port) in [
-                    (cfg.https_port, cfg.port),
-                    (cfg.artifact_https_port, cfg.artifact_port),
-                ] {
-                    let Some(port) = https_opt else { continue };
-                    let expected_target = format!("http://127.0.0.1:{local_port}");
-                    if insp.is_exclusively_owned(&host, port, &expected_target) {
-                        tailscale::disable_serve(port)?;
-                        println!("Disabled Tailscale Serve on HTTPS port {port}");
-                    } else if !insp.is_free(port) {
-                        eprintln!(
-                            "Preserving Tailscale Serve port {port}: route is no longer exclusively owned by {host} -> {expected_target}"
-                        );
-                    }
+        if let Some(mut cfg) = config::load_config(dir)? {
+            let routes = cfg.managed_routes.clone();
+            for route in routes {
+                let disabled = disable_managed_route_with_fresh_inspect(&route)?;
+                if disabled {
+                    println!("Disabled Tailscale Serve on HTTPS port {}", route.https_port);
                 }
+                // Immediately clear ownership after each route is handled so subsequent
+                // uninstalls can never touch a newly created foreign route on that port.
+                cfg.managed_routes.retain(|r| r != &route);
+                config::save_config(dir, &cfg)?;
             }
         }
 
