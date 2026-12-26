@@ -1317,11 +1317,8 @@ async fn run_uninstall_handles_missing_state_dir_and_checks_service_ownership() 
     assert!(plist_path.exists());
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn failed_config_save_rollback_skips_rewrite_verifies_listeners_and_republishes_routes() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = tempfile::tempdir().unwrap();
     let state_dir = config::ensure_validated_private_dir(&tmp.path().join("remote"), None).unwrap();
 
@@ -1337,15 +1334,8 @@ async fn failed_config_save_rollback_skips_rewrite_verifies_listeners_and_republ
     };
     let prev_cfg = sample_host_config(8787, 8788, vec![r1.clone(), r2.clone()]);
     config::save_config(&state_dir, &prev_cfg).unwrap();
-    let new_cfg = sample_host_config(9787, 9788, vec![]);
 
-    // Make state_dir read-only so `config::save_config` fails before replacing config.json.
-    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o500)).unwrap();
-    let save_err = config::save_config(&state_dir, &new_cfg);
-    assert!(save_err.is_err(), "save_config should fail on read-only state_dir");
-    // Atomic save leaves the original config.json intact on disk.
-    assert_eq!(config::load_config(&state_dir).unwrap().unwrap(), prev_cfg);
-
+    let restore_config_called = std::cell::Cell::new(false);
     let events = std::cell::RefCell::new(Vec::<String>::new());
     let live = std::cell::RefCell::new(Vec::<(u16, u16)>::new());
     let mut inspect = || {
@@ -1364,14 +1354,19 @@ async fn failed_config_save_rollback_skips_rewrite_verifies_listeners_and_republ
         Ok(())
     };
 
-    // Rollback with `config_replaced = false` MUST skip rewriting config.json (which would fail
-    // on the read-only directory), verify the old listeners, and republish the removed routes.
-    let rb_res = rollback_config_service_and_routes(
+    // Rollback with `config_replaced = false` MUST skip invoking the config restore writer
+    // (even when writing config.json would fail), verify the old listeners, and republish
+    // the removed routes.
+    let rb_res = rollback_config_service_and_routes_with(
         &state_dir,
         Some(&prev_cfg),
         false,
         None,
         &[r1, r2],
+        |_, _| {
+            restore_config_called.set(true);
+            bail!("simulated config restore write failure")
+        },
         |_, _| panic!("service was not modified when config save failed"),
         |_dir, cfg| {
             events
@@ -1384,10 +1379,11 @@ async fn failed_config_save_rollback_skips_rewrite_verifies_listeners_and_republ
     )
     .await;
 
-    // Restore write permission before assertions so tempdir cleanup always succeeds.
-    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
-
     rb_res.unwrap();
+    assert!(
+        !restore_config_called.get(),
+        "rollback must not invoke restore_config when config_replaced is false"
+    );
     assert_eq!(config::load_config(&state_dir).unwrap().unwrap(), prev_cfg);
     assert_eq!(
         *events.borrow(),

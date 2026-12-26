@@ -1369,7 +1369,7 @@ export function hostUpdateView(
   }
   const error =
     snap.status === "error"
-      ? (snap.error?.trim() || trimmedLocalError || "Update check failed.")
+      ? (trimmedLocalError || snap.error?.trim() || "Update check failed.")
       : trimmedLocalError;
   return {
     version,

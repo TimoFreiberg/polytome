@@ -1029,18 +1029,20 @@ fn format_route_list(routes: &[config::ManagedRoute]) -> String {
         .join(", ")
 }
 
-async fn rollback_config_service_and_routes<FR, FW, Fut, FI, FC>(
+async fn rollback_config_service_and_routes_with<FConf, FR, FW, Fut, FI, FC>(
     state_dir: &Path,
     prev_cfg: Option<&config::HostConfig>,
     config_replaced: bool,
     installed: Option<&service::InstalledService>,
     removed_routes: &[config::ManagedRoute],
+    restore_config: FConf,
     restore_service: FR,
     wait_ready: FW,
     inspect: &mut FI,
     configure: &mut FC,
 ) -> Result<()>
 where
+    FConf: FnOnce(&Path, Option<&config::HostConfig>) -> Result<()>,
     FR: FnOnce(&service::InstalledService, &Path) -> Result<()>,
     FW: FnOnce(PathBuf, config::HostConfig) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
@@ -1050,7 +1052,7 @@ where
     // 1. Restore previous config BEFORE touching the service or republishing routes,
     //    but only when this setup attempt actually replaced config.json on disk.
     if config_replaced {
-        if let Err(err) = restore_previous_config(state_dir, prev_cfg) {
+        if let Err(err) = restore_config(state_dir, prev_cfg) {
             if removed_routes.is_empty() {
                 return Err(err)
                     .context("failed to restore previous config.json; skipping service restart");
@@ -1113,6 +1115,39 @@ where
     }
 
     Ok(())
+}
+
+async fn rollback_config_service_and_routes<FR, FW, Fut, FI, FC>(
+    state_dir: &Path,
+    prev_cfg: Option<&config::HostConfig>,
+    config_replaced: bool,
+    installed: Option<&service::InstalledService>,
+    removed_routes: &[config::ManagedRoute],
+    restore_service: FR,
+    wait_ready: FW,
+    inspect: &mut FI,
+    configure: &mut FC,
+) -> Result<()>
+where
+    FR: FnOnce(&service::InstalledService, &Path) -> Result<()>,
+    FW: FnOnce(PathBuf, config::HostConfig) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+    FI: FnMut() -> Result<tailscale::ServeInspection>,
+    FC: FnMut(u16, u16) -> Result<()>,
+{
+    rollback_config_service_and_routes_with(
+        state_dir,
+        prev_cfg,
+        config_replaced,
+        installed,
+        removed_routes,
+        restore_previous_config,
+        restore_service,
+        wait_ready,
+        inspect,
+        configure,
+    )
+    .await
 }
 
 async fn rollback_config_and_service(

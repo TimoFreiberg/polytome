@@ -969,6 +969,72 @@ describe("host updates", () => {
     ctrl.dispose();
   });
 
+  it("surfaces persistent reconnect fetch errors over a stale error snapshot and clears on recovery", async () => {
+    let lastError: string | null = null;
+    let currentBusy: "checking" | "installing" | null = null;
+    let reconnectResult: "fail" | "fresh_error" | "idle" = "fail";
+
+    const call = vi.fn(async (req: { type: string }) => {
+      if (req.type === "get_update_state") {
+        if (call.mock.calls.length === 1) {
+          return snap("error", { state_revision: 3, error: "Previous update check failed" });
+        }
+        if (reconnectResult === "fail") {
+          throw new Error("bridge timeout after restart");
+        }
+        if (reconnectResult === "fresh_error") {
+          return snap("error", { state_revision: 4, error: "Fresh check error" });
+        }
+        return snap("idle", { state_revision: 5 });
+      }
+      throw new Error(`unexpected ${req.type}`);
+    });
+
+    const ctrl = createHostUpdateController({
+      call,
+      isConnected: () => true,
+      onBusyChange: (b) => {
+        currentBusy = b;
+      },
+      onError: (e) => {
+        lastError = e;
+      },
+      reconnectMaxRetries: 0,
+    });
+
+    await ctrl.bootstrap();
+    expect(ctrl.getState()?.status).toBe("error");
+    expect(hostUpdateView(ctrl.getState()!, currentBusy, lastError).error).toBe(
+      "Previous update check failed",
+    );
+
+    // Persistent reconnect fetch failure must take precedence over the stale snap.error.
+    await ctrl.onReconnected();
+    expect(lastError).toContain("bridge timeout after restart");
+    expect(hostUpdateView(ctrl.getState()!, currentBusy, lastError)).toEqual({
+      version: "v0.1.0 (abc1234)",
+      action: { kind: "check", label: "Check for updates", disabled: false },
+      secondaryAction: null,
+      error: "bridge timeout after restart",
+    });
+
+    // Fresh error snapshot clears localError and displays the fresh snapshot error.
+    reconnectResult = "fresh_error";
+    await ctrl.onReconnected();
+    expect(lastError).toBeNull();
+    expect(hostUpdateView(ctrl.getState()!, currentBusy, lastError).error).toBe(
+      "Fresh check error",
+    );
+
+    // Fresh idle snapshot clears all errors.
+    reconnectResult = "idle";
+    await ctrl.onReconnected();
+    expect(lastError).toBeNull();
+    expect(ctrl.getState()?.status).toBe("idle");
+    expect(hostUpdateView(ctrl.getState()!, currentBusy, lastError).error).toBe("");
+    ctrl.dispose();
+  });
+
   it("serializes commit drain, lets Cancel invalidate a queued commit, and prevents duplicate Restart commits", async () => {
     const busyTransitions: (string | null)[] = [];
     let resolveDrain!: () => void;
