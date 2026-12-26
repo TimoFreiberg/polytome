@@ -99,7 +99,7 @@ jobs:
       - name: Run Rust and UI tests
         run: |
           ./scripts/check-ssh-helper-deps.sh
-          cargo test -p pt-host -p pt-ssh-helper -p pt-bridge -p pt-core
+          cargo test -p pt-host -p pt-ssh-helper -p pt-bridge -p pt-core -p pt-remote-host
           pnpm --dir ui check
           pnpm --dir ui test:unit
 
@@ -255,6 +255,28 @@ jobs:
             exit 1
           fi
 
+      - name: Build and sign pt-remote-host
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          PT_REMOTE_HOST_VERSION: ${{ steps.version.outputs.version }}
+          POLYTOME_GIT_SHA: ${{ steps.version.outputs.short_sha }}
+          PT_REMOTE_HOST_UPDATER_PUBKEY: ${{ env.EFFECTIVE_UPDATER_PUBKEY }}
+          PT_REMOTE_HOST_MLDSA65_PUBKEY: ${{ env.EFFECTIVE_MLDSA65_PUBKEY }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          # Built after Polytome.app so ui/dist is already built and embedded into pt-remote-host.
+          cargo build --release -p pt-remote-host
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" target/release/pt-remote-host
+          codesign --verify --strict target/release/pt-remote-host
+          if ! grep -Fq "$EFFECTIVE_UPDATER_PUBKEY" target/release/pt-remote-host; then
+            echo "ERROR: Built pt-remote-host binary does not contain the expected minisign updater public key." >&2
+            exit 1
+          fi
+          if ! grep -Fq "$EFFECTIVE_MLDSA65_PUBKEY" target/release/pt-remote-host; then
+            echo "ERROR: Built pt-remote-host binary does not contain the expected ML-DSA-65 public key." >&2
+            exit 1
+          fi
+
       - name: Archive and sign updater bundle
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -395,6 +417,100 @@ jobs:
               json.dump(payload, f, indent=2)
               f.write("\n")
           PY
+
+          # Package and dual-sign pt-remote-host for macOS arm64.
+          REMOTE_HOST_ARCHIVE="$DIST_DIR/pt-remote-host-darwin-aarch64.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$REMOTE_HOST_ARCHIVE" \
+            -C target/release \
+            pt-remote-host
+
+          npx --yes @tauri-apps/cli@2 signer sign \
+            --app-version "$VERSION" \
+            "$REMOTE_HOST_ARCHIVE"
+
+          node - "$EFFECTIVE_UPDATER_PUBKEY" "$REMOTE_HOST_ARCHIVE" "$REMOTE_HOST_ARCHIVE.sig" "$VERSION" <<'NODE'
+          const crypto = require("node:crypto");
+          const fs = require("node:fs");
+
+          const [pubkeyB64, archivePath, sigPath, expectedVersion] = process.argv.slice(2);
+          const pubLines = Buffer.from(pubkeyB64.trim(), "base64").toString("utf8").trim().split(/\r?\n/);
+          const pubRaw = Buffer.from(pubLines[1].trim(), "base64");
+          const pubKeyId = pubRaw.subarray(2, 10);
+          const ed25519Raw = pubRaw.subarray(10, 42);
+          const spkiPrefix = Buffer.from("302a300506032b6570032100", "hex");
+          const pubKeyObj = crypto.createPublicKey({
+            key: Buffer.concat([spkiPrefix, ed25519Raw]),
+            format: "der",
+            type: "spki",
+          });
+
+          const sigText = Buffer.from(fs.readFileSync(sigPath, "utf8").trim(), "base64").toString("utf8").trim();
+          const sigLines = sigText.split(/\r?\n/);
+          if (sigLines.length !== 4 || !sigLines[2].startsWith("trusted comment: ")) {
+            throw new Error("Invalid minisign signature format");
+          }
+          const sigRaw = Buffer.from(sigLines[1].trim(), "base64");
+          const alg = sigRaw.subarray(0, 2).toString("ascii");
+          const sigKeyId = sigRaw.subarray(2, 10);
+          const sigBytes = sigRaw.subarray(10, 74);
+          if (!sigKeyId.equals(pubKeyId)) {
+            throw new Error("pt-remote-host signature key ID mismatch");
+          }
+          const archiveBytes = fs.readFileSync(archivePath);
+          const payloadToVerify = alg === "ED"
+            ? crypto.createHash("blake2b512").update(archiveBytes).digest()
+            : archiveBytes;
+          if (!crypto.verify(null, payloadToVerify, pubKeyObj, sigBytes)) {
+            throw new Error("pt-remote-host archive signature verification failed");
+          }
+          const trustedComment = sigLines[2].slice("trusted comment: ".length);
+          const globalSigBytes = Buffer.from(sigLines[3].trim(), "base64");
+          const globalPayload = Buffer.concat([sigBytes, Buffer.from(trustedComment, "utf8")]);
+          if (!crypto.verify(null, globalPayload, pubKeyObj, globalSigBytes)) {
+            throw new Error("pt-remote-host trusted comment global signature verification failed");
+          }
+          const versionFields = trustedComment.trim().split(/\s+/).filter((f) => f.startsWith("version:"));
+          if (versionFields.length !== 1 || versionFields[0] !== `version:${expectedVersion}`) {
+            throw new Error(`pt-remote-host trusted comment missing exact version:${expectedVersion}`);
+          }
+          console.log(`Verified ${archivePath} minisign signature for v${expectedVersion}.`);
+          NODE
+
+          target/release/pt-mldsa-signer sign \
+            "$VERSION" \
+            "$REMOTE_HOST_ARCHIVE" \
+            "$REMOTE_HOST_ARCHIVE.mldsa65.sig"
+          target/release/pt-mldsa-signer verify \
+            "$EFFECTIVE_MLDSA65_PUBKEY" \
+            "$VERSION" \
+            "$REMOTE_HOST_ARCHIVE" \
+            "$REMOTE_HOST_ARCHIVE.mldsa65.sig"
+          echo "Verified pt-remote-host ML-DSA-65 signature for v$VERSION."
+
+          REMOTE_HOST_SIG="$(cat "$REMOTE_HOST_ARCHIVE.sig")"
+          REMOTE_HOST_MLDSA_SIG="$(cat "$REMOTE_HOST_ARCHIVE.mldsa65.sig")"
+          REMOTE_HOST_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/pt-remote-host-darwin-aarch64.tar.gz"
+
+          python3 - "$DIST_DIR/remote-host-latest.json" "$VERSION" "$SHORT_SHA" "$PUB_DATE" "$REMOTE_HOST_SIG" "$REMOTE_HOST_MLDSA_SIG" "$REMOTE_HOST_URL" <<'PY'
+          import json, sys
+
+          out_path, version, sha, pub_date, sig, mldsa_sig, url = sys.argv[1:8]
+          payload = {
+              "version": version,
+              "notes": f"Polytome Remote Host v{version} (commit {sha})",
+              "pub_date": pub_date,
+              "platforms": {
+                  "darwin-aarch64": {
+                      "signature": sig.strip(),
+                      "ml_dsa_65_signature": mldsa_sig.strip(),
+                      "url": url,
+                  }
+              },
+          }
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(payload, f, indent=2)
+              f.write("\n")
+          PY
           echo "DIST_DIR=$DIST_DIR" >> "$GITHUB_ENV"
 
       - name: Publish GitHub Release atomically
@@ -412,7 +528,11 @@ jobs:
             "$DIST_DIR/Polytome.app.tar.gz" \
             "$DIST_DIR/Polytome.app.tar.gz.sig" \
             "$DIST_DIR/Polytome.app.tar.gz.mldsa65.sig" \
-            "$DIST_DIR/latest.json"
+            "$DIST_DIR/latest.json" \
+            "$DIST_DIR/pt-remote-host-darwin-aarch64.tar.gz" \
+            "$DIST_DIR/pt-remote-host-darwin-aarch64.tar.gz.sig" \
+            "$DIST_DIR/pt-remote-host-darwin-aarch64.tar.gz.mldsa65.sig" \
+            "$DIST_DIR/remote-host-latest.json"
 
           gh release edit "$TAG" --draft=false
 

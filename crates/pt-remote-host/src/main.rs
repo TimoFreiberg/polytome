@@ -9,6 +9,7 @@ mod service;
 mod tailscale;
 #[cfg(test)]
 mod tests;
+mod updater;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use axum::{
@@ -81,12 +82,12 @@ struct UninstallArgs {
 
 #[derive(Parser)]
 struct SetupArgs {
-    /// Loopback port for the main app listener (must be non-zero and distinct from --artifact-port)
-    #[arg(long, default_value_t = 8787)]
-    port: u16,
-    /// Loopback port for the isolated artifact listener (must be non-zero and distinct from --port)
-    #[arg(long, default_value_t = 8788)]
-    artifact_port: u16,
+    /// Loopback port for the main app listener (auto-picks a free port >= 8787 if omitted)
+    #[arg(long)]
+    port: Option<u16>,
+    /// Loopback port for the isolated artifact listener (auto-picks a free port >= 8787 if omitted)
+    #[arg(long)]
+    artifact_port: Option<u16>,
     /// Tailscale Serve HTTPS port for the main app (auto-picks a free port >= 8443 if omitted)
     #[arg(long)]
     https_port: Option<u16>,
@@ -316,7 +317,12 @@ async fn pair(
     }
 }
 
-fn app(policy: Arc<Policy>, core: Arc<Core>, dist: Option<&Path>) -> Router {
+fn app(
+    policy: Arc<Policy>,
+    core: Arc<Core>,
+    updater: Arc<updater::RemoteUpdater>,
+    dist: Option<&Path>,
+) -> Router {
     let router = Router::new()
         .route("/pair", get(pair).post(pair))
         .route(
@@ -325,9 +331,13 @@ fn app(policy: Arc<Policy>, core: Arc<Core>, dist: Option<&Path>) -> Router {
                 move |State(policy): State<Arc<Policy>>, ws: WebSocketUpgrade| async move {
                     ws.max_message_size(32 * 1024 * 1024)
                         .on_upgrade(move |sock| {
+                            let updater = Arc::clone(&updater);
                             pt_headless_host::bridge(sock, core, move |core, req| {
                                 let policy = policy.clone();
-                                async move { rpc::dispatch(&core, req, &policy.artifact).await }
+                                let updater = Arc::clone(&updater);
+                                async move {
+                                    rpc::dispatch(&core, &updater, req, &policy.artifact).await
+                                }
                             })
                         })
                 },
@@ -545,41 +555,143 @@ async fn run_serve(args: Args) -> Result<()> {
         );
     }
 
-    let router = app(policy, core, cfg.dist.as_deref());
+    let core_for_updater = Arc::clone(&core);
+    let updater = updater::RemoteUpdater::new(
+        service_mode,
+        Arc::new(move |snap| {
+            core_for_updater.emit_update_state_changed(snap);
+        }),
+    );
+    updater.start_background_checks();
+
+    let router = app(policy, core, updater, cfg.dist.as_deref());
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
 }
 
-fn validate_setup_ports(port: u16, artifact_port: u16) -> Result<()> {
+fn validate_setup_ports(port: Option<u16>, artifact_port: Option<u16>) -> Result<()> {
     ensure!(
-        port != 0 && artifact_port != 0,
+        port != Some(0) && artifact_port != Some(0),
         "--port and --artifact-port must be non-zero in setup"
     );
-    ensure!(
-        port != artifact_port,
-        "--port ({port}) and --artifact-port ({artifact_port}) must differ"
-    );
+    if let (Some(p), Some(a)) = (port, artifact_port) {
+        ensure!(
+            p != a,
+            "--port ({p}) and --artifact-port ({a}) must differ"
+        );
+    }
     Ok(())
 }
 
-async fn check_loopback_ports_free(port: u16, artifact_port: u16) -> Result<()> {
-    let l1 = TcpListener::bind(("127.0.0.1", port)).await.with_context(|| {
-        format!(
-            "Loopback port 127.0.0.1:{port} is already in use by another process; pick a different --port"
-        )
-    })?;
-    let l2 = TcpListener::bind(("127.0.0.1", artifact_port))
-        .await
-        .with_context(|| {
-            format!(
-                "Loopback port 127.0.0.1:{artifact_port} is already in use by another process; pick a different --artifact-port"
-            )
-        })?;
-    drop(l2);
-    drop(l1);
-    Ok(())
+const LOOPBACK_PORT_SCAN_START: u16 = 8787;
+const LOOPBACK_PORT_SCAN_END: u16 = 9087;
+
+async fn pick_loopback_ports(
+    preferred_port: Option<u16>,
+    preferred_artifact_port: Option<u16>,
+    prev_cfg: Option<&config::HostConfig>,
+    owned_running_ports: Option<(u16, u16)>,
+    check_explicit_free: bool,
+) -> Result<(u16, u16)> {
+    validate_setup_ports(preferred_port, preferred_artifact_port)?;
+
+    let is_owned = |p: u16| owned_running_ports.is_some_and(|(rp, ra)| p == rp || p == ra);
+
+    let (port, _held_port_listener) = match preferred_port {
+        Some(p) => {
+            let listener = if check_explicit_free && !is_owned(p) {
+                Some(TcpListener::bind(("127.0.0.1", p)).await.with_context(|| {
+                    format!(
+                        "Loopback port 127.0.0.1:{p} is already in use by another process; pick a different --port"
+                    )
+                })?)
+            } else {
+                None
+            };
+            (p, listener)
+        }
+        None => {
+            let reusable = prev_cfg
+                .map(|c| c.port)
+                .filter(|&p| {
+                    p != 0
+                        && preferred_artifact_port != Some(p)
+                        && owned_running_ports.is_some_and(|(rp, _)| rp == p)
+                });
+            if let Some(p) = reusable {
+                (p, None)
+            } else {
+                let mut found = None;
+                for candidate in LOOPBACK_PORT_SCAN_START..=LOOPBACK_PORT_SCAN_END {
+                    if preferred_artifact_port == Some(candidate) {
+                        continue;
+                    }
+                    if let Ok(l) = TcpListener::bind(("127.0.0.1", candidate)).await {
+                        found = Some((candidate, Some(l)));
+                        break;
+                    }
+                }
+                found.ok_or_else(|| {
+                    anyhow!(
+                        "No free loopback port found in {LOOPBACK_PORT_SCAN_START}..={LOOPBACK_PORT_SCAN_END}; pass --port explicitly"
+                    )
+                })?
+            }
+        }
+    };
+
+    let (artifact_port, _held_artifact_listener) = match preferred_artifact_port {
+        Some(a) => {
+            ensure!(
+                a != port,
+                "--port ({port}) and --artifact-port ({a}) must differ"
+            );
+            let listener = if check_explicit_free && !is_owned(a) {
+                Some(TcpListener::bind(("127.0.0.1", a)).await.with_context(|| {
+                    format!(
+                        "Loopback port 127.0.0.1:{a} is already in use by another process; pick a different --artifact-port"
+                    )
+                })?)
+            } else {
+                None
+            };
+            (a, listener)
+        }
+        None => {
+            let reusable = prev_cfg
+                .map(|c| c.artifact_port)
+                .filter(|&a| {
+                    a != 0
+                        && a != port
+                        && owned_running_ports.is_some_and(|(_, ra)| ra == a)
+                });
+            if let Some(a) = reusable {
+                (a, None)
+            } else {
+                let mut found = None;
+                for candidate in LOOPBACK_PORT_SCAN_START..=LOOPBACK_PORT_SCAN_END {
+                    if candidate == port {
+                        continue;
+                    }
+                    if let Ok(l) = TcpListener::bind(("127.0.0.1", candidate)).await {
+                        found = Some((candidate, Some(l)));
+                        break;
+                    }
+                }
+                found.ok_or_else(|| {
+                    anyhow!(
+                        "No free loopback artifact port found in {LOOPBACK_PORT_SCAN_START}..={LOOPBACK_PORT_SCAN_END}; pass --artifact-port explicitly"
+                    )
+                })?
+            }
+        }
+    };
+
+    drop(_held_artifact_listener);
+    drop(_held_port_listener);
+    Ok((port, artifact_port))
 }
 
 fn restore_previous_config(state_dir: &Path, prev: Option<&config::HostConfig>) -> Result<()> {
@@ -649,9 +761,10 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
     let abs_dist = resolve_dist(args.dist)?;
 
     // Validate state_dir BEFORE reading any existing config or mutating permissions.
-    let mut prev_cfg = match config::validate_existing_state_dir(&state_dir_raw, abs_dist.as_deref())?
-    {
-        Some(canon) => config::load_config(&canon)?,
+    let existing_state_dir =
+        config::validate_existing_state_dir(&state_dir_raw, abs_dist.as_deref())?;
+    let mut prev_cfg = match existing_state_dir.as_deref() {
+        Some(canon) => config::load_config(canon)?,
         None => None,
     };
 
@@ -665,6 +778,34 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
             state_dir_raw.display()
         );
     }
+
+    // Detect if our managed service is already running so we can reuse its loopback ports
+    // when omitted and reject a conflicting foreground instance before mutating anything.
+    let mut owned_running_ports: Option<(u16, u16)> = None;
+    #[cfg(unix)]
+    if !args.no_service {
+        if let Some(canon) = existing_state_dir.as_deref() {
+            if let control::StatusQuery::Running(existing) = control::query_status(canon).await? {
+                if service::running_service_pid() != Some(existing.pid) {
+                    bail!(
+                        "A foreground pt-remote-host (pid {}) is already running for {}; stop it before running `setup`",
+                        existing.pid,
+                        canon.display()
+                    );
+                }
+                owned_running_ports = Some((existing.port, existing.artifact_port));
+            }
+        }
+    }
+
+    let (port, artifact_port) = pick_loopback_ports(
+        args.port,
+        args.artifact_port,
+        prev_cfg.as_ref(),
+        owned_running_ports,
+        !args.no_service,
+    )
+    .await?;
 
     let identity = tailscale::detect_identity()?;
     let login = match args.allow_tailscale_user {
@@ -683,8 +824,8 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
     let (https_port, artifact_https_port) = tailscale::pick_https_ports(
         &initial_inspection,
         &identity.dns_name,
-        args.port,
-        args.artifact_port,
+        port,
+        artifact_port,
         args.https_port,
         args.artifact_https_port,
         &prev_routes,
@@ -714,8 +855,8 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         public_origin: public_origin.clone(),
         artifact_origin: artifact_origin.clone(),
         allow_tailscale_user: login.clone(),
-        port: args.port,
-        artifact_port: args.artifact_port,
+        port,
+        artifact_port,
         https_port: Some(https_port),
         artifact_https_port: Some(artifact_https_port),
         managed_routes: prev_routes.clone(),
@@ -731,12 +872,10 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         println!("Start the host first, then expose it with Tailscale Serve:");
         println!("  pt-remote-host --state-dir {}", state_dir.display());
         println!(
-            "  tailscale serve --bg --https={https_port} http://127.0.0.1:{}",
-            args.port
+            "  tailscale serve --bg --https={https_port} http://127.0.0.1:{port}"
         );
         println!(
-            "  tailscale serve --bg --https={artifact_https_port} http://127.0.0.1:{}",
-            args.artifact_port
+            "  tailscale serve --bg --https={artifact_https_port} http://127.0.0.1:{artifact_port}"
         );
         return Ok(());
     }
@@ -744,30 +883,13 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
     // Refuse if a conflicting service owns the global per-user unit before mutating any routes.
     service::verify_owned_if_installed(&state_dir)?;
 
-    // Refuse if a foreground (non-service) pt-remote-host is already running for this state dir,
-    // or if an unrelated process already owns either loopback port.
-    #[cfg(unix)]
-    {
-        if let control::StatusQuery::Running(existing) = control::query_status(&state_dir).await? {
-            if service::running_service_pid() != Some(existing.pid) {
-                bail!(
-                    "A foreground pt-remote-host (pid {}) is already running for {}; stop it before running `setup`",
-                    existing.pid,
-                    state_dir.display()
-                );
-            }
-        } else {
-            check_loopback_ports_free(args.port, args.artifact_port).await?;
-        }
-    }
-
     // If reconfiguration changes local loopback ports, preflight and remove any managed Serve
     // proxies targeting the old local ports BEFORE restarting the service so no live proxy can
     // ever point at an abandoned loopback port.
     let departing_routes: Vec<config::ManagedRoute> = new_cfg
         .managed_routes
         .iter()
-        .filter(|r| r.local_port != args.port && r.local_port != args.artifact_port)
+        .filter(|r| r.local_port != port && r.local_port != artifact_port)
         .cloned()
         .collect();
     for old_route in departing_routes {
@@ -828,8 +950,8 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
                 Ok(status) => {
                     let managed_pid = service::running_service_pid();
                     if managed_pid == Some(status.pid)
-                        && status.port == args.port
-                        && status.artifact_port == args.artifact_port
+                        && status.port == port
+                        && status.artifact_port == artifact_port
                         && status.public_origin == public_origin
                         && status.artifact_origin == artifact_origin
                         && status.allow_tailscale_user == login
@@ -863,12 +985,12 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
     let app_route = config::ManagedRoute {
         dns_name: identity.dns_name.clone(),
         https_port,
-        local_port: args.port,
+        local_port: port,
     };
     let art_route = config::ManagedRoute {
         dns_name: identity.dns_name.clone(),
         https_port: artifact_https_port,
-        local_port: args.artifact_port,
+        local_port: artifact_port,
     };
 
     // Persist intended ownership BEFORE publishing each route so interruptions never orphan routes.
@@ -994,11 +1116,8 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
     }
 
     println!("Configured Tailscale Serve:");
-    println!("  {public_origin} -> http://127.0.0.1:{}", args.port);
-    println!(
-        "  {artifact_origin} -> http://127.0.0.1:{}",
-        args.artifact_port
-    );
+    println!("  {public_origin} -> http://127.0.0.1:{port}");
+    println!("  {artifact_origin} -> http://127.0.0.1:{artifact_port}");
 
     #[cfg(unix)]
     {

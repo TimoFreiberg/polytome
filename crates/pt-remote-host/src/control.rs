@@ -133,7 +133,7 @@ pub fn start_server(state_dir: &Path, target: Arc<ControlTarget>) -> Result<Cont
                         port: target.port,
                         artifact_port: target.artifact_port,
                         paired_devices: target.devices.paired_count(),
-                        version: env!("CARGO_PKG_VERSION").to_string(),
+                        version: crate::updater::current_version(),
                         pid: std::process::id(),
                     }),
                     Err(e) => ControlResponse::Error {

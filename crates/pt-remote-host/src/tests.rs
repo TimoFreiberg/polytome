@@ -120,10 +120,17 @@ impl Server {
             .await
             .unwrap(),
         );
+        let core_for_updater = Arc::clone(&core);
+        let updater = updater::RemoteUpdater::new(
+            false,
+            Arc::new(move |snap| {
+                core_for_updater.emit_update_state_changed(snap);
+            }),
+        );
         let sandbox = format!("http://127.0.0.1:{}", core.sandbox_port());
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let router = app(policy, core, cfg.dist.as_deref());
+        let router = app(policy, core, updater, cfg.dist.as_deref());
         let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         Self {
             addr,
@@ -322,9 +329,6 @@ async fn rpc_policy_and_isolated_artifact_capability() {
         "save_preferences",
         "confirm_quit",
         "ack_quit_probe",
-        "check_for_update",
-        "install_update",
-        "commit_update_install",
         "open_external_url",
         "open_artifact_ticket",
         "future_rpc",
@@ -335,6 +339,23 @@ async fn rpc_policy_and_isolated_artifact_capability() {
         )
         .await;
         assert_eq!(reply["res"]["error"]["code"], "remote_forbidden", "{kind}");
+    }
+
+    // Updater RPCs are handled directly by the remote host updater (not remote_forbidden).
+    let update_state = exchange(&mut ws, json!({"id":10,"req":{"type":"get_update_state"}})).await;
+    assert_eq!(update_state["res"]["ok"], true, "{update_state}");
+    assert_eq!(update_state["res"]["data"]["status"], "disabled");
+    assert!(update_state["res"]["data"]["current_version"].as_str().is_some());
+    assert!(update_state["res"]["data"]["disabled_reason"].as_str().is_some());
+
+    let check_res = exchange(&mut ws, json!({"id":11,"req":{"type":"check_for_update"}})).await;
+    assert_eq!(check_res["res"]["ok"], true, "{check_res}");
+    assert_eq!(check_res["res"]["data"]["status"], "disabled");
+
+    for kind in ["install_update", "commit_update_install", "abort_update_install"] {
+        let reply = exchange(&mut ws, json!({"id":12,"req":{"type":kind}})).await;
+        assert_eq!(reply["res"]["ok"], false, "{kind}: {reply}");
+        assert_eq!(reply["res"]["error"]["code"], "updater_disabled", "{kind}");
     }
     let bootstrap = exchange(&mut ws, json!({"id":2,"req":{"type":"get_bootstrap"}})).await;
     assert_eq!(bootstrap["res"]["ok"], true);
@@ -700,10 +721,61 @@ fn instance_lock_and_symlink_state_dir_guards() {
 
 #[test]
 fn setup_rejects_invalid_loopback_ports() {
-    assert!(validate_setup_ports(0, 8788).is_err());
-    assert!(validate_setup_ports(8787, 0).is_err());
-    assert!(validate_setup_ports(8787, 8787).is_err());
-    assert!(validate_setup_ports(8787, 8788).is_ok());
+    assert!(validate_setup_ports(Some(0), Some(8788)).is_err());
+    assert!(validate_setup_ports(Some(8787), Some(0)).is_err());
+    assert!(validate_setup_ports(Some(8787), Some(8787)).is_err());
+    assert!(validate_setup_ports(Some(8787), Some(8788)).is_ok());
+    assert!(validate_setup_ports(None, None).is_ok());
+}
+
+#[tokio::test]
+async fn setup_auto_picks_free_loopback_ports_and_reuses_owned_running_ports() {
+    // Bind an ephemeral listener to simulate a foreign process occupying a port.
+    let occupied = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port();
+
+    // Explicit occupied port fails when check_explicit_free=true
+    assert!(pick_loopback_ports(Some(occupied_port), None, None, None, true)
+        .await
+        .is_err());
+
+    // Omitted ports auto-pick two distinct free loopback ports in the scan range
+    let (p1, p2) = pick_loopback_ports(None, None, None, None, true)
+        .await
+        .unwrap();
+    assert_ne!(p1, p2);
+    assert!((LOOPBACK_PORT_SCAN_START..=LOOPBACK_PORT_SCAN_END).contains(&p1));
+    assert!((LOOPBACK_PORT_SCAN_START..=LOOPBACK_PORT_SCAN_END).contains(&p2));
+
+    // When prev_cfg ports are owned by our running service, reuse them even while bound
+    let owned_art = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let owned_art_port = owned_art.local_addr().unwrap().port();
+    let prev = config::HostConfig {
+        public_origin: ORIGIN.into(),
+        artifact_origin: ART.into(),
+        allow_tailscale_user: USER.into(),
+        port: occupied_port,
+        artifact_port: owned_art_port,
+        https_port: Some(8443),
+        artifact_https_port: Some(8444),
+        managed_routes: vec![],
+        serve_managed: None,
+        dist: None,
+        helper_dir: None,
+    };
+    let (reused_p, reused_a) = pick_loopback_ports(
+        None,
+        None,
+        Some(&prev),
+        Some((occupied_port, owned_art_port)),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!((reused_p, reused_a), (occupied_port, owned_art_port));
+
+    drop(owned_art);
+    drop(occupied);
 }
 
 #[test]

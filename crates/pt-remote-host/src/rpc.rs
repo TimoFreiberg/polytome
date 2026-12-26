@@ -1,5 +1,7 @@
-use pt_core::Core;
+use crate::updater::RemoteUpdater;
+use pt_core::{Core, RpcError};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 fn allowed(req: &Value) -> bool {
     match req["type"].as_str().unwrap_or_default() {
@@ -61,7 +63,33 @@ fn allowed(req: &Value) -> bool {
     }
 }
 
-pub async fn dispatch(core: &Core, req: Value, origin: &str) -> Value {
+fn encode_updater_result<T: serde::Serialize>(res: Result<T, RpcError>) -> Value {
+    match res {
+        Ok(data) => json!({ "ok": true, "data": data }),
+        Err(error) => json!({ "ok": false, "error": error }),
+    }
+}
+
+pub async fn dispatch(
+    core: &Core,
+    updater: &Arc<RemoteUpdater>,
+    req: Value,
+    origin: &str,
+) -> Value {
+    match req["type"].as_str().unwrap_or_default() {
+        "get_update_state" => return json!({ "ok": true, "data": updater.get_state() }),
+        "check_for_update" => return encode_updater_result(updater.check_for_update()),
+        "install_update" => return encode_updater_result(updater.install_update()),
+        "commit_update_install" => return encode_updater_result(updater.commit_update_install()),
+        "abort_update_install" => {
+            let reason = req
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            return encode_updater_result(updater.abort_update_install(reason));
+        }
+        _ => {}
+    }
     if !allowed(&req) {
         return json!({"ok":false,"error":{"code":"remote_forbidden",
             "message":"This operation is unavailable on the remote host.",
