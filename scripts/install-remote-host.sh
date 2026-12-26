@@ -9,7 +9,7 @@ set -euo pipefail
 #     set -euo pipefail
 #     tmp="$(mktemp -t polytome-remote-host-install.XXXXXX)"
 #     trap 'rm -f "$tmp"' EXIT
-#     curl -fsSL --proto '=https' --proto-redir '=https' \
+#     curl -q --globoff -fsSL --proto '=https' --proto-redir '=https' \
 #       https://raw.githubusercontent.com/TimoFreiberg/polytome/main/scripts/install-remote-host.sh -o "$tmp"
 #     bash "$tmp"
 #   )
@@ -28,6 +28,9 @@ REPO="TimoFreiberg/polytome"
 # Pinned release signing public keys (must match crates/pt-tauri/tauri.conf.json and crates/pt-tauri/ml-dsa-65.pub).
 PINNED_UPDATER_PUBKEY="dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY3NTE3QzlFMkRFMEJBNDUKUldSRnV1QXRubnhSOXp2YkFVaFJJLzVuU0pvTmgrVExhMzUraW52eUNvTHhPa0RiQjBzOCtZQ0YK"
 PINNED_MLDSA65_PUBKEY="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"
+
+MAX_MANIFEST_BYTES=$((1024 * 1024))
+MAX_ARCHIVE_BYTES=$((128 * 1024 * 1024))
 
 RUN_SETUP_FLAG="${RUN_SETUP:-0}"
 
@@ -102,6 +105,137 @@ cleanup() {
 }
 trap cleanup EXIT
 
+fetch_approved_https() {
+  local url="$1"
+  local out_path="$2"
+  local max_bytes="$3"
+  python3 -I - "$url" "$out_path" "$max_bytes" "$WORK_DIR" <<'PY'
+import os
+import subprocess
+import sys
+from urllib.parse import urljoin, urlparse
+
+APPROVED_HOSTS = {
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+    "codeload.github.com",
+}
+MAX_REDIRECTS = 10
+
+
+def validate_url(raw_url):
+    if any(ch in raw_url for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"Download URL contains control characters: {raw_url!r}")
+    parsed = urlparse(raw_url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError(f"Download URL must use https:// (got {raw_url!r})")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"Download URL must not contain credentials (got {raw_url!r})")
+    host = (parsed.hostname or "").lower()
+    if host not in APPROVED_HOSTS:
+        raise ValueError(f"Unapproved download host {host!r} (got {raw_url!r})")
+    return raw_url
+
+
+def extract_location(headers_path):
+    location = None
+    with open(headers_path, "r", encoding="latin-1") as f:
+        for line in f:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if ":" in stripped:
+                name, val = stripped.split(":", 1)
+                if name.strip().lower() == "location":
+                    location = val.strip()
+    return location
+
+
+def main():
+    url, out_path, max_bytes_str, work_dir = sys.argv[1:5]
+    max_bytes = int(max_bytes_str)
+    headers_path = os.path.join(work_dir, "curl-headers.txt")
+    current_url = validate_url(url)
+
+    for hop in range(MAX_REDIRECTS + 1):
+        for path in (headers_path, out_path):
+            if os.path.lexists(path):
+                os.unlink(path)
+
+        proc = subprocess.run(
+            [
+                "curl",
+                "-q",
+                "--globoff",
+                "-sS",
+                "--proto",
+                "=https",
+                "--max-filesize",
+                str(max_bytes),
+                "-D",
+                headers_path,
+                "-o",
+                out_path,
+                "-w",
+                "%{http_code}",
+                current_url,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            if os.path.lexists(out_path):
+                os.unlink(out_path)
+            detail = (proc.stderr or proc.stdout).strip()
+            raise RuntimeError(f"curl failed (exit {proc.returncode}) for {current_url}: {detail}")
+
+        status_text = proc.stdout.strip()
+        try:
+            status = int(status_text)
+        except ValueError:
+            raise RuntimeError(f"Unexpected HTTP status from curl: {status_text!r}")
+
+        if status in (301, 302, 303, 307, 308):
+            if hop >= MAX_REDIRECTS:
+                raise RuntimeError(f"Too many redirects (>{MAX_REDIRECTS}) while fetching {url}")
+            loc = extract_location(headers_path)
+            if not loc:
+                raise RuntimeError(f"HTTP {status} redirect missing Location header for {current_url}")
+            next_url = urljoin(current_url, loc)
+            current_url = validate_url(next_url)
+            continue
+
+        if status != 200:
+            if os.path.lexists(out_path):
+                os.unlink(out_path)
+            raise RuntimeError(f"HTTP {status} while fetching {current_url}")
+
+        if not os.path.isfile(out_path):
+            raise RuntimeError(f"Download produced no output file for {current_url}")
+        size = os.path.getsize(out_path)
+        if size <= 0:
+            os.unlink(out_path)
+            raise RuntimeError(f"Downloaded file is empty for {current_url}")
+        if size > max_bytes:
+            os.unlink(out_path)
+            raise RuntimeError(
+                f"Downloaded file exceeds maximum allowed size ({size} > {max_bytes} bytes)"
+            )
+        return
+
+    raise RuntimeError(f"Too many redirects while fetching {url}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        sys.exit(f"Error: Download failed: {exc}")
+PY
+}
+
 REQUESTED_VERSION="${POLYTOME_VERSION:-}"
 if [[ -n "$REQUESTED_VERSION" ]]; then
   NORMALIZED_REQ="${REQUESTED_VERSION#v}"
@@ -117,10 +251,11 @@ fi
 
 echo "==> Fetching release manifest from ${MANIFEST_URL}..."
 MANIFEST_PATH="$WORK_DIR/remote-host-latest.json"
-curl -fsSL --proto '=https' --proto-redir '=https' "$MANIFEST_URL" -o "$MANIFEST_PATH"
+fetch_approved_https "$MANIFEST_URL" "$MANIFEST_PATH" "$MAX_MANIFEST_BYTES"
 
-MANIFEST_INFO="$(python3 - "$MANIFEST_PATH" "$PLATFORM" "$REQUESTED_VERSION" <<'PY'
+MANIFEST_INFO="$(python3 -I - "$MANIFEST_PATH" "$PLATFORM" "$REQUESTED_VERSION" <<'PY'
 import json
+import os
 import sys
 from urllib.parse import urlparse
 
@@ -131,8 +266,12 @@ APPROVED_HOSTS = {
     "github-releases.githubusercontent.com",
     "codeload.github.com",
 }
+MAX_MANIFEST_BYTES = 1024 * 1024
 
 manifest_path, platform, requested_version = sys.argv[1:4]
+if os.path.getsize(manifest_path) > MAX_MANIFEST_BYTES:
+    sys.exit("Invalid remote-host-latest.json: manifest exceeds 1 MiB limit")
+
 with open(manifest_path, "r", encoding="utf-8") as f:
     data = json.load(f)
 
@@ -192,14 +331,15 @@ DOWNLOAD_URL="$(printf '%s\n' "$MANIFEST_INFO" | sed -n '2p')"
 
 ARCHIVE_PATH="$WORK_DIR/pt-remote-host-${PLATFORM}.tar.gz"
 echo "==> Downloading pt-remote-host v${VERSION} (${PLATFORM})..."
-curl -fL --progress-bar --proto '=https' --proto-redir '=https' "$DOWNLOAD_URL" -o "$ARCHIVE_PATH"
+fetch_approved_https "$DOWNLOAD_URL" "$ARCHIVE_PATH" "$MAX_ARCHIVE_BYTES"
 
 echo "==> Verifying Ed25519 (minisign) and FIPS 204 ML-DSA-65 release signatures..."
-python3 - "$MANIFEST_PATH" "$ARCHIVE_PATH" "$PLATFORM" "$PINNED_UPDATER_PUBKEY" "$PINNED_MLDSA65_PUBKEY" "$REQUESTED_VERSION" <<'PY'
+python3 -I - "$MANIFEST_PATH" "$ARCHIVE_PATH" "$PLATFORM" "$PINNED_UPDATER_PUBKEY" "$PINNED_MLDSA65_PUBKEY" "$REQUESTED_VERSION" <<'PY'
 import base64
 import hashlib
 import hmac
 import json
+import os
 import sys
 from urllib.parse import urlparse
 
@@ -210,6 +350,7 @@ APPROVED_HOSTS = {
     "github-releases.githubusercontent.com",
     "codeload.github.com",
 }
+MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
 
 
 # ---- Pure-Python RFC 8032 Ed25519 verifier ----
@@ -624,6 +765,9 @@ def verify_mldsa65(pubkey_b64, version, archive_bytes, sig_b64):
 
 def main():
     manifest_path, archive_path, platform, updater_pub, mldsa_pub, requested_version = sys.argv[1:7]
+    if os.path.getsize(archive_path) > MAX_ARCHIVE_BYTES:
+        raise ValueError(f"Archive exceeds maximum allowed size ({MAX_ARCHIVE_BYTES} bytes)")
+
     with open(manifest_path, "r", encoding="utf-8") as f:
         data = json.load(f)
 
@@ -641,6 +785,8 @@ def main():
     parsed = urlparse(url)
     if parsed.scheme != "https" or not parsed.netloc:
         raise ValueError(f"Download URL must use https:// (got {url!r})")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"Download URL must not contain credentials (got {url!r})")
     host = (parsed.hostname or "").lower()
     if host not in APPROVED_HOSTS:
         raise ValueError(f"Unapproved download host {host!r} (got {url!r})")
@@ -651,7 +797,9 @@ def main():
         raise ValueError("Missing required ml_dsa_65_signature in manifest")
 
     with open(archive_path, "rb") as f:
-        archive_bytes = f.read()
+        archive_bytes = f.read(MAX_ARCHIVE_BYTES + 1)
+    if len(archive_bytes) > MAX_ARCHIVE_BYTES:
+        raise ValueError(f"Archive exceeds maximum allowed size ({MAX_ARCHIVE_BYTES} bytes)")
 
     verify_minisign(updater_pub, archive_bytes, minisign_sig, version)
     verify_mldsa65(mldsa_pub, version, archive_bytes, mldsa_sig)
@@ -665,21 +813,24 @@ if __name__ == "__main__":
 PY
 
 echo "==> Signatures verified for pt-remote-host v${VERSION} (${PLATFORM}). Installing to ${INSTALL_DIR}..."
-mkdir -p "$INSTALL_DIR"
 
-python3 - "$ARCHIVE_PATH" "$INSTALL_DIR" <<'PY'
+python3 -I - "$ARCHIVE_PATH" "$INSTALL_DIR" "$VERSION" "$RUN_SETUP_FLAG" <<'PY'
+import errno
 import fcntl
 import os
 import posixpath
-import shutil
+import secrets
 import signal
 import stat
 import subprocess
 import sys
 import tarfile
-import tempfile
 
 MAX_EXTRACTED_BINARY_BYTES = 256 * 1024 * 1024  # 256 MiB
+MAX_TAR_ENTRIES = 16
+CHUNK_SIZE = 64 * 1024
+LOCK_FILENAME = "pt-remote-host.update.lock"
+TARGET_FILENAME = "pt-remote-host"
 
 
 def _handle_signal(signum, _frame):
@@ -692,8 +843,15 @@ signal.signal(signal.SIGTERM, _handle_signal)
 
 def _extract_verified_binary(archive_path):
     binary_bytes = None
+    entry_count = 0
     with tarfile.open(archive_path, "r:gz") as tf:
-        for member in tf.getmembers():
+        while True:
+            member = tf.next()
+            if member is None:
+                break
+            entry_count += 1
+            if entry_count > MAX_TAR_ENTRIES:
+                raise RuntimeError(f"Refusing archive with more than {MAX_TAR_ENTRIES} entries")
             name = member.name
             if not name or name.startswith("/"):
                 raise RuntimeError(f"Refusing archive with absolute path: {name!r}")
@@ -711,7 +869,7 @@ def _extract_verified_binary(archive_path):
                 )
             if not member.isreg():
                 raise RuntimeError(f"Refusing archive with non-file entry: {name!r}")
-            if norm != "pt-remote-host":
+            if norm != TARGET_FILENAME:
                 raise RuntimeError(f"Refusing archive with unexpected entry: {name!r}")
             if binary_bytes is not None:
                 raise RuntimeError("Archive contains multiple pt-remote-host entries")
@@ -722,115 +880,267 @@ def _extract_verified_binary(archive_path):
             fobj = tf.extractfile(member)
             if fobj is None:
                 raise RuntimeError("Failed to read pt-remote-host from archive")
-            data = fobj.read(MAX_EXTRACTED_BINARY_BYTES + 1)
-            if len(data) > MAX_EXTRACTED_BINARY_BYTES:
+            buf = bytearray()
+            while True:
+                remaining = (MAX_EXTRACTED_BINARY_BYTES + 1) - len(buf)
+                if remaining <= 0:
+                    break
+                chunk = fobj.read(min(CHUNK_SIZE, remaining))
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            if len(buf) > MAX_EXTRACTED_BINARY_BYTES:
                 raise RuntimeError("Extracted pt-remote-host binary exceeds maximum allowed size")
-            if not data:
+            if not buf:
                 raise RuntimeError("Extracted pt-remote-host binary is empty")
-            binary_bytes = data
+            binary_bytes = bytes(buf)
     if binary_bytes is None:
         raise RuntimeError("Archive did not contain pt-remote-host")
     return binary_bytes
 
 
-def _replace_file(src, dst):
-    os.replace(src, dst)
+def _validate_install_dir(raw_install_dir):
+    if os.path.islink(raw_install_dir):
+        raise RuntimeError(f"Refusing symlinked install directory: {raw_install_dir!r}")
+    if not os.path.exists(raw_install_dir):
+        os.makedirs(raw_install_dir, mode=0o755, exist_ok=True)
+    if os.path.islink(raw_install_dir):
+        raise RuntimeError(f"Refusing symlinked install directory: {raw_install_dir!r}")
+
+    canon_dir = os.path.realpath(raw_install_dir)
+    euid = os.geteuid()
+    cur = canon_dir
+    while True:
+        st = os.lstat(cur)
+        if stat.S_ISLNK(st.st_mode):
+            raise RuntimeError(f"Refusing symlink in install directory ancestor chain: {cur!r}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError(f"Install directory ancestor is not a directory: {cur!r}")
+        if st.st_uid not in (0, euid):
+            raise RuntimeError(
+                f"Refusing install directory ancestor {cur!r} owned by uid {st.st_uid} (expected root or {euid})"
+            )
+        if (st.st_mode & 0o022) != 0:
+            raise RuntimeError(
+                f"Refusing group/world-writable install directory ancestor {cur!r} (mode {oct(stat.S_IMODE(st.st_mode))})"
+            )
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return canon_dir
 
 
-def _backup_existing(target_bin, install_dir):
-    if not os.path.lexists(target_bin):
-        return None
-    st = os.lstat(target_bin)
-    if stat.S_ISDIR(st.st_mode):
-        raise RuntimeError(f"Target path {target_bin!r} is a directory")
-    fd, backup_path = tempfile.mkstemp(prefix=".pt-remote-host.backup.", dir=install_dir)
-    os.close(fd)
-    os.unlink(backup_path)
+def _replace_file(src_name, dst_name, dir_fd):
+    os.replace(src_name, dst_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
+
+def _backup_existing(dir_fd):
     try:
-        os.link(target_bin, backup_path)
+        st = os.lstat(TARGET_FILENAME, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"Target path {TARGET_FILENAME!r} is a directory")
+
+    backup_name = f".pt-remote-host.backup.{secrets.token_hex(8)}"
+    try:
+        os.link(TARGET_FILENAME, backup_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        return backup_name
     except OSError:
-        shutil.copy2(target_bin, backup_path, follow_symlinks=False)
-    return backup_path
+        pass
+
+    if stat.S_ISLNK(st.st_mode):
+        link_target = os.readlink(TARGET_FILENAME, dir_fd=dir_fd)
+        os.symlink(link_target, backup_name, dir_fd=dir_fd)
+        return backup_name
+
+    src_fd = os.open(TARGET_FILENAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        dst_fd = os.open(
+            backup_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            stat.S_IMODE(st.st_mode),
+            dir_fd=dir_fd,
+        )
+        try:
+            while True:
+                chunk = os.read(src_fd, CHUNK_SIZE)
+                if not chunk:
+                    break
+                os.write(dst_fd, chunk)
+            os.fsync(dst_fd)
+        finally:
+            os.close(dst_fd)
+    finally:
+        os.close(src_fd)
+    return backup_name
+
+
+def _unlink_quiet(name, dir_fd):
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
+def _is_truthy(val):
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _run_verified_setup(dest_path, expected_identity):
+    st = os.lstat(dest_path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"Installed binary {dest_path!r} changed before running setup")
+    if (st.st_dev, st.st_ino) != expected_identity:
+        raise RuntimeError(f"Installed binary {dest_path!r} inode changed before running setup")
+
+    print(f"==> Running {dest_path} setup...", flush=True)
+    if sys.platform.startswith("linux") and os.path.isdir("/proc/self/fd"):
+        bin_fd = os.open(dest_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            fst = os.fstat(bin_fd)
+            if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != expected_identity:
+                raise RuntimeError(f"Installed binary {dest_path!r} changed before exec")
+            os.set_inheritable(bin_fd, True)
+            subprocess.run(
+                [dest_path, "setup"],
+                executable=f"/proc/self/fd/{bin_fd}",
+                pass_fds=(bin_fd,),
+                check=True,
+            )
+        finally:
+            os.close(bin_fd)
+    else:
+        subprocess.run([dest_path, "setup"], check=True)
 
 
 def main():
-    archive_path, install_dir = sys.argv[1:3]
-    install_dir = os.path.realpath(install_dir)
+    archive_path = sys.argv[1]
+    raw_install_dir = sys.argv[2]
+    version = sys.argv[3] if len(sys.argv) > 3 else ""
+    run_setup_flag = sys.argv[4] if len(sys.argv) > 4 else "0"
+
     binary_bytes = _extract_verified_binary(archive_path)
+    canon_install_dir = _validate_install_dir(raw_install_dir)
 
-    dir_fd = os.open(install_dir, os.O_RDONLY | os.O_DIRECTORY)
-    staged_path = None
-    backup_path = None
-    keep_backup = False
+    open_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    dir_fd = os.open(canon_install_dir, open_flags)
+    lock_fd = None
+    stage_name = None
+    backup_name = None
+    replaced = False
+    validated = False
+    installed_identity = None
+
     try:
-        fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        lock_fd = os.open(
+            LOCK_FILENAME,
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        lock_st = os.fstat(lock_fd)
+        if not stat.S_ISREG(lock_st.st_mode):
+            raise RuntimeError(f"Lock file {LOCK_FILENAME!r} must be a regular file")
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
-        target_bin = os.path.join(install_dir, "pt-remote-host")
-        backup_path = _backup_existing(target_bin, install_dir)
+        backup_name = _backup_existing(dir_fd)
 
-        fd, staged_path = tempfile.mkstemp(prefix=".pt-remote-host.stage.", dir=install_dir)
+        stage_name = f".pt-remote-host.stage.{secrets.token_hex(8)}"
+        stage_fd = os.open(
+            stage_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o755,
+            dir_fd=dir_fd,
+        )
         try:
-            with os.fdopen(fd, "wb") as f:
+            with os.fdopen(stage_fd, "wb") as f:
                 f.write(binary_bytes)
                 f.flush()
                 os.fsync(f.fileno())
-        except Exception:
-            if os.path.lexists(staged_path):
-                os.unlink(staged_path)
+                os.fchmod(f.fileno(), 0o755)
+        except BaseException:
+            _unlink_quiet(stage_name, dir_fd)
+            stage_name = None
             raise
-
-        os.chmod(staged_path, 0o755)
 
         # Only clear quarantine on macOS after both cryptographic signatures have been verified.
         if sys.platform == "darwin":
             subprocess.run(
-                ["xattr", "-d", "com.apple.quarantine", staged_path],
+                ["xattr", "-d", "com.apple.quarantine", os.path.join(canon_install_dir, stage_name)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
             )
 
-        _replace_file(staged_path, target_bin)
-        staged_path = None
+        _replace_file(stage_name, TARGET_FILENAME, dir_fd)
+        replaced = True
+        stage_name = None
 
         ok = False
         try:
-            st = os.lstat(target_bin)
+            st = os.lstat(TARGET_FILENAME, dir_fd=dir_fd)
             ok = (
                 stat.S_ISREG(st.st_mode)
                 and st.st_size == len(binary_bytes)
                 and bool(st.st_mode & 0o100)
             )
+            if ok:
+                installed_identity = (st.st_dev, st.st_ino)
         except OSError:
             ok = False
 
         if not ok:
-            if backup_path and os.path.lexists(backup_path):
+            raise RuntimeError("Installed pt-remote-host failed post-install sanity check")
+
+        validated = True
+    finally:
+        if stage_name is not None:
+            _unlink_quiet(stage_name, dir_fd)
+
+        if replaced and not validated:
+            if backup_name is not None:
                 try:
-                    _replace_file(backup_path, target_bin)
-                    backup_path = None
+                    _replace_file(backup_name, TARGET_FILENAME, dir_fd)
+                    backup_name = None
                 except OSError as restore_exc:
-                    keep_backup = True
+                    recovery_path = os.path.join(canon_install_dir, backup_name)
                     print(
-                        f"Error: Rollback failed ({restore_exc}); previous pt-remote-host preserved at {backup_path}",
+                        f"Error: Rollback failed ({restore_exc}); previous pt-remote-host preserved at {recovery_path}",
                         file=sys.stderr,
                     )
-            raise RuntimeError("Installed pt-remote-host failed post-install sanity check")
-    finally:
-        if staged_path and os.path.lexists(staged_path):
+        elif backup_name is not None:
+            _unlink_quiet(backup_name, dir_fd)
+
+        if lock_fd is not None:
             try:
-                os.unlink(staged_path)
-            except OSError:
-                pass
-        if backup_path and not keep_backup and os.path.lexists(backup_path):
-            try:
-                os.unlink(backup_path)
-            except OSError:
-                pass
-        try:
-            fcntl.flock(dir_fd, fcntl.LOCK_UN)
-        finally:
-            os.close(dir_fd)
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+        os.close(dir_fd)
+
+    target_bin = os.path.join(canon_install_dir, TARGET_FILENAME)
+    if version:
+        print(f"==> Installed pt-remote-host v{version} to {target_bin}")
+    else:
+        print(f"==> Installed pt-remote-host to {target_bin}")
+
+    path_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    on_path = raw_install_dir in path_entries or canon_install_dir in path_entries
+    if not on_path:
+        print(f"Note: {raw_install_dir} is not on your PATH. Add it with:")
+        print(f'  export PATH="{raw_install_dir}:$PATH"')
+
+    if _is_truthy(run_setup_flag):
+        _run_verified_setup(target_bin, installed_identity)
+    else:
+        if on_path:
+            print("Next step: pt-remote-host setup")
+        else:
+            print(f'Next step: "{target_bin}" setup')
 
 
 if __name__ == "__main__":
@@ -839,31 +1149,3 @@ if __name__ == "__main__":
     except Exception as exc:
         sys.exit(f"Error: Failed to install pt-remote-host: {exc}")
 PY
-
-TARGET_BIN="$INSTALL_DIR/pt-remote-host"
-echo "==> Installed pt-remote-host v${VERSION} to ${TARGET_BIN}"
-
-case ":${PATH:-}:" in
-  *":${INSTALL_DIR}:"*)
-    ON_PATH=1
-    ;;
-  *)
-    ON_PATH=0
-    echo "Note: ${INSTALL_DIR} is not on your PATH. Add it with:"
-    echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
-    ;;
-esac
-
-case "$(printf '%s' "$RUN_SETUP_FLAG" | tr '[:upper:]' '[:lower:]')" in
-  1|true|yes|on)
-    echo "==> Running ${TARGET_BIN} setup..."
-    "$TARGET_BIN" setup
-    ;;
-  *)
-    if [[ "$ON_PATH" -eq 1 ]]; then
-      echo "Next step: pt-remote-host setup"
-    else
-      echo "Next step: \"${TARGET_BIN}\" setup"
-    fi
-    ;;
-esac

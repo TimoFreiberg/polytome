@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   prepare-release:
@@ -78,6 +78,9 @@ jobs:
 
   build-remote-host-linux:
     needs: prepare-release
+    environment: release
+    permissions:
+      contents: read
     strategy:
       fail-fast: true
       matrix:
@@ -90,6 +93,77 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Resolve effective updater public keys (minisign + ML-DSA-65)
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+          POLYTOME_MLDSA65_PUBKEY: ${{ secrets.POLYTOME_MLDSA65_PUBKEY }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, sys
+
+          override = os.environ.get("TAURI_UPDATER_PUBKEY", "").strip()
+          if override:
+              pubkey_b64 = override
+              source = "TAURI_UPDATER_PUBKEY secret"
+          else:
+              with open("crates/pt-tauri/tauri.conf.json", "r", encoding="utf-8") as f:
+                  cfg = json.load(f)
+              pubkey_b64 = str(cfg.get("plugins", {}).get("updater", {}).get("pubkey", "")).strip()
+              source = "crates/pt-tauri/tauri.conf.json"
+
+          if not pubkey_b64:
+              sys.exit(f"Updater public key is empty ({source}).")
+
+          try:
+              decoded = base64.b64decode(pubkey_b64, validate=True).decode("utf-8")
+          except Exception as exc:
+              sys.exit(f"Updater public key ({source}) is not valid base64 UTF-8: {exc}")
+
+          lines = [line.strip() for line in decoded.strip().splitlines() if line.strip()]
+          if len(lines) != 2 or not lines[0].startswith("untrusted comment:"):
+              sys.exit(f"Updater public key ({source}) does not match minisign format.")
+          if "placeholder" in lines[0].lower():
+              sys.exit(
+                  f"Refusing to release with placeholder updater public key from {source}. "
+                  "Commit the real public key in crates/pt-tauri/tauri.conf.json or set TAURI_UPDATER_PUBKEY."
+              )
+
+          try:
+              raw = base64.b64decode(lines[1], validate=True)
+          except Exception as exc:
+              sys.exit(f"Updater public key payload ({source}) is not valid base64: {exc}")
+
+          if len(raw) != 42 or raw[:2] != b"Ed":
+              sys.exit(f"Updater public key payload ({source}) is not a valid 42-byte Ed25519 minisign key.")
+          if all(b == 0 for b in raw[10:]):
+              sys.exit(f"Refusing to release with an all-zero updater public key from {source}.")
+
+          mldsa_override = os.environ.get("POLYTOME_MLDSA65_PUBKEY", "").strip()
+          if mldsa_override:
+              mldsa_pub_b64 = mldsa_override
+              mldsa_source = "POLYTOME_MLDSA65_PUBKEY secret"
+          else:
+              with open("crates/pt-tauri/ml-dsa-65.pub", "r", encoding="utf-8") as f:
+                  mldsa_pub_b64 = f.read().strip()
+              mldsa_source = "crates/pt-tauri/ml-dsa-65.pub"
+
+          if not mldsa_pub_b64:
+              sys.exit(f"ML-DSA-65 public key is empty ({mldsa_source}).")
+          try:
+              mldsa_raw = base64.b64decode(mldsa_pub_b64, validate=True)
+          except Exception as exc:
+              sys.exit(f"ML-DSA-65 public key ({mldsa_source}) is not valid base64: {exc}")
+          if len(mldsa_raw) != 1952 or all(b == 0 for b in mldsa_raw):
+              sys.exit(f"ML-DSA-65 public key ({mldsa_source}) must be a non-zero 1952-byte FIPS 204 verifying key.")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"EFFECTIVE_UPDATER_PUBKEY={pubkey_b64}\n")
+              env_file.write(f"EFFECTIVE_MLDSA65_PUBKEY={mldsa_pub_b64}\n")
+
+          print(f"Resolved minisign updater public key from {source} (key id: {raw[2:10].hex()}).")
+          print(f"Resolved ML-DSA-65 updater public key from {mldsa_source} ({len(mldsa_raw)} bytes).")
+          PY
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -121,24 +195,24 @@ jobs:
           APP_VERSION: ${{ needs.prepare-release.outputs.version }}
           PT_REMOTE_HOST_VERSION: ${{ needs.prepare-release.outputs.version }}
           POLYTOME_GIT_SHA: ${{ needs.prepare-release.outputs.short_sha }}
+          PT_REMOTE_HOST_UPDATER_PUBKEY: ${{ env.EFFECTIVE_UPDATER_PUBKEY }}
+          PT_REMOTE_HOST_MLDSA65_PUBKEY: ${{ env.EFFECTIVE_MLDSA65_PUBKEY }}
         run: |
           cargo build --release -p pt-remote-host
           python3 - <<'PY'
-          import json, pathlib, sys
+          import os, pathlib, sys
 
-          with open("crates/pt-tauri/tauri.conf.json", "r", encoding="utf-8") as f:
-              cfg = json.load(f)
-          updater_pub = str(cfg.get("plugins", {}).get("updater", {}).get("pubkey", "")).strip()
-          mldsa_pub = pathlib.Path("crates/pt-tauri/ml-dsa-65.pub").read_text(encoding="utf-8").strip()
+          updater_pub = os.environ.get("EFFECTIVE_UPDATER_PUBKEY", "").strip()
+          mldsa_pub = os.environ.get("EFFECTIVE_MLDSA65_PUBKEY", "").strip()
           if not updater_pub or not mldsa_pub:
-              sys.exit("Expected embedded updater public keys are empty")
+              sys.exit("Expected effective updater public keys are empty")
 
           binary = pathlib.Path("target/release/pt-remote-host").read_bytes()
           if updater_pub.encode("utf-8") not in binary:
-              sys.exit("ERROR: Built Linux pt-remote-host binary does not contain the expected minisign updater public key.")
+              sys.exit("ERROR: Built Linux pt-remote-host binary does not contain the expected effective minisign updater public key.")
           if mldsa_pub.encode("utf-8") not in binary:
-              sys.exit("ERROR: Built Linux pt-remote-host binary does not contain the expected ML-DSA-65 public key.")
-          print("Verified both embedded updater public keys in Linux pt-remote-host binary.")
+              sys.exit("ERROR: Built Linux pt-remote-host binary does not contain the expected effective ML-DSA-65 public key.")
+          print("Verified both effective updater public keys in Linux pt-remote-host binary.")
           PY
 
       - name: Package pt-remote-host (${{ matrix.platform }})
@@ -159,6 +233,8 @@ jobs:
     needs: [prepare-release, build-remote-host-linux]
     runs-on: macos-15
     environment: release
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

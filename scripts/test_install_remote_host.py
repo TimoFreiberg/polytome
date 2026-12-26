@@ -36,7 +36,7 @@ def _extract_shell_var(script_text: str, name: str) -> str:
 def _extract_verify_python_block() -> str:
     script_text = INSTALL_SCRIPT.read_text(encoding="utf-8")
     m = re.search(
-        r'python3 - "\$MANIFEST_PATH" "\$ARCHIVE_PATH" "\$PLATFORM" "\$PINNED_UPDATER_PUBKEY" "\$PINNED_MLDSA65_PUBKEY" "\$REQUESTED_VERSION" <<\'PY\'\n(.*?)\nPY\n',
+        r'python3 -I - "\$MANIFEST_PATH" "\$ARCHIVE_PATH" "\$PLATFORM" "\$PINNED_UPDATER_PUBKEY" "\$PINNED_MLDSA65_PUBKEY" "\$REQUESTED_VERSION" <<\'PY\'\n(.*?)\nPY\n',
         script_text,
         re.DOTALL,
     )
@@ -54,7 +54,7 @@ def _load_verify_module() -> dict:
 def _extract_install_python_block() -> str:
     script_text = INSTALL_SCRIPT.read_text(encoding="utf-8")
     m = re.search(
-        r'python3 - "\$ARCHIVE_PATH" "\$INSTALL_DIR" <<\'PY\'\n(.*?)\nPY\n',
+        r'python3 -I - "\$ARCHIVE_PATH" "\$INSTALL_DIR" "\$VERSION" "\$RUN_SETUP_FLAG" <<\'PY\'\n(.*?)\nPY\n',
         script_text,
         re.DOTALL,
     )
@@ -160,7 +160,11 @@ esac
 
 
 def _write_mock_curl(
-    bin_dir: Path, manifest_path: Path, archive_path: Path, expected_archive_suffix: str
+    bin_dir: Path,
+    manifest_path: Path,
+    archive_path: Path,
+    expected_archive_suffix: str,
+    redirect_map: dict[str, str] | None = None,
 ) -> None:
     curl_path = bin_dir / "curl"
     curl_path.write_text(
@@ -168,15 +172,27 @@ def _write_mock_curl(
 import shutil, sys
 
 args = sys.argv[1:]
-if "--proto" not in args or "=https" not in args or "--proto-redir" not in args:
-    sys.exit("mock curl: missing --proto '=https' --proto-redir '=https'")
+if "-q" not in args or "--globoff" not in args:
+    sys.exit("mock curl: missing -q or --globoff")
+if "-L" in args or "--location" in args:
+    sys.exit("mock curl: must not use -L/--location; redirects must be validated per-hop")
+if "--proto" not in args or "=https" not in args:
+    sys.exit("mock curl: missing --proto '=https'")
+if "--max-filesize" not in args:
+    sys.exit("mock curl: missing --max-filesize")
 
 out_path = None
+headers_path = None
 url = None
 i = 0
 while i < len(args):
     if args[i] == "-o":
         out_path = args[i + 1]
+        i += 2
+    elif args[i] == "-D":
+        headers_path = args[i + 1]
+        i += 2
+    elif args[i] in ("--proto", "--max-filesize", "-w"):
         i += 2
     elif args[i].startswith("http://") or args[i].startswith("https://"):
         url = args[i]
@@ -184,15 +200,30 @@ while i < len(args):
     else:
         i += 1
 
-if not url or not out_path:
-    sys.exit(f"mock curl: missing url or -o in {{args}}")
+if not url or not out_path or not headers_path:
+    sys.exit(f"mock curl: missing url, -o, or -D in {{args}}")
 if not url.startswith("https://"):
     sys.exit(f"mock curl: non-https url {{url}}")
 
+redirect_map = {redirect_map or {}!r}
+if url in redirect_map:
+    with open(headers_path, "w", encoding="utf-8") as hf:
+        hf.write("HTTP/2 302\\r\\n")
+        hf.write(f"Location: {{redirect_map[url]}}\\r\\n\\r\\n")
+    with open(out_path, "wb") as of:
+        pass
+    sys.stdout.write("302")
+    sys.exit(0)
+
+with open(headers_path, "w", encoding="utf-8") as hf:
+    hf.write("HTTP/2 200\\r\\n\\r\\n")
+
 if url.endswith("remote-host-latest.json"):
     shutil.copyfile({str(manifest_path)!r}, out_path)
+    sys.stdout.write("200")
 elif url.endswith({expected_archive_suffix!r}):
     shutil.copyfile({str(archive_path)!r}, out_path)
+    sys.stdout.write("200")
 else:
     sys.exit(f"mock curl: unexpected url {{url}}")
 """,
@@ -206,7 +237,7 @@ class TestInstallRemoteHost(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.mldsa_signer = _find_or_build_mldsa_signer()
 
-    def test_pinned_keys_match_repo_sources(self) -> None:
+    def test_pinned_keys_match_repo_sources_and_python_isolated_mode(self) -> None:
         script_text = INSTALL_SCRIPT.read_text(encoding="utf-8")
         tauri_conf = json.loads(TAURI_CONF.read_text(encoding="utf-8"))
         expected_updater_pub = tauri_conf["plugins"]["updater"]["pubkey"].strip()
@@ -214,6 +245,9 @@ class TestInstallRemoteHost(unittest.TestCase):
 
         self.assertEqual(_extract_shell_var(script_text, "PINNED_UPDATER_PUBKEY"), expected_updater_pub)
         self.assertEqual(_extract_shell_var(script_text, "PINNED_MLDSA65_PUBKEY"), expected_mldsa_pub)
+        # Every python3 script invocation must use -I (isolated mode)
+        self.assertNotRegex(script_text, r"\bpython3\s+-\s")
+        self.assertGreaterEqual(len(re.findall(r"\bpython3\s+-I\s+-", script_text)), 4)
 
     def _prepare_fixture(
         self,
@@ -226,6 +260,7 @@ class TestInstallRemoteHost(unittest.TestCase):
         machine: str = "arm64",
         platform: str = "darwin-aarch64",
         url_override: str | None = None,
+        redirect_map: dict[str, str] | None = None,
     ) -> dict[str, Path | str]:
         tmp.mkdir(parents=True, exist_ok=True)
         archive_name = f"pt-remote-host-{platform}.tar.gz"
@@ -287,7 +322,7 @@ class TestInstallRemoteHost(unittest.TestCase):
         bin_dir = tmp / "bin"
         bin_dir.mkdir()
         _write_mock_uname(bin_dir, sysname, machine)
-        _write_mock_curl(bin_dir, manifest_path, archive_path, archive_name)
+        _write_mock_curl(bin_dir, manifest_path, archive_path, archive_name, redirect_map=redirect_map)
 
         install_dir = tmp / "local-bin"
         return {
@@ -306,6 +341,7 @@ class TestInstallRemoteHost(unittest.TestCase):
         fixture: dict,
         extra_env: dict[str, str] | None = None,
         args: list[str] | None = None,
+        cwd: Path | None = None,
     ) -> subprocess.CompletedProcess:
         env = os.environ.copy()
         env["PATH"] = f"{fixture['bin_dir']}:{env['PATH']}"
@@ -315,9 +351,59 @@ class TestInstallRemoteHost(unittest.TestCase):
         return subprocess.run(
             ["bash", str(fixture["script"]), *(args or [])],
             env=env,
+            cwd=cwd,
             capture_output=True,
             text=True,
         )
+
+    def test_python_isolated_mode_ignores_poisoned_cwd_and_pythonpath(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            poison = tmp / "poison"
+            poison.mkdir()
+            (poison / "json.py").write_text("raise RuntimeError('hijacked json')\n", encoding="utf-8")
+            (poison / "hashlib.py").write_text("raise RuntimeError('hijacked hashlib')\n", encoding="utf-8")
+
+            f = self._prepare_fixture(tmp / "case", version="0.2.0")
+            res = self._run_installer(f, extra_env={"PYTHONPATH": str(poison)}, cwd=poison)
+            self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+
+    def test_redirect_host_pinning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            archive_url = "https://github.com/TimoFreiberg/polytome/releases/download/v0.2.0/pt-remote-host-darwin-aarch64.tar.gz"
+            approved_cdn = "https://objects.githubusercontent.com/github-production-release-asset/pt-remote-host-darwin-aarch64.tar.gz"
+            evil_host = "https://evil.example.com/pt-remote-host-darwin-aarch64.tar.gz"
+
+            # Approved redirect succeeds
+            f_ok = self._prepare_fixture(
+                tmp / "ok",
+                version="0.2.0",
+                redirect_map={archive_url: approved_cdn},
+            )
+            res_ok = self._run_installer(f_ok)
+            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr + res_ok.stdout)
+
+            # Unapproved redirect host is rejected before following
+            f_bad = self._prepare_fixture(
+                tmp / "bad",
+                version="0.2.0",
+                redirect_map={archive_url: evil_host},
+            )
+            res_bad = self._run_installer(f_bad)
+            self.assertNotEqual(res_bad.returncode, 0)
+            self.assertIn("unapproved download host", res_bad.stderr.lower())
+            self.assertFalse((Path(f_bad["install_dir"]) / "pt-remote-host").exists())
+
+            # Downgrade redirect to http:// is rejected
+            f_http = self._prepare_fixture(
+                tmp / "http",
+                version="0.2.0",
+                redirect_map={archive_url: "http://objects.githubusercontent.com/pt-remote-host-darwin-aarch64.tar.gz"},
+            )
+            res_http = self._run_installer(f_http)
+            self.assertNotEqual(res_http.returncode, 0)
+            self.assertIn("https://", res_http.stderr.lower())
 
     def test_platform_mapping_supported_and_unsupported(self) -> None:
         supported = [
@@ -391,6 +477,30 @@ class TestInstallRemoteHost(unittest.TestCase):
             self.assertEqual(res2.returncode, 0, msg=res2.stderr + res2.stdout)
             self.assertIn("v0.2.1-ran:setup", res2.stdout)
             self.assertEqual(list(Path(f1["install_dir"]).glob(".pt-remote-host.*")), [])
+
+    def test_rejects_symlinked_or_writable_install_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            f = self._prepare_fixture(tmp / "case", version="0.2.0")
+
+            # Symlinked INSTALL_DIR
+            real_dir = tmp / "real-bin"
+            real_dir.mkdir(mode=0o755)
+            sym_dir = tmp / "sym-bin"
+            sym_dir.symlink_to(real_dir)
+            f["install_dir"] = sym_dir
+            res_sym = self._run_installer(f)
+            self.assertNotEqual(res_sym.returncode, 0)
+            self.assertIn("symlink", res_sym.stderr.lower())
+
+            # Group-writable INSTALL_DIR
+            writable_dir = tmp / "writable-bin"
+            writable_dir.mkdir()
+            os.chmod(writable_dir, 0o775)
+            f["install_dir"] = writable_dir
+            res_writable = self._run_installer(f)
+            self.assertNotEqual(res_writable.returncode, 0)
+            self.assertIn("group/world-writable", res_writable.stderr.lower())
 
     def test_rejects_tampered_tarball_without_touching_existing_binary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
@@ -508,7 +618,7 @@ class TestInstallRemoteHost(unittest.TestCase):
                     self.assertIn(expected_err, res.stderr.lower())
                     self.assertFalse((Path(f["install_dir"]) / "pt-remote-host").exists())
 
-    def test_archive_extraction_rejects_traversal_symlinks_and_unexpected_entries(self) -> None:
+    def test_archive_extraction_rejects_traversal_symlinks_unexpected_and_excess_entries(self) -> None:
         mod = _load_install_module()
         extract_fn = mod["_extract_verified_binary"]
 
@@ -556,11 +666,21 @@ class TestInstallRemoteHost(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "unexpected entry"):
                 extract_fn(str(extra_tar))
 
+            # Too many entries (> 16)
+            many_tar = tmp / "many.tar.gz"
+            with tarfile.open(many_tar, "w:gz") as tf:
+                for _ in range(17):
+                    info = tarfile.TarInfo(".")
+                    info.type = tarfile.DIRTYPE
+                    tf.addfile(info)
+            with self.assertRaisesRegex(RuntimeError, "more than 16 entries"):
+                extract_fn(str(many_tar))
+
     def test_rollback_restores_previous_binary_and_reports_failed_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             install_dir = tmp / "bin"
-            install_dir.mkdir()
+            install_dir.mkdir(mode=0o755)
             target = install_dir / "pt-remote-host"
             target.write_text("previous-v0.1.0\n", encoding="utf-8")
             target.chmod(0o755)
@@ -573,11 +693,11 @@ class TestInstallRemoteHost(unittest.TestCase):
             real_replace = mod["_replace_file"]
             calls: list[tuple[str, str]] = []
 
-            def hooked_replace_ok(src, dst):
+            def hooked_replace_ok(src, dst, dir_fd):
                 calls.append((src, dst))
-                real_replace(src, dst)
+                real_replace(src, dst, dir_fd)
                 if len(calls) == 1:
-                    os.unlink(dst)
+                    os.unlink(dst, dir_fd=dir_fd)
 
             mod["_replace_file"] = hooked_replace_ok
             orig_argv = sys.argv
@@ -597,12 +717,12 @@ class TestInstallRemoteHost(unittest.TestCase):
             real_replace2 = mod2["_replace_file"]
             count = 0
 
-            def hooked_replace_fail(src, dst):
+            def hooked_replace_fail(src, dst, dir_fd):
                 nonlocal count
                 count += 1
                 if count == 1:
-                    real_replace2(src, dst)
-                    os.unlink(dst)
+                    real_replace2(src, dst, dir_fd)
+                    os.unlink(dst, dir_fd=dir_fd)
                     return
                 raise OSError(errno.EACCES, "Permission denied", src, None, dst)
 
@@ -621,11 +741,11 @@ class TestInstallRemoteHost(unittest.TestCase):
             self.assertEqual(backups[0].read_text(encoding="utf-8"), "previous-v0.1.0\n")
             self.assertIn(str(backups[0]), stderr_buf.getvalue())
 
-    def test_directory_locking_serializes_installs(self) -> None:
+    def test_sidecar_lock_serializes_installs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             install_dir = tmp / "bin"
-            install_dir.mkdir()
+            install_dir.mkdir(mode=0o755)
             target = install_dir / "pt-remote-host"
             target.write_text("v0.2.0\n", encoding="utf-8")
             target.chmod(0o755)
@@ -634,24 +754,25 @@ class TestInstallRemoteHost(unittest.TestCase):
             _make_remote_host_tarball(archive_v2, "v0.2.1\n")
             install_code = _extract_install_python_block()
 
-            dir_fd = os.open(install_dir, os.O_RDONLY | os.O_DIRECTORY)
+            lock_path = install_dir / "pt-remote-host.update.lock"
+            lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             try:
-                fcntl.flock(dir_fd, fcntl.LOCK_EX)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
                 proc = subprocess.Popen(
-                    [sys.executable, "-c", install_code, str(archive_v2), str(install_dir)],
+                    [sys.executable, "-I", "-c", install_code, str(archive_v2), str(install_dir)],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
                 )
                 time.sleep(0.3)
-                self.assertIsNone(proc.poll(), "installer should block while install_dir is locked")
+                self.assertIsNone(proc.poll(), "installer should block while pt-remote-host.update.lock is held")
                 self.assertEqual(target.read_text(encoding="utf-8"), "v0.2.0\n")
 
-                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
                 stdout, stderr = proc.communicate(timeout=10)
                 self.assertEqual(proc.returncode, 0, msg=stderr + stdout)
             finally:
-                os.close(dir_fd)
+                os.close(lock_fd)
 
             self.assertEqual(target.read_text(encoding="utf-8"), "v0.2.1\n")
             self.assertEqual(list(install_dir.glob(".pt-remote-host.*")), [])
