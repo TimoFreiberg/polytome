@@ -932,8 +932,8 @@ export function createHostUpdateController(
 
   const invalidateCommit = () => {
     commitGeneration += 1;
-    if (commitPhase !== "idle") {
-      commitPhase = "idle";
+    commitPhase = "idle";
+    if (busy === "installing") {
       setBusy(null);
     }
   };
@@ -941,7 +941,7 @@ export function createHostUpdateController(
   const isBuildMismatched = () =>
     initialHostBuild !== null && state !== null && hostBuildKey(state) !== initialHostBuild;
 
-  const triggerReload = (auto: boolean) => {
+  const triggerReload = () => {
     if (disposed || reloading) return;
     if (!isBuildMismatched()) {
       setReloadPending(false);
@@ -952,7 +952,7 @@ export function createHostUpdateController(
       setReloadPending(true);
       return;
     }
-    if (auto && deps.canAutoReload && !deps.canAutoReload()) {
+    if (deps.canAutoReload && !deps.canAutoReload()) {
       setReloadPending(true);
       return;
     }
@@ -969,7 +969,7 @@ export function createHostUpdateController(
         setReloadPending(false);
         return;
       }
-      if (!deps.isConnected() || (auto && deps.canAutoReload && !deps.canAutoReload())) {
+      if (!deps.isConnected() || (deps.canAutoReload && !deps.canAutoReload())) {
         reloading = false;
         setReloadPending(true);
         return;
@@ -1068,10 +1068,8 @@ export function createHostUpdateController(
       initialHostBuild = build;
     } else if (build !== initialHostBuild) {
       setState(snap);
-      if (snap.status !== "error") {
-        setError(null);
-      }
-      triggerReload(true);
+      setError(null);
+      triggerReload();
       return true;
     }
     // Authoritative reconnect snapshot overrides stale pre-restart state_revision even on same-build restarts.
@@ -1088,9 +1086,8 @@ export function createHostUpdateController(
       }
     }
     setState(snap);
-    if (snap.status !== "error") {
-      setError(null);
-    } else {
+    setError(null);
+    if (snap.status === "error") {
       initiatedInstall = false;
     }
     if (snap.status === "ready_to_install" && initiatedInstall) {
@@ -1168,7 +1165,7 @@ export function createHostUpdateController(
       applySnapshot(snap, false);
     },
     reloadNow: () => {
-      triggerReload(false);
+      triggerReload();
     },
     dispose: () => {
       disposed = true;
@@ -1312,15 +1309,16 @@ export function hostUpdateView(
   localError: string | null = null,
 ): HostUpdateView {
   const version = formatHostVersion(snap);
+  const trimmedLocalError = localError?.trim() ?? "";
   if (snap.status === "disabled") {
-    return { version, action: null, secondaryAction: null, error: "" };
+    return { version, action: null, secondaryAction: null, error: trimmedLocalError };
   }
   if (busy === "installing" || snap.status === "installing") {
     return {
       version,
       action: { kind: "status", label: "Installing…", disabled: true },
       secondaryAction: null,
-      error: "",
+      error: trimmedLocalError,
     };
   }
   if (snap.status === "ready_to_install") {
@@ -1333,7 +1331,7 @@ export function hostUpdateView(
         tone: "primary",
       },
       secondaryAction: { kind: "abort", label: "Cancel", disabled: false },
-      error: (localError ?? snap.error ?? "").trim(),
+      error: trimmedLocalError || (snap.error ?? "").trim(),
     };
   }
   if (snap.status === "downloading") {
@@ -1346,7 +1344,7 @@ export function hostUpdateView(
       version,
       action: { kind: "status", label, disabled: true },
       secondaryAction: null,
-      error: "",
+      error: trimmedLocalError,
     };
   }
   if (busy === "checking" || snap.status === "checking") {
@@ -1354,7 +1352,7 @@ export function hostUpdateView(
       version,
       action: { kind: "status", label: "Checking…", disabled: true },
       secondaryAction: null,
-      error: "",
+      error: trimmedLocalError,
     };
   }
   if (snap.status === "available") {
@@ -1366,13 +1364,13 @@ export function hostUpdateView(
       version,
       action: { kind: "install", label: targetLabel, disabled: false, tone: "primary" },
       secondaryAction: null,
-      error: localError ?? "",
+      error: trimmedLocalError,
     };
   }
   const error =
     snap.status === "error"
-      ? (snap.error?.trim() || localError?.trim() || "Update check failed.")
-      : (localError?.trim() ?? "");
+      ? (snap.error?.trim() || trimmedLocalError || "Update check failed.")
+      : trimmedLocalError;
   return {
     version,
     action: { kind: "check", label: "Check for updates", disabled: false },

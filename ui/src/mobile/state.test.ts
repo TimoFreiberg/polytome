@@ -701,6 +701,7 @@ describe("host updates", () => {
     expect(reloaded).toBe(0);
     expect(ctrl.isReloadPending()).toBe(true);
 
+    canAuto = true;
     ctrl.reloadNow();
     expect(reloaded).toBe(1);
     expect(ctrl.isReloadPending()).toBe(false);
@@ -760,8 +761,9 @@ describe("host updates", () => {
     expect(beforeReload).toHaveBeenCalledTimes(1);
     expect(reloaded).toBe(0);
 
-    // Coming back online enables manual Reload and completes reload after drain.
+    // Coming back online and closing transient input enables manual Reload and completes reload after drain.
     connected = true;
+    canAuto = true;
     expect(hostReloadView(ctrl.isReloadPending(), ctrl.getReloadError(), !connected).disabled).toBe(
       false,
     );
@@ -772,6 +774,199 @@ describe("host updates", () => {
     await Promise.resolve();
     expect(reloaded).toBe(1);
     expect(ctrl.isReloadPending()).toBe(false);
+  });
+
+  it("aborts manual reloadNow() and keeps reloadPending true when transient input appears during drain", async () => {
+    let nextSnap = snap("idle", { current_version: "0.1.0", commit_sha: "aaa1111", state_revision: 1 });
+    let canAuto = false;
+    let reloaded = 0;
+    let resolveDrain!: () => void;
+    const beforeReload = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDrain = resolve;
+        }),
+    );
+
+    const ctrl = createHostUpdateController({
+      call: async () => nextSnap,
+      isConnected: () => true,
+      canAutoReload: () => canAuto,
+      beforeReload,
+      reloadPage: () => {
+        reloaded += 1;
+      },
+    });
+
+    await ctrl.bootstrap();
+
+    // Build changes while transient input is open -> deferred with reloadPending true.
+    nextSnap = snap("idle", { current_version: "0.2.0", commit_sha: "bbb2222", state_revision: 1 });
+    await ctrl.onReconnected();
+    expect(ctrl.isReloadPending()).toBe(true);
+    expect(reloaded).toBe(0);
+
+    // User opens HostInfo (no transient input) and taps manual Reload -> starts async drain.
+    canAuto = true;
+    ctrl.reloadNow();
+    expect(beforeReload).toHaveBeenCalledTimes(1);
+    expect(reloaded).toBe(0);
+
+    // During the drain, user dismisses HostInfo and starts typing a clarification reply.
+    canAuto = false;
+    resolveDrain();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Manual reload must abort without navigating and leave reloadPending true.
+    expect(reloaded).toBe(0);
+    expect(ctrl.isReloadPending()).toBe(true);
+
+    // Once transient input closes, manual Reload can run again and complete.
+    canAuto = true;
+    ctrl.reloadNow();
+    expect(beforeReload).toHaveBeenCalledTimes(2);
+    resolveDrain();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(reloaded).toBe(1);
+    expect(ctrl.isReloadPending()).toBe(false);
+  });
+
+  it("clears busy synchronously on reconnect while installHostUpdate or abortHostUpdate is in flight", async () => {
+    let currentBusy: string | null = null;
+    let resolveInstallRpc!: (s: UpdateStateSnapshot) => void;
+    let resolveAbortRpc!: (s: UpdateStateSnapshot) => void;
+    let stateSnap = snap("available", { state_revision: 1, target_version: "0.2.0" });
+
+    const call = vi.fn(async (req: { type: string }) => {
+      if (req.type === "get_update_state") return stateSnap;
+      if (req.type === "install_update") {
+        return new Promise<UpdateStateSnapshot>((resolve) => {
+          resolveInstallRpc = resolve;
+        });
+      }
+      if (req.type === "abort_update_install") {
+        return new Promise<UpdateStateSnapshot>((resolve) => {
+          resolveAbortRpc = resolve;
+        });
+      }
+      if (req.type === "check_for_update") {
+        return snap("available", { state_revision: 5, target_version: "0.2.0" });
+      }
+      throw new Error(`unexpected ${req.type}`);
+    });
+
+    const ctrl = createHostUpdateController({
+      call,
+      isConnected: () => true,
+      onBusyChange: (b) => {
+        currentBusy = b;
+      },
+    });
+
+    await ctrl.bootstrap();
+
+    // Start install_update (busy = "installing", commitPhase = "idle").
+    const installPromise = ctrl.installHostUpdate();
+    await Promise.resolve();
+    expect(currentBusy).toBe("installing");
+
+    // Reconnect invalidates the in-flight install and must clear busy synchronously.
+    stateSnap = snap("ready_to_install", { state_revision: 2, target_version: "0.2.0" });
+    const reconnect1 = ctrl.onReconnected();
+    expect(currentBusy).toBeNull();
+    await reconnect1;
+
+    // Late settlement of the invalidated install_update RPC must not wedge busy.
+    resolveInstallRpc(snap("downloading", { state_revision: 99 }));
+    await installPromise;
+    expect(currentBusy).toBeNull();
+    expect(ctrl.getState()?.status).toBe("ready_to_install");
+
+    // Start abort_update_install (busy = "installing", commitPhase = "idle").
+    const abortPromise = ctrl.abortHostUpdate();
+    expect(currentBusy).toBe("installing");
+
+    // Reconnect invalidates the in-flight abort and must clear busy synchronously.
+    stateSnap = snap("idle", { state_revision: 1 });
+    const reconnect2 = ctrl.onReconnected();
+    expect(currentBusy).toBeNull();
+    await reconnect2;
+
+    // Late settlement of the invalidated abort RPC must not wedge busy; subsequent actions work.
+    resolveAbortRpc(snap("available", { state_revision: 99 }));
+    await abortPromise;
+    expect(currentBusy).toBeNull();
+    expect(hostUpdateView(ctrl.getState()!, currentBusy).action?.label).toBe("Check for updates");
+
+    await ctrl.checkForHostUpdate();
+    expect(call).toHaveBeenLastCalledWith({ type: "check_for_update" });
+    expect(currentBusy).toBeNull();
+  });
+
+  it("surfaces persistent reconnect fetch errors even when pre-restart snapshot was installing and clears on recovery", async () => {
+    let lastError: string | null = null;
+    let currentBusy: "checking" | "installing" | null = null;
+    let failReconnect = true;
+
+    const call = vi.fn(async (req: { type: string }) => {
+      if (req.type === "get_update_state") {
+        if (call.mock.calls.length === 1) {
+          return snap("installing", { state_revision: 4, target_version: "0.2.0" });
+        }
+        if (failReconnect) {
+          throw new Error("bridge timeout after restart");
+        }
+        return snap("idle", { state_revision: 1 });
+      }
+      throw new Error(`unexpected ${req.type}`);
+    });
+
+    const ctrl = createHostUpdateController({
+      call,
+      isConnected: () => true,
+      onBusyChange: (b) => {
+        currentBusy = b;
+      },
+      onError: (e) => {
+        lastError = e;
+      },
+      reconnectMaxRetries: 0,
+    });
+
+    await ctrl.bootstrap();
+    expect(ctrl.getState()?.status).toBe("installing");
+    expect(hostUpdateView(ctrl.getState()!, currentBusy, lastError).error).toBe("");
+
+    // Persistent reconnect fetch failure must be visible in hostUpdateView even while status is installing.
+    await ctrl.onReconnected();
+    expect(lastError).toContain("bridge timeout after restart");
+    expect(hostUpdateView(ctrl.getState()!, currentBusy, lastError)).toEqual({
+      version: "v0.1.0 (abc1234)",
+      action: { kind: "status", label: "Installing…", disabled: true },
+      secondaryAction: null,
+      error: "bridge timeout after restart",
+    });
+
+    // Also verify localError surfaces for downloading, checking, and disabled views.
+    expect(hostUpdateView(snap("downloading", { progress_percent: 50 }), null, lastError).error).toBe(
+      "bridge timeout after restart",
+    );
+    expect(hostUpdateView(snap("checking"), null, lastError).error).toBe(
+      "bridge timeout after restart",
+    );
+    expect(hostUpdateView(snap("disabled"), null, lastError).error).toBe(
+      "bridge timeout after restart",
+    );
+
+    // Subsequent successful reconnect clears the error.
+    failReconnect = false;
+    await ctrl.onReconnected();
+    expect(lastError).toBeNull();
+    expect(ctrl.getState()?.status).toBe("idle");
+    expect(hostUpdateView(ctrl.getState()!, currentBusy, lastError).error).toBe("");
+    ctrl.dispose();
   });
 
   it("serializes commit drain, lets Cancel invalidate a queued commit, and prevents duplicate Restart commits", async () => {
