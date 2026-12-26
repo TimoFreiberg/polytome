@@ -1,21 +1,101 @@
 //! Environment and `PATH` hydration for macOS Finder / GUI app launches.
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+#[cfg(unix)]
+use std::sync::Mutex;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
-#[cfg(all(unix, not(test)))]
-use std::sync::OnceLock;
-
-#[cfg(all(unix, not(test)))]
+#[cfg(unix)]
 const LOGIN_SHELL_PROBE_TIMEOUT_MS: u64 = 2_500;
+#[cfg(unix)]
+const LOGIN_SHELL_PROBE_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 
 #[cfg(unix)]
 const LOGIN_PATH_START_SENTINEL: &str = "__PT_PATH_START__";
 #[cfg(unix)]
 const LOGIN_PATH_END_SENTINEL: &str = "__PT_PATH_END__";
+
+#[cfg(unix)]
+static LOGIN_SHELL_PATH_PROBE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Opt in to ambient login-shell `PATH` probing for the current process.
+///
+/// Desktop and host binaries (`pt-tauri`, `pt-remote-host`, `pt-headless-host`) call this
+/// at startup so Finder / LaunchAgent launches inherit tools installed via shell startup
+/// files. Library callers and integration tests leave this disabled by default so tests
+/// never execute the operator's login shell or startup scripts.
+pub fn enable_login_shell_path_probe() {
+    #[cfg(unix)]
+    LOGIN_SHELL_PATH_PROBE_ENABLED.store(true, AtomicOrdering::Release);
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProbeOutcome {
+    /// Probe succeeded and produced a (possibly empty) list of absolute `PATH` entries.
+    Resolved(Vec<PathBuf>),
+    /// Probe failed transiently (spawn error, timeout, missing sentinels); retryable after cooldown.
+    TransientFailure,
+    /// Shell is explicitly unsupported; skip future probes in this process.
+    UnsupportedShell,
+}
+
+#[cfg(unix)]
+struct LoginShellPathCache {
+    resolved: Option<Vec<PathBuf>>,
+    unsupported: bool,
+    last_failure: Option<Instant>,
+}
+
+#[cfg(unix)]
+impl LoginShellPathCache {
+    const fn new() -> Self {
+        Self {
+            resolved: None,
+            unsupported: false,
+            last_failure: None,
+        }
+    }
+
+    fn get_or_probe<F>(&mut self, now: Instant, cooldown: Duration, probe: F) -> Vec<PathBuf>
+    where
+        F: FnOnce() -> ProbeOutcome,
+    {
+        if let Some(paths) = &self.resolved {
+            return paths.clone();
+        }
+        if self.unsupported {
+            return Vec::new();
+        }
+        if let Some(failed_at) = self.last_failure {
+            if now.saturating_duration_since(failed_at) < cooldown {
+                return Vec::new();
+            }
+        }
+        match probe() {
+            ProbeOutcome::Resolved(paths) => {
+                self.resolved = Some(paths.clone());
+                self.last_failure = None;
+                paths
+            }
+            ProbeOutcome::UnsupportedShell => {
+                self.unsupported = true;
+                self.last_failure = None;
+                Vec::new()
+            }
+            ProbeOutcome::TransientFailure => {
+                self.last_failure = Some(now);
+                Vec::new()
+            }
+        }
+    }
+}
 
 /// Snapshot of process environment inputs used to build `PATH` and locate executables.
 #[derive(Debug, Clone, Default)]
@@ -31,7 +111,7 @@ impl PathEnv {
     fn from_process() -> Self {
         Self {
             path: std::env::var_os("PATH"),
-            login_shell_path: cached_login_shell_path().to_vec(),
+            login_shell_path: cached_login_shell_path(),
             home: home_dir(),
             xdg_data_home: std::env::var_os("XDG_DATA_HOME"),
             mise_data_dir: std::env::var_os("MISE_DATA_DIR"),
@@ -39,7 +119,7 @@ impl PathEnv {
     }
 }
 
-#[cfg(all(unix, not(test)))]
+#[cfg(unix)]
 fn default_login_shell() -> PathBuf {
     if let Some(shell) = non_empty_path(std::env::var_os("SHELL").as_ref()) {
         return shell;
@@ -55,131 +135,250 @@ fn default_login_shell() -> PathBuf {
 }
 
 #[cfg(unix)]
-fn parse_login_shell_path_output(raw: &str) -> Vec<PathBuf> {
-    let Some(start_idx) = raw.find(LOGIN_PATH_START_SENTINEL) else {
-        return Vec::new();
-    };
-    let after_start = &raw[start_idx + LOGIN_PATH_START_SENTINEL.len()..];
-    let Some(end_idx) = after_start.find(LOGIN_PATH_END_SENTINEL) else {
-        return Vec::new();
-    };
-    let path_str = after_start[..end_idx].trim();
-    if path_str.is_empty() {
-        return Vec::new();
-    }
-    std::env::split_paths(path_str)
-        .filter(|entry| !entry.as_os_str().is_empty())
-        .collect()
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShellProbeInvocation {
+    args: Vec<String>,
 }
 
 #[cfg(unix)]
-fn probe_login_shell_path_with(shell: &Path, timeout: Duration) -> Vec<PathBuf> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    use std::time::Instant;
-
-    const MAX_STDOUT_BYTES: u64 = 256 * 1024;
-
+fn build_login_shell_path_probe_invocation(shell: &Path) -> Option<ShellProbeInvocation> {
     let shell_name = shell
         .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    let is_fish = shell_name == "fish";
-    let use_interactive = matches!(shell_name, "zsh" | "bash" | "fish");
+        .and_then(|name| name.to_str())?
+        .to_ascii_lowercase();
 
-    let probe_cmd = if is_fish {
-        format!(
-            "printf '\\n{LOGIN_PATH_START_SENTINEL}%s{LOGIN_PATH_END_SENTINEL}\\n' (string join : $PATH)"
-        )
-    } else {
-        format!(
-            "printf '\\n{LOGIN_PATH_START_SENTINEL}%s{LOGIN_PATH_END_SENTINEL}\\n' \"$PATH\""
-        )
+    let posix_cmd = format!(
+        "printf '\\n{LOGIN_PATH_START_SENTINEL}%s{LOGIN_PATH_END_SENTINEL}\\n' \"$PATH\""
+    );
+
+    let args = match shell_name.as_str() {
+        "zsh" | "bash" => vec!["-l".into(), "-i".into(), "-c".into(), posix_cmd],
+        "sh" | "dash" | "ksh" | "ash" | "mksh" => vec!["-l".into(), "-c".into(), posix_cmd],
+        "fish" => vec![
+            "-l".into(),
+            "-i".into(),
+            "-c".into(),
+            format!(
+                "printf '\\n{LOGIN_PATH_START_SENTINEL}%s{LOGIN_PATH_END_SENTINEL}\\n' (string join : $PATH)"
+            ),
+        ],
+        "nu" => vec![
+            "-l".into(),
+            "-c".into(),
+            format!(
+                "print $\"\\n{LOGIN_PATH_START_SENTINEL}($env.PATH | str join (char esep)){LOGIN_PATH_END_SENTINEL}\\n\""
+            ),
+        ],
+        // csh/tcsh reject combining `-l` with `-c`; `-c` reads ~/.cshrc/~/.tcshrc automatically
+        // and we source ~/.login when readable.
+        "csh" | "tcsh" => vec![
+            "-c".into(),
+            format!(
+                "if ( -r ~/.login ) source ~/.login\nprintf '\\n{LOGIN_PATH_START_SENTINEL}%s{LOGIN_PATH_END_SENTINEL}\\n' \"$PATH\""
+            ),
+        ],
+        _ => return None,
+    };
+
+    Some(ShellProbeInvocation { args })
+}
+
+#[cfg(unix)]
+fn parse_login_shell_path_output(raw: &str) -> Option<Vec<PathBuf>> {
+    let start_idx = raw.find(LOGIN_PATH_START_SENTINEL)?;
+    let after_start = &raw[start_idx + LOGIN_PATH_START_SENTINEL.len()..];
+    let end_idx = after_start.find(LOGIN_PATH_END_SENTINEL)?;
+    let path_str = after_start[..end_idx].trim();
+    if path_str.is_empty() {
+        return Some(Vec::new());
+    }
+    Some(
+        std::env::split_paths(path_str)
+            .filter(|entry| !entry.as_os_str().is_empty() && entry.is_absolute())
+            .collect(),
+    )
+}
+
+#[cfg(unix)]
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[cfg(unix)]
+fn probe_login_shell_path_with(shell: &Path, timeout: Duration) -> ProbeOutcome {
+    use std::io::Read;
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const MAX_STDOUT_BYTES: usize = 256 * 1024;
+
+    let Some(invocation) = build_login_shell_path_probe_invocation(shell) else {
+        return ProbeOutcome::UnsupportedShell;
     };
 
     let mut cmd = Command::new(shell);
-    if use_interactive {
-        cmd.args(["-l", "-i", "-c", &probe_cmd]);
-    } else {
-        cmd.args(["-l", "-c", &probe_cmd]);
-    }
-    cmd.stdin(Stdio::null())
+    cmd.args(&invocation.args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
-    let Ok(mut child) = cmd.spawn() else {
-        return Vec::new();
-    };
-
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Vec::new();
-    };
-
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.take(MAX_STDOUT_BYTES).read_to_end(&mut buf);
-        let _ = tx.send(buf);
-    });
-
-    let deadline = Instant::now() + timeout;
-    let exited = loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break true,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    break false;
-                }
-                std::thread::sleep(Duration::from_millis(20));
+    // Place the probe shell in its own session/process group so we can reliably terminate
+    // any background descendants that inherited stdout without affecting the parent process.
+    // SAFETY: `setsid` and `setpgid` are async-signal-safe POSIX syscalls.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 && libc::setpgid(0, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
             }
-            Err(_) => break false,
-        }
-    };
-
-    if !exited {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Vec::new();
+            Ok(())
+        });
     }
 
-    let remaining = deadline
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(50));
-    let Ok(bytes) = rx.recv_timeout(remaining) else {
-        return Vec::new();
+    let Ok(mut child) = cmd.spawn() else {
+        return ProbeOutcome::TransientFailure;
     };
 
-    let output = String::from_utf8_lossy(&bytes);
-    parse_login_shell_path_output(&output)
+    let pid = child.id() as libc::pid_t;
+    let Some(mut stdout) = child.stdout.take() else {
+        kill_process_group_and_reap(pid, &mut child);
+        return ProbeOutcome::TransientFailure;
+    };
+
+    let fd = stdout.as_raw_fd();
+    // SAFETY: `fcntl` on a valid open pipe fd owned by `stdout`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        drop(stdout);
+        kill_process_group_and_reap(pid, &mut child);
+        return ProbeOutcome::TransientFailure;
+    }
+
+    let end_bytes = LOGIN_PATH_END_SENTINEL.as_bytes();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let deadline = Instant::now() + timeout;
+
+    'read_loop: loop {
+        if bytes_contain(&buf, end_bytes) || buf.len() >= MAX_STDOUT_BYTES {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let poll_ms = remaining.as_millis().min(50) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a single valid `pollfd` struct.
+        let poll_rc = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+        if poll_rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if poll_rc == 0 {
+            continue;
+        }
+
+        loop {
+            let space = MAX_STDOUT_BYTES.saturating_sub(buf.len());
+            if space == 0 {
+                break 'read_loop;
+            }
+            let max_read = chunk.len().min(space);
+            match stdout.read(&mut chunk[..max_read]) {
+                Ok(0) => break 'read_loop,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if bytes_contain(&buf, end_bytes) {
+                        break 'read_loop;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break 'read_loop,
+            }
+        }
+    }
+
+    // Close the read end before terminating the process group and reaping the child so
+    // background jobs that inherited stdout are cleaned up and `pid` cannot be recycled
+    // before `kill(-pid, SIGKILL)`.
+    drop(stdout);
+    kill_process_group_and_reap(pid, &mut child);
+
+    let output = String::from_utf8_lossy(&buf);
+    match parse_login_shell_path_output(&output) {
+        Some(paths) => ProbeOutcome::Resolved(paths),
+        None => ProbeOutcome::TransientFailure,
+    }
 }
 
-fn cached_login_shell_path() -> &'static [PathBuf] {
-    #[cfg(any(not(unix), test))]
-    {
-        &[]
+#[cfg(unix)]
+fn kill_process_group_and_reap(pid: libc::pid_t, child: &mut std::process::Child) {
+    if pid > 0 {
+        // SAFETY: `child` has not been reaped yet so its process group ID cannot be recycled,
+        // and `pre_exec` guaranteed it runs in its own process group distinct from the parent.
+        unsafe {
+            let _ = libc::kill(-pid, libc::SIGKILL);
+        }
     }
-    #[cfg(all(unix, not(test)))]
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn cached_login_shell_path() -> Vec<PathBuf> {
+    #[cfg(not(unix))]
     {
-        static CACHE: OnceLock<Vec<PathBuf>> = OnceLock::new();
-        CACHE
-            .get_or_init(|| {
-                if std::env::var("POLYTOME_DISABLE_LOGIN_SHELL_PATH")
-                    .ok()
-                    .as_deref()
-                    .map(str::trim)
-                    == Some("1")
-                {
+        Vec::new()
+    }
+    #[cfg(unix)]
+    {
+        if !LOGIN_SHELL_PATH_PROBE_ENABLED.load(AtomicOrdering::Acquire) {
+            return Vec::new();
+        }
+        if std::env::var("POLYTOME_DISABLE_LOGIN_SHELL_PATH")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            == Some("1")
+        {
+            return Vec::new();
+        }
+
+        static CACHE: Mutex<LoginShellPathCache> = Mutex::new(LoginShellPathCache::new());
+
+        let now = Instant::now();
+        {
+            let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(paths) = &guard.resolved {
+                return paths.clone();
+            }
+            if guard.unsupported {
+                return Vec::new();
+            }
+            if let Some(failed_at) = guard.last_failure {
+                if now.saturating_duration_since(failed_at) < LOGIN_SHELL_PROBE_RETRY_COOLDOWN {
                     return Vec::new();
                 }
-                let shell = default_login_shell();
-                probe_login_shell_path_with(
-                    &shell,
-                    Duration::from_millis(LOGIN_SHELL_PROBE_TIMEOUT_MS),
-                )
-            })
-            .as_slice()
+            }
+        }
+
+        // Release the mutex while running the external shell probe.
+        let shell = default_login_shell();
+        let outcome = probe_login_shell_path_with(
+            &shell,
+            Duration::from_millis(LOGIN_SHELL_PROBE_TIMEOUT_MS),
+        );
+
+        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get_or_probe(Instant::now(), LOGIN_SHELL_PROBE_RETRY_COOLDOWN, || outcome)
     }
 }
 
@@ -251,14 +450,14 @@ fn augmented_path_os_with_env(env: &PathEnv) -> OsString {
 
     if let Some(existing) = env.path.as_ref() {
         for entry in std::env::split_paths(existing) {
-            if !entry.as_os_str().is_empty() && seen.insert(entry.clone()) {
+            if !entry.as_os_str().is_empty() && entry.is_absolute() && seen.insert(entry.clone()) {
                 dirs.push(entry);
             }
         }
     }
 
     for entry in &env.login_shell_path {
-        if !entry.as_os_str().is_empty() && seen.insert(entry.clone()) {
+        if !entry.as_os_str().is_empty() && entry.is_absolute() && seen.insert(entry.clone()) {
             dirs.push(entry.clone());
         }
     }
@@ -279,7 +478,7 @@ fn augmented_path_os_with_env(env: &PathEnv) -> OsString {
     ];
 
     for candidate in extra {
-        if seen.insert(candidate.clone()) {
+        if candidate.is_absolute() && seen.insert(candidate.clone()) {
             dirs.push(candidate);
         }
     }
@@ -299,49 +498,153 @@ pub fn apply_augmented_path(command: &mut tokio::process::Command) {
     command.env("PATH", augmented_path_os());
 }
 
-fn find_binary_in_version_dir(version_dir: &Path, binary_name: &str) -> Option<PathBuf> {
-    let direct = version_dir.join(binary_name);
-    if is_executable_file(&direct) {
-        return Some(direct);
+fn executable_candidates_for_os(binary_name: &str, is_windows: bool) -> Vec<String> {
+    let mut candidates = vec![binary_name.to_string()];
+    if is_windows && Path::new(binary_name).extension().is_none() {
+        for ext in [".exe", ".cmd", ".bat"] {
+            candidates.push(format!("{binary_name}{ext}"));
+        }
     }
-    let nested = version_dir.join("bin").join(binary_name);
-    if is_executable_file(&nested) {
-        return Some(nested);
+    candidates
+}
+
+fn find_binary_in_version_dir_for_os(
+    version_dir: &Path,
+    binary_name: &str,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    let candidates = executable_candidates_for_os(binary_name, is_windows);
+    for candidate_name in &candidates {
+        let direct = version_dir.join(candidate_name);
+        if is_executable_file(&direct) {
+            return Some(direct);
+        }
+    }
+    let bin_dir = version_dir.join("bin");
+    for candidate_name in &candidates {
+        let nested = bin_dir.join(candidate_name);
+        if is_executable_file(&nested) {
+            return Some(nested);
+        }
     }
     None
 }
 
-fn parse_version_key(name: &str) -> Option<(Vec<u64>, bool)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreReleaseIdent {
+    Numeric(u64),
+    AlphaNumeric(String),
+}
+
+impl Ord for PreReleaseIdent {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            // SemVer 2.0.0 §11.4.3: numeric identifiers always have lower precedence than non-numeric.
+            (Self::Numeric(_), Self::AlphaNumeric(_)) => Ordering::Less,
+            (Self::AlphaNumeric(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::AlphaNumeric(a), Self::AlphaNumeric(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreReleaseIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedVersion {
+    core: Vec<u64>,
+    prerelease: Option<Vec<PreReleaseIdent>>,
+}
+
+impl Ord for ParsedVersion {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.core.cmp(&other.core).then_with(|| {
+            match (&self.prerelease, &other.prerelease) {
+                (None, None) => Ordering::Equal,
+                // Release version has higher precedence than pre-release.
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => a.cmp(b),
+            }
+        })
+    }
+}
+
+impl PartialOrd for ParsedVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_version_key(name: &str) -> Option<ParsedVersion> {
     let trimmed = name.strip_prefix('v').unwrap_or(name);
-    let (core, is_stable) = match trimmed.split_once('-') {
-        Some((core, _pre)) => (core, false),
-        None => (trimmed, true),
+    // SemVer 2.0.0 §10: build metadata (`+...`) is ignored when determining version precedence.
+    let without_build = match trimmed.split_once('+') {
+        Some((before, _build)) => before,
+        None => trimmed,
     };
-    let mut parts = Vec::new();
-    for seg in core.split('.') {
+    let (core_str, pre_str) = match without_build.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (without_build, None),
+    };
+
+    let mut core = Vec::new();
+    for seg in core_str.split('.') {
         if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        parts.push(seg.parse::<u64>().ok()?);
+        core.push(seg.parse::<u64>().ok()?);
     }
-    if parts.is_empty() {
+    if core.is_empty() {
         return None;
     }
-    Some((parts, is_stable))
+
+    let prerelease = match pre_str {
+        None => None,
+        Some(raw_pre) => {
+            if raw_pre.is_empty() {
+                return None;
+            }
+            let mut idents = Vec::new();
+            for seg in raw_pre.split('.') {
+                if seg.is_empty() {
+                    return None;
+                }
+                if seg.bytes().all(|b| b.is_ascii_digit()) {
+                    idents.push(PreReleaseIdent::Numeric(seg.parse::<u64>().ok()?));
+                } else {
+                    idents.push(PreReleaseIdent::AlphaNumeric(seg.to_string()));
+                }
+            }
+            Some(idents)
+        }
+    };
+
+    Some(ParsedVersion { core, prerelease })
 }
 
-fn resolve_in_mise_tool_dir(tool_dir: &Path, binary_name: &str) -> Option<PathBuf> {
+fn resolve_in_mise_tool_dir_for_os(
+    tool_dir: &Path,
+    binary_name: &str,
+    is_windows: bool,
+) -> Option<PathBuf> {
     for priority_name in ["global", "latest"] {
         let candidate_dir = tool_dir.join(priority_name);
         if candidate_dir.is_dir() {
-            if let Some(bin) = find_binary_in_version_dir(&candidate_dir, binary_name) {
+            if let Some(bin) =
+                find_binary_in_version_dir_for_os(&candidate_dir, binary_name, is_windows)
+            {
                 return Some(bin);
             }
         }
     }
 
     let entries = std::fs::read_dir(tool_dir).ok()?;
-    let mut versions: Vec<(Option<(Vec<u64>, bool)>, String, PathBuf)> = Vec::new();
+    let mut versions: Vec<(Option<ParsedVersion>, String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
@@ -360,7 +663,8 @@ fn resolve_in_mise_tool_dir(tool_dir: &Path, binary_name: &str) -> Option<PathBu
     versions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
     for (_, _, version_dir) in versions {
-        if let Some(bin) = find_binary_in_version_dir(&version_dir, binary_name) {
+        if let Some(bin) = find_binary_in_version_dir_for_os(&version_dir, binary_name, is_windows)
+        {
             return Some(bin);
         }
     }
@@ -368,8 +672,16 @@ fn resolve_in_mise_tool_dir(tool_dir: &Path, binary_name: &str) -> Option<PathBu
     None
 }
 
-fn resolve_in_mise_installs(mise_data_dir: &Path, binary_name: &str) -> Option<PathBuf> {
-    if binary_name.is_empty() || binary_name.contains('/') || binary_name.contains('\\') {
+fn resolve_in_mise_installs_for_os(
+    mise_data_dir: &Path,
+    binary_name: &str,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    if !mise_data_dir.is_absolute()
+        || binary_name.is_empty()
+        || binary_name.contains('/')
+        || binary_name.contains('\\')
+    {
         return None;
     }
     let installs_dir = mise_data_dir.join("installs");
@@ -401,7 +713,7 @@ fn resolve_in_mise_installs(mise_data_dir: &Path, binary_name: &str) -> Option<P
     matching_tools.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     for (_, _, tool_dir) in matching_tools {
-        if let Some(bin) = resolve_in_mise_tool_dir(&tool_dir, binary_name) {
+        if let Some(bin) = resolve_in_mise_tool_dir_for_os(&tool_dir, binary_name, is_windows) {
             return Some(bin);
         }
     }
@@ -409,7 +721,12 @@ fn resolve_in_mise_installs(mise_data_dir: &Path, binary_name: &str) -> Option<P
     None
 }
 
-fn resolve_executable_with_env(preferred: &Path, fallback_name: &str, env: &PathEnv) -> PathBuf {
+fn resolve_executable_with_env_for_os(
+    preferred: &Path,
+    fallback_name: &str,
+    env: &PathEnv,
+    is_windows: bool,
+) -> PathBuf {
     if preferred.is_absolute() && is_executable_file(preferred) {
         return preferred.to_path_buf();
     }
@@ -420,16 +737,29 @@ fn resolve_executable_with_env(preferred: &Path, fallback_name: &str, env: &Path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(fallback_name);
+    let candidates = executable_candidates_for_os(binary_name, is_windows);
     for dir in std::env::split_paths(&augmented_path_os_with_env(env)) {
-        let candidate = dir.join(binary_name);
-        if is_executable_file(&candidate) {
-            return candidate;
+        if !dir.is_absolute() {
+            continue;
+        }
+        for candidate_name in &candidates {
+            let candidate = dir.join(candidate_name);
+            if candidate.is_absolute() && is_executable_file(&candidate) {
+                return candidate;
+            }
         }
     }
-    if let Some(found) = resolve_in_mise_installs(&mise_data_dir_with_env(env), binary_name) {
-        return found;
+    let mise_dir = mise_data_dir_with_env(env);
+    if let Some(found) = resolve_in_mise_installs_for_os(&mise_dir, binary_name, is_windows) {
+        if found.is_absolute() {
+            return found;
+        }
     }
     preferred.to_path_buf()
+}
+
+fn resolve_executable_with_env(preferred: &Path, fallback_name: &str, env: &PathEnv) -> PathBuf {
+    resolve_executable_with_env_for_os(preferred, fallback_name, env, cfg!(windows))
 }
 
 /// Resolve an executable name or fallback path across the augmented `PATH`,
@@ -439,8 +769,12 @@ pub fn resolve_executable(preferred: &Path, fallback_name: &str) -> PathBuf {
 }
 
 /// Safe POSIX shell prefix augmenting `PATH` for non-interactive remote SSH commands.
-pub const REMOTE_PATH_EXPORT_PREFIX: &str =
-    "export PATH=\"$PATH:$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/opt/homebrew/bin:/usr/local/bin:${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}/shims:$HOME/.local/bin:$HOME/.cargo/bin\"; ";
+///
+/// Strips empty and relative components from the inherited `$PATH` (keeping only absolute
+/// entries starting with `/`) before appending trusted fallback directories, so a subsequent
+/// `cd` into a reviewed repository never searches the repository before trusted tools.
+/// Preserves positional parameters (`$1`, `$@`) and `IFS`.
+pub const REMOTE_PATH_EXPORT_PREFIX: &str = "_pt_in=\"${PATH:+$PATH:}$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/opt/homebrew/bin:/usr/local/bin:${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}/shims:$HOME/.local/bin:$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin\"; _pt_out=\"\"; while [ -n \"$_pt_in\" ]; do _pt_d=\"${_pt_in%%:*}\"; case \"$_pt_d\" in /*) _pt_out=\"${_pt_out:+$_pt_out:}$_pt_d\" ;; esac; case \"$_pt_in\" in *:*) _pt_in=\"${_pt_in#*:}\" ;; *) _pt_in=\"\" ;; esac; done; export PATH=\"$_pt_out\"; unset _pt_in _pt_out _pt_d; ";
 
 #[cfg(test)]
 mod tests {
@@ -520,6 +854,112 @@ mod tests {
     }
 
     #[test]
+    fn augmented_path_and_resolve_executable_strip_relative_and_empty_entries() {
+        let root = temp_test_dir("strip-relative-path");
+        let home = root.join("home");
+        let trusted_bin = root.join("trusted-bin");
+        let trusted_jj = trusted_bin.join("jj");
+        write_file_with_mode(&trusted_jj, true);
+
+        let raw_path = std::env::join_paths([
+            PathBuf::from(""),
+            PathBuf::from("."),
+            PathBuf::from("bin"),
+            PathBuf::from("./tools"),
+            trusted_bin.clone(),
+        ])
+        .expect("join paths");
+
+        let env = PathEnv {
+            path: Some(raw_path),
+            login_shell_path: vec![
+                PathBuf::from("."),
+                PathBuf::from("rel/bin"),
+                PathBuf::from("/opt/absolute/bin"),
+            ],
+            home: PathBuf::from("."), // relative HOME must not leak relative fallback dirs
+            xdg_data_home: Some(OsString::from("relative-xdg")),
+            mise_data_dir: Some(OsString::from("relative-mise")),
+        };
+
+        let dirs: Vec<PathBuf> =
+            std::env::split_paths(&augmented_path_os_with_env(&env)).collect();
+        assert!(
+            dirs.iter().all(|d| d.is_absolute()),
+            "augmented PATH must contain only absolute directories, got: {dirs:?}"
+        );
+        assert!(dirs.contains(&trusted_bin));
+        assert!(dirs.contains(&PathBuf::from("/opt/absolute/bin")));
+        assert!(!dirs.contains(&PathBuf::from(".")));
+        assert!(!dirs.contains(&PathBuf::from("bin")));
+
+        let resolved = resolve_executable_with_env(Path::new("jj"), "jj", &env);
+        assert!(resolved.is_absolute());
+        assert_eq!(resolved, trusted_jj);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = home;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_path_export_prefix_strips_empty_and_relative_entries_in_posix_sh() {
+        use std::process::Command;
+
+        for (label, input_path) in [
+            ("empty", ""),
+            ("leading_colon", ":/usr/bin"),
+            ("trailing_colon", "/usr/bin:"),
+            ("double_colon", "/usr/bin::/bin"),
+            ("relative_entries", ".:bin:./tools:/opt/custom/bin"),
+        ] {
+            let script = format!("{REMOTE_PATH_EXPORT_PREFIX}printf '%s|%s' \"$PATH\" \"$1\"");
+            let out = Command::new("/bin/sh")
+                .args(["-c", &script, "pt-test", "arg1-preserved"])
+                .env("PATH", input_path)
+                .env("HOME", "/tmp/pt-remote-home")
+                .env_remove("MISE_DATA_DIR")
+                .env_remove("XDG_DATA_HOME")
+                .output()
+                .expect("run /bin/sh");
+            assert!(
+                out.status.success(),
+                "case {label} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+            let (resulting_path, preserved_arg) =
+                stdout.split_once('|').expect("output delimiter");
+            assert_eq!(
+                preserved_arg, "arg1-preserved",
+                "case {label}: positional args must be preserved"
+            );
+            assert!(
+                !resulting_path.is_empty(),
+                "case {label}: resulting PATH must not be empty"
+            );
+            for segment in resulting_path.split(':') {
+                assert!(
+                    segment.starts_with('/'),
+                    "case {label}: found empty or relative PATH entry {segment:?} in {resulting_path:?}"
+                );
+            }
+            assert!(
+                resulting_path
+                    .split(':')
+                    .any(|s| s == "/tmp/pt-remote-home/.local/share/mise/shims"),
+                "case {label}: missing mise shims fallback in {resulting_path:?}"
+            );
+            if label == "relative_entries" {
+                assert!(
+                    resulting_path.split(':').any(|s| s == "/opt/custom/bin"),
+                    "case {label}: absolute entry should be preserved in {resulting_path:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn resolve_executable_finds_mise_shim_under_minimal_path() {
         let root = temp_test_dir("mise-shim");
         let home = root.join("home");
@@ -540,16 +980,36 @@ mod tests {
     }
 
     #[test]
+    fn parse_version_key_follows_semver_precedence() {
+        let rc9 = parse_version_key("1.0.0-rc.9").expect("parse rc.9");
+        let rc10 = parse_version_key("1.0.0-rc.10").expect("parse rc.10");
+        let release_1 = parse_version_key("1.0.0").expect("parse 1.0.0");
+        let build_2 = parse_version_key("2.0.0+build.123").expect("parse 2.0.0+build");
+        let pre_alpha = parse_version_key("1.0.0-1").expect("parse numeric pre");
+        let pre_beta = parse_version_key("1.0.0-alpha").expect("parse alpha pre");
+
+        assert!(rc10 > rc9, "1.0.0-rc.10 must sort above 1.0.0-rc.9");
+        assert!(release_1 > rc10, "1.0.0 must sort above 1.0.0-rc.10");
+        assert!(build_2 > release_1, "2.0.0+build must sort above 1.0.0");
+        assert!(
+            pre_beta > pre_alpha,
+            "non-numeric prerelease must sort above numeric prerelease"
+        );
+        assert!(parse_version_key("1.0.0-").is_none());
+        assert!(parse_version_key("not-a-version").is_none());
+    }
+
+    #[test]
     fn resolve_executable_falls_back_to_mise_installs_and_picks_highest_semver() {
         let root = temp_test_dir("mise-installs-semver");
         let home = root.join("home");
         let tool_dir = home.join(".local/share/mise/installs/http-polytoken");
         let v_old = tool_dir.join("0.10.5/polytoken");
-        let v_new = tool_dir.join("0.10.6/polytoken");
-        let v_rc = tool_dir.join("0.10.6-rc.1/polytoken");
+        let v_rc9 = tool_dir.join("1.0.0-rc.9/polytoken");
+        let v_rc10 = tool_dir.join("1.0.0-rc.10/polytoken");
         write_file_with_mode(&v_old, true);
-        write_file_with_mode(&v_new, true);
-        write_file_with_mode(&v_rc, true);
+        write_file_with_mode(&v_rc9, true);
+        write_file_with_mode(&v_rc10, true);
         // Dot-file metadata like mise's `.mise.backend.toml` should be ignored.
         std::fs::write(tool_dir.join(".mise.backend.toml"), "backend = 'http'\n")
             .expect("write backend metadata");
@@ -561,8 +1021,27 @@ mod tests {
             xdg_data_home: None,
             mise_data_dir: None,
         };
-        let resolved = resolve_executable_with_env(Path::new("polytoken"), "polytoken", &env);
-        assert_eq!(resolved, v_new);
+        // 1.0.0-rc.10 beats 1.0.0-rc.9 and 0.10.5.
+        assert_eq!(
+            resolve_executable_with_env(Path::new("polytoken"), "polytoken", &env),
+            v_rc10
+        );
+
+        // 1.0.0 release beats 1.0.0-rc.10.
+        let v_release = tool_dir.join("1.0.0/polytoken");
+        write_file_with_mode(&v_release, true);
+        assert_eq!(
+            resolve_executable_with_env(Path::new("polytoken"), "polytoken", &env),
+            v_release
+        );
+
+        // 2.0.0+build beats 1.0.0.
+        let v_build = tool_dir.join("2.0.0+build/polytoken");
+        write_file_with_mode(&v_build, true);
+        assert_eq!(
+            resolve_executable_with_env(Path::new("polytoken"), "polytoken", &env),
+            v_build
+        );
 
         // `latest` symlink/dir takes priority over raw version ordering.
         let v_latest = tool_dir.join("latest/polytoken");
@@ -601,6 +1080,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn windows_executable_candidates_and_mise_resolution() {
+        assert_eq!(
+            executable_candidates_for_os("polytoken", false),
+            vec!["polytoken"]
+        );
+        assert_eq!(
+            executable_candidates_for_os("polytoken", true),
+            vec!["polytoken", "polytoken.exe", "polytoken.cmd", "polytoken.bat"]
+        );
+        assert_eq!(
+            executable_candidates_for_os("polytoken.exe", true),
+            vec!["polytoken.exe"]
+        );
+
+        let root = temp_test_dir("win-mise-exe");
+        let mise_dir = root.join("mise");
+        let exe_path = mise_dir.join("installs/http-polytoken/0.11.0/bin/polytoken.exe");
+        write_file_with_mode(&exe_path, true);
+
+        let env = PathEnv {
+            path: Some(OsString::from("/usr/bin:/bin")),
+            login_shell_path: Vec::new(),
+            home: root.join("home"),
+            xdg_data_home: None,
+            mise_data_dir: Some(mise_dir.as_os_str().to_os_string()),
+        };
+
+        let resolved =
+            resolve_executable_with_env_for_os(Path::new("polytoken"), "polytoken", &env, true);
+        assert_eq!(resolved, exe_path);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn resolve_executable_skips_non_executable_files() {
@@ -609,7 +1123,8 @@ mod tests {
         let non_exec_shim = home.join(".local/share/mise/shims/polytoken");
         write_file_with_mode(&non_exec_shim, false);
 
-        let non_exec_install = home.join(".local/share/mise/installs/http-polytoken/0.11.0/polytoken");
+        let non_exec_install =
+            home.join(".local/share/mise/installs/http-polytoken/0.11.0/polytoken");
         write_file_with_mode(&non_exec_install, false);
 
         let exec_install = home.join(".local/share/mise/installs/http-polytoken/0.10.6/polytoken");
@@ -661,16 +1176,88 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn probe_login_shell_path_ignores_banner_noise_and_handles_fish_and_timeout() {
+    fn shell_probe_invocation_dispatches_by_shell_and_skips_unknown() {
+        let zsh = build_login_shell_path_probe_invocation(Path::new("/bin/zsh")).unwrap();
+        assert_eq!(&zsh.args[..3], &["-l", "-i", "-c"]);
+        assert!(zsh.args[3].contains("\"$PATH\""));
+
+        let bash = build_login_shell_path_probe_invocation(Path::new("/usr/bin/bash")).unwrap();
+        assert_eq!(&bash.args[..3], &["-l", "-i", "-c"]);
+        assert!(bash.args[3].contains("\"$PATH\""));
+
+        let dash = build_login_shell_path_probe_invocation(Path::new("/bin/dash")).unwrap();
+        assert_eq!(&dash.args[..2], &["-l", "-c"]);
+        assert!(dash.args[2].contains("\"$PATH\""));
+
+        let fish = build_login_shell_path_probe_invocation(Path::new("/opt/homebrew/bin/fish"))
+            .unwrap();
+        assert_eq!(&fish.args[..3], &["-l", "-i", "-c"]);
+        assert!(fish.args[3].contains("string join : $PATH"));
+
+        let nu = build_login_shell_path_probe_invocation(Path::new("/usr/local/bin/nu")).unwrap();
+        assert_eq!(&nu.args[..2], &["-l", "-c"]);
+        assert!(nu.args[2].contains("$env.PATH | str join (char esep)"));
+
+        for csh_path in ["/bin/csh", "/bin/tcsh"] {
+            let csh = build_login_shell_path_probe_invocation(Path::new(csh_path)).unwrap();
+            assert_eq!(csh.args[0], "-c");
+            assert!(!csh.args.iter().any(|a| a == "-l"));
+            assert!(csh.args[1].contains("~/.login"));
+            assert!(csh.args[1].contains("\"$PATH\""));
+        }
+
+        assert!(build_login_shell_path_probe_invocation(Path::new("/usr/bin/elvish")).is_none());
+        assert!(build_login_shell_path_probe_invocation(Path::new("/usr/bin/nologin")).is_none());
+        assert!(build_login_shell_path_probe_invocation(Path::new("")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_shell_path_cache_retries_after_transient_failure_cooldown() {
+        let mut cache = LoginShellPathCache::new();
+        let t0 = Instant::now();
+        let cooldown = Duration::from_secs(30);
+
+        let first = cache.get_or_probe(t0, cooldown, || ProbeOutcome::TransientFailure);
+        assert!(first.is_empty());
+
+        // Within cooldown: does not re-probe.
+        let mut called = false;
+        let second = cache.get_or_probe(t0 + Duration::from_secs(5), cooldown, || {
+            called = true;
+            ProbeOutcome::Resolved(vec![PathBuf::from("/opt/bin")])
+        });
+        assert!(!called);
+        assert!(second.is_empty());
+
+        // After cooldown: retries and caches the resolved result.
+        let third = cache.get_or_probe(t0 + Duration::from_secs(31), cooldown, || {
+            ProbeOutcome::Resolved(vec![PathBuf::from("/opt/bin")])
+        });
+        assert_eq!(third, vec![PathBuf::from("/opt/bin")]);
+
+        // Subsequent calls return cached result without re-probing.
+        let mut called_again = false;
+        let fourth = cache.get_or_probe(t0 + Duration::from_secs(100), cooldown, || {
+            called_again = true;
+            ProbeOutcome::TransientFailure
+        });
+        assert!(!called_again);
+        assert_eq!(fourth, vec![PathBuf::from("/opt/bin")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_login_shell_path_ignores_banner_noise_handles_fish_bg_jobs_and_timeout() {
         use std::os::unix::fs::PermissionsExt;
 
         let root = temp_test_dir("login-shell-probe");
 
-        // 1. POSIX shell with noisy rc banner before and after the sentinels.
+        // 1. POSIX shell with noisy rc banner before and after the sentinels, plus a relative entry.
         let fake_zsh = root.join("zsh");
         std::fs::write(
             &fake_zsh,
-            "#!/bin/sh\necho 'Welcome to noisy zshrc!'\nprintf '\\n__PT_PATH_START__/opt/custom/bin:/Users/test/.local/share/mise/installs/http-polytoken/0.10.6__PT_PATH_END__\\n'\necho 'trailing rc noise'\n",
+            "#!/bin/sh\necho 'Welcome to noisy zshrc!'\nprintf '\\n__PT_PATH_START__.:rel/bin:/opt/custom/bin:/Users/test/.local/share/mise/installs/http-polytoken/0.10.6__PT_PATH_END__\\n'\necho 'trailing rc noise'\n",
         )
         .expect("write fake zsh");
         std::fs::set_permissions(&fake_zsh, std::fs::Permissions::from_mode(0o755))
@@ -679,10 +1266,10 @@ mod tests {
         let probed = probe_login_shell_path_with(&fake_zsh, Duration::from_secs(2));
         assert_eq!(
             probed,
-            vec![
+            ProbeOutcome::Resolved(vec![
                 PathBuf::from("/opt/custom/bin"),
                 PathBuf::from("/Users/test/.local/share/mise/installs/http-polytoken/0.10.6"),
-            ]
+            ])
         );
 
         // 2. Fish shell: verifies probe passes `string join : $PATH` and parses colon-joined output.
@@ -698,19 +1285,66 @@ mod tests {
         let fish_probed = probe_login_shell_path_with(&fake_fish, Duration::from_secs(2));
         assert_eq!(
             fish_probed,
-            vec![PathBuf::from("/fish/bin"), PathBuf::from("/fish/mise/bin")]
+            ProbeOutcome::Resolved(vec![
+                PathBuf::from("/fish/bin"),
+                PathBuf::from("/fish/mise/bin"),
+            ])
         );
 
-        // 3. Hanging shell is killed promptly on timeout and returns empty.
-        let slow_shell = root.join("slow-sh");
+        // 3. Background job inheriting stdout must NOT cause a timeout or survive cleanup.
+        let bg_pid_file = root.join("bg.pid");
+        let fake_bg_bash = root.join("bash");
+        std::fs::write(
+            &fake_bg_bash,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nprintf '\\n__PT_PATH_START__/bg/ok/bin__PT_PATH_END__\\n'\nexit 0\n",
+                bg_pid_file.display()
+            ),
+        )
+        .expect("write fake bg bash");
+        std::fs::set_permissions(&fake_bg_bash, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake bg bash");
+
+        let started_bg = Instant::now();
+        let bg_probed = probe_login_shell_path_with(&fake_bg_bash, Duration::from_secs(3));
+        let bg_elapsed = started_bg.elapsed();
+        assert_eq!(
+            bg_probed,
+            ProbeOutcome::Resolved(vec![PathBuf::from("/bg/ok/bin")])
+        );
+        assert!(
+            bg_elapsed < Duration::from_secs(2),
+            "background-job probe should return promptly upon end marker, took: {bg_elapsed:?}"
+        );
+        if let Ok(raw_pid) = std::fs::read_to_string(&bg_pid_file) {
+            if let Ok(bg_pid) = raw_pid.trim().parse::<libc::pid_t>() {
+                // Give the kernel a brief moment to complete SIGKILL teardown.
+                let kill_deadline = Instant::now() + Duration::from_secs(1);
+                while Instant::now() < kill_deadline {
+                    let rc = unsafe { libc::kill(bg_pid, 0) };
+                    if rc != 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let alive = unsafe { libc::kill(bg_pid, 0) } == 0;
+                assert!(
+                    !alive,
+                    "background descendant pid {bg_pid} should have been terminated with process group"
+                );
+            }
+        }
+
+        // 4. Hanging shell is killed promptly on timeout and returns TransientFailure.
+        let slow_shell = root.join("sh");
         std::fs::write(&slow_shell, "#!/bin/sh\nsleep 30\n").expect("write slow shell");
         std::fs::set_permissions(&slow_shell, std::fs::Permissions::from_mode(0o755))
             .expect("chmod slow shell");
 
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let timed_out = probe_login_shell_path_with(&slow_shell, Duration::from_millis(150));
         let elapsed = started.elapsed();
-        assert!(timed_out.is_empty());
+        assert_eq!(timed_out, ProbeOutcome::TransientFailure);
         assert!(
             elapsed < Duration::from_secs(2),
             "timeout probe took too long: {elapsed:?}"

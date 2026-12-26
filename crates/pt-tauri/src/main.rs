@@ -1239,6 +1239,7 @@ fn main() {
     if let Some(code) = pt_core::maybe_run_env_probe_cli() {
         std::process::exit(code);
     }
+    pt_core::enable_login_shell_path_probe();
     let is_quitting = Arc::new(AtomicBool::new(false));
     let is_quitting_for_setup = Arc::clone(&is_quitting);
     let relaunch_bundle_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));

@@ -174,6 +174,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(code) = pt_core::maybe_run_env_probe_cli() {
         std::process::exit(code);
     }
+    pt_core::enable_login_shell_path_probe();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

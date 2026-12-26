@@ -10,7 +10,7 @@ use pt_bridge::{
 use pt_fleet::{
     build_remote_jj_command, get_vcs_diff, vcs_file_lines, resolve_local_jj_workspace,
     resolve_remote_jj_workspace, FleetManager, LocalHostProvider, MockRemoteSession,
-    MockSshRunner, SshHostProvider, DEFAULT_POLYTOKEN_BIN, MAX_VCS_FILE_LINES_PER_REQUEST,
+    MockSshRunner, SshHostProvider, MAX_VCS_FILE_LINES_PER_REQUEST,
 };
 use pt_sim::{ScriptedInterrogative, ScriptedTurn, SimConfig, SimDaemon};
 use serde_json::json;
@@ -1865,6 +1865,16 @@ fn write_credential(base: &Path, token: &str) -> PathBuf {
 
 #[tokio::test]
 async fn real_polytoken_daemon_endpoints_and_verified_terminate_via_fleet() {
+    let Some(polytoken_bin) = std::env::var_os("POLYTOKEN_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    else {
+        eprintln!(
+            "skipping real_polytoken_daemon_endpoints_and_verified_terminate_via_fleet: \
+             set POLYTOKEN_BIN to an explicit polytoken binary to run this live daemon test"
+        );
+        return;
+    };
     let temp = TempDir::new("real-daemon");
     let base = temp.path();
     let data_dir = base.join("data");
@@ -1900,22 +1910,7 @@ async fn real_polytoken_daemon_endpoints_and_verified_terminate_via_fleet() {
     )
     .expect("write config");
 
-    let host_mise_data_dir = std::env::var_os("MISE_DATA_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("XDG_DATA_HOME")
-                .filter(|v| !v.is_empty())
-                .map(|v| PathBuf::from(v).join("mise"))
-        })
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/mise")));
-    let mut command = tokio::process::Command::new(pt_fleet::resolve_executable(
-        Path::new(DEFAULT_POLYTOKEN_BIN),
-        "polytoken",
-    ));
-    if let Some(mise_dir) = host_mise_data_dir {
-        command.env("MISE_DATA_DIR", mise_dir);
-    }
+    let mut command = tokio::process::Command::new(&polytoken_bin);
     command
         .args([
             "daemon",
@@ -1934,6 +1929,7 @@ async fn real_polytoken_daemon_endpoints_and_verified_terminate_via_fleet() {
             "--credential-file",
             credential_path.to_str().expect("credential path"),
         ])
+        .env_remove("MISE_DATA_DIR")
         .env("POLYTOKEN_DATA_PATH", &data_dir)
         .env("XDG_DATA_HOME", &xdg_data)
         .env("XDG_CONFIG_HOME", &xdg_config)

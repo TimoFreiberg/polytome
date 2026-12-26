@@ -23,8 +23,8 @@ pub use config_root::{
     ResolvedPolytokenConfig,
 };
 pub use env::{
-    apply_augmented_path, augmented_path_os, expand_tilde_local, home_dir, resolve_executable,
-    REMOTE_PATH_EXPORT_PREFIX,
+    apply_augmented_path, augmented_path_os, enable_login_shell_path_probe, expand_tilde_local,
+    home_dir, resolve_executable, REMOTE_PATH_EXPORT_PREFIX,
 };
 pub use error::FleetError;
 pub use fleet::FleetManager;

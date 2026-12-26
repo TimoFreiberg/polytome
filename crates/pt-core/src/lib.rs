@@ -19,4 +19,6 @@ pub use pt_bridge::{
     AppMode, BridgeEvent, ConfigWatcherStatus, RpcError, StreamFrame, UpdateStateSnapshot,
     UpdateStatus,
 };
-pub use pt_fleet::{maybe_run_env_probe_cli, resolve_polytoken_config_root};
+pub use pt_fleet::{
+    enable_login_shell_path_probe, maybe_run_env_probe_cli, resolve_polytoken_config_root,
+};

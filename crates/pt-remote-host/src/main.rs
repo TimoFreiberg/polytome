@@ -1850,6 +1850,7 @@ fn main() -> Result<()> {
     if let Some(code) = pt_core::maybe_run_env_probe_cli() {
         std::process::exit(code);
     }
+    pt_core::enable_login_shell_path_probe();
     let cli = Cli::parse();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
