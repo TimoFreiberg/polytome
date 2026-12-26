@@ -893,3 +893,412 @@ async fn update_triggered_shutdown_exits_after_drain_deadline_with_inflight_http
 
     req_task.abort();
 }
+
+fn serve_inspection_from_routes(routes: &[(u16, &str, Vec<(&str, String)>)]) -> tailscale::ServeInspection {
+    let mut tcp = serde_json::Map::new();
+    let mut web = serde_json::Map::new();
+    for (port, dns, handlers) in routes {
+        tcp.insert(port.to_string(), json!({"HTTPS": true}));
+        let mut hmap = serde_json::Map::new();
+        for (mount, proxy) in handlers {
+            hmap.insert((*mount).to_string(), json!({"Proxy": proxy}));
+        }
+        web.insert(format!("{dns}:{port}"), json!({"Handlers": hmap}));
+    }
+    let raw = json!({"TCP": tcp, "Web": web}).to_string();
+    tailscale::parse_serve_status_json(&raw).unwrap()
+}
+
+fn sample_host_config(port: u16, artifact_port: u16, routes: Vec<config::ManagedRoute>) -> config::HostConfig {
+    config::HostConfig {
+        public_origin: format!("https://{HOST}:8443"),
+        artifact_origin: format!("https://{HOST}:8444"),
+        allow_tailscale_user: USER.into(),
+        port,
+        artifact_port,
+        https_port: Some(8443),
+        artifact_https_port: Some(8444),
+        managed_routes: routes,
+        serve_managed: None,
+        dist: None,
+        helper_dir: None,
+    }
+}
+
+#[test]
+fn preflight_departing_routes_rejects_shared_port_before_disabling_any() {
+    let r1 = config::ManagedRoute {
+        dns_name: HOST.into(),
+        https_port: 8443,
+        local_port: 8787,
+    };
+    let r2 = config::ManagedRoute {
+        dns_name: HOST.into(),
+        https_port: 8444,
+        local_port: 8788,
+    };
+    let insp = serve_inspection_from_routes(&[
+        (8443, HOST, vec![("/", "http://127.0.0.1:8787".into())]),
+        (
+            8444,
+            HOST,
+            vec![
+                ("/", "http://127.0.0.1:8788".into()),
+                ("/other", "http://127.0.0.1:9999".into()),
+            ],
+        ),
+    ]);
+    let err = preflight_departing_routes(&[r1, r2], || Ok(insp.clone())).unwrap_err();
+    assert!(err.to_string().contains("8444"));
+}
+
+#[tokio::test]
+async fn mid_removal_failure_restores_prev_config_and_republishes_removed_route() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = config::ensure_validated_private_dir(&tmp.path().join("remote"), None).unwrap();
+
+    let r1 = config::ManagedRoute {
+        dns_name: HOST.into(),
+        https_port: 8443,
+        local_port: 8787,
+    };
+    let r2 = config::ManagedRoute {
+        dns_name: HOST.into(),
+        https_port: 8444,
+        local_port: 8788,
+    };
+    let prev_cfg = sample_host_config(8787, 8788, vec![r1.clone(), r2.clone()]);
+    config::save_config(&state_dir, &prev_cfg).unwrap();
+    let mut new_cfg = sample_host_config(9787, 9788, vec![r1.clone(), r2.clone()]);
+
+    // Simulated live Serve state: both 8443 and 8444 are live.
+    let live = std::cell::RefCell::new(vec![
+        (8443u16, 8787u16),
+        (8444u16, 8788u16),
+    ]);
+    let snapshot = || {
+        let entries: Vec<(u16, &str, Vec<(&str, String)>)> = live
+            .borrow()
+            .iter()
+            .map(|&(hp, lp)| (hp, HOST, vec![("/", format!("http://127.0.0.1:{lp}"))]))
+            .collect();
+        Ok(serve_inspection_from_routes(&entries))
+    };
+
+    let mut inspect_for_remove = || snapshot();
+    let mut disable = |https_port: u16| -> Result<()> {
+        if https_port == 8444 {
+            bail!("simulated tailscale serve off failure on 8444");
+        }
+        live.borrow_mut().retain(|&(hp, _)| hp != https_port);
+        Ok(())
+    };
+
+    let (err, removed) = remove_departing_routes(
+        &[r1.clone(), r2.clone()],
+        &mut new_cfg,
+        &mut inspect_for_remove,
+        &mut disable,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("8444"));
+    assert_eq!(removed, vec![r1.clone()]);
+    // Route 1 was disabled in live state before route 2 failed.
+    assert_eq!(*live.borrow(), vec![(8444, 8788)]);
+
+    // Rollback must restore immutable prev_cfg and republish route 1.
+    let mut inspect_for_rb = || snapshot();
+    let mut configure = |https_port: u16, local_port: u16| -> Result<()> {
+        live.borrow_mut().push((https_port, local_port));
+        Ok(())
+    };
+    rollback_config_service_and_routes(
+        &state_dir,
+        Some(&prev_cfg),
+        None,
+        &removed,
+        |_, _| panic!("service was not modified before mid-removal failure"),
+        |_, _| async { Ok(()) },
+        &mut inspect_for_rb,
+        &mut configure,
+    )
+    .await
+    .unwrap();
+
+    // Immutable prev_cfg is still intact on disk with both managed routes.
+    assert_eq!(config::load_config(&state_dir).unwrap().unwrap(), prev_cfg);
+    // Both old Serve routes are live again.
+    let mut final_live = live.borrow().clone();
+    final_live.sort();
+    assert_eq!(final_live, vec![(8443, 8787), (8444, 8788)]);
+}
+
+#[tokio::test]
+async fn failed_readiness_rollback_restores_config_service_listeners_then_routes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = config::ensure_validated_private_dir(&tmp.path().join("remote"), None).unwrap();
+
+    let r1 = config::ManagedRoute {
+        dns_name: HOST.into(),
+        https_port: 8443,
+        local_port: 8787,
+    };
+    let r2 = config::ManagedRoute {
+        dns_name: HOST.into(),
+        https_port: 8444,
+        local_port: 8788,
+    };
+    let prev_cfg = sample_host_config(8787, 8788, vec![r1.clone(), r2.clone()]);
+    let new_cfg = sample_host_config(9787, 9788, vec![]);
+    // Simulate setup having already written new_cfg and disabled both departing routes.
+    config::save_config(&state_dir, &new_cfg).unwrap();
+
+    let installed = service::InstalledService {
+        path: tmp.path().join("test.plist"),
+        previous_unit: Some("prev-unit".into()),
+        previous_was_running: true,
+        previous_was_enabled: true,
+    };
+
+    let events = std::cell::RefCell::new(Vec::<String>::new());
+    let live = std::cell::RefCell::new(Vec::<(u16, u16)>::new());
+
+    let mut inspect = || {
+        let entries: Vec<(u16, &str, Vec<(&str, String)>)> = live
+            .borrow()
+            .iter()
+            .map(|&(hp, lp)| (hp, HOST, vec![("/", format!("http://127.0.0.1:{lp}"))]))
+            .collect();
+        Ok(serve_inspection_from_routes(&entries))
+    };
+    let mut configure = |https_port: u16, local_port: u16| -> Result<()> {
+        events
+            .borrow_mut()
+            .push(format!("republish:{https_port}->{local_port}"));
+        live.borrow_mut().push((https_port, local_port));
+        Ok(())
+    };
+
+    rollback_config_service_and_routes(
+        &state_dir,
+        Some(&prev_cfg),
+        Some(&installed),
+        &[r1.clone(), r2.clone()],
+        |_inst, dir| {
+            // Config MUST already be restored before service is restarted.
+            assert_eq!(config::load_config(dir).unwrap().unwrap(), prev_cfg);
+            events.borrow_mut().push("restore_service".into());
+            Ok(())
+        },
+        |_dir, cfg| {
+            let expected_ports = (cfg.port, cfg.artifact_port);
+            events
+                .borrow_mut()
+                .push(format!("wait_ready:{}/{}", expected_ports.0, expected_ports.1));
+            async { Ok(()) }
+        },
+        &mut inspect,
+        &mut configure,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(config::load_config(&state_dir).unwrap().unwrap(), prev_cfg);
+    assert_eq!(
+        *events.borrow(),
+        vec![
+            "restore_service",
+            "wait_ready:8787/8788",
+            "republish:8443->8787",
+            "republish:8444->8788",
+        ]
+    );
+    assert_eq!(*live.borrow(), vec![(8443, 8787), (8444, 8788)]);
+}
+
+#[tokio::test]
+async fn rollback_reports_incomplete_recovery_when_listeners_unhealthy_or_port_taken() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = config::ensure_validated_private_dir(&tmp.path().join("remote"), None).unwrap();
+
+    let r1 = config::ManagedRoute {
+        dns_name: HOST.into(),
+        https_port: 8443,
+        local_port: 8787,
+    };
+    let r2 = config::ManagedRoute {
+        dns_name: HOST.into(),
+        https_port: 8444,
+        local_port: 8788,
+    };
+    let prev_cfg = sample_host_config(8787, 8788, vec![r1.clone(), r2.clone()]);
+    let installed = service::InstalledService {
+        path: tmp.path().join("test.plist"),
+        previous_unit: Some("prev-unit".into()),
+        previous_was_running: true,
+        previous_was_enabled: true,
+    };
+
+    // Case 1: previous listeners fail to become healthy -> MUST NOT republish routes.
+    let mut republish_called = false;
+    let mut inspect_unused = || Ok(tailscale::ServeInspection::default());
+    let mut configure_unused = |_, _| {
+        republish_called = true;
+        Ok(())
+    };
+    let err = rollback_config_service_and_routes(
+        &state_dir,
+        Some(&prev_cfg),
+        Some(&installed),
+        &[r1.clone(), r2.clone()],
+        |_, _| Ok(()),
+        |_, _| async { bail!("listener timed out") },
+        &mut inspect_unused,
+        &mut configure_unused,
+    )
+    .await
+    .unwrap_err();
+    assert!(!republish_called);
+    assert!(err.to_string().contains("incomplete rollback recovery"));
+    assert!(err.to_string().contains("8443"));
+
+    // Case 2: listeners are healthy, but port 8443 was taken by a foreign service ->
+    // 8443 is not clobbered, 8444 IS still republished, and incomplete recovery is reported.
+    let mut republished = Vec::new();
+    let mut inspect_foreign = || {
+        Ok(serve_inspection_from_routes(&[(
+            8443,
+            HOST,
+            vec![("/", "http://127.0.0.1:5555".into())],
+        )]))
+    };
+    let mut configure_partial = |hp: u16, lp: u16| {
+        republished.push((hp, lp));
+        Ok(())
+    };
+    let err2 = rollback_config_service_and_routes(
+        &state_dir,
+        Some(&prev_cfg),
+        Some(&installed),
+        &[r1, r2],
+        |_, _| Ok(()),
+        |_, _| async { Ok(()) },
+        &mut inspect_foreign,
+        &mut configure_partial,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(republished, vec![(8444, 8788)]);
+    assert!(err2.to_string().contains("incomplete rollback recovery"));
+    assert!(err2.to_string().contains("8443"));
+}
+
+#[tokio::test]
+async fn run_uninstall_handles_missing_state_dir_and_checks_service_ownership() {
+    let tmp = tempfile::tempdir().unwrap();
+    let canon_tmp = fs::canonicalize(tmp.path()).unwrap();
+    let missing_state_raw = tmp.path().join("deleted-remote-state");
+    let missing_state_canon = canon_tmp.join("deleted-remote-state");
+    assert!(!missing_state_raw.exists());
+
+    let plist_path = tmp.path().join("dev.polytome.remote-host.plist");
+    let matching_plist = service::render_launchd_plist(
+        Path::new("/usr/bin/pt-remote-host"),
+        &missing_state_canon,
+        "/usr/bin",
+        "/Users/alice",
+    )
+    .unwrap();
+
+    // 1. Missing state dir + matching installed service unit -> unloads and removes plist.
+    fs::write(&plist_path, &matching_plist).unwrap();
+    let booted = std::cell::Cell::new(false);
+    run_uninstall_with(
+        missing_state_raw.clone(),
+        false,
+        |_| panic!("verify_owned is only used when state_dir exists"),
+        |expected| {
+            service::uninstall_launchd_with(
+                &plist_path,
+                expected,
+                "gui/501/dev.polytome.remote-host",
+                |_| service::LaunchdState::Loaded { pid: Some(1234) },
+                |_| {
+                    booted.set(true);
+                    Ok(())
+                },
+            )
+        },
+    )
+    .await
+    .unwrap();
+    assert!(booted.get());
+    assert!(!plist_path.exists());
+
+    // 2. Missing state dir + no installed service unit -> exits cleanly.
+    run_uninstall_with(
+        missing_state_raw.clone(),
+        false,
+        |_| Ok(()),
+        |expected| {
+            service::uninstall_launchd_with(
+                &plist_path,
+                expected,
+                "gui/501/dev.polytome.remote-host",
+                |_| service::LaunchdState::NotLoaded,
+                |_| Ok(()),
+            )
+        },
+    )
+    .await
+    .unwrap();
+
+    // 3. Missing state dir + service unit owned by a DIFFERENT state dir -> returns error and preserves plist.
+    let other_plist = service::render_launchd_plist(
+        Path::new("/usr/bin/pt-remote-host"),
+        &canon_tmp.join("other-state"),
+        "/usr/bin",
+        "/Users/alice",
+    )
+    .unwrap();
+    fs::write(&plist_path, &other_plist).unwrap();
+    let err = run_uninstall_with(
+        missing_state_raw.clone(),
+        false,
+        |_| Ok(()),
+        |expected| {
+            service::uninstall_launchd_with(
+                &plist_path,
+                expected,
+                "gui/501/dev.polytome.remote-host",
+                |_| service::LaunchdState::NotLoaded,
+                |_| Ok(()),
+            )
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("different --state-dir"));
+    assert!(plist_path.exists());
+
+    // 4. Missing state dir + matching unit + Indeterminate launchd query -> returns error and preserves plist.
+    fs::write(&plist_path, &matching_plist).unwrap();
+    let err2 = run_uninstall_with(
+        missing_state_raw,
+        false,
+        |_| Ok(()),
+        |expected| {
+            service::uninstall_launchd_with(
+                &plist_path,
+                expected,
+                "gui/501/dev.polytome.remote-host",
+                |_| service::LaunchdState::Indeterminate("launchctl error".into()),
+                |_| Ok(()),
+            )
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err2.to_string().contains("Preserving"));
+    assert!(plist_path.exists());
+}

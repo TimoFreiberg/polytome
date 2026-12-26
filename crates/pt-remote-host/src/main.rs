@@ -804,31 +804,26 @@ fn restore_previous_config(state_dir: &Path, prev: Option<&config::HostConfig>) 
     Ok(())
 }
 
-fn rollback_config_and_service(
-    state_dir: &Path,
-    prev_cfg: Option<&config::HostConfig>,
-    installed: Option<&service::InstalledService>,
-) -> Result<()> {
-    // Always restore config BEFORE touching the previous service unit; do NOT restart
-    // the previous service if restoring its config failed.
-    restore_previous_config(state_dir, prev_cfg)
-        .context("failed to restore previous config.json; skipping service restart")?;
-    if let Some(inst) = installed {
-        service::restore_or_remove(inst, state_dir)
-            .context("failed to restore previous service state")?;
-    }
-    Ok(())
-}
-
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RouteRemoval {
-    /// Port was exclusively owned and disabled, or was already absent/replaced.
-    Cleared,
+    /// Port was exclusively owned and disabled just now.
+    Disabled,
+    /// Port was already free or no longer proxied our target.
+    AlreadyAbsent,
     /// Our `/` proxy is still active alongside another handler or Funnel on this port.
     StillExposedOnSharedPort,
 }
 
-fn remove_managed_route_with_fresh_inspect(route: &config::ManagedRoute) -> Result<RouteRemoval> {
-    let insp = tailscale::inspect_serve().with_context(|| {
+fn remove_managed_route_with<FI, FD>(
+    route: &config::ManagedRoute,
+    inspect: &mut FI,
+    disable: &mut FD,
+) -> Result<RouteRemoval>
+where
+    FI: FnMut() -> Result<tailscale::ServeInspection>,
+    FD: FnMut(u16) -> Result<()>,
+{
+    let insp = inspect().with_context(|| {
         format!(
             "Could not inspect Tailscale Serve before removing port {}",
             route.https_port
@@ -836,16 +831,290 @@ fn remove_managed_route_with_fresh_inspect(route: &config::ManagedRoute) -> Resu
     })?;
     let expected_target = format!("http://127.0.0.1:{}", route.local_port);
     if insp.is_exclusively_owned(&route.dns_name, route.https_port, &expected_target) {
-        tailscale::disable_serve(route.https_port)?;
+        disable(route.https_port)?;
         println!("Disabled Tailscale Serve on HTTPS port {}", route.https_port);
-        Ok(RouteRemoval::Cleared)
+        Ok(RouteRemoval::Disabled)
     } else if insp.is_free(route.https_port)
         || !insp.contains_root_proxy(&route.dns_name, route.https_port, &expected_target)
     {
-        Ok(RouteRemoval::Cleared)
+        Ok(RouteRemoval::AlreadyAbsent)
     } else {
         Ok(RouteRemoval::StillExposedOnSharedPort)
     }
+}
+
+fn remove_managed_route_with_fresh_inspect(route: &config::ManagedRoute) -> Result<RouteRemoval> {
+    let mut inspect = tailscale::inspect_serve;
+    let mut disable = tailscale::disable_serve;
+    remove_managed_route_with(route, &mut inspect, &mut disable)
+}
+
+fn preflight_departing_routes<FI>(
+    departing: &[config::ManagedRoute],
+    inspect: FI,
+) -> Result<()>
+where
+    FI: FnOnce() -> Result<tailscale::ServeInspection>,
+{
+    if departing.is_empty() {
+        return Ok(());
+    }
+    let insp = inspect()
+        .context("Could not inspect Tailscale Serve before removing departing routes")?;
+    for old_route in departing {
+        let expected_target = format!("http://127.0.0.1:{}", old_route.local_port);
+        let can_clear = insp.is_exclusively_owned(
+            &old_route.dns_name,
+            old_route.https_port,
+            &expected_target,
+        ) || insp.is_free(old_route.https_port)
+            || !insp.contains_root_proxy(
+                &old_route.dns_name,
+                old_route.https_port,
+                &expected_target,
+            );
+        if !can_clear {
+            bail!(
+                "Cannot change local loopback ports while Tailscale Serve port {} still proxies `/` to 127.0.0.1:{} alongside other handlers; remove that handler first (`tailscale serve --https={} / off`) and re-run setup",
+                old_route.https_port,
+                old_route.local_port,
+                old_route.https_port
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Removes departing managed routes from Tailscale Serve and `new_cfg`, returning the subset
+/// that were actually disabled so rollback can republish them on any subsequent failure.
+fn remove_departing_routes<FI, FD>(
+    departing: &[config::ManagedRoute],
+    new_cfg: &mut config::HostConfig,
+    inspect: &mut FI,
+    disable: &mut FD,
+) -> std::result::Result<Vec<config::ManagedRoute>, (anyhow::Error, Vec<config::ManagedRoute>)>
+where
+    FI: FnMut() -> Result<tailscale::ServeInspection>,
+    FD: FnMut(u16) -> Result<()>,
+{
+    let mut actually_removed = Vec::new();
+    for old_route in departing {
+        match remove_managed_route_with(old_route, inspect, disable) {
+            Ok(RouteRemoval::Disabled) => {
+                actually_removed.push(old_route.clone());
+                new_cfg.managed_routes.retain(|r| r != old_route);
+            }
+            Ok(RouteRemoval::AlreadyAbsent) => {
+                new_cfg.managed_routes.retain(|r| r != old_route);
+            }
+            Ok(RouteRemoval::StillExposedOnSharedPort) => {
+                let err = anyhow!(
+                    "Cannot change local loopback ports while Tailscale Serve port {} still proxies `/` to 127.0.0.1:{} alongside other handlers; remove that handler first (`tailscale serve --https={} / off`) and re-run setup",
+                    old_route.https_port,
+                    old_route.local_port,
+                    old_route.https_port
+                );
+                return Err((err, actually_removed));
+            }
+            Err(err) => return Err((err, actually_removed)),
+        }
+    }
+    Ok(actually_removed)
+}
+
+fn republish_removed_routes<FI, FC>(
+    routes: &[config::ManagedRoute],
+    inspect: &mut FI,
+    configure: &mut FC,
+) -> Result<()>
+where
+    FI: FnMut() -> Result<tailscale::ServeInspection>,
+    FC: FnMut(u16, u16) -> Result<()>,
+{
+    let mut failures = Vec::new();
+    for route in routes {
+        let res: Result<()> = (|| {
+            let fresh = inspect().with_context(|| {
+                format!(
+                    "could not inspect Tailscale Serve before republishing port {}",
+                    route.https_port
+                )
+            })?;
+            if fresh.is_funnel_enabled(route.https_port) {
+                bail!(
+                    "port {} is Funnel-enabled; refusing to republish",
+                    route.https_port
+                );
+            }
+            let target = format!("http://127.0.0.1:{}", route.local_port);
+            if fresh.is_exclusively_owned(&route.dns_name, route.https_port, &target) {
+                return Ok(());
+            }
+            ensure!(
+                fresh.is_free(route.https_port),
+                "port {} is no longer free; refusing to clobber a foreign route",
+                route.https_port
+            );
+            configure(route.https_port, route.local_port)
+        })();
+        if let Err(err) = res {
+            failures.push(format!(
+                "https://{}:{} -> http://127.0.0.1:{} ({err:#})",
+                route.dns_name, route.https_port, route.local_port
+            ));
+        }
+    }
+    if !failures.is_empty() {
+        bail!(
+            "incomplete rollback recovery: failed to republish removed Tailscale Serve route(s): {}",
+            failures.join("; ")
+        );
+    }
+    Ok(())
+}
+
+async fn wait_for_service_ready(
+    state_dir: &Path,
+    expected: &config::HostConfig,
+    timeout: Duration,
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                bail!("Timed out verifying managed service PID and configuration");
+            }
+            let status = control::request_status_with_retry(state_dir, remaining).await?;
+            let managed_pid = service::running_service_pid();
+            if managed_pid == Some(status.pid)
+                && status.port == expected.port
+                && status.artifact_port == expected.artifact_port
+                && status.public_origin == expected.public_origin
+                && status.artifact_origin == expected.artifact_origin
+                && status.allow_tailscale_user == expected.allow_tailscale_user
+            {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                bail!(
+                    "Running service identity/PID mismatch (control pid={}, manager pid={:?}, ports={}/{})",
+                    status.pid,
+                    managed_pid,
+                    status.port,
+                    status.artifact_port
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state_dir, expected, timeout);
+        Ok(())
+    }
+}
+
+fn format_route_list(routes: &[config::ManagedRoute]) -> String {
+    routes
+        .iter()
+        .map(|r| {
+            format!(
+                "https://{}:{} -> http://127.0.0.1:{}",
+                r.dns_name, r.https_port, r.local_port
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+async fn rollback_config_service_and_routes<FR, FW, Fut, FI, FC>(
+    state_dir: &Path,
+    prev_cfg: Option<&config::HostConfig>,
+    installed: Option<&service::InstalledService>,
+    removed_routes: &[config::ManagedRoute],
+    restore_service: FR,
+    wait_ready: FW,
+    inspect: &mut FI,
+    configure: &mut FC,
+) -> Result<()>
+where
+    FR: FnOnce(&service::InstalledService, &Path) -> Result<()>,
+    FW: FnOnce(PathBuf, config::HostConfig) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+    FI: FnMut() -> Result<tailscale::ServeInspection>,
+    FC: FnMut(u16, u16) -> Result<()>,
+{
+    // 1. Always restore previous config BEFORE touching the service or republishing routes.
+    if let Err(err) = restore_previous_config(state_dir, prev_cfg) {
+        if removed_routes.is_empty() {
+            return Err(err).context("failed to restore previous config.json; skipping service restart");
+        }
+        bail!(
+            "incomplete rollback recovery: failed to restore previous config.json ({err:#}); skipped service restore and republishing removed Tailscale Serve route(s) [{}]",
+            format_route_list(removed_routes)
+        );
+    }
+
+    // 2. Restore the previous service unit and verify healthy listeners before republishing routes.
+    if let Some(inst) = installed {
+        if let Err(err) = restore_service(inst, state_dir) {
+            if removed_routes.is_empty() {
+                return Err(err).context("failed to restore previous service state");
+            }
+            bail!(
+                "incomplete rollback recovery: restored previous config.json, but failed to restore previous service state ({err:#}); skipped republishing removed Tailscale Serve route(s) [{}]",
+                format_route_list(removed_routes)
+            );
+        }
+        if !removed_routes.is_empty() {
+            match (inst.previous_unit.is_some() && inst.previous_was_running, prev_cfg) {
+                (true, Some(prev)) => {
+                    if let Err(err) = wait_ready(state_dir.to_path_buf(), prev.clone()).await {
+                        bail!(
+                            "incomplete rollback recovery: restored previous config.json and service unit, but previous listeners did not become healthy ({err:#}); skipped republishing removed Tailscale Serve route(s) [{}]",
+                            format_route_list(removed_routes)
+                        );
+                    }
+                }
+                _ => {
+                    bail!(
+                        "incomplete rollback recovery: restored previous config.json and service state, but previous service is not running; skipped republishing removed Tailscale Serve route(s) [{}]",
+                        format_route_list(removed_routes)
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Republish any departing Serve routes that were actually disabled during this attempt.
+    if !removed_routes.is_empty() {
+        republish_removed_routes(removed_routes, inspect, configure)?;
+    }
+
+    Ok(())
+}
+
+async fn rollback_config_and_service(
+    state_dir: &Path,
+    prev_cfg: Option<&config::HostConfig>,
+    installed: Option<&service::InstalledService>,
+    removed_routes: &[config::ManagedRoute],
+) -> Result<()> {
+    let mut inspect = tailscale::inspect_serve;
+    let mut configure = tailscale::configure_serve;
+    rollback_config_service_and_routes(
+        state_dir,
+        prev_cfg,
+        installed,
+        removed_routes,
+        service::restore_or_remove,
+        |dir, cfg| async move { wait_for_service_ready(&dir, &cfg, Duration::from_secs(10)).await },
+        &mut inspect,
+        &mut configure,
+    )
+    .await
 }
 
 async fn run_setup(args: SetupArgs) -> Result<()> {
@@ -858,7 +1127,8 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
     // Validate state_dir BEFORE reading any existing config or mutating permissions.
     let existing_state_dir =
         config::validate_existing_state_dir(&state_dir_raw, abs_dist.as_deref())?;
-    let mut prev_cfg = match existing_state_dir.as_deref() {
+    // Keep an immutable snapshot of the previous configuration for rollback.
+    let prev_cfg = match existing_state_dir.as_deref() {
         Some(canon) => config::load_config(canon)?,
         None => None,
     };
@@ -982,47 +1252,76 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
     // Refuse if a conflicting service owns the global per-user unit before mutating any routes.
     service::verify_owned_if_installed(&state_dir)?;
 
-    // If reconfiguration changes local loopback ports, preflight and remove any managed Serve
-    // proxies targeting the old local ports BEFORE restarting the service so no live proxy can
-    // ever point at an abandoned loopback port.
+    // If reconfiguration changes local loopback ports, preflight ALL departing Serve proxies
+    // before disabling any, then remove them while keeping `prev_cfg` immutable and recording
+    // actually disabled routes so any failure can restore both config/listeners and Serve routes.
     let departing_routes: Vec<config::ManagedRoute> = new_cfg
         .managed_routes
         .iter()
         .filter(|r| r.local_port != port && r.local_port != artifact_port)
         .cloned()
         .collect();
-    for old_route in departing_routes {
-        match remove_managed_route_with_fresh_inspect(&old_route)? {
-            RouteRemoval::Cleared => {
-                new_cfg.managed_routes.retain(|r| r != &old_route);
-                if let Some(ref mut prev) = prev_cfg {
-                    prev.managed_routes.retain(|r| r != &old_route);
-                    config::save_config(&state_dir, prev)?;
-                }
+    preflight_departing_routes(&departing_routes, tailscale::inspect_serve)?;
+    let mut inspect_for_removal = tailscale::inspect_serve;
+    let mut disable_for_removal = tailscale::disable_serve;
+    let removed_routes = match remove_departing_routes(
+        &departing_routes,
+        &mut new_cfg,
+        &mut inspect_for_removal,
+        &mut disable_for_removal,
+    ) {
+        Ok(removed) => removed,
+        Err((err, removed)) => {
+            if let Err(rb_err) =
+                rollback_config_and_service(&state_dir, prev_cfg.as_ref(), None, &removed).await
+            {
+                bail!("{err:#} (additionally, {rb_err:#})");
             }
-            RouteRemoval::StillExposedOnSharedPort => {
-                bail!(
-                    "Cannot change local loopback ports while Tailscale Serve port {} still proxies `/` to 127.0.0.1:{} alongside other handlers; remove that handler first (`tailscale serve --https={} / off`) and re-run setup",
-                    old_route.https_port,
-                    old_route.local_port,
-                    old_route.https_port
-                );
-            }
+            return Err(err);
         }
-    }
+    };
 
-    let cfg_path = config::save_config(&state_dir, &new_cfg)?;
+    let cfg_path = match config::save_config(&state_dir, &new_cfg) {
+        Ok(path) => path,
+        Err(err) => {
+            if let Err(rb_err) =
+                rollback_config_and_service(&state_dir, prev_cfg.as_ref(), None, &removed_routes)
+                    .await
+            {
+                bail!("{err:#} (additionally, {rb_err:#})");
+            }
+            return Err(err);
+        }
+    };
     println!("Saved config to {}", cfg_path.display());
 
-    let exe = std::env::current_exe()
-        .context("Could not determine current executable path")?
-        .canonicalize()
-        .context("Could not canonicalize current executable path")?;
+    let exe = match std::env::current_exe()
+        .context("Could not determine current executable path")
+        .and_then(|p| {
+            p.canonicalize()
+                .context("Could not canonicalize current executable path")
+        }) {
+        Ok(exe) => exe,
+        Err(err) => {
+            if let Err(rb_err) =
+                rollback_config_and_service(&state_dir, prev_cfg.as_ref(), None, &removed_routes)
+                    .await
+            {
+                bail!("{err:#} (additionally, {rb_err:#})");
+            }
+            return Err(err);
+        }
+    };
     let installed = match service::install_and_start(&exe, &state_dir) {
         Ok(s) => s,
         Err((err, partial)) => {
-            if let Err(rb_err) =
-                rollback_config_and_service(&state_dir, prev_cfg.as_ref(), partial.as_ref())
+            if let Err(rb_err) = rollback_config_and_service(
+                &state_dir,
+                prev_cfg.as_ref(),
+                partial.as_ref(),
+                &removed_routes,
+            )
+            .await
             {
                 bail!("{err:#} (additionally, {rb_err:#})");
             }
@@ -1037,42 +1336,16 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
     // Confirm the managed service is actually up with a POSITIVE PID match, plus exact origins, login, and ports.
     #[cfg(unix)]
     {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let verified = loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                break Err(anyhow!(
-                    "Timed out verifying managed service PID and configuration"
-                ));
-            }
-            match control::request_status_with_retry(&state_dir, remaining).await {
-                Ok(status) => {
-                    let managed_pid = service::running_service_pid();
-                    if managed_pid == Some(status.pid)
-                        && status.port == port
-                        && status.artifact_port == artifact_port
-                        && status.public_origin == public_origin
-                        && status.artifact_origin == artifact_origin
-                        && status.allow_tailscale_user == login
-                    {
-                        break Ok(status);
-                    }
-                    if tokio::time::Instant::now() >= deadline {
-                        break Err(anyhow!(
-                            "Running service identity/PID mismatch (control pid={}, manager pid={:?}, ports={}/{})",
-                            status.pid,
-                            managed_pid,
-                            status.port,
-                            status.artifact_port
-                        ));
-                    }
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                }
-                Err(err) => break Err(err),
-            }
-        };
-        if let Err(err) = verified {
-            let rb = rollback_config_and_service(&state_dir, prev_cfg.as_ref(), Some(&installed));
+        if let Err(err) =
+            wait_for_service_ready(&state_dir, &new_cfg, Duration::from_secs(10)).await
+        {
+            let rb = rollback_config_and_service(
+                &state_dir,
+                prev_cfg.as_ref(),
+                Some(&installed),
+                &removed_routes,
+            )
+            .await;
             let hint = service::diagnostic_hint(&state_dir);
             if let Err(rb_err) = rb {
                 bail!("Service failed readiness check ({err:#}; {rb_err:#}). {hint}");
@@ -1142,8 +1415,13 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
                     state_dir.display()
                 );
             }
-            if let Err(rb_err) =
-                rollback_config_and_service(&state_dir, prev_cfg.as_ref(), Some(&installed))
+            if let Err(rb_err) = rollback_config_and_service(
+                &state_dir,
+                prev_cfg.as_ref(),
+                Some(&installed),
+                &removed_routes,
+            )
+            .await
             {
                 bail!("{err:#} (additionally, {rb_err:#})");
             }
@@ -1157,7 +1435,7 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         }
         if app_created {
             match remove_managed_route_with_fresh_inspect(&app_route) {
-                Ok(RouteRemoval::Cleared) => {
+                Ok(RouteRemoval::Disabled | RouteRemoval::AlreadyAbsent) => {
                     new_cfg.managed_routes.retain(|r| r != &app_route);
                     let _ = config::save_config(&state_dir, &new_cfg);
                 }
@@ -1177,8 +1455,13 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
                 state_dir.display()
             );
         }
-        if let Err(rb_err) =
-            rollback_config_and_service(&state_dir, prev_cfg.as_ref(), Some(&installed))
+        if let Err(rb_err) = rollback_config_and_service(
+            &state_dir,
+            prev_cfg.as_ref(),
+            Some(&installed),
+            &removed_routes,
+        )
+        .await
         {
             bail!("{err:#} (additionally, {rb_err:#})");
         }
@@ -1195,7 +1478,7 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         .collect();
     for old_route in stale_routes {
         match remove_managed_route_with_fresh_inspect(&old_route) {
-            Ok(RouteRemoval::Cleared) => {
+            Ok(RouteRemoval::Disabled | RouteRemoval::AlreadyAbsent) => {
                 new_cfg.managed_routes.retain(|r| r != &old_route);
                 config::save_config(&state_dir, &new_cfg)?;
             }
@@ -1293,15 +1576,61 @@ async fn run_status(args: StateDirArg) -> Result<()> {
     }
 }
 
-async fn run_uninstall(args: UninstallArgs) -> Result<()> {
-    let _lifecycle_lock = service::LifecycleLock::acquire()?;
-    let state_dir = args.state_dir.unwrap_or_else(config::default_state_dir);
+fn resolve_missing_state_dir(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("Could not determine current working directory")?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = normalized.as_path();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut resolved = canon;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return Ok(resolved);
+        }
+        let Some(name) = cur.file_name() else {
+            return Ok(normalized);
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return Ok(normalized);
+        };
+        cur = parent;
+    }
+}
+
+async fn run_uninstall_with<FV, FU>(
+    state_dir: PathBuf,
+    purge: bool,
+    verify_owned: FV,
+    uninstall_service: FU,
+) -> Result<()>
+where
+    FV: FnOnce(&Path) -> Result<()>,
+    FU: FnOnce(&Path) -> Result<Option<PathBuf>>,
+{
     let canon = config::validate_existing_state_dir(&state_dir, None)?;
 
     if let Some(dir) = &canon {
         // Read-only ownership preflight BEFORE touching any Tailscale Serve routes so a
         // copied/stale config for another state dir cannot disable a live installation's routes.
-        service::verify_owned_if_installed(dir)?;
+        verify_owned(dir)?;
 
         // Preflight config and remove managed Tailscale Serve proxies FIRST, while the host
         // still owns its loopback listeners. If cleanup fails or a proxy remains active on a
@@ -1311,7 +1640,7 @@ async fn run_uninstall(args: UninstallArgs) -> Result<()> {
             let mut unresolved = Vec::new();
             for route in routes {
                 match remove_managed_route_with_fresh_inspect(&route)? {
-                    RouteRemoval::Cleared => {
+                    RouteRemoval::Disabled | RouteRemoval::AlreadyAbsent => {
                         cfg.managed_routes.retain(|r| r != &route);
                         config::save_config(dir, &cfg)?;
                     }
@@ -1337,7 +1666,7 @@ async fn run_uninstall(args: UninstallArgs) -> Result<()> {
             }
         }
 
-        if let Some(removed) = service::uninstall(dir)? {
+        if let Some(removed) = uninstall_service(dir)? {
             println!("Removed user service: {}", removed.display());
         } else {
             println!("No installed user service found.");
@@ -1354,14 +1683,40 @@ async fn run_uninstall(args: UninstallArgs) -> Result<()> {
                 )
             })?;
 
-        if args.purge {
+        if purge {
             config::purge_owned_state(dir, &lock)?;
             println!("Purged owned files in state directory: {}", dir.display());
         }
     } else {
-        println!("State directory {} does not exist.", state_dir.display());
+        // State directory is already missing, but a per-user service unit may still be installed
+        // and restarting the host. Check ownership independently and remove it when safe.
+        let resolved = resolve_missing_state_dir(&state_dir)?;
+        if let Some(removed) = uninstall_service(&resolved)? {
+            println!(
+                "State directory {} does not exist; removed matching user service: {}",
+                state_dir.display(),
+                removed.display()
+            );
+            eprintln!(
+                "Note: config.json was already missing; run `tailscale serve status` to verify no stale Tailscale Serve routes remain."
+            );
+        } else {
+            println!("State directory {} does not exist.", state_dir.display());
+        }
     }
     Ok(())
+}
+
+async fn run_uninstall(args: UninstallArgs) -> Result<()> {
+    let _lifecycle_lock = service::LifecycleLock::acquire()?;
+    let state_dir = args.state_dir.unwrap_or_else(config::default_state_dir);
+    run_uninstall_with(
+        state_dir,
+        args.purge,
+        service::verify_owned_if_installed,
+        service::uninstall,
+    )
+    .await
 }
 
 fn main() -> Result<()> {

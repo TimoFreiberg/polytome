@@ -263,11 +263,21 @@ pub fn pick_https_ports(
             }
             p
         }
-        None => role_prev_port(prev_app_https, prev_art_https, app_local_port, &app_target, None)
-            .or_else(|| {
-                (8443..=8543).find(|&p| Some(p) != prev_art_https && inspection.is_free(p))
+        None => role_prev_port(
+            prev_app_https,
+            prev_art_https,
+            app_local_port,
+            &app_target,
+            preferred_artifact,
+        )
+        .or_else(|| {
+            (8443..=8543).find(|&p| {
+                Some(p) != preferred_artifact
+                    && Some(p) != prev_art_https
+                    && inspection.is_free(p)
             })
-            .ok_or_else(|| anyhow!("No free Tailscale Serve HTTPS port found in 8443..=8543"))?,
+        })
+        .ok_or_else(|| anyhow!("No free Tailscale Serve HTTPS port found in 8443..=8543"))?,
     };
 
     let artifact_port = match preferred_artifact {
@@ -482,5 +492,45 @@ mod tests {
             &tracked,
         )
         .is_err());
+    }
+
+    #[test]
+    fn explicit_artifact_https_port_excludes_app_auto_pick_and_reuse() {
+        // Fresh node with all ports free: passing only --artifact-https-port 8443
+        // must let app pick another free port while artifact gets 8443.
+        let fresh = ServeInspection::default();
+        let (app, art) = pick_https_ports(
+            &fresh,
+            "mac.tail123.ts.net",
+            8787,
+            8788,
+            None,
+            Some(8443),
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(art, 8443);
+        assert_ne!(app, 8443);
+        assert_eq!(app, 8444);
+
+        // Even if app previously used 8443, an explicit --artifact-https-port 8443
+        // must exclude 8443 from app reuse.
+        let (app2, art2) = pick_https_ports(
+            &fresh,
+            "mac.tail123.ts.net",
+            8787,
+            8788,
+            None,
+            Some(8443),
+            Some(8443),
+            Some(8444),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(art2, 8443);
+        assert_ne!(app2, 8443);
+        assert_eq!(app2, 8445);
     }
 }

@@ -419,31 +419,175 @@ fn reload_systemd() -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LaunchdState {
+    Loaded { pid: Option<u32> },
+    NotLoaded,
+    Indeterminate(String),
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn classify_launchctl_print_output(
+    output: std::io::Result<std::process::Output>,
+) -> LaunchdState {
+    let out = match output {
+        Ok(o) => o,
+        Err(e) => {
+            return LaunchdState::Indeterminate(format!(
+                "failed to execute `launchctl print`: {e}"
+            ));
+        }
+    };
+    if out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let pid = stdout.lines().find_map(|l| {
+            l.trim()
+                .strip_prefix("pid = ")
+                .and_then(|rest| rest.trim().parse::<u32>().ok())
+                .filter(|&pid| pid > 0)
+        });
+        return LaunchdState::Loaded { pid };
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("Could not find service") || out.status.code() == Some(113) {
+        return LaunchdState::NotLoaded;
+    }
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        LaunchdState::Indeterminate(format!("`launchctl print` exited with {}", out.status))
+    } else {
+        LaunchdState::Indeterminate(format!(
+            "`launchctl print` exited with {}: {detail}",
+            out.status
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn query_launchd_state(service_target: &str) -> LaunchdState {
+    classify_launchctl_print_output(
+        Command::new("launchctl")
+            .args(["print", service_target])
+            .output(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn run_launchctl_bootout(service_target: &str) -> Result<()> {
+    let out = Command::new("launchctl")
+        .args(["bootout", service_target])
+        .output()
+        .context("Failed to run `launchctl bootout`")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "`launchctl bootout {service_target}` failed: {}",
+            stderr.trim()
+        );
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn bootout_launchd_if_loaded<Q, B>(
+    service_target: &str,
+    query_state: Q,
+    mut bootout: B,
+) -> Result<()>
+where
+    Q: FnOnce(&str) -> LaunchdState,
+    B: FnMut(&str) -> Result<()>,
+{
+    match query_state(service_target) {
+        LaunchdState::Loaded { .. } => bootout(service_target),
+        LaunchdState::NotLoaded => Ok(()),
+        LaunchdState::Indeterminate(reason) => bail!(
+            "Could not determine launchd state for {service_target} ({reason}); refusing to assume service is unloaded"
+        ),
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn uninstall_launchd_with<Q, B>(
+    plist_path: &Path,
+    expected_state_dir: &Path,
+    service_target: &str,
+    query_state: Q,
+    bootout: B,
+) -> Result<Option<PathBuf>>
+where
+    Q: FnOnce(&str) -> LaunchdState,
+    B: FnMut(&str) -> Result<()>,
+{
+    if read_existing_owned_unit(plist_path, expected_state_dir)?.is_none() {
+        return Ok(None);
+    }
+    bootout_launchd_if_loaded(service_target, query_state, bootout).with_context(|| {
+        format!(
+            "Preserving {} because launchd unload did not complete cleanly",
+            plist_path.display()
+        )
+    })?;
+    fs::remove_file(plist_path)
+        .with_context(|| format!("Failed to remove {}", plist_path.display()))?;
+    Ok(Some(plist_path.to_path_buf()))
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn restore_launchd_with<R, Q, B>(
+    installed: &InstalledService,
+    expected_state_dir: &Path,
+    service_target: &str,
+    reload: R,
+    query_state: Q,
+    bootout: B,
+) -> Result<()>
+where
+    R: FnOnce(&Path) -> Result<()>,
+    Q: FnOnce(&str) -> LaunchdState,
+    B: FnMut(&str) -> Result<()>,
+{
+    match installed.previous_unit.as_deref() {
+        Some(prev) => {
+            atomic_write_service_file(&installed.path, prev)?;
+            if installed.previous_was_running {
+                reload(&installed.path)?;
+            } else {
+                bootout_launchd_if_loaded(service_target, query_state, bootout).with_context(
+                    || {
+                        format!(
+                            "Preserving {} because launchd rollback unload did not complete cleanly",
+                            installed.path.display()
+                        )
+                    },
+                )?;
+            }
+            Ok(())
+        }
+        None => {
+            let _ = uninstall_launchd_with(
+                &installed.path,
+                expected_state_dir,
+                service_target,
+                query_state,
+                bootout,
+            )?;
+            Ok(())
+        }
+    }
+}
+
 /// Returns the PID of the currently running managed service, if detectable.
 pub fn running_service_pid() -> Option<u32> {
     #[cfg(target_os = "macos")]
     {
         let uid = current_uid().ok()?;
         let service_target = format!("gui/{uid}/{LAUNCHD_LABEL}");
-        let out = Command::new("launchctl")
-            .args(["print", &service_target])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
+        match query_launchd_state(&service_target) {
+            LaunchdState::Loaded { pid } => pid,
+            LaunchdState::NotLoaded | LaunchdState::Indeterminate(_) => None,
         }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        for line in stdout.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("pid = ") {
-                if let Ok(pid) = rest.trim().parse::<u32>() {
-                    if pid > 0 {
-                        return Some(pid);
-                    }
-                }
-            }
-        }
-        None
     }
     #[cfg(target_os = "linux")]
     {
@@ -470,27 +614,13 @@ pub fn running_service_pid() -> Option<u32> {
 fn query_launchd_running() -> Result<bool> {
     let uid = current_uid()?;
     let service_target = format!("gui/{uid}/{LAUNCHD_LABEL}");
-    let out = Command::new("launchctl")
-        .args(["print", &service_target])
-        .output()
-        .context("Failed to execute `launchctl print`")?;
-    if out.status.success() {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        return Ok(stdout.lines().any(|l| {
-            l.trim()
-                .strip_prefix("pid = ")
-                .and_then(|rest| rest.trim().parse::<u32>().ok())
-                .is_some_and(|pid| pid > 0)
-        }));
+    match query_launchd_state(&service_target) {
+        LaunchdState::Loaded { pid } => Ok(pid.is_some()),
+        LaunchdState::NotLoaded => Ok(false),
+        LaunchdState::Indeterminate(reason) => bail!(
+            "Could not determine launchd service state for {service_target}: {reason}"
+        ),
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if stderr.contains("Could not find service") || out.status.code() == Some(113) {
-        return Ok(false);
-    }
-    bail!(
-        "Could not determine launchd service state for {service_target}: {}",
-        stderr.trim()
-    )
 }
 
 #[cfg(target_os = "linux")]
@@ -671,32 +801,23 @@ pub fn install_and_start(
 /// Restores a previously installed unit (restoring enabled and running states independently),
 /// or uninstalls if there was no prior unit.
 pub fn restore_or_remove(installed: &InstalledService, expected_state_dir: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let uid = current_uid()?;
+        let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
+        restore_launchd_with(
+            installed,
+            expected_state_dir,
+            &target,
+            reload_launchd,
+            query_launchd_state,
+            run_launchctl_bootout,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
     match installed.previous_unit.as_deref() {
         Some(prev) => {
             atomic_write_service_file(&installed.path, prev)?;
-            #[cfg(target_os = "macos")]
-            {
-                if installed.previous_was_running {
-                    reload_launchd(&installed.path)?;
-                } else {
-                    let uid = current_uid()?;
-                    let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
-                    let loaded = Command::new("launchctl")
-                        .args(["print", &target])
-                        .output()
-                        .is_ok_and(|o| o.status.success());
-                    if loaded {
-                        let out = Command::new("launchctl")
-                            .args(["bootout", &target])
-                            .output()
-                            .context("Failed to run `launchctl bootout` during rollback")?;
-                        if !out.status.success() {
-                            let stderr = String::from_utf8_lossy(&out.stderr);
-                            bail!("`launchctl bootout {target}` failed: {}", stderr.trim());
-                        }
-                    }
-                }
-            }
             #[cfg(target_os = "linux")]
             {
                 run_systemctl(&["--user", "daemon-reload"])?;
@@ -725,31 +846,15 @@ pub fn uninstall(expected_state_dir: &Path) -> Result<Option<PathBuf>> {
     #[cfg(target_os = "macos")]
     {
         let plist_path = launchd_plist_path()?;
-        if read_existing_owned_unit(&plist_path, expected_state_dir)?.is_none() {
-            return Ok(None);
-        }
         let uid = current_uid()?;
         let service_target = format!("gui/{uid}/{LAUNCHD_LABEL}");
-        let loaded = Command::new("launchctl")
-            .args(["print", &service_target])
-            .output()
-            .is_ok_and(|o| o.status.success());
-        if loaded {
-            let out = Command::new("launchctl")
-                .args(["bootout", &service_target])
-                .output()
-                .context("Failed to run `launchctl bootout`")?;
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                bail!(
-                    "`launchctl bootout {service_target}` failed: {}",
-                    stderr.trim()
-                );
-            }
-        }
-        fs::remove_file(&plist_path)
-            .with_context(|| format!("Failed to remove {}", plist_path.display()))?;
-        Ok(Some(plist_path))
+        uninstall_launchd_with(
+            &plist_path,
+            expected_state_dir,
+            &service_target,
+            query_launchd_state,
+            run_launchctl_bootout,
+        )
     }
 
     #[cfg(target_os = "linux")]
@@ -836,5 +941,227 @@ mod tests {
             .unwrap()
             .is_some());
         assert!(read_existing_owned_unit(&unit_file, state_b).is_err());
+    }
+
+    #[cfg(unix)]
+    fn fake_output(code: i32, stdout: &str, stderr: &str) -> std::process::Output {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classifies_launchctl_print_states() {
+        // Loaded with PID
+        let with_pid = classify_launchctl_print_output(Ok(fake_output(
+            0,
+            "gui/501/dev.polytome.remote-host = {\n\tstate = running\n\tpid = 4242\n}\n",
+            "",
+        )));
+        assert_eq!(with_pid, LaunchdState::Loaded { pid: Some(4242) });
+
+        // Loaded without PID (e.g. loaded/scheduled or pid = 0)
+        let without_pid = classify_launchctl_print_output(Ok(fake_output(
+            0,
+            "gui/501/dev.polytome.remote-host = {\n\tstate = waiting\n}\n",
+            "",
+        )));
+        assert_eq!(without_pid, LaunchdState::Loaded { pid: None });
+
+        let zero_pid = classify_launchctl_print_output(Ok(fake_output(
+            0,
+            "gui/501/dev.polytome.remote-host = {\n\tpid = 0\n}\n",
+            "",
+        )));
+        assert_eq!(zero_pid, LaunchdState::Loaded { pid: None });
+
+        // NotLoaded via message or exit 113
+        assert_eq!(
+            classify_launchctl_print_output(Ok(fake_output(
+                1,
+                "",
+                "Could not find service \"dev.polytome.remote-host\" in domain for uid: 501\n",
+            ))),
+            LaunchdState::NotLoaded
+        );
+        assert_eq!(
+            classify_launchctl_print_output(Ok(fake_output(113, "", ""))),
+            LaunchdState::NotLoaded
+        );
+
+        // Indeterminate on execution error or unexpected exit code
+        assert!(matches!(
+            classify_launchctl_print_output(Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "launchctl missing",
+            ))),
+            LaunchdState::Indeterminate(_)
+        ));
+        assert!(matches!(
+            classify_launchctl_print_output(Ok(fake_output(
+                1,
+                "",
+                "Boot-out failed: 5: Input/output error",
+            ))),
+            LaunchdState::Indeterminate(_)
+        ));
+    }
+
+    #[test]
+    fn launchd_uninstall_and_restore_handle_all_three_states() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("remote-state");
+        let plist_body = render_launchd_plist(
+            Path::new("/usr/bin/pt-remote-host"),
+            &state_dir,
+            "/usr/bin",
+            "/Users/alice",
+        )
+        .unwrap();
+
+        // 1. uninstall with Loaded { pid: Some } calls bootout and deletes plist
+        let plist = tmp.path().join("loaded-pid.plist");
+        fs::write(&plist, &plist_body).unwrap();
+        let mut booted = false;
+        let removed = uninstall_launchd_with(
+            &plist,
+            &state_dir,
+            "gui/501/dev.polytome.remote-host",
+            |_| LaunchdState::Loaded { pid: Some(99) },
+            |_| {
+                booted = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(removed, Some(plist.clone()));
+        assert!(booted);
+        assert!(!plist.exists());
+
+        // 2. uninstall with Loaded { pid: None } still calls bootout and deletes plist
+        let plist = tmp.path().join("loaded-nopid.plist");
+        fs::write(&plist, &plist_body).unwrap();
+        let mut booted = false;
+        let removed = uninstall_launchd_with(
+            &plist,
+            &state_dir,
+            "gui/501/dev.polytome.remote-host",
+            |_| LaunchdState::Loaded { pid: None },
+            |_| {
+                booted = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(removed, Some(plist.clone()));
+        assert!(booted);
+        assert!(!plist.exists());
+
+        // 3. uninstall with NotLoaded skips bootout and deletes plist
+        let plist = tmp.path().join("not-loaded.plist");
+        fs::write(&plist, &plist_body).unwrap();
+        let mut booted = false;
+        let removed = uninstall_launchd_with(
+            &plist,
+            &state_dir,
+            "gui/501/dev.polytome.remote-host",
+            |_| LaunchdState::NotLoaded,
+            |_| {
+                booted = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(removed, Some(plist.clone()));
+        assert!(!booted);
+        assert!(!plist.exists());
+
+        // 4. uninstall with Indeterminate preserves plist and returns error
+        let plist = tmp.path().join("indeterminate.plist");
+        fs::write(&plist, &plist_body).unwrap();
+        let mut booted = false;
+        let err = uninstall_launchd_with(
+            &plist,
+            &state_dir,
+            "gui/501/dev.polytome.remote-host",
+            |_| LaunchdState::Indeterminate("transient ipc failure".into()),
+            |_| {
+                booted = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Preserving"));
+        assert!(!booted);
+        assert!(plist.exists());
+
+        // 5. restore_launchd_with (previous_unit = Some, previous_was_running = false)
+        //    on Indeterminate preserves restored plist and returns error instead of claiming success
+        let plist = tmp.path().join("restore-prev.plist");
+        fs::write(&plist, "new-broken-plist").unwrap();
+        let installed = InstalledService {
+            path: plist.clone(),
+            previous_unit: Some(plist_body.clone()),
+            previous_was_running: false,
+            previous_was_enabled: false,
+        };
+        let mut booted = false;
+        let err = restore_launchd_with(
+            &installed,
+            &state_dir,
+            "gui/501/dev.polytome.remote-host",
+            |_| panic!("should not reload when previous_was_running is false"),
+            |_| LaunchdState::Indeterminate("launchctl busy".into()),
+            |_| {
+                booted = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Preserving"));
+        assert!(!booted);
+        assert_eq!(fs::read_to_string(&plist).unwrap(), plist_body);
+
+        // 6. restore_launchd_with (previous_unit = Some, previous_was_running = false)
+        //    on Loaded { pid: None } calls bootout and succeeds
+        let mut booted = false;
+        restore_launchd_with(
+            &installed,
+            &state_dir,
+            "gui/501/dev.polytome.remote-host",
+            |_| panic!("should not reload"),
+            |_| LaunchdState::Loaded { pid: None },
+            |_| {
+                booted = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(booted);
+        assert_eq!(fs::read_to_string(&plist).unwrap(), plist_body);
+
+        // 7. restore_launchd_with (previous_unit = None) on Indeterminate preserves plist and errors
+        let fresh_plist = tmp.path().join("restore-fresh.plist");
+        fs::write(&fresh_plist, &plist_body).unwrap();
+        let fresh_installed = InstalledService {
+            path: fresh_plist.clone(),
+            previous_unit: None,
+            previous_was_running: false,
+            previous_was_enabled: false,
+        };
+        assert!(restore_launchd_with(
+            &fresh_installed,
+            &state_dir,
+            "gui/501/dev.polytome.remote-host",
+            |_| panic!("should not reload"),
+            |_| LaunchdState::Indeterminate("launchctl unavailable".into()),
+            |_| panic!("should not bootout on Indeterminate"),
+        )
+        .is_err());
+        assert!(fresh_plist.exists());
     }
 }
