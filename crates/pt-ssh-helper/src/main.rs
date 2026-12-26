@@ -1589,7 +1589,9 @@ async fn dispatch_request(
             let expanded_bin = if bin == "~" || bin.starts_with("~/") {
                 expand_tilde_local(&bin).to_string_lossy().into_owned()
             } else {
-                bin
+                pt_fleet::resolve_executable(std::path::Path::new(&bin), "polytoken")
+                    .to_string_lossy()
+                    .into_owned()
             };
 
             let script = format!(

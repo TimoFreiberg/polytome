@@ -226,19 +226,20 @@ fn load_cached_builtin_themes(polytoken_bin: Option<&Path>) -> Vec<ThemeCatalogE
     let Some(bin) = polytoken_bin else {
         return Vec::new();
     };
-    if !bin.is_file() {
+    let resolved = pt_fleet::resolve_executable(bin, "polytoken");
+    if !resolved.is_file() {
         return Vec::new();
     }
     let cache = BUILTIN_THEME_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
-        if let Some(cached) = guard.get(bin) {
+        if let Some(cached) = guard.get(&resolved) {
             return cached.clone();
         }
     }
-    let loaded = load_builtin_themes_from_binary(bin);
+    let loaded = load_builtin_themes_from_binary(&resolved);
     if !loaded.is_empty() {
         if let Ok(mut guard) = cache.lock() {
-            guard.insert(bin.to_path_buf(), loaded.clone());
+            guard.insert(resolved, loaded.clone());
         }
     }
     loaded
@@ -252,10 +253,15 @@ fn load_builtin_themes_from_binary(bin: &Path) -> Vec<ThemeCatalogEntry> {
             "rose-pine".to_string(),
         ]
     });
+    let augmented_path = pt_fleet::augmented_path_os();
     let mut out = Vec::new();
     for id in ids {
         let uri = format!("polytoken://themes/{id}.yaml");
-        let Ok(cmd_out) = Command::new(bin).args(["vfs", "cat", &uri]).output() else {
+        let Ok(cmd_out) = Command::new(bin)
+            .env("PATH", &augmented_path)
+            .args(["vfs", "cat", &uri])
+            .output()
+        else {
             continue;
         };
         if !cmd_out.status.success() {
@@ -273,6 +279,7 @@ fn load_builtin_themes_from_binary(bin: &Path) -> Vec<ThemeCatalogEntry> {
 
 fn discover_builtin_theme_ids(bin: &Path) -> Option<Vec<String>> {
     let output = Command::new(bin)
+        .env("PATH", pt_fleet::augmented_path_os())
         .args(["theme", "list", "--format", "json"])
         .output()
         .ok()?;

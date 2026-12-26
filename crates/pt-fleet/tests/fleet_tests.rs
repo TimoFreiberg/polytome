@@ -1900,10 +1900,22 @@ async fn real_polytoken_daemon_endpoints_and_verified_terminate_via_fleet() {
     )
     .expect("write config");
 
+    let host_mise_data_dir = std::env::var_os("MISE_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(|v| PathBuf::from(v).join("mise"))
+        })
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/mise")));
     let mut command = tokio::process::Command::new(pt_fleet::resolve_executable(
         Path::new(DEFAULT_POLYTOKEN_BIN),
         "polytoken",
     ));
+    if let Some(mise_dir) = host_mise_data_dir {
+        command.env("MISE_DATA_DIR", mise_dir);
+    }
     command
         .args([
             "daemon",

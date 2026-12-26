@@ -12,7 +12,7 @@ pub const MAX_VCS_FILE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum total bytes retained across the returned line slice.
 pub const MAX_VCS_SLICE_BYTES: usize = 2 * 1024 * 1024;
 
-use crate::env::{apply_augmented_path, REMOTE_PATH_EXPORT_PREFIX};
+use crate::env::{apply_augmented_path, resolve_executable, REMOTE_PATH_EXPORT_PREFIX};
 use crate::error::FleetError;
 use crate::ssh::SshRunner;
 pub(crate) fn validate_operand(value: &str, label: &str) -> Result<String, FleetError> {
@@ -328,7 +328,16 @@ impl<'a> Repo<'a> {
             let out=if diff { runner.run_diff(alias,&command).await? } else { runner.run_command(alias,&command).await? };
             (out.status,out.stdout,out.stderr)
         } else {
-            let mut cmd=tokio::process::Command::new(bin);
+            #[cfg(test)]
+            let has_path_override = self.env_overrides.iter().any(|(k, _)| k == "PATH");
+            #[cfg(not(test))]
+            let has_path_override = false;
+            let resolved_bin = if has_path_override {
+                PathBuf::from(bin)
+            } else {
+                resolve_executable(Path::new(bin), bin)
+            };
+            let mut cmd=tokio::process::Command::new(&resolved_bin);
             apply_augmented_path(&mut cmd);
             if bin == "git" {
                 git::clear_inherited_git_env(&mut cmd);
@@ -405,7 +414,16 @@ impl<'a> Repo<'a> {
                 .await?;
             (out.status, out.stderr)
         } else {
-            let mut cmd = tokio::process::Command::new(bin);
+            #[cfg(test)]
+            let has_path_override = self.env_overrides.iter().any(|(k, _)| k == "PATH");
+            #[cfg(not(test))]
+            let has_path_override = false;
+            let resolved_bin = if has_path_override {
+                PathBuf::from(bin)
+            } else {
+                resolve_executable(Path::new(bin), bin)
+            };
+            let mut cmd = tokio::process::Command::new(&resolved_bin);
             apply_augmented_path(&mut cmd);
             if bin == "git" {
                 git::clear_inherited_git_env(&mut cmd);
