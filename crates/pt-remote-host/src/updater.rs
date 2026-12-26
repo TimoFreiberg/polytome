@@ -26,7 +26,7 @@ const MAX_MANIFEST_BYTES: usize = 1024 * 1024; // 1 MiB
 const MAX_ARCHIVE_BYTES: usize = 128 * 1024 * 1024; // 128 MiB
 const MAX_EXTRACTED_BINARY_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
-const RESTART_EXIT_DELAY: Duration = Duration::from_millis(250);
+const RESTART_FALLBACK_DELAY: Duration = Duration::from_secs(5);
 
 pub fn current_version() -> String {
     for candidate in [
@@ -481,22 +481,6 @@ fn install_binary_atomically_checked(
         }
     }
 
-    #[cfg(unix)]
-    if let Some(expected) = expected_identity {
-        let current = capture_exe_identity(exe_path).ok_or_else(|| {
-            anyhow!(
-                "Executable {} no longer exists or became a symlink; aborting update",
-                exe_path.display()
-            )
-        })?;
-        if current != expected {
-            bail!(
-                "Executable {} was modified or replaced externally while update was staged; refusing to overwrite",
-                exe_path.display()
-            );
-        }
-    }
-
     let tmp_path = parent.join(format!(
         ".pt-remote-host.update.{}.tmp",
         uuid::Uuid::new_v4()
@@ -528,6 +512,32 @@ fn install_binary_atomically_checked(
                 tmp_path.display()
             )
         });
+    }
+    // Revalidate executable identity immediately before backup/rename while holding the lock,
+    // failing closed if the binary was replaced externally during download/staging/sync.
+    #[cfg(unix)]
+    {
+        let expected = expected_identity.ok_or_else(|| {
+            let _ = fs::remove_file(&tmp_path);
+            anyhow!(
+                "Missing initial executable identity for {}; refusing to overwrite",
+                exe_path.display()
+            )
+        })?;
+        let current = capture_exe_identity(exe_path).ok_or_else(|| {
+            let _ = fs::remove_file(&tmp_path);
+            anyhow!(
+                "Executable {} no longer exists or became a symlink; aborting update",
+                exe_path.display()
+            )
+        })?;
+        if current != expected {
+            let _ = fs::remove_file(&tmp_path);
+            bail!(
+                "Executable {} was modified or replaced externally while update was staged; refusing to overwrite",
+                exe_path.display()
+            );
+        }
     }
     drop(tmp_file);
 
@@ -945,6 +955,8 @@ struct UpdaterInner {
     machine: UpdaterStateMachine,
     pending_update: Option<PendingUpdate>,
     staged_binary: Option<StagedBinary>,
+    restart_armed: bool,
+    restart_triggered: bool,
 }
 
 pub struct RemoteUpdater {
@@ -970,16 +982,22 @@ impl RemoteUpdater {
     }
 
     pub fn with_config(
-        config: UpdaterConfig,
+        mut config: UpdaterConfig,
         emit_state: Arc<dyn Fn(UpdateStateSnapshot) + Send + Sync>,
         on_restart: Arc<dyn Fn() + Send + Sync>,
     ) -> Arc<Self> {
         #[cfg(unix)]
-        let initial_exe_identity = config
-            .availability
-            .as_ref()
-            .ok()
-            .and_then(|p| capture_exe_identity(p));
+        let initial_exe_identity = match &config.availability {
+            Ok(p) => match capture_exe_identity(p) {
+                Some(id) => Some(id),
+                None => {
+                    config.availability =
+                        Err("executable identity could not be verified".to_string());
+                    None
+                }
+            },
+            Err(_) => None,
+        };
         let machine = UpdaterStateMachine::new(
             config.current_version.clone(),
             config.commit_sha.clone(),
@@ -993,10 +1011,33 @@ impl RemoteUpdater {
                 machine,
                 pending_update: None,
                 staged_binary: None,
+                restart_armed: false,
+                restart_triggered: false,
             }),
             emit_state,
             on_restart,
         })
+    }
+
+    fn trigger_restart_once(&self) {
+        let should_fire = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.restart_armed && !guard.restart_triggered {
+                guard.restart_triggered = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_fire {
+            (self.on_restart)();
+        }
+    }
+
+    /// Called by the WebSocket bridge immediately after the `commit_update_install` response
+    /// frame has been written to the client socket.
+    pub fn notify_commit_reply_sent(&self) {
+        self.trigger_restart_once();
     }
 
     fn custom_endpoint_host(&self) -> Option<String> {
@@ -1413,10 +1454,15 @@ impl RemoteUpdater {
             return Ok(err_snap);
         }
 
-        let on_restart = Arc::clone(&self.on_restart);
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.restart_armed = true;
+        }
+        // Bounded fallback in case the client disconnects before the bridge flushes the reply.
+        let updater = Arc::clone(self);
         tokio::spawn(async move {
-            tokio::time::sleep(RESTART_EXIT_DELAY).await;
-            on_restart();
+            tokio::time::sleep(RESTART_FALLBACK_DELAY).await;
+            updater.trigger_restart_once();
         });
 
         Ok(installing_snap)
@@ -1771,13 +1817,9 @@ mod tests {
             assert_eq!(mode, 0o755);
         }
 
-        // Wait for delayed restart callback
-        for _ in 0..30 {
-            if restarted.load(Ordering::SeqCst) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        // Restart must not fire before the commit reply is flushed to the bridge socket.
+        assert!(!restarted.load(Ordering::SeqCst));
+        updater.notify_commit_reply_sent();
         assert!(restarted.load(Ordering::SeqCst));
 
         server_task.abort();

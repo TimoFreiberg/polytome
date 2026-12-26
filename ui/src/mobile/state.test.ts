@@ -552,7 +552,7 @@ describe("host updates", () => {
       type: "update_state_changed",
       state: snap("ready_to_install", { state_revision: 4, target_version: "0.2.0" }),
     });
-    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 0));
     expect(call).toHaveBeenLastCalledWith({ type: "commit_update_install" });
     expect(ctrl.getState()?.status).toBe("installing");
   });

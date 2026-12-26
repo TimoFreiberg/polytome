@@ -249,6 +249,13 @@ export function MobileApp(p: { client: Live }) {
     return true;
   };
 
+  const persistBeforeReload = async () => {
+    flush();
+    if (client.drainPersistenceForExit) {
+      await client.drainPersistenceForExit({ flushTimeoutMs: 5000, retryFailedWrites: true });
+    }
+  };
+
   const hostUpdate = createHostUpdateController({
     call: (req) => client.call(req),
     isConnected: () => !offline(),
@@ -257,7 +264,7 @@ export function MobileApp(p: { client: Live }) {
     onError: setUpdateError,
     onReloadPendingChange: setReloadPending,
     canAutoReload,
-    beforeReload: flush,
+    beforeReload: persistBeforeReload,
   });
 
   createEffect(() => {

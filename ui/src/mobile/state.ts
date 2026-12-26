@@ -966,9 +966,9 @@ export function createHostUpdateController(
           : -1;
       if (lastCommittedRevision !== rev && deps.isConnected()) {
         lastCommittedRevision = rev;
-        void deps.beforeReload?.();
-        void deps
-          .call({ type: "commit_update_install" })
+        void Promise.resolve()
+          .then(() => deps.beforeReload?.())
+          .then(() => deps.call({ type: "commit_update_install" }))
           .then((committed) => {
             applySnapshot(committed, false);
           })
@@ -1056,8 +1056,8 @@ export function createHostUpdateController(
       setBusy("installing");
       initiatedInstall = true;
       deps.onError?.(null);
-      void deps.beforeReload?.();
       try {
+        await deps.beforeReload?.();
         const snap = await deps.call(
           st === "ready_to_install"
             ? { type: "commit_update_install" }

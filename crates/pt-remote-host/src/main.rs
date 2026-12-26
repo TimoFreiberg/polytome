@@ -332,13 +332,25 @@ fn app(
                     ws.max_message_size(32 * 1024 * 1024)
                         .on_upgrade(move |sock| {
                             let updater = Arc::clone(&updater);
-                            pt_headless_host::bridge(sock, core, move |core, req| {
-                                let policy = policy.clone();
-                                let updater = Arc::clone(&updater);
-                                async move {
-                                    rpc::dispatch(&core, &updater, req, &policy.artifact).await
-                                }
-                            })
+                            let updater_for_hook = Arc::clone(&updater);
+                            pt_headless_host::bridge_with_reply_hook(
+                                sock,
+                                core,
+                                move |core, req| {
+                                    let policy = policy.clone();
+                                    let updater = Arc::clone(&updater);
+                                    async move {
+                                        rpc::dispatch(&core, &updater, req, &policy.artifact).await
+                                    }
+                                },
+                                Arc::new(move |req_type, res| {
+                                    if req_type == "commit_update_install"
+                                        && res.get("ok") == Some(&serde_json::Value::Bool(true))
+                                    {
+                                        updater_for_hook.notify_commit_reply_sent();
+                                    }
+                                }),
+                            )
                         })
                 },
             ),

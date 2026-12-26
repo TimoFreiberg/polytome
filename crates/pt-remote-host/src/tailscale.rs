@@ -264,7 +264,9 @@ pub fn pick_https_ports(
             p
         }
         None => role_prev_port(prev_app_https, prev_art_https, app_local_port, &app_target, None)
-            .or_else(|| (8443..=8543).find(|&p| inspection.is_free(p)))
+            .or_else(|| {
+                (8443..=8543).find(|&p| Some(p) != prev_art_https && inspection.is_free(p))
+            })
             .ok_or_else(|| anyhow!("No free Tailscale Serve HTTPS port found in 8443..=8543"))?,
     };
 
@@ -287,7 +289,10 @@ pub fn pick_https_ports(
             &art_target,
             Some(app_port),
         )
-        .or_else(|| (8444..=8544).find(|&p| p != app_port && inspection.is_free(p)))
+        .or_else(|| {
+            (8444..=8544)
+                .find(|&p| p != app_port && Some(p) != prev_app_https && inspection.is_free(p))
+        })
         .ok_or_else(|| {
             anyhow!("No free Tailscale Serve artifact HTTPS port found in 8444..=8544")
         })?,

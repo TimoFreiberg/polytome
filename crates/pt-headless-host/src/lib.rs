@@ -266,24 +266,66 @@ where
 {
     let events = core.subscribe();
     let streams = core.streams().clone();
-    bridge_with_rpc(BridgeSocket::Ws(sock), events, streams, move |req| {
-        rpc(core.clone(), req)
-    })
+    bridge_with_rpc_and_hook(
+        BridgeSocket::Ws(sock),
+        events,
+        streams,
+        move |req| rpc(core.clone(), req),
+        None,
+    )
     .await;
 }
 
+pub type ReplySentHook = Arc<dyn Fn(&str, &Value) + Send + Sync>;
+
+pub async fn bridge_with_reply_hook<F, Fut>(
+    sock: WebSocket,
+    core: Arc<Core>,
+    rpc: F,
+    on_reply_sent: ReplySentHook,
+) where
+    F: Fn(Arc<Core>, Value) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Value> + Send + 'static,
+{
+    let events = core.subscribe();
+    let streams = core.streams().clone();
+    bridge_with_rpc_and_hook(
+        BridgeSocket::Ws(sock),
+        events,
+        streams,
+        move |req| rpc(core.clone(), req),
+        Some(on_reply_sent),
+    )
+    .await;
+}
+
+#[cfg(test)]
 async fn bridge_with_rpc<F, Fut>(
-    mut sock: BridgeSocket,
-    mut events: broadcast::Receiver<Value>,
+    sock: BridgeSocket,
+    events: broadcast::Receiver<Value>,
     streams: StreamHub,
     rpc_fn: F,
 ) where
     F: Fn(Value) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Value> + Send + 'static,
 {
+    bridge_with_rpc_and_hook(sock, events, streams, rpc_fn, None).await;
+}
+
+async fn bridge_with_rpc_and_hook<F, Fut>(
+    mut sock: BridgeSocket,
+    mut events: broadcast::Receiver<Value>,
+    streams: StreamHub,
+    rpc_fn: F,
+    on_reply_sent: Option<ReplySentHook>,
+) where
+    F: Fn(Value) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Value> + Send + 'static,
+{
     let (stream_tx, mut stream_rx) =
         mpsc::channel::<QueuedStreamFrame>(STREAM_FRAME_CHANNEL_CAPACITY);
-    let (rpc_reply_tx, mut rpc_reply_rx) = mpsc::channel::<Value>(RPC_REPLY_CHANNEL_CAPACITY);
+    let (rpc_reply_tx, mut rpc_reply_rx) =
+        mpsc::channel::<(Option<String>, Value)>(RPC_REPLY_CHANNEL_CAPACITY);
     let ordinary_rpc_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS));
     let priority_rpc_sem = Arc::new(Semaphore::new(MAX_PRIORITY_RPCS));
     let rpc_fn = Arc::new(rpc_fn);
@@ -294,14 +336,14 @@ async fn bridge_with_rpc<F, Fut>(
     let mut active_streams: HashMap<u64, ActiveStream> = HashMap::new();
 
     loop {
-        let out = tokio::select! {
+        let (reply_rpc_type, out): (Option<String>, Value) = tokio::select! {
             frame = sock.recv() => match frame {
                 Some(Ok(Message::Text(data))) => {
                     let Ok(msg) = serde_json::from_str::<ClientMessage>(&data) else {
                         break;
                     };
                     match msg {
-                        ClientMessage::Ping { ping } => json!({"pong": ping}),
+                        ClientMessage::Ping { ping } => (None, json!({"pong": ping})),
                         ClientMessage::Rpc { id, req } => {
                             let priority = is_priority_rpc(&req);
                             let sem = if priority {
@@ -325,6 +367,7 @@ async fn bridge_with_rpc<F, Fut>(
                             let tx = rpc_reply_tx.clone();
                             let watches = Arc::clone(&watches);
                             let subscriptions = Arc::clone(&subscriptions);
+                            let req_type = rpc_type(&req).map(str::to_owned);
                             match rpc_type(&req) {
                                 Some("subscribe_session") => {
                                     let sub_key = req
@@ -354,7 +397,7 @@ async fn bridge_with_rpc<F, Fut>(
                                                     .remove_if_exact(&key, sub_owner);
                                             }
                                         }
-                                        let _ = tx.send(json!({"id": id, "res": res})).await;
+                                        let _ = tx.send((req_type, json!({"id": id, "res": res}))).await;
                                     });
                                 }
                                 Some("unsubscribe_session") => {
@@ -374,7 +417,7 @@ async fn bridge_with_rpc<F, Fut>(
                                                     .record_unsubscribe(&key, unsub_owner);
                                             }
                                         }
-                                        let _ = tx.send(json!({"id": id, "res": res})).await;
+                                        let _ = tx.send((req_type, json!({"id": id, "res": res}))).await;
                                     });
                                 }
                                 Some("fs_watch_start") => {
@@ -402,7 +445,7 @@ async fn bridge_with_rpc<F, Fut>(
                                                 return;
                                             }
                                         }
-                                        let _ = tx.send(json!({"id": id, "res": res})).await;
+                                        let _ = tx.send((req_type, json!({"id": id, "res": res}))).await;
                                     });
                                 }
                                 Some("fs_watch_stop") => {
@@ -421,14 +464,14 @@ async fn bridge_with_rpc<F, Fut>(
                                                     .remove(&watch_id);
                                             }
                                         }
-                                        let _ = tx.send(json!({"id": id, "res": res})).await;
+                                        let _ = tx.send((req_type, json!({"id": id, "res": res}))).await;
                                     });
                                 }
                                 _ => {
                                     rpc_tasks.spawn(async move {
                                         let _permit = permit;
                                         let res = rpc_fn(req).await;
-                                        let _ = tx.send(json!({"id": id, "res": res})).await;
+                                        let _ = tx.send((req_type, json!({"id": id, "res": res}))).await;
                                     });
                                 }
                             }
@@ -475,9 +518,9 @@ async fn bridge_with_rpc<F, Fut>(
                 Some(Ok(Message::Pong(_) | Message::Ping(_))) => continue,
                 _ => break,
             },
-            Some(reply) = rpc_reply_rx.recv() => reply,
+            Some((req_type, reply)) = rpc_reply_rx.recv() => (req_type, reply),
             event = events.recv() => match event {
-                Ok(event) => json!({"event": event}),
+                Ok(event) => (None, json!({"event": event})),
                 Err(RecvError::Lagged(_)) => break,
                 Err(RecvError::Closed) => break,
             },
@@ -485,7 +528,7 @@ async fn bridge_with_rpc<F, Fut>(
                 let Some(out) = accept_queued_frame(&mut active_streams, queued) else {
                     continue;
                 };
-                out
+                (None, out)
             },
             Some(_) = rpc_tasks.join_next(), if !rpc_tasks.is_empty() => continue,
             Some(_) = watch_start_tasks.join_next(), if !watch_start_tasks.is_empty() => continue,
@@ -496,6 +539,11 @@ async fn bridge_with_rpc<F, Fut>(
             .is_err()
         {
             break;
+        }
+        if let (Some(hook), Some(kind)) = (on_reply_sent.as_ref(), reply_rpc_type.as_deref()) {
+            if let Some(res) = out.get("res") {
+                hook(kind, res);
+            }
         }
     }
 

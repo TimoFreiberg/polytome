@@ -1749,9 +1749,12 @@ export async function live(): Promise<Live> {
     createSignal<UpdateStateSnapshot | null>(null);
   function applyUpdateState(
     snap: UpdateStateSnapshot | null | undefined,
+    authoritative = false,
   ): void {
     if (disposed || !snap || typeof snap.status !== "string") return;
-    setUpdateState((prev) => (shouldApplyUpdateState(prev, snap) ? snap : prev));
+    setUpdateState((prev) =>
+      authoritative || shouldApplyUpdateState(prev, snap) ? snap : prev,
+    );
   }
   let hostsEventEpoch = 0;
   let configWatcherEventEpoch = 0;
@@ -2141,7 +2144,7 @@ export async function live(): Promise<Live> {
         try {
           void rpcRef({ type: "get_update_state" })
             .then((snap) => {
-              applyUpdateState(snap);
+              applyUpdateState(snap, true);
             })
             .catch(() => {});
           if (target && !target.startsWith("new:")) {
