@@ -40,6 +40,7 @@ const REARM_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const REARM_MAX_BACKOFF: Duration = Duration::from_secs(2);
 const REARM_MAX_RETRIES: usize = 5;
 const REMOTE_PTY_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_PTY_EXIT_RESYNC_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_PENDING_REMOTE_PROMPTS_PER_PROJECT: usize = 256;
 
 /// Remote environment metadata returned by the helper's `Hello` handshake.
@@ -289,6 +290,9 @@ struct RemotePtyEntry {
     resync_buffer: std::collections::VecDeque<(u64, Vec<u8>)>,
     resync_buffer_bytes: usize,
     deferred_exit_reason: Option<String>,
+    deferred_exit_deadline: Option<tokio::time::Instant>,
+    exit_deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
+    eof_emitted: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -424,14 +428,35 @@ impl Drop for PendingSpawnGuard {
 
 struct RemotePtyRegistry {
     streams: StreamHub,
+    exit_resync_deadline: Duration,
     state: StdMutex<RemotePtyState>,
 }
 
 impl RemotePtyRegistry {
+    #[cfg(test)]
     fn new(streams: StreamHub) -> Self {
+        Self::with_exit_resync_deadline(streams, DEFAULT_PTY_EXIT_RESYNC_DEADLINE)
+    }
+
+    fn with_exit_resync_deadline(streams: StreamHub, exit_resync_deadline: Duration) -> Self {
         Self {
             streams,
+            exit_resync_deadline,
             state: StdMutex::new(RemotePtyState::default()),
+        }
+    }
+
+    fn emit_eof_once(&self, entry: &mut RemotePtyEntry, reason: String) {
+        entry.alive = false;
+        entry.resync_needed = false;
+        entry.resync_in_flight = false;
+        entry.deferred_exit_reason = None;
+        entry.deferred_exit_deadline = None;
+        entry.clear_resync_buffer();
+        if !entry.eof_emitted {
+            entry.eof_emitted = true;
+            self.streams
+                .terminal_eof(&entry.stream_name, reason, &entry.terminating);
         }
     }
 
@@ -520,10 +545,19 @@ impl RemotePtyRegistry {
             existing.alive = existing.alive && terminal.alive;
             existing.pid = pid;
             existing.registered = true;
+            if existing
+                .deferred_exit_deadline
+                .is_some_and(|d| tokio::time::Instant::now() >= d)
+            {
+                if let Some(reason) = existing.deferred_exit_reason.take() {
+                    self.emit_eof_once(existing, reason);
+                }
+            }
             if lagged_during_spawn && existing.alive {
                 existing.resync_needed = true;
             }
-            let trigger_resync = if existing.resync_needed
+            let trigger_resync = if !existing.eof_emitted
+                && existing.resync_needed
                 && !existing.resync_in_flight
                 && (existing.alive || existing.deferred_exit_reason.is_some())
             {
@@ -536,6 +570,7 @@ impl RemotePtyRegistry {
         }
 
         let trigger_resync = lagged_during_spawn && terminal.alive;
+        let (exit_deadline_tx, _) = watch::channel(None);
         let entry = RemotePtyEntry {
             terminal_id: tid.clone(),
             host_id: host_id.to_string(),
@@ -558,6 +593,9 @@ impl RemotePtyRegistry {
             resync_buffer: std::collections::VecDeque::new(),
             resync_buffer_bytes: 0,
             deferred_exit_reason: None,
+            deferred_exit_deadline: None,
+            exit_deadline_tx,
+            eof_emitted: false,
         };
         let info = entry.info();
         state.terminals.insert(tid, entry);
@@ -595,6 +633,7 @@ impl RemotePtyRegistry {
             if !spawn_pending {
                 return false;
             }
+            let (exit_deadline_tx, _) = watch::channel(None);
             state.terminals.insert(
                 terminal_id.to_string(),
                 RemotePtyEntry {
@@ -619,13 +658,16 @@ impl RemotePtyRegistry {
                     resync_buffer: std::collections::VecDeque::new(),
                     resync_buffer_bytes: 0,
                     deferred_exit_reason: None,
+                    deferred_exit_deadline: None,
+                    exit_deadline_tx,
+                    eof_emitted: false,
                 },
             );
         }
         let Some(entry) = state.terminals.get_mut(terminal_id) else {
             return false;
         };
-        if entry.host_id != host_id || entry.connection_gen != connection_gen {
+        if entry.host_id != host_id || entry.connection_gen != connection_gen || entry.eof_emitted {
             return false;
         }
         if remote_seq > 0 {
@@ -687,7 +729,7 @@ impl RemotePtyRegistry {
         let Some(entry) = state.terminals.get_mut(terminal_id) else {
             return false;
         };
-        if entry.host_id != host_id || entry.connection_gen != connection_gen {
+        if entry.host_id != host_id || entry.connection_gen != connection_gen || entry.eof_emitted {
             return false;
         }
         if remote_seq > 0 {
@@ -704,13 +746,16 @@ impl RemotePtyRegistry {
         }
     }
 
+    /// Process a `PtyExit` event from the helper. Returns `Some(deadline)` if EOF was newly
+    /// deferred behind an active (or pre-registration pending) resync so the caller can arm a
+    /// generation-checked expiry timer.
     fn on_pty_exit(
         &self,
         host_id: &str,
         connection_gen: u64,
         terminal_id: &str,
         exit_code: Option<i32>,
-    ) {
+    ) -> Option<tokio::time::Instant> {
         let reason = match exit_code {
             Some(0) | None => "eof".to_string(),
             Some(code) => format!("exit:{code}"),
@@ -724,7 +769,7 @@ impl RemotePtyRegistry {
             connection_gen,
             terminal_id.to_string(),
         )) {
-            return;
+            return None;
         }
         if !state.terminals.contains_key(terminal_id) {
             let spawn_pending = state
@@ -734,8 +779,9 @@ impl RemotePtyRegistry {
                 .unwrap_or(0)
                 > 0;
             if !spawn_pending {
-                return;
+                return None;
             }
+            let (exit_deadline_tx, _) = watch::channel(None);
             state.terminals.insert(
                 terminal_id.to_string(),
                 RemotePtyEntry {
@@ -760,24 +806,65 @@ impl RemotePtyRegistry {
                     resync_buffer: std::collections::VecDeque::new(),
                     resync_buffer_bytes: 0,
                     deferred_exit_reason: None,
+                    deferred_exit_deadline: None,
+                    exit_deadline_tx,
+                    eof_emitted: false,
                 },
             );
         }
         let Some(entry) = state.terminals.get_mut(terminal_id) else {
-            return;
+            return None;
         };
-        if entry.host_id != host_id || entry.connection_gen != connection_gen {
-            return;
+        if entry.host_id != host_id || entry.connection_gen != connection_gen || entry.eof_emitted {
+            return None;
         }
         entry.alive = false;
-        if entry.is_resyncing() {
-            if entry.deferred_exit_reason.is_none() {
-                entry.deferred_exit_reason = Some(reason);
-            }
+        // For registered entries, only defer EOF if a resync worker actively owns the repair
+        // (`resync_in_flight`); for pre-registration entries, preserve deferral when
+        // `resync_needed` is set because `register_terminal` will spawn the worker.
+        let should_defer = if entry.registered {
+            entry.resync_in_flight
         } else {
-            entry.clear_resync_buffer();
-            self.streams
-                .terminal_eof(&entry.stream_name, reason, &entry.terminating);
+            entry.is_resyncing()
+        };
+        if should_defer {
+            if entry.deferred_exit_reason.is_none() {
+                let deadline = tokio::time::Instant::now() + self.exit_resync_deadline;
+                entry.deferred_exit_reason = Some(reason);
+                entry.deferred_exit_deadline = Some(deadline);
+                let _ = entry.exit_deadline_tx.send(Some(deadline));
+                return Some(deadline);
+            }
+            None
+        } else {
+            self.emit_eof_once(entry, reason);
+            None
+        }
+    }
+
+    fn flush_deferred_exit_if_expired(
+        &self,
+        host_id: &str,
+        connection_gen: u64,
+        terminal_id: &str,
+        expected_deadline: tokio::time::Instant,
+    ) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = state.terminals.get_mut(terminal_id) else {
+            return;
+        };
+        if entry.host_id != host_id
+            || entry.connection_gen != connection_gen
+            || entry.eof_emitted
+            || entry.deferred_exit_deadline != Some(expected_deadline)
+        {
+            return;
+        }
+        if let Some(reason) = entry.deferred_exit_reason.take() {
+            self.emit_eof_once(entry, reason);
         }
     }
 
@@ -822,25 +909,45 @@ impl RemotePtyRegistry {
         host_id: &str,
         connection_gen: u64,
         terminal_id: &str,
-    ) -> bool {
+    ) -> Option<watch::Receiver<Option<tokio::time::Instant>>> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(entry) = state.terminals.get_mut(terminal_id) else {
-            return false;
-        };
+        let entry = state.terminals.get_mut(terminal_id)?;
         if entry.host_id != host_id || entry.connection_gen != connection_gen {
-            return false;
+            return None;
+        }
+        if entry.eof_emitted {
+            entry.resync_needed = false;
+            entry.resync_in_flight = false;
+            entry.deferred_exit_reason = None;
+            entry.deferred_exit_deadline = None;
+            entry.clear_resync_buffer();
+            return None;
+        }
+        if entry
+            .deferred_exit_deadline
+            .is_some_and(|d| tokio::time::Instant::now() >= d)
+        {
+            if let Some(reason) = entry.deferred_exit_reason.take() {
+                self.emit_eof_once(entry, reason);
+            } else {
+                entry.resync_needed = false;
+                entry.resync_in_flight = false;
+                entry.deferred_exit_deadline = None;
+                entry.clear_resync_buffer();
+            }
+            return None;
         }
         if !entry.registered || (!entry.alive && entry.deferred_exit_reason.is_none()) {
             entry.resync_needed = false;
             entry.resync_in_flight = false;
             entry.clear_resync_buffer();
-            return false;
+            return None;
         }
         entry.resync_needed = false;
-        true
+        Some(entry.exit_deadline_tx.subscribe())
     }
 
     /// Apply an authoritative `PtyAttach` snapshot from the helper. Returns `true` if
@@ -862,6 +969,14 @@ impl RemotePtyRegistry {
             return false;
         };
         if entry.host_id != host_id || entry.connection_gen != connection_gen {
+            return false;
+        }
+        if entry.eof_emitted {
+            entry.resync_needed = false;
+            entry.resync_in_flight = false;
+            entry.deferred_exit_reason = None;
+            entry.deferred_exit_deadline = None;
+            entry.clear_resync_buffer();
             return false;
         }
         let local_seq = if entry.alive || entry.deferred_exit_reason.is_some() {
@@ -893,7 +1008,10 @@ impl RemotePtyRegistry {
             );
         }
         if let Some(reason) = entry.deferred_exit_reason.take() {
-            if entry.resync_needed && terminal.alive {
+            let deadline_expired = entry
+                .deferred_exit_deadline
+                .is_some_and(|d| tokio::time::Instant::now() >= d);
+            if entry.resync_needed && terminal.alive && !deadline_expired {
                 entry.deferred_exit_reason = Some(reason);
                 entry
                     .resync_buffer
@@ -902,21 +1020,11 @@ impl RemotePtyRegistry {
                     entry.resync_buffer.iter().map(|(_, b)| b.len()).sum();
                 return true;
             }
-            entry.alive = false;
-            entry.resync_needed = false;
-            entry.resync_in_flight = false;
-            entry.clear_resync_buffer();
-            self.streams
-                .terminal_eof(&entry.stream_name, reason, &entry.terminating);
+            self.emit_eof_once(entry, reason);
             return false;
         }
         if !terminal.alive && entry.alive {
-            entry.alive = false;
-            entry.resync_needed = false;
-            entry.resync_in_flight = false;
-            entry.clear_resync_buffer();
-            self.streams
-                .terminal_eof(&entry.stream_name, "eof".to_string(), &entry.terminating);
+            self.emit_eof_once(entry, "eof".to_string());
             return false;
         }
         if entry.resync_needed && entry.alive {
@@ -949,15 +1057,15 @@ impl RemotePtyRegistry {
         if entry.host_id != host_id || entry.connection_gen != connection_gen {
             return;
         }
-        entry.resync_needed = false;
-        entry.resync_in_flight = false;
-        entry.clear_resync_buffer();
         let deferred = entry.deferred_exit_reason.take();
-        if entry.alive || deferred.is_some() {
-            entry.alive = false;
+        if !entry.eof_emitted && (entry.alive || deferred.is_some()) {
             let eof_reason = deferred.unwrap_or_else(|| reason.to_string());
-            self.streams
-                .terminal_eof(&entry.stream_name, eof_reason, &entry.terminating);
+            self.emit_eof_once(entry, eof_reason);
+        } else {
+            entry.resync_needed = false;
+            entry.resync_in_flight = false;
+            entry.deferred_exit_deadline = None;
+            entry.clear_resync_buffer();
         }
     }
 
@@ -975,6 +1083,28 @@ impl RemotePtyRegistry {
             return ResyncRetryState::Stop;
         };
         if entry.host_id != host_id || entry.connection_gen != connection_gen {
+            return ResyncRetryState::Stop;
+        }
+        if entry.eof_emitted {
+            entry.resync_needed = false;
+            entry.resync_in_flight = false;
+            entry.deferred_exit_reason = None;
+            entry.deferred_exit_deadline = None;
+            entry.clear_resync_buffer();
+            return ResyncRetryState::Stop;
+        }
+        if entry
+            .deferred_exit_deadline
+            .is_some_and(|d| tokio::time::Instant::now() >= d)
+        {
+            if let Some(reason) = entry.deferred_exit_reason.take() {
+                self.emit_eof_once(entry, reason);
+            } else {
+                entry.resync_needed = false;
+                entry.resync_in_flight = false;
+                entry.deferred_exit_deadline = None;
+                entry.clear_resync_buffer();
+            }
             return ResyncRetryState::Stop;
         }
         if !entry.registered || (!entry.alive && entry.deferred_exit_reason.is_none()) {
@@ -1001,11 +1131,13 @@ impl RemotePtyRegistry {
             if entry.host_id == host_id && entry.connection_gen == connection_gen {
                 entry.resync_in_flight = false;
                 if let Some(reason) = entry.deferred_exit_reason.take() {
+                    self.emit_eof_once(entry, reason);
+                } else {
+                    // Worker is exiting (non-retryable error or shutdown): clear any stale
+                    // `resync_needed` so no future exit can observe a dangling resync flag
+                    // with no active worker.
                     entry.resync_needed = false;
-                    entry.clear_resync_buffer();
-                    self.streams
-                        .terminal_eof(&entry.stream_name, reason, &entry.terminating);
-                } else if !entry.resync_needed {
+                    entry.deferred_exit_deadline = None;
                     entry.clear_resync_buffer();
                 }
             }
@@ -1020,21 +1152,21 @@ impl RemotePtyRegistry {
         let mut stale_unregistered = Vec::new();
         for (id, entry) in state.terminals.iter_mut() {
             if entry.host_id == host_id && entry.connection_gen <= max_connection_gen {
-                entry.resync_needed = false;
-                entry.resync_in_flight = false;
-                entry.clear_resync_buffer();
                 let deferred = entry.deferred_exit_reason.take();
+                entry.deferred_exit_deadline = None;
                 if !entry.registered {
+                    entry.resync_needed = false;
+                    entry.resync_in_flight = false;
+                    entry.clear_resync_buffer();
                     stale_unregistered.push(id.clone());
-                } else if entry.alive || deferred.is_some() {
-                    entry.alive = false;
+                } else if !entry.eof_emitted && (entry.alive || deferred.is_some()) {
                     let eof_reason =
                         deferred.unwrap_or_else(|| "helper_disconnected".to_string());
-                    self.streams.terminal_eof(
-                        &entry.stream_name,
-                        eof_reason,
-                        &entry.terminating,
-                    );
+                    self.emit_eof_once(entry, eof_reason);
+                } else {
+                    entry.resync_needed = false;
+                    entry.resync_in_flight = false;
+                    entry.clear_resync_buffer();
                 }
             }
         }
@@ -1296,6 +1428,7 @@ pub(crate) struct HelperManagerTimeouts {
     pub(crate) connect: Duration,
     pub(crate) rpc: Duration,
     pub(crate) pty_close: Duration,
+    pub(crate) pty_exit_resync_deadline: Duration,
     pub(crate) reconnect_initial_backoff: Duration,
     pub(crate) reconnect_max_backoff: Duration,
     pub(crate) rearm_initial_backoff: Duration,
@@ -1309,6 +1442,7 @@ impl Default for HelperManagerTimeouts {
             connect: DEFAULT_HELPER_CONNECT_TIMEOUT,
             rpc: DEFAULT_HELPER_RPC_TIMEOUT,
             pty_close: REMOTE_PTY_CLOSE_TIMEOUT,
+            pty_exit_resync_deadline: DEFAULT_PTY_EXIT_RESYNC_DEADLINE,
             reconnect_initial_backoff: RECONNECT_INITIAL_BACKOFF,
             reconnect_max_backoff: RECONNECT_MAX_BACKOFF,
             rearm_initial_backoff: REARM_INITIAL_BACKOFF,
@@ -1391,7 +1525,10 @@ impl HelperManager {
         streams: StreamHub,
         timeouts: HelperManagerTimeouts,
     ) -> Self {
-        let remote_ptys = Arc::new(RemotePtyRegistry::new(streams.clone()));
+        let remote_ptys = Arc::new(RemotePtyRegistry::with_exit_resync_deadline(
+            streams.clone(),
+            timeouts.pty_exit_resync_deadline,
+        ));
         Self {
             ssh_runner,
             streams,
@@ -2473,6 +2610,44 @@ impl HelperManager {
         let terminal_id = terminal_id.to_string();
         tokio::spawn(async move {
             resync_remote_pty(weak, host_id, connection_gen, terminal_id).await;
+        });
+    }
+
+    fn handle_remote_pty_exit(
+        self: &Arc<Self>,
+        host_id: &str,
+        connection_gen: u64,
+        terminal_id: &str,
+        exit_code: Option<i32>,
+    ) {
+        if let Some(deadline) =
+            self.remote_ptys
+                .on_pty_exit(host_id, connection_gen, terminal_id, exit_code)
+        {
+            self.spawn_deferred_exit_timer(host_id, connection_gen, terminal_id, deadline);
+        }
+    }
+
+    fn spawn_deferred_exit_timer(
+        self: &Arc<Self>,
+        host_id: &str,
+        connection_gen: u64,
+        terminal_id: &str,
+        deadline: tokio::time::Instant,
+    ) {
+        let weak = Arc::downgrade(self);
+        let host_id = host_id.to_string();
+        let terminal_id = terminal_id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            if let Some(manager) = weak.upgrade() {
+                manager.remote_ptys.flush_deferred_exit_if_expired(
+                    &host_id,
+                    connection_gen,
+                    &terminal_id,
+                    deadline,
+                );
+            }
         });
     }
 
@@ -3880,7 +4055,7 @@ async fn run_host_event_pump(
                         terminal_id,
                         exit_code,
                     } => {
-                        manager.remote_ptys.on_pty_exit(
+                        manager.handle_remote_pty_exit(
                             &host_id,
                             generation,
                             &terminal_id,
@@ -4011,6 +4186,21 @@ async fn run_host_event_pump(
     }
 }
 
+async fn wait_for_deferred_exit_deadline(
+    mut deadline_rx: watch::Receiver<Option<tokio::time::Instant>>,
+) -> tokio::time::Instant {
+    loop {
+        let current = *deadline_rx.borrow_and_update();
+        if let Some(deadline) = current {
+            tokio::time::sleep_until(deadline).await;
+            return deadline;
+        }
+        if deadline_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 async fn resync_remote_pty(
     weak: Weak<HelperManager>,
     host_id: String,
@@ -4020,9 +4210,7 @@ async fn resync_remote_pty(
     const INITIAL_RETRY_BACKOFF: Duration = Duration::from_millis(50);
     const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(2);
     const MAX_EXITED_RESYNC_RETRIES: usize = 5;
-    const MAX_EXITED_RESYNC_WINDOW: Duration = Duration::from_secs(5);
     let mut retry_backoff = INITIAL_RETRY_BACKOFF;
-    let mut exited_retry_started: Option<tokio::time::Instant> = None;
     let mut exited_retry_attempts: usize = 0;
 
     loop {
@@ -4037,24 +4225,35 @@ async fn resync_remote_pty(
             );
             return;
         }
-        if !manager
-            .remote_ptys
-            .prepare_resync_pass(&host_id, connection_gen, &terminal_id)
-        {
+        let Some(deadline_rx) =
+            manager
+                .remote_ptys
+                .prepare_resync_pass(&host_id, connection_gen, &terminal_id)
+        else {
             return;
-        }
+        };
         let Some(client) = manager.active_client_for_gen(&host_id, connection_gen).await else {
             manager
                 .remote_ptys
                 .mark_host_disconnected(&host_id, connection_gen);
             return;
         };
-        match client
-            .request(ControlRequest::PtyAttach {
+        let rpc_res = tokio::select! {
+            biased;
+            deadline = wait_for_deferred_exit_deadline(deadline_rx.clone()) => {
+                manager.remote_ptys.flush_deferred_exit_if_expired(
+                    &host_id,
+                    connection_gen,
+                    &terminal_id,
+                    deadline,
+                );
+                return;
+            }
+            res = client.request(ControlRequest::PtyAttach {
                 terminal_id: terminal_id.clone(),
-            })
-            .await
-        {
+            }) => res,
+        };
+        match rpc_res {
             Ok(ControlResponse::PtyAttach(attached)) => {
                 retry_backoff = INITIAL_RETRY_BACKOFF;
                 let bytes = BASE64
@@ -4098,12 +4297,8 @@ async fn resync_remote_pty(
                     ResyncRetryState::Stop => return,
                     ResyncRetryState::RetryAlive => {}
                     ResyncRetryState::RetryExited => {
-                        let started =
-                            *exited_retry_started.get_or_insert_with(tokio::time::Instant::now);
                         exited_retry_attempts += 1;
-                        if exited_retry_attempts > MAX_EXITED_RESYNC_RETRIES
-                            || started.elapsed() >= MAX_EXITED_RESYNC_WINDOW
-                        {
+                        if exited_retry_attempts > MAX_EXITED_RESYNC_RETRIES {
                             manager.remote_ptys.clear_resync_in_flight(
                                 &host_id,
                                 connection_gen,
@@ -4113,7 +4308,19 @@ async fn resync_remote_pty(
                         }
                     }
                 }
-                tokio::time::sleep(retry_backoff).await;
+                tokio::select! {
+                    biased;
+                    deadline = wait_for_deferred_exit_deadline(deadline_rx) => {
+                        manager.remote_ptys.flush_deferred_exit_if_expired(
+                            &host_id,
+                            connection_gen,
+                            &terminal_id,
+                            deadline,
+                        );
+                        return;
+                    }
+                    _ = tokio::time::sleep(retry_backoff) => {}
+                }
                 retry_backoff = (retry_backoff * 2).min(MAX_RETRY_BACKOFF);
             }
             _ => {
@@ -5025,6 +5232,7 @@ mod tests {
             connect: Duration::from_millis(500),
             rpc: Duration::from_millis(500),
             pty_close: REMOTE_PTY_CLOSE_TIMEOUT,
+            pty_exit_resync_deadline: DEFAULT_PTY_EXIT_RESYNC_DEADLINE,
             reconnect_initial_backoff: Duration::from_millis(15),
             reconnect_max_backoff: Duration::from_millis(40),
             rearm_initial_backoff: Duration::from_millis(15),
@@ -6411,7 +6619,7 @@ mod tests {
         assert!(!reg.on_pty_output("ssh:devbox", 1, "term-sync-1", 1, b"one|"));
         // Frame 3 arrives (gap of 1) -> triggers resync.
         assert!(reg.on_pty_output("ssh:devbox", 1, "term-sync-1", 3, b"three|"));
-        assert!(reg.prepare_resync_pass("ssh:devbox", 1, "term-sync-1"));
+        assert!(reg.prepare_resync_pass("ssh:devbox", 1, "term-sync-1").is_some());
 
         // While PtyAttach is in flight, frame 4 arrives on the event pump.
         assert!(!reg.on_pty_output("ssh:devbox", 1, "term-sync-1", 4, b"four|"));
@@ -6470,7 +6678,7 @@ mod tests {
 
         // Direction 2: snapshot leads the pump (snapshot is at seq 10 while pump was at seq 5).
         assert!(reg.on_pty_overflow("ssh:devbox", 1, "term-sync-1", 5, 2));
-        assert!(reg.prepare_resync_pass("ssh:devbox", 1, "term-sync-1"));
+        assert!(reg.prepare_resync_pass("ssh:devbox", 1, "term-sync-1").is_some());
         let needs_more2 = reg.apply_attach_resync(
             "ssh:devbox",
             1,
@@ -6691,7 +6899,7 @@ mod tests {
         assert!(!reg.on_pty_output("ssh:devbox", 1, "term-late-exit", 1, b"one|"));
         // Frame 3 arrives (gap at 2) -> triggers resync.
         assert!(reg.on_pty_output("ssh:devbox", 1, "term-late-exit", 3, b"three|"));
-        assert!(reg.prepare_resync_pass("ssh:devbox", 1, "term-late-exit"));
+        assert!(reg.prepare_resync_pass("ssh:devbox", 1, "term-late-exit").is_some());
 
         // Ordering: helper captured snapshot N=3, then output N+1=4 and exit arrive
         // BEFORE the late PtyAttach response for snapshot N=3.
@@ -6758,7 +6966,7 @@ mod tests {
         let mut sub = streams.subscribe(&info.stream_name);
 
         // Now the helper snapshot arrives reporting alive=false with the repaired final output.
-        assert!(reg.prepare_resync_pass("ssh:devbox", 1, "term-dead-repair"));
+        assert!(reg.prepare_resync_pass("ssh:devbox", 1, "term-dead-repair").is_some());
         let mut dead_info = info;
         dead_info.alive = false;
         let needs_more = reg.apply_attach_resync(
@@ -6992,7 +7200,7 @@ mod tests {
         // Frame 1 arrives, then frame 3 arrives (gap at 2) -> triggers resync.
         assert!(!reg.on_pty_output("ssh:devbox", 1, "term-exit-defer", 1, b"one|"));
         assert!(reg.on_pty_output("ssh:devbox", 1, "term-exit-defer", 3, b"three|"));
-        assert!(reg.prepare_resync_pass("ssh:devbox", 1, "term-exit-defer"));
+        assert!(reg.prepare_resync_pass("ssh:devbox", 1, "term-exit-defer").is_some());
 
         // Subscriber reattaches early on the initial overflow, reading incomplete scrollback.
         let early_attach = reg.attach("term-exit-defer").unwrap();
@@ -7361,6 +7569,322 @@ mod tests {
             }
             other => panic!("expected Closed after retry exhaustion, got {other:?}"),
         }
+
+        mgr.shutdown_all();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn second_overflow_during_non_retryable_attach_failure_does_not_hang_subsequent_exit() {
+        use pt_host::{write_ready_marker, FrameWriter, HelperClientConfig};
+
+        let (client_read, mut server_write) = tokio::io::duplex(256 * 1024);
+        let (mut server_read, client_write) = tokio::io::duplex(256 * 1024);
+
+        let (attach_seen_tx, attach_seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_attach_tx, release_attach_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION)
+                .await
+                .unwrap();
+            let (writer, _wh) = FrameWriter::spawn(server_write, MAX_FRAME_BYTES);
+            let mut attach_seen_tx = Some(attach_seen_tx);
+            let mut release_attach_rx = Some(release_attach_rx);
+
+            while let Ok(Some(frame)) = read_frame(&mut server_read, MAX_FRAME_BYTES).await {
+                if frame.kind != FrameKind::ControlRequest {
+                    continue;
+                }
+                let req: ControlRequest = serde_json::from_slice(&frame.payload).unwrap();
+                if matches!(req, ControlRequest::PtyAttach { .. }) {
+                    if let Some(tx) = attach_seen_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_attach_rx.take() {
+                        let _ = rx.await;
+                    }
+                    let err = HelperWireError::InvalidArgument {
+                        message: "simulated non-retryable attach error".to_string(),
+                    };
+                    let _ = writer
+                        .send_high(Frame::json(FrameKind::ControlError, frame.id, &err).unwrap())
+                        .await;
+                }
+            }
+        });
+
+        let client = HelperClient::connect_with_config(
+            client_read,
+            client_write,
+            HelperClientConfig::default(),
+        )
+        .await
+        .unwrap();
+        let streams = StreamHub::new();
+        let mgr = Arc::new(HelperManager::new(
+            Arc::new(UnusedSshRunner),
+            streams.clone(),
+        ));
+        let cfg = host_cfg("devbox", None);
+        mgr.register_client("ssh:devbox", client, None, Some(cfg))
+            .await;
+
+        let info = TerminalInfo {
+            terminal_id: "term-nonretry-exit".to_string(),
+            stream_name: "terminal:term-nonretry-exit".to_string(),
+            cwd: "/proj".to_string(),
+            cols: 80,
+            rows: 24,
+            alive: true,
+        };
+        mgr.remote_ptys
+            .register_terminal(
+                "ssh:devbox",
+                1,
+                "sess-nonretry-exit",
+                info.clone(),
+                Some(907),
+                0,
+            )
+            .unwrap();
+        let mut sub = streams.subscribe(&info.stream_name);
+
+        // Overflow #1 triggers a resync worker and sends PtyAttach.
+        assert!(mgr.remote_ptys.on_pty_overflow(
+            "ssh:devbox",
+            1,
+            "term-nonretry-exit",
+            2,
+            1,
+        ));
+        mgr.spawn_remote_pty_resync("ssh:devbox", 1, "term-nonretry-exit");
+        attach_seen_rx.await.unwrap();
+
+        // Overflow #2 arrives while PtyAttach is in flight, setting `resync_needed` again.
+        assert!(!mgr.remote_ptys.on_pty_overflow(
+            "ssh:devbox",
+            1,
+            "term-nonretry-exit",
+            4,
+            1,
+        ));
+
+        // Release the non-retryable error response and wait for the worker to exit.
+        release_attach_tx.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Drain the two overflow frames emitted while alive.
+        for _ in 0..2 {
+            let frame = tokio::time::timeout(Duration::from_millis(200), sub.recv())
+                .await
+                .expect("overflow frame must arrive")
+                .expect("stream open");
+            assert!(matches!(frame, pt_bridge::StreamFrame::Overflow { .. }));
+        }
+
+        // Subsequent PtyExit with no intervening output must promptly emit EOF instead of hanging.
+        mgr.handle_remote_pty_exit("ssh:devbox", 1, "term-nonretry-exit", Some(5));
+        let closed_frame = tokio::time::timeout(Duration::from_millis(200), sub.recv())
+            .await
+            .expect("EOF must be emitted immediately after non-retryable attach failure")
+            .expect("stream delivers closed frame");
+        match closed_frame {
+            pt_bridge::StreamFrame::Closed { reason, .. } => {
+                assert_eq!(reason.as_deref(), Some("exit:5"));
+            }
+            other => panic!("expected Closed frame, got {other:?}"),
+        }
+
+        mgr.shutdown_all();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn deferred_exit_flushes_at_deadline_during_hung_attach_and_ignores_late_reply() {
+        use pt_host::{
+            write_ready_marker, FrameWriter, HelperClientConfig, WireTerminalAttachResponse,
+            WireTerminalInfo,
+        };
+
+        let (client_read, mut server_write) = tokio::io::duplex(256 * 1024);
+        let (mut server_read, client_write) = tokio::io::duplex(256 * 1024);
+
+        let (attach_seen_tx, attach_seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_attach_tx, release_attach_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            write_ready_marker(&mut server_write, HELPER_PROTOCOL_VERSION)
+                .await
+                .unwrap();
+            let (writer, _wh) = FrameWriter::spawn(server_write, MAX_FRAME_BYTES);
+            let mut attach_seen_tx = Some(attach_seen_tx);
+            let mut release_attach_rx = Some(release_attach_rx);
+
+            while let Ok(Some(frame)) = read_frame(&mut server_read, MAX_FRAME_BYTES).await {
+                if frame.kind != FrameKind::ControlRequest {
+                    continue;
+                }
+                let req: ControlRequest = serde_json::from_slice(&frame.payload).unwrap();
+                match req {
+                    ControlRequest::PtyAttach { terminal_id } => {
+                        let writer_clone = writer.clone();
+                        let frame_id = frame.id;
+                        if let Some(tx) = attach_seen_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release_attach_rx.take() {
+                            tokio::spawn(async move {
+                                let _ = rx.await;
+                                let resp = ControlResponse::PtyAttach(WireTerminalAttachResponse {
+                                    terminal: WireTerminalInfo {
+                                        terminal_id,
+                                        stream_name: "terminal:term-hung-attach".to_string(),
+                                        cwd: "/proj".to_string(),
+                                        cols: 80,
+                                        rows: 24,
+                                        alive: true,
+                                    },
+                                    scrollback_base64: BASE64.encode(b"late-snapshot-ignored"),
+                                    scrollback_seq: 10,
+                                });
+                                let _ = writer_clone
+                                    .send_high(
+                                        Frame::json(FrameKind::ControlResponse, frame_id, &resp)
+                                            .unwrap(),
+                                    )
+                                    .await;
+                            });
+                        }
+                    }
+                    ControlRequest::Ping { nonce } => {
+                        let resp = ControlResponse::Pong { nonce };
+                        let _ = writer
+                            .send_high(
+                                Frame::json(FrameKind::ControlResponse, frame.id, &resp).unwrap(),
+                            )
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // Keep the shared HelperClient's default 30s RPC timeout untouched.
+        let client = HelperClient::connect_with_config(
+            client_read,
+            client_write,
+            HelperClientConfig::default(),
+        )
+        .await
+        .unwrap();
+        let streams = StreamHub::new();
+        let mgr = Arc::new(HelperManager::with_timeouts(
+            Arc::new(UnusedSshRunner),
+            streams.clone(),
+            HelperManagerTimeouts {
+                pty_exit_resync_deadline: Duration::from_millis(150),
+                ..HelperManagerTimeouts::default()
+            },
+        ));
+        let cfg = host_cfg("devbox", None);
+        mgr.register_client("ssh:devbox", client.clone(), None, Some(cfg))
+            .await;
+
+        let info = TerminalInfo {
+            terminal_id: "term-hung-attach".to_string(),
+            stream_name: "terminal:term-hung-attach".to_string(),
+            cwd: "/proj".to_string(),
+            cols: 80,
+            rows: 24,
+            alive: true,
+        };
+        mgr.remote_ptys
+            .register_terminal(
+                "ssh:devbox",
+                1,
+                "sess-hung-attach",
+                info.clone(),
+                Some(908),
+                0,
+            )
+            .unwrap();
+        let mut sub = streams.subscribe(&info.stream_name);
+
+        // Frame 1 then frame 3 (gap at 2) triggers a hung PtyAttach RPC.
+        assert!(!mgr.remote_ptys.on_pty_output(
+            "ssh:devbox",
+            1,
+            "term-hung-attach",
+            1,
+            b"one|",
+        ));
+        assert!(mgr.remote_ptys.on_pty_output(
+            "ssh:devbox",
+            1,
+            "term-hung-attach",
+            3,
+            b"three|",
+        ));
+        mgr.spawn_remote_pty_resync("ssh:devbox", 1, "term-hung-attach");
+        attach_seen_rx.await.unwrap();
+
+        // Drain initial Bytes ("one|"), Overflow, and Bytes ("three|").
+        for _ in 0..3 {
+            let _ = tokio::time::timeout(Duration::from_millis(200), sub.recv())
+                .await
+                .expect("initial frame must arrive")
+                .expect("stream open");
+        }
+
+        // Deliver PtyExit while PtyAttach is hung; EOF must flush right at the 150ms deadline.
+        let exit_at = tokio::time::Instant::now();
+        mgr.handle_remote_pty_exit("ssh:devbox", 1, "term-hung-attach", Some(17));
+
+        let closed_frame = tokio::time::timeout(Duration::from_secs(1), sub.recv())
+            .await
+            .expect("deferred EOF must flush at deadline well before 30s RPC timeout")
+            .expect("stream delivers closed frame");
+        let elapsed = exit_at.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "EOF should wait until the deferred exit deadline (elapsed={elapsed:?})"
+        );
+        match closed_frame {
+            pt_bridge::StreamFrame::Closed { reason, .. } => {
+                assert_eq!(reason.as_deref(), Some("exit:17"));
+            }
+            other => panic!("expected Closed at deadline, got {other:?}"),
+        }
+
+        // Shared HelperClient transport must remain open and usable.
+        let pong = client
+            .request(ControlRequest::Ping { nonce: 42 })
+            .await
+            .expect("shared HelperClient must not be closed by deferred-exit deadline");
+        assert!(matches!(pong, ControlResponse::Pong { nonce: 42 }));
+
+        // Release the late PtyAttach reply on the wire and also verify direct late apply is ignored.
+        release_attach_tx.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!mgr.remote_ptys.apply_attach_resync(
+            "ssh:devbox",
+            1,
+            "term-hung-attach",
+            info,
+            b"late-snapshot-ignored",
+            10,
+        ));
+        assert!(
+            sub.recv().await.is_none(),
+            "no post-EOF overflow or frame may be emitted after deadline expiry"
+        );
+        let final_attach = mgr.remote_pty_attach("term-hung-attach").unwrap();
+        assert!(!final_attach.terminal.alive);
+        assert_eq!(
+            BASE64.decode(&final_attach.scrollback_base64).unwrap(),
+            b"one|three|"
+        );
 
         mgr.shutdown_all();
         server_task.abort();
