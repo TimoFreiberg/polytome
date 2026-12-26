@@ -1,4 +1,4 @@
-name: Release macOS
+name: Release
 
 on:
   workflow_dispatch:
@@ -19,16 +19,19 @@ on:
   #   - cron: "0 4 * * *"
 
 concurrency:
-  group: release-macos
+  group: release-polytome
   cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
-  release-macos-arm64:
-    runs-on: macos-15
-    environment: release
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      short_sha: ${{ steps.version.outputs.short_sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -72,6 +75,95 @@ jobs:
           echo "tag=v$NEXT_VERSION" >> "$GITHUB_OUTPUT"
           echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
           echo "Next release: v$NEXT_VERSION ($SHORT_SHA)"
+
+  build-remote-host-linux:
+    needs: prepare-release
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-latest
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: remote-host-${{ matrix.platform }}
+
+      - name: Build UI bundle for embedding
+        run: |
+          pnpm --dir ui install --frozen-lockfile
+          pnpm --dir ui build
+
+      - name: Build and verify pt-remote-host (${{ matrix.platform }})
+        env:
+          APP_VERSION: ${{ needs.prepare-release.outputs.version }}
+          PT_REMOTE_HOST_VERSION: ${{ needs.prepare-release.outputs.version }}
+          POLYTOME_GIT_SHA: ${{ needs.prepare-release.outputs.short_sha }}
+        run: |
+          cargo build --release -p pt-remote-host
+          python3 - <<'PY'
+          import json, pathlib, sys
+
+          with open("crates/pt-tauri/tauri.conf.json", "r", encoding="utf-8") as f:
+              cfg = json.load(f)
+          updater_pub = str(cfg.get("plugins", {}).get("updater", {}).get("pubkey", "")).strip()
+          mldsa_pub = pathlib.Path("crates/pt-tauri/ml-dsa-65.pub").read_text(encoding="utf-8").strip()
+          if not updater_pub or not mldsa_pub:
+              sys.exit("Expected embedded updater public keys are empty")
+
+          binary = pathlib.Path("target/release/pt-remote-host").read_bytes()
+          if updater_pub.encode("utf-8") not in binary:
+              sys.exit("ERROR: Built Linux pt-remote-host binary does not contain the expected minisign updater public key.")
+          if mldsa_pub.encode("utf-8") not in binary:
+              sys.exit("ERROR: Built Linux pt-remote-host binary does not contain the expected ML-DSA-65 public key.")
+          print("Verified both embedded updater public keys in Linux pt-remote-host binary.")
+          PY
+
+      - name: Package pt-remote-host (${{ matrix.platform }})
+        run: |
+          mkdir -p "$RUNNER_TEMP/dist"
+          tar -czf "$RUNNER_TEMP/dist/pt-remote-host-${{ matrix.platform }}.tar.gz" \
+            -C target/release \
+            pt-remote-host
+
+      - name: Upload Linux pt-remote-host artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pt-remote-host-${{ matrix.platform }}
+          path: ${{ runner.temp }}/dist/pt-remote-host-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+
+  release-macos-arm64:
+    needs: [prepare-release, build-remote-host-linux]
+    runs-on: macos-15
+    environment: release
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -185,30 +277,31 @@ jobs:
           if len(mldsa_raw) != 1952 or all(b == 0 for b in mldsa_raw):
               sys.exit(f"ML-DSA-65 public key ({mldsa_source}) must be a non-zero 1952-byte FIPS 204 verifying key.")
 
-          with open("scripts/install-macos.sh", "r", encoding="utf-8") as f:
-              installer_script = f.read()
+          for script_path in ("scripts/install-macos.sh", "scripts/install-remote-host.sh"):
+              with open(script_path, "r", encoding="utf-8") as f:
+                  installer_script = f.read()
 
-          def _extract_pinned_key(var_name):
-              m = re.search(rf'^{re.escape(var_name)}="([^"]+)"$', installer_script, re.MULTILINE)
-              if not m:
-                  sys.exit(f"Could not parse {var_name} from scripts/install-macos.sh.")
-              return m.group(1).strip()
+              def _extract_pinned_key(var_name, text=installer_script, path=script_path):
+                  m = re.search(rf'^{re.escape(var_name)}="([^"]+)"$', text, re.MULTILINE)
+                  if not m:
+                      sys.exit(f"Could not parse {var_name} from {path}.")
+                  return m.group(1).strip()
 
-          pinned_updater_pub = _extract_pinned_key("PINNED_UPDATER_PUBKEY")
-          pinned_mldsa_pub = _extract_pinned_key("PINNED_MLDSA65_PUBKEY")
+              pinned_updater_pub = _extract_pinned_key("PINNED_UPDATER_PUBKEY")
+              pinned_mldsa_pub = _extract_pinned_key("PINNED_MLDSA65_PUBKEY")
 
-          mismatches = []
-          if pinned_updater_pub != pubkey_b64:
-              mismatches.append(f"PINNED_UPDATER_PUBKEY (effective source: {source})")
-          if pinned_mldsa_pub != mldsa_pub_b64:
-              mismatches.append(f"PINNED_MLDSA65_PUBKEY (effective source: {mldsa_source})")
-          if mismatches:
-              sys.exit(
-                  "Installer pinned public key mismatch for "
-                  + ", ".join(mismatches)
-                  + ". Update PINNED_UPDATER_PUBKEY / PINNED_MLDSA65_PUBKEY in "
-                  "scripts/install-macos.sh before publishing with rotated keys."
-              )
+              mismatches = []
+              if pinned_updater_pub != pubkey_b64:
+                  mismatches.append(f"PINNED_UPDATER_PUBKEY (effective source: {source})")
+              if pinned_mldsa_pub != mldsa_pub_b64:
+                  mismatches.append(f"PINNED_MLDSA65_PUBKEY (effective source: {mldsa_source})")
+              if mismatches:
+                  sys.exit(
+                      f"Installer pinned public key mismatch in {script_path} for "
+                      + ", ".join(mismatches)
+                      + f". Update PINNED_UPDATER_PUBKEY / PINNED_MLDSA65_PUBKEY in {script_path} "
+                      "before publishing with rotated keys."
+                  )
 
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
               env_file.write(f"EFFECTIVE_UPDATER_PUBKEY={pubkey_b64}\n")
@@ -221,7 +314,7 @@ jobs:
 
           print(f"Validated minisign updater public key from {source} (key id: {raw[2:10].hex()}).")
           print(f"Validated ML-DSA-65 updater public key from {mldsa_source} ({len(mldsa_raw)} bytes).")
-          print("Verified scripts/install-macos.sh pinned public keys match effective release keys.")
+          print("Verified scripts/install-macos.sh and scripts/install-remote-host.sh pinned public keys match effective release keys.")
           PY
 
       - name: Verify ML-DSA-65 signing seed matches public key
@@ -237,8 +330,8 @@ jobs:
 
       - name: Build and sign Polytome.app
         env:
-          APP_VERSION: ${{ steps.version.outputs.version }}
-          POLYTOME_GIT_SHA: ${{ steps.version.outputs.short_sha }}
+          APP_VERSION: ${{ needs.prepare-release.outputs.version }}
+          POLYTOME_GIT_SHA: ${{ needs.prepare-release.outputs.short_sha }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           ./scripts/build-macos-app.sh
@@ -257,9 +350,9 @@ jobs:
 
       - name: Build and sign pt-remote-host
         env:
-          APP_VERSION: ${{ steps.version.outputs.version }}
-          PT_REMOTE_HOST_VERSION: ${{ steps.version.outputs.version }}
-          POLYTOME_GIT_SHA: ${{ steps.version.outputs.short_sha }}
+          APP_VERSION: ${{ needs.prepare-release.outputs.version }}
+          PT_REMOTE_HOST_VERSION: ${{ needs.prepare-release.outputs.version }}
+          POLYTOME_GIT_SHA: ${{ needs.prepare-release.outputs.short_sha }}
           PT_REMOTE_HOST_UPDATER_PUBKEY: ${{ env.EFFECTIVE_UPDATER_PUBKEY }}
           PT_REMOTE_HOST_MLDSA65_PUBKEY: ${{ env.EFFECTIVE_MLDSA65_PUBKEY }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -277,10 +370,17 @@ jobs:
             exit 1
           fi
 
+      - name: Download Linux pt-remote-host artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pt-remote-host-linux-*
+          path: ${{ runner.temp }}/linux-remote-host
+          merge-multiple: true
+
       - name: Archive and sign updater bundle
         env:
-          VERSION: ${{ steps.version.outputs.version }}
-          SHORT_SHA: ${{ steps.version.outputs.short_sha }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+          SHORT_SHA: ${{ needs.prepare-release.outputs.short_sha }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           POLYTOME_MLDSA65_SEED_BASE64: ${{ secrets.POLYTOME_MLDSA65_SEED_BASE64 }}
@@ -418,104 +518,111 @@ jobs:
               f.write("\n")
           PY
 
-          # Package and dual-sign pt-remote-host for macOS arm64.
-          REMOTE_HOST_ARCHIVE="$DIST_DIR/pt-remote-host-darwin-aarch64.tar.gz"
-          COPYFILE_DISABLE=1 tar -czf "$REMOTE_HOST_ARCHIVE" \
+          # Package macOS arm64 pt-remote-host and stage Linux artifacts for dual-signing.
+          COPYFILE_DISABLE=1 tar -czf "$DIST_DIR/pt-remote-host-darwin-aarch64.tar.gz" \
             -C target/release \
             pt-remote-host
+          cp "$RUNNER_TEMP/linux-remote-host/pt-remote-host-linux-x86_64.tar.gz" "$DIST_DIR/"
+          cp "$RUNNER_TEMP/linux-remote-host/pt-remote-host-linux-aarch64.tar.gz" "$DIST_DIR/"
 
-          npx --yes @tauri-apps/cli@2 signer sign \
-            --app-version "$VERSION" \
-            "$REMOTE_HOST_ARCHIVE"
+          for PLATFORM in darwin-aarch64 linux-x86_64 linux-aarch64; do
+            REMOTE_HOST_ARCHIVE="$DIST_DIR/pt-remote-host-${PLATFORM}.tar.gz"
 
-          node - "$EFFECTIVE_UPDATER_PUBKEY" "$REMOTE_HOST_ARCHIVE" "$REMOTE_HOST_ARCHIVE.sig" "$VERSION" <<'NODE'
-          const crypto = require("node:crypto");
-          const fs = require("node:fs");
+            npx --yes @tauri-apps/cli@2 signer sign \
+              --app-version "$VERSION" \
+              "$REMOTE_HOST_ARCHIVE"
 
-          const [pubkeyB64, archivePath, sigPath, expectedVersion] = process.argv.slice(2);
-          const pubLines = Buffer.from(pubkeyB64.trim(), "base64").toString("utf8").trim().split(/\r?\n/);
-          const pubRaw = Buffer.from(pubLines[1].trim(), "base64");
-          const pubKeyId = pubRaw.subarray(2, 10);
-          const ed25519Raw = pubRaw.subarray(10, 42);
-          const spkiPrefix = Buffer.from("302a300506032b6570032100", "hex");
-          const pubKeyObj = crypto.createPublicKey({
-            key: Buffer.concat([spkiPrefix, ed25519Raw]),
-            format: "der",
-            type: "spki",
-          });
+            node - "$EFFECTIVE_UPDATER_PUBKEY" "$REMOTE_HOST_ARCHIVE" "$REMOTE_HOST_ARCHIVE.sig" "$VERSION" <<'NODE'
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
 
-          const sigText = Buffer.from(fs.readFileSync(sigPath, "utf8").trim(), "base64").toString("utf8").trim();
-          const sigLines = sigText.split(/\r?\n/);
-          if (sigLines.length !== 4 || !sigLines[2].startsWith("trusted comment: ")) {
-            throw new Error("Invalid minisign signature format");
-          }
-          const sigRaw = Buffer.from(sigLines[1].trim(), "base64");
-          if (sigRaw.length !== 74) {
-            throw new Error(`Unexpected pt-remote-host signature length: ${sigRaw.length}`);
-          }
-          const algBytes = sigRaw.subarray(0, 2);
-          const sigKeyId = sigRaw.subarray(2, 10);
-          const sigBytes = sigRaw.subarray(10, 74);
-          if (!sigKeyId.equals(pubKeyId)) {
-            throw new Error("pt-remote-host signature key ID mismatch");
-          }
-          const archiveBytes = fs.readFileSync(archivePath);
-          let payloadToVerify;
-          if (algBytes.equals(Buffer.from("ED", "ascii"))) {
-            payloadToVerify = crypto.createHash("blake2b512").update(archiveBytes).digest();
-          } else if (algBytes.equals(Buffer.from("Ed", "ascii"))) {
-            payloadToVerify = archiveBytes;
-          } else {
-            throw new Error(`Unsupported pt-remote-host minisign algorithm: ${algBytes.toString("hex")}`);
-          }
-          if (!crypto.verify(null, payloadToVerify, pubKeyObj, sigBytes)) {
-            throw new Error("pt-remote-host archive signature verification failed");
-          }
-          const trustedComment = sigLines[2].slice("trusted comment: ".length);
-          const globalSigBytes = Buffer.from(sigLines[3].trim(), "base64");
-          const globalPayload = Buffer.concat([sigBytes, Buffer.from(trustedComment, "utf8")]);
-          if (!crypto.verify(null, globalPayload, pubKeyObj, globalSigBytes)) {
-            throw new Error("pt-remote-host trusted comment global signature verification failed");
-          }
-          const versionFields = trustedComment.trim().split(/\s+/).filter((f) => f.startsWith("version:"));
-          if (versionFields.length !== 1 || versionFields[0] !== `version:${expectedVersion}`) {
-            throw new Error(`pt-remote-host trusted comment missing exact version:${expectedVersion}`);
-          }
-          console.log(`Verified ${archivePath} minisign signature for v${expectedVersion}.`);
+            const [pubkeyB64, archivePath, sigPath, expectedVersion] = process.argv.slice(2);
+            const pubLines = Buffer.from(pubkeyB64.trim(), "base64").toString("utf8").trim().split(/\r?\n/);
+            const pubRaw = Buffer.from(pubLines[1].trim(), "base64");
+            const pubKeyId = pubRaw.subarray(2, 10);
+            const ed25519Raw = pubRaw.subarray(10, 42);
+            const spkiPrefix = Buffer.from("302a300506032b6570032100", "hex");
+            const pubKeyObj = crypto.createPublicKey({
+              key: Buffer.concat([spkiPrefix, ed25519Raw]),
+              format: "der",
+              type: "spki",
+            });
+
+            const sigText = Buffer.from(fs.readFileSync(sigPath, "utf8").trim(), "base64").toString("utf8").trim();
+            const sigLines = sigText.split(/\r?\n/);
+            if (sigLines.length !== 4 || !sigLines[2].startsWith("trusted comment: ")) {
+              throw new Error("Invalid minisign signature format");
+            }
+            const sigRaw = Buffer.from(sigLines[1].trim(), "base64");
+            if (sigRaw.length !== 74) {
+              throw new Error(`Unexpected pt-remote-host signature length: ${sigRaw.length}`);
+            }
+            const algBytes = sigRaw.subarray(0, 2);
+            const sigKeyId = sigRaw.subarray(2, 10);
+            const sigBytes = sigRaw.subarray(10, 74);
+            if (!sigKeyId.equals(pubKeyId)) {
+              throw new Error("pt-remote-host signature key ID mismatch");
+            }
+            const archiveBytes = fs.readFileSync(archivePath);
+            let payloadToVerify;
+            if (algBytes.equals(Buffer.from("ED", "ascii"))) {
+              payloadToVerify = crypto.createHash("blake2b512").update(archiveBytes).digest();
+            } else if (algBytes.equals(Buffer.from("Ed", "ascii"))) {
+              payloadToVerify = archiveBytes;
+            } else {
+              throw new Error(`Unsupported pt-remote-host minisign algorithm: ${algBytes.toString("hex")}`);
+            }
+            if (!crypto.verify(null, payloadToVerify, pubKeyObj, sigBytes)) {
+              throw new Error("pt-remote-host archive signature verification failed");
+            }
+            const trustedComment = sigLines[2].slice("trusted comment: ".length);
+            const globalSigBytes = Buffer.from(sigLines[3].trim(), "base64");
+            const globalPayload = Buffer.concat([sigBytes, Buffer.from(trustedComment, "utf8")]);
+            if (!crypto.verify(null, globalPayload, pubKeyObj, globalSigBytes)) {
+              throw new Error("pt-remote-host trusted comment global signature verification failed");
+            }
+            const versionFields = trustedComment.trim().split(/\s+/).filter((f) => f.startsWith("version:"));
+            if (versionFields.length !== 1 || versionFields[0] !== `version:${expectedVersion}`) {
+              throw new Error(`pt-remote-host trusted comment missing exact version:${expectedVersion}`);
+            }
+            console.log(`Verified ${archivePath} minisign signature for v${expectedVersion}.`);
           NODE
 
-          target/release/pt-mldsa-signer sign \
-            "$VERSION" \
-            "$REMOTE_HOST_ARCHIVE" \
-            "$REMOTE_HOST_ARCHIVE.mldsa65.sig"
-          target/release/pt-mldsa-signer verify \
-            "$EFFECTIVE_MLDSA65_PUBKEY" \
-            "$VERSION" \
-            "$REMOTE_HOST_ARCHIVE" \
-            "$REMOTE_HOST_ARCHIVE.mldsa65.sig"
-          echo "Verified pt-remote-host ML-DSA-65 signature for v$VERSION."
+            target/release/pt-mldsa-signer sign \
+              "$VERSION" \
+              "$REMOTE_HOST_ARCHIVE" \
+              "$REMOTE_HOST_ARCHIVE.mldsa65.sig"
+            target/release/pt-mldsa-signer verify \
+              "$EFFECTIVE_MLDSA65_PUBKEY" \
+              "$VERSION" \
+              "$REMOTE_HOST_ARCHIVE" \
+              "$REMOTE_HOST_ARCHIVE.mldsa65.sig"
+            echo "Verified pt-remote-host (${PLATFORM}) ML-DSA-65 signature for v$VERSION."
+          done
 
-          REMOTE_HOST_SIG="$(cat "$REMOTE_HOST_ARCHIVE.sig")"
-          REMOTE_HOST_MLDSA_SIG="$(cat "$REMOTE_HOST_ARCHIVE.mldsa65.sig")"
-          REMOTE_HOST_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/pt-remote-host-darwin-aarch64.tar.gz"
+          python3 - "$DIST_DIR" "$VERSION" "$SHORT_SHA" "$PUB_DATE" "$GITHUB_REPOSITORY" <<'PY'
+          import json, pathlib, sys
 
-          python3 - "$DIST_DIR/remote-host-latest.json" "$VERSION" "$SHORT_SHA" "$PUB_DATE" "$REMOTE_HOST_SIG" "$REMOTE_HOST_MLDSA_SIG" "$REMOTE_HOST_URL" <<'PY'
-          import json, sys
+          dist_dir, version, sha, pub_date, repo = sys.argv[1:6]
+          dist = pathlib.Path(dist_dir)
+          platforms = {}
+          for platform in ("darwin-aarch64", "linux-x86_64", "linux-aarch64"):
+              archive_name = f"pt-remote-host-{platform}.tar.gz"
+              sig = (dist / f"{archive_name}.sig").read_text(encoding="utf-8").strip()
+              mldsa_sig = (dist / f"{archive_name}.mldsa65.sig").read_text(encoding="utf-8").strip()
+              platforms[platform] = {
+                  "signature": sig,
+                  "ml_dsa_65_signature": mldsa_sig,
+                  "url": f"https://github.com/{repo}/releases/download/v{version}/{archive_name}",
+              }
 
-          out_path, version, sha, pub_date, sig, mldsa_sig, url = sys.argv[1:8]
           payload = {
               "version": version,
               "notes": f"Polytome Remote Host v{version} (commit {sha})",
               "pub_date": pub_date,
-              "platforms": {
-                  "darwin-aarch64": {
-                      "signature": sig.strip(),
-                      "ml_dsa_65_signature": mldsa_sig.strip(),
-                      "url": url,
-                  }
-              },
+              "platforms": platforms,
           }
-          with open(out_path, "w", encoding="utf-8") as f:
+          with open(dist / "remote-host-latest.json", "w", encoding="utf-8") as f:
               json.dump(payload, f, indent=2)
               f.write("\n")
           PY
@@ -524,9 +631,9 @@ jobs:
       - name: Publish GitHub Release atomically
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.version.outputs.tag }}
-          VERSION: ${{ steps.version.outputs.version }}
-          SHORT_SHA: ${{ steps.version.outputs.short_sha }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+          SHORT_SHA: ${{ needs.prepare-release.outputs.short_sha }}
         run: |
           gh release create "$TAG" \
             --draft \
@@ -540,6 +647,12 @@ jobs:
             "$DIST_DIR/pt-remote-host-darwin-aarch64.tar.gz" \
             "$DIST_DIR/pt-remote-host-darwin-aarch64.tar.gz.sig" \
             "$DIST_DIR/pt-remote-host-darwin-aarch64.tar.gz.mldsa65.sig" \
+            "$DIST_DIR/pt-remote-host-linux-x86_64.tar.gz" \
+            "$DIST_DIR/pt-remote-host-linux-x86_64.tar.gz.sig" \
+            "$DIST_DIR/pt-remote-host-linux-x86_64.tar.gz.mldsa65.sig" \
+            "$DIST_DIR/pt-remote-host-linux-aarch64.tar.gz" \
+            "$DIST_DIR/pt-remote-host-linux-aarch64.tar.gz.sig" \
+            "$DIST_DIR/pt-remote-host-linux-aarch64.tar.gz.mldsa65.sig" \
             "$DIST_DIR/remote-host-latest.json"
 
           gh release edit "$TAG" --draft=false

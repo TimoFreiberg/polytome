@@ -5,11 +5,24 @@ sessions, config, and live daemons with the Polytoken TUI and Polytome Desktop,
 while keeping remote UI preferences and paired device credentials in a private
 state directory (`~/.local/state/pt-remote-host` by default).
 
+## Install (verified release binary)
+
+Install the latest signed release (macOS arm64, Linux x86_64, Linux aarch64) to
+`~/.local/bin/pt-remote-host` (verifies both Ed25519 minisign and FIPS 204
+ML-DSA-65 signatures):
+
+```sh
+curl -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/TimoFreiberg/polytome/main/scripts/install-remote-host.sh | bash -s -- --setup
+```
+
+Omit `--setup` to install without running setup immediately, or set
+`INSTALL_DIR` / `POLYTOME_VERSION` to customize the target directory or version.
+
 ## One-command setup (persistent background service)
 
-Build the UI (`cd ui && npm run build`) and compile `pt-remote-host` (when
-`ui/dist` is present at build time, the UI bundle is embedded directly into the
-binary), then run:
+If building from source, build the UI (`cd ui && npm run build`) and compile
+`pt-remote-host` (when `ui/dist` is present at build time, the UI bundle is
+embedded directly into the binary), then run:
 
 ```sh
 pt-remote-host setup
