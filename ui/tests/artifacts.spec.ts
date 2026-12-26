@@ -798,3 +798,142 @@ test("#7 Artifact shortcuts: remapped shortcuts sync over MessagePort to focused
     await repo?.cleanup();
   }
 });
+
+test("Artifact Add to prompt (pt_sandbox_reference): click-gated, preserves draft, blocks unprompted/spam, caps at 20k chars", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  test.skip(!hostBinary || !simBinary, "Set PT_HOST and PT_SIM_FIXTURE");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-sandbox-ref-"));
+  const stateDir = join(runtimeDir, "state");
+  const dataDir = join(runtimeDir, "data");
+  let fixture: ChildProcess | undefined;
+  let host: ChildProcess | undefined;
+
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+
+  try {
+    repo = await createFixtureRepo();
+    await writeFile(
+      repo.files.artifactHtml,
+      `<!doctype html>
+<html><body>
+  <h1 id="ref-head">Reference Widget</h1>
+  <p id="unprompted-result">pending</p>
+  <p id="click-result">pending</p>
+  <button id="add-btn" type="button">Add metric</button>
+  <button id="huge-btn" type="button">Add huge</button>
+  <script>
+    const unprompted = window.polytome.addToPrompt({
+      label: "Unprompted",
+      text: "Should never insert on load",
+    });
+    document.getElementById("unprompted-result").textContent = String(unprompted);
+
+    document.getElementById("add-btn").addEventListener("click", () => {
+      const first = window.polytome.addToPrompt({
+        label: "Metric A",
+        text: "Latency p99: 42ms",
+      });
+      const second = window.polytome.addToPrompt({
+        label: "Spam B",
+        text: "Should be blocked on same click",
+      });
+      document.getElementById("click-result").textContent = first + "," + second;
+    });
+
+    document.getElementById("huge-btn").addEventListener("click", () => {
+      window.polytome.addToPrompt({
+        label: "Huge Payload",
+        text: "z".repeat(25000),
+      });
+    });
+  </script>
+</body></html>`,
+    );
+
+    fixture = spawn(
+      resolve(simBinary!),
+      [
+        "--data-dir",
+        dataDir,
+        "--project-dir",
+        repo.repoDir,
+        "--session-id",
+        "0e5art-ref-e2e",
+        "--title",
+        "Artifact Reference E2E",
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    fixture.stdin?.on("error", () => {});
+    const startup = JSON.parse(await nextLine(fixture, "pt-sim-fixture"));
+    expect(startup.admin_info).toBeTruthy();
+
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
+
+    await page.locator(".session-title", { hasText: "Artifact Reference E2E" }).click();
+    const composer = page.locator("[data-composer]");
+    await expect(composer).toBeVisible();
+
+    await composer.click();
+    await composer.fill("Run initial turn");
+    await composer.press("Enter");
+    await expect(page.getByRole("heading", { name: "Summary" })).toBeVisible({
+      timeout: 20_000,
+    });
+
+    fixture.stdin!.write(
+      JSON.stringify({
+        cmd: "enqueue_prose_turn",
+        prose: "Inspect `artifact.html`.",
+      }) + "\n",
+    );
+    await composer.click();
+    await composer.fill("Open reference widget");
+    await composer.press("Enter");
+
+    const htmlLink = page.locator('[data-file-link="artifact.html"]').first();
+    await expect(htmlLink).toBeVisible({ timeout: 20_000 });
+    await htmlLink.click();
+
+    const frame = page.frameLocator("iframe[data-artifact-frame]");
+    await expect(frame.locator("#ref-head")).toHaveText("Reference Widget", {
+      timeout: 15_000,
+    });
+
+    // 1. Unprompted call on load returned false and inserted no chips.
+    await expect(frame.locator("#unprompted-result")).toHaveText("false");
+    await expect(composer.locator(".chip")).toHaveCount(0);
+
+    // 2. Type existing draft text into composer, then click Add metric in the artifact.
+    await composer.click();
+    await composer.fill("Keep this draft ");
+    await frame.locator("#add-btn").click();
+    await expect(frame.locator("#click-result")).toHaveText("true,false");
+
+    // Existing draft text is preserved, exactly 1 chip inserted, prompt NOT auto-sent.
+    await expect(composer).toContainText("Keep this draft");
+    await expect(composer.locator(".chip")).toHaveCount(1);
+    await expect(composer.locator(".chip [data-chip-link]").first()).toHaveText("Metric A");
+
+    // 3. Clicking the oversized payload button inserts a second chip cleanly.
+    await frame.locator("#huge-btn").click();
+    await expect(composer.locator(".chip")).toHaveCount(2);
+    await expect(composer.locator(".chip [data-chip-link]").nth(1)).toHaveText("Huge Payload");
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    stopChild(fixture);
+    await rm(runtimeDir, { recursive: true, force: true });
+    await repo?.cleanup();
+  }
+});

@@ -29,6 +29,7 @@ import {
   type NewReferenceInput,
   type ReferenceSourceKind,
 } from "./references";
+import { applySandboxReference } from "./sandboxReference";
 import {
   captureTerminalSelection,
   consumeStashedTerminalSelection,
@@ -747,7 +748,18 @@ export function Point(p: { client: Live; sessionKey: string }) {
     }
   }
   function msg(e: Event) {
-    const { frame, data } = (e as CustomEvent).detail;
+    const { frame, data, sessionKey } = (e as CustomEvent).detail;
+    if (data?.kind === "pt_sandbox_reference") {
+      applySandboxReference({
+        activeSessionKey: p.sessionKey,
+        pointingEnabled: enabled(),
+        eventSessionKey: sessionKey,
+        frame,
+        data,
+        inspectFrame: inspect,
+      });
+      return;
+    }
     const pointing = data.kind === "pt_sandbox_point";
     if (hit() || pointing !== enabled()) return;
     const b = frame.getBoundingClientRect();

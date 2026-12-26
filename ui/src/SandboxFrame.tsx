@@ -10,6 +10,7 @@ import { hasOpenModal } from "./Modal";
 import { readSandboxTheme, themeRootOf } from "./themeVars";
 import { openExternalUrl } from "./transport";
 import { fileUriCandidate } from "./links";
+import { dispatchSandboxReference } from "./sandboxReference";
 
 const heights = new Map<string, number>();
 const MAX_EMBED_HEIGHT = 2400;
@@ -245,11 +246,14 @@ export function SandboxFrame(p: {
         case "pt_sandbox_download":
           download(d.blob, d.name);
           break;
+        case "pt_sandbox_reference":
+          dispatchSandboxReference(frame, p.sessionKey, d);
+          break;
         case "pt_sandbox_point":
         case "pt_sandbox_selection":
           window.dispatchEvent(
             new CustomEvent("pt-frame-reference", {
-              detail: { frame, data: d },
+              detail: { frame, sessionKey: p.sessionKey, data: d },
             }),
           );
           break;

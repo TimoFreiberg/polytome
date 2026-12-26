@@ -124,6 +124,36 @@ const SANDBOX_BRIDGE_SCRIPT: &str = r##"(function(){
   const reportError=error=>send("pt_sandbox_error",{message:String(error).slice(0,1000)});
   window.addEventListener("error",e=>reportError(e.message));
   window.addEventListener("unhandledrejection",e=>reportError(e.reason));
+  const MAX_REF_TEXT=20000, MAX_REF_LABEL=200;
+  var refToken=0, usedRefToken=0, refTokenAt=0;
+  document.addEventListener("click",function(e){
+    if(e.isTrusted && !enabled){ refToken++; refTokenAt=Date.now(); }
+  },true);
+  document.addEventListener("keydown",function(e){
+    if(e.isTrusted && !enabled && (e.key==="Enter" || e.key===" ")){ refToken++; refTokenAt=Date.now(); }
+  },true);
+  function addToPrompt(opts){
+    try{
+      if(enabled) return false;
+      if(!navigator.userActivation || !navigator.userActivation.isActive) return false;
+      if(!refToken || refToken===usedRefToken || (Date.now()-refTokenAt)>1000) return false;
+      if(!opts || typeof opts!=="object") return false;
+      if(typeof opts.text!=="string") return false;
+      var text=opts.text.slice(0,MAX_REF_TEXT);
+      if(!text.trim()) return false;
+      var label=typeof opts.label==="string" ? opts.label.replace(/\s+/g," ").trim().slice(0,MAX_REF_LABEL) : "";
+      usedRefToken=refToken;
+      send("pt_sandbox_reference",{label:label,text:text});
+      return true;
+    }catch(e){ return false; }
+  }
+  try{
+    Object.defineProperty(window,"polytome",{
+      value:Object.freeze({addToPrompt:addToPrompt}),
+      writable:false,
+      configurable:false
+    });
+  }catch(e){}
   // connect-src stays closed. Retain the original Blob until its URL is revoked.
   const blobs=new Map();
   const createURL=URL.createObjectURL.bind(URL), revokeURL=URL.revokeObjectURL.bind(URL);
@@ -2287,5 +2317,56 @@ mod tests {
         server_task.abort();
         helpers.shutdown_all();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn sandbox_bridge_exposes_activation_gated_add_to_prompt() {
+        let (base, state, task) = spawn_test_sandbox().await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (ticket_id, overlay, inline_embed) in [
+            ("ref-sidebar", true, false),
+            ("ref-inline", false, true),
+        ] {
+            state.insert(
+                ticket_id.into(),
+                TicketState {
+                    frame_nonce: format!("nonce-{ticket_id}"),
+                    enable_pointing_overlay: overlay,
+                    inline_embed,
+                    target: TicketTarget::File {
+                        payload: FilePayload::InMemory {
+                            bytes: b"<!doctype html><html><body><button id=\"add\">Add</button></body></html>".to_vec(),
+                        },
+                        layout: FileLayout::Html,
+                    },
+                },
+            );
+            let response = client
+                .get(format!("{base}/sandbox/{ticket_id}/index.html"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_security_headers(response.headers());
+            assert_eq!(
+                response.headers()[header::CONTENT_SECURITY_POLICY],
+                FILE_CSP
+            );
+            let body = response.text().await.unwrap();
+            assert!(body.contains("pt_sandbox_reference"));
+            assert!(body.contains("addToPrompt"));
+            assert!(body.contains("Object.defineProperty(window,\"polytome\""));
+            assert!(body.contains("navigator.userActivation"));
+            assert!(body.contains("MAX_REF_TEXT=20000"));
+            assert!(body.contains("MAX_REF_LABEL=200"));
+            // Must be injected before the `if(!overlay) return;` guard so inline embeds also get it.
+            let helper_pos = body.find("pt_sandbox_reference").unwrap();
+            let overlay_guard_pos = body.find("if(!overlay) return;").unwrap();
+            assert!(
+                helper_pos < overlay_guard_pos,
+                "pt_sandbox_reference helper must be registered before overlay early return"
+            );
+        }
+        task.abort();
     }
 }

@@ -43,4 +43,12 @@ Inline embeds start with transparent `html, body` and `margin: 0; padding: 0`. A
 ## Links and downloads
 
 User clicks on `file:///...` links open local files in the sidebar. `https://...` and `http://...` links open in the default browser. Avoid localhost, loopback addresses and URLs with embedded credentials, which the frame blocks. For downloads, give the user a link such as `<a download="results.csv" href="data:text/csv,a%2Cb">Save CSV</a>` or use a `blob:` URL from `URL.createObjectURL(blob)`. Keep downloads at or below 16 MiB and data URLs within 24 million characters.
+
+## Add to prompt
+
+Call `window.polytome.addToPrompt({ label, text })` inside a user click handler to insert a structured reference chip into the active session's composer without sending the prompt.
+
+- `text` (required): non-empty string, capped at 20,000 characters.
+- `label` (optional): short chip label (up to 200 characters); defaults to the artifact title.
+- Must run during an explicit user click (one chip per click); background or unprompted calls return `false` and do nothing.
 {% endif %}
