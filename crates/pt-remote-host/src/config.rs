@@ -32,6 +32,9 @@ pub struct HostConfig {
     /// and cleared only after each individual route is disabled).
     #[serde(default)]
     pub managed_routes: Vec<ManagedRoute>,
+    /// Legacy pre-release field; rejected on load if true without `managed_routes`.
+    #[serde(default, skip_serializing)]
+    pub serve_managed: Option<bool>,
     #[serde(default)]
     pub dist: Option<PathBuf>,
     #[serde(default)]
@@ -162,6 +165,11 @@ pub fn load_config(state_dir: &Path) -> Result<Option<HostConfig>> {
         fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
     let cfg: HostConfig = serde_json::from_str(&raw)
         .with_context(|| format!("Failed to parse {}", path.display()))?;
+    ensure!(
+        !(cfg.serve_managed == Some(true) && cfg.managed_routes.is_empty()),
+        "{} uses legacy `serve_managed: true` without `managed_routes`; inspect `tailscale serve status` and migrate or remove legacy routes before continuing",
+        path.display()
+    );
     Ok(Some(cfg))
 }
 

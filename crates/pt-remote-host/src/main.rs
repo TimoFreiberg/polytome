@@ -602,26 +602,25 @@ fn rollback_config_and_service(
     prev_cfg: Option<&config::HostConfig>,
     installed: Option<&service::InstalledService>,
 ) -> Result<()> {
-    let mut errs = Vec::new();
-    // Always restore config BEFORE restarting the previous service unit.
-    if let Err(e) = restore_previous_config(state_dir, prev_cfg) {
-        errs.push(format!("restore config: {e:#}"));
-    }
+    // Always restore config BEFORE touching the previous service unit; do NOT restart
+    // the previous service if restoring its config failed.
+    restore_previous_config(state_dir, prev_cfg)
+        .context("failed to restore previous config.json; skipping service restart")?;
     if let Some(inst) = installed {
-        if let Err(e) =
-            service::restore_or_remove(&inst.path, inst.previous_unit.as_deref(), state_dir)
-        {
-            errs.push(format!("restore service: {e:#}"));
-        }
+        service::restore_or_remove(inst, state_dir)
+            .context("failed to restore previous service state")?;
     }
-    if errs.is_empty() {
-        Ok(())
-    } else {
-        bail!("rollback errors: {}", errs.join("; "))
-    }
+    Ok(())
 }
 
-fn disable_managed_route_with_fresh_inspect(route: &config::ManagedRoute) -> Result<bool> {
+enum RouteRemoval {
+    /// Port was exclusively owned and disabled, or was already absent/replaced.
+    Cleared,
+    /// Our `/` proxy is still active alongside another handler or Funnel on this port.
+    StillExposedOnSharedPort,
+}
+
+fn remove_managed_route_with_fresh_inspect(route: &config::ManagedRoute) -> Result<RouteRemoval> {
     let insp = tailscale::inspect_serve().with_context(|| {
         format!(
             "Could not inspect Tailscale Serve before removing port {}",
@@ -631,17 +630,14 @@ fn disable_managed_route_with_fresh_inspect(route: &config::ManagedRoute) -> Res
     let expected_target = format!("http://127.0.0.1:{}", route.local_port);
     if insp.is_exclusively_owned(&route.dns_name, route.https_port, &expected_target) {
         tailscale::disable_serve(route.https_port)?;
-        Ok(true)
-    } else if insp.is_free(route.https_port) {
-        // Already absent; safe to clear ownership record.
-        Ok(true)
+        println!("Disabled Tailscale Serve on HTTPS port {}", route.https_port);
+        Ok(RouteRemoval::Cleared)
+    } else if insp.is_free(route.https_port)
+        || !insp.contains_root_proxy(&route.dns_name, route.https_port, &expected_target)
+    {
+        Ok(RouteRemoval::Cleared)
     } else {
-        eprintln!(
-            "Preserving Tailscale Serve port {}: route is no longer exclusively owned by {} -> {}",
-            route.https_port, route.dns_name, expected_target
-        );
-        // Foreign/modified route: stop claiming ownership so we never remove it later.
-        Ok(false)
+        Ok(RouteRemoval::StillExposedOnSharedPort)
     }
 }
 
@@ -722,6 +718,7 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         https_port: Some(https_port),
         artifact_https_port: Some(artifact_https_port),
         managed_routes: prev_routes.clone(),
+        serve_managed: None,
         dist: abs_dist,
         helper_dir: args.helper_dir.map(|p| p.canonicalize().unwrap_or(p)),
     };
@@ -864,7 +861,11 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
             config::save_config(&state_dir, &new_cfg)?;
         }
         if let Err(err) = tailscale::configure_serve(route.https_port, route.local_port) {
-            if was_free {
+            // Re-inspect before relinquishing ownership: only drop the record if Tailscale
+            // confirms the port is still free. Otherwise retain it so the live route is never orphaned.
+            if was_free
+                && tailscale::inspect_serve().is_ok_and(|post| post.is_free(route.https_port))
+            {
                 new_cfg.managed_routes.retain(|r| r != route);
                 let _ = config::save_config(&state_dir, &new_cfg);
             }
@@ -873,11 +874,34 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         Ok(was_free)
     };
 
+    let build_rollback_cfg = |base: &config::HostConfig,
+                              retain_routes: &[&config::ManagedRoute]|
+     -> Option<config::HostConfig> {
+        let mut cfg = prev_cfg.clone();
+        for &r in retain_routes {
+            if let Some(ref mut c) = cfg {
+                if !c.managed_routes.contains(r) {
+                    c.managed_routes.push(r.clone());
+                }
+            } else {
+                let mut minimal = base.clone();
+                minimal.managed_routes = vec![r.clone()];
+                cfg = Some(minimal);
+            }
+        }
+        cfg
+    };
+
     let app_created = match publish_route(&app_route) {
         Ok(created) => created,
         Err(err) => {
+            let mut retained = Vec::new();
+            if new_cfg.managed_routes.contains(&app_route) {
+                retained.push(&app_route);
+            }
+            let rollback_cfg = build_rollback_cfg(&new_cfg, &retained);
             if let Err(rb_err) =
-                rollback_config_and_service(&state_dir, prev_cfg.as_ref(), Some(&installed))
+                rollback_config_and_service(&state_dir, rollback_cfg.as_ref(), Some(&installed))
             {
                 bail!("{err:#} (additionally, {rb_err:#})");
             }
@@ -885,29 +909,21 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         }
     };
     if let Err(err) = publish_route(&art_route) {
-        let mut retained_app = false;
+        let mut retained = Vec::new();
+        if new_cfg.managed_routes.contains(&art_route) {
+            retained.push(&art_route);
+        }
         if app_created {
-            match disable_managed_route_with_fresh_inspect(&app_route) {
-                Ok(_) => {
+            match remove_managed_route_with_fresh_inspect(&app_route) {
+                Ok(RouteRemoval::Cleared) => {
                     new_cfg.managed_routes.retain(|r| r != &app_route);
                 }
-                Err(_) => {
-                    retained_app = true;
+                Ok(RouteRemoval::StillExposedOnSharedPort) | Err(_) => {
+                    retained.push(&app_route);
                 }
             }
         }
-        // If rolling back the newly created app route failed, retain it in prev_cfg so it stays tracked.
-        let mut rollback_cfg = prev_cfg.clone();
-        if retained_app {
-            if let Some(ref mut c) = rollback_cfg {
-                if !c.managed_routes.contains(&app_route) {
-                    c.managed_routes.push(app_route.clone());
-                }
-            } else {
-                new_cfg.managed_routes = vec![app_route.clone()];
-                rollback_cfg = Some(new_cfg.clone());
-            }
-        }
+        let rollback_cfg = build_rollback_cfg(&new_cfg, &retained);
         if let Err(rb_err) =
             rollback_config_and_service(&state_dir, rollback_cfg.as_ref(), Some(&installed))
         {
@@ -917,7 +933,7 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
     }
 
     // Re-inspect immediately before disabling each obsolete previously-managed route,
-    // clearing each from config.json only after removal succeeds.
+    // clearing each from config.json only after removal succeeds or the proxy is absent.
     let stale_routes: Vec<config::ManagedRoute> = new_cfg
         .managed_routes
         .iter()
@@ -925,10 +941,16 @@ async fn run_setup(args: SetupArgs) -> Result<()> {
         .cloned()
         .collect();
     for old_route in stale_routes {
-        match disable_managed_route_with_fresh_inspect(&old_route) {
-            Ok(_) => {
+        match remove_managed_route_with_fresh_inspect(&old_route) {
+            Ok(RouteRemoval::Cleared) => {
                 new_cfg.managed_routes.retain(|r| r != &old_route);
                 config::save_config(&state_dir, &new_cfg)?;
+            }
+            Ok(RouteRemoval::StillExposedOnSharedPort) => {
+                eprintln!(
+                    "Warning: obsolete Tailscale Serve port {} still proxies `/` to 127.0.0.1:{} alongside other handlers; retaining ownership record in config.json.",
+                    old_route.https_port, old_route.local_port
+                );
             }
             Err(err) => {
                 eprintln!(
@@ -1046,15 +1068,27 @@ async fn run_uninstall(args: UninstallArgs) -> Result<()> {
 
         if let Some(mut cfg) = config::load_config(dir)? {
             let routes = cfg.managed_routes.clone();
+            let mut unresolved = Vec::new();
             for route in routes {
-                let disabled = disable_managed_route_with_fresh_inspect(&route)?;
-                if disabled {
-                    println!("Disabled Tailscale Serve on HTTPS port {}", route.https_port);
+                match remove_managed_route_with_fresh_inspect(&route)? {
+                    RouteRemoval::Cleared => {
+                        cfg.managed_routes.retain(|r| r != &route);
+                        config::save_config(dir, &cfg)?;
+                    }
+                    RouteRemoval::StillExposedOnSharedPort => {
+                        unresolved.push(route);
+                    }
                 }
-                // Immediately clear ownership after each route is handled so subsequent
-                // uninstalls can never touch a newly created foreign route on that port.
-                cfg.managed_routes.retain(|r| r != &route);
-                config::save_config(dir, &cfg)?;
+            }
+            if !unresolved.is_empty() {
+                let ports: Vec<String> = unresolved
+                    .iter()
+                    .map(|r| format!("https://{}:{} -> http://127.0.0.1:{}", r.dns_name, r.https_port, r.local_port))
+                    .collect();
+                bail!(
+                    "Managed Tailscale Serve proxy is still active on a shared/modified port ({}); remove the `/` handler manually (`tailscale serve --https=<port> / off`) and re-run uninstall. Ownership records were retained in config.json.",
+                    ports.join(", ")
+                );
             }
         }
 

@@ -75,6 +75,21 @@ impl ServeInspection {
                 })
     }
 
+    /// Returns true if `dns_name:port` still has a `/` handler proxying to `expected_target`
+    /// (even if other handlers or Funnel coexist on the same port).
+    pub fn contains_root_proxy(&self, dns_name: &str, port: u16, expected_target: &str) -> bool {
+        self.web_handlers.iter().any(|((host, p), handlers)| {
+            *p == port
+                && host.eq_ignore_ascii_case(dns_name)
+                && handlers
+                    .get("/")
+                    .and_then(|t| t.as_deref())
+                    .is_some_and(|t| {
+                        t.trim_end_matches('/') == expected_target.trim_end_matches('/')
+                    })
+        })
+    }
+
     /// Returns other HTTPS ports on the same MagicDNS hostname not in `ignored_ports`.
     pub fn other_ports_on_host(&self, dns_name: &str, ignored_ports: &[u16]) -> Vec<u16> {
         let mut ports = BTreeSet::new();

@@ -180,7 +180,7 @@ impl PinnedRoot {
             let c_seg = CString::new(seg.as_bytes()).ok()?;
             let is_last = idx + 1 == segs.len();
             let flags = if is_last {
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC
             } else {
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
             };

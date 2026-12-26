@@ -598,6 +598,7 @@ fn saved_config_loads_and_cli_flags_override() {
         https_port: Some(8443),
         artifact_https_port: Some(8444),
         managed_routes: vec![],
+        serve_managed: None,
         dist: Some(dist.clone()),
         helper_dir: None,
     };
@@ -648,6 +649,7 @@ fn purge_refuses_unmarked_dir_and_preserves_unknown_files() {
         https_port: Some(8443),
         artifact_https_port: Some(8444),
         managed_routes: vec![],
+        serve_managed: None,
         dist: None,
         helper_dir: None,
     };
