@@ -969,6 +969,8 @@ export function Composer(p: {
     e.classList.toggle("stale", !!r.stale);
     if (r.stale) e.dataset.refStale = "true";
     else delete e.dataset.refStale;
+    if (r.truncated) e.dataset.refTruncated = "true";
+    else delete e.dataset.refTruncated;
     const removeBtn = e.querySelector<HTMLButtonElement>("[data-chip-remove]");
     if (removeBtn) {
       removeBtn.setAttribute("aria-label", `Remove reference: ${r.title}`);
@@ -976,9 +978,16 @@ export function Composer(p: {
     const link = e.querySelector<HTMLButtonElement>("[data-chip-link]");
     if (!link) return;
     const labelText = r.title + (r.note ? " · " + r.note : "");
-    const nextSig = `${labelText}\0${r.stale ? "1" : "0"}`;
+    const nextSig = `${labelText}\0${r.stale ? "1" : "0"}\0${r.truncated ? "1" : "0"}`;
     if (link.dataset.sig === nextSig) return;
     link.dataset.sig = nextSig;
+    if (r.truncated) {
+      link.title = "Reference content was truncated to fit the size limit";
+      link.setAttribute("aria-label", `${labelText} (truncated)`);
+    } else {
+      link.removeAttribute("title");
+      link.removeAttribute("aria-label");
+    }
     link.replaceChildren(document.createTextNode(labelText));
     if (r.stale) {
       const badge = document.createElement("span");

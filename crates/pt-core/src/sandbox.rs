@@ -125,6 +125,15 @@ const SANDBOX_BRIDGE_SCRIPT: &str = r##"(function(){
   window.addEventListener("error",e=>reportError(e.message));
   window.addEventListener("unhandledrejection",e=>reportError(e.reason));
   const MAX_REF_TEXT=20000, MAX_REF_LABEL=200;
+  function sliceUtf16(s,max){
+    if(s.length<=max) return {value:s,truncated:false};
+    var end=max;
+    if(end>0){
+      var c=s.charCodeAt(end-1);
+      if(c>=0xD800 && c<=0xDBFF) end--;
+    }
+    return {value:s.slice(0,end),truncated:true};
+  }
   var refToken=0, usedRefToken=0, refTokenAt=0;
   document.addEventListener("click",function(e){
     if(e.isTrusted && !enabled){ refToken++; refTokenAt=Date.now(); }
@@ -139,11 +148,13 @@ const SANDBOX_BRIDGE_SCRIPT: &str = r##"(function(){
       if(!refToken || refToken===usedRefToken || (Date.now()-refTokenAt)>1000) return false;
       if(!opts || typeof opts!=="object") return false;
       if(typeof opts.text!=="string") return false;
-      var text=opts.text.slice(0,MAX_REF_TEXT);
-      if(!text.trim()) return false;
-      var label=typeof opts.label==="string" ? opts.label.replace(/\s+/g," ").trim().slice(0,MAX_REF_LABEL) : "";
+      var textRes=sliceUtf16(opts.text,MAX_REF_TEXT);
+      if(!textRes.value.trim()) return false;
+      var rawLabel=typeof opts.label==="string" ? opts.label.replace(/\s+/g," ").trim() : "";
+      var labelRes=sliceUtf16(rawLabel,MAX_REF_LABEL);
+      var truncated=textRes.truncated || labelRes.truncated;
       usedRefToken=refToken;
-      send("pt_sandbox_reference",{label:label,text:text});
+      send("pt_sandbox_reference",{label:labelRes.value,text:textRes.value,truncated:truncated});
       return true;
     }catch(e){ return false; }
   }
@@ -2359,6 +2370,10 @@ mod tests {
             assert!(body.contains("navigator.userActivation"));
             assert!(body.contains("MAX_REF_TEXT=20000"));
             assert!(body.contains("MAX_REF_LABEL=200"));
+            assert!(body.contains("sliceUtf16"));
+            assert!(body.contains("0xD800"));
+            assert!(body.contains("0xDBFF"));
+            assert!(body.contains("truncated:truncated"));
             // Must be injected before the `if(!overlay) return;` guard so inline embeds also get it.
             let helper_pos = body.find("pt_sandbox_reference").unwrap();
             let overlay_guard_pos = body.find("if(!overlay) return;").unwrap();

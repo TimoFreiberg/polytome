@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 #[cfg(unix)]
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
@@ -47,53 +47,99 @@ enum ProbeOutcome {
 }
 
 #[cfg(unix)]
-struct LoginShellPathCache {
+struct LoginShellPathState {
     resolved: Option<Vec<PathBuf>>,
     unsupported: bool,
     last_failure: Option<Instant>,
+    in_flight: bool,
+}
+
+#[cfg(unix)]
+struct LoginShellPathCache {
+    state: Mutex<LoginShellPathState>,
+    cv: Condvar,
 }
 
 #[cfg(unix)]
 impl LoginShellPathCache {
     const fn new() -> Self {
         Self {
-            resolved: None,
-            unsupported: false,
-            last_failure: None,
+            state: Mutex::new(LoginShellPathState {
+                resolved: None,
+                unsupported: false,
+                last_failure: None,
+                in_flight: false,
+            }),
+            cv: Condvar::new(),
         }
     }
 
-    fn get_or_probe<F>(&mut self, now: Instant, cooldown: Duration, probe: F) -> Vec<PathBuf>
+    fn get_or_probe<F>(&self, now: Instant, cooldown: Duration, probe: F) -> Vec<PathBuf>
     where
         F: FnOnce() -> ProbeOutcome,
     {
-        if let Some(paths) = &self.resolved {
-            return paths.clone();
-        }
-        if self.unsupported {
-            return Vec::new();
-        }
-        if let Some(failed_at) = self.last_failure {
-            if now.saturating_duration_since(failed_at) < cooldown {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(paths) = &guard.resolved {
+                return paths.clone();
+            }
+            if guard.unsupported {
                 return Vec::new();
             }
+            if let Some(failed_at) = guard.last_failure {
+                if now.saturating_duration_since(failed_at) < cooldown {
+                    return Vec::new();
+                }
+            }
+            if !guard.in_flight {
+                guard.in_flight = true;
+                break;
+            }
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
-        match probe() {
+        drop(guard);
+
+        // Ensure waiters are woken and `in_flight` is cleared even if `probe()` panics.
+        struct InFlightGuard<'a>(&'a LoginShellPathCache);
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.in_flight {
+                    guard.in_flight = false;
+                    self.0.cv.notify_all();
+                }
+            }
+        }
+        let in_flight_guard = InFlightGuard(self);
+
+        let outcome = probe();
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let result = match outcome {
             ProbeOutcome::Resolved(paths) => {
-                self.resolved = Some(paths.clone());
-                self.last_failure = None;
+                guard.resolved = Some(paths.clone());
+                guard.last_failure = None;
                 paths
             }
             ProbeOutcome::UnsupportedShell => {
-                self.unsupported = true;
-                self.last_failure = None;
-                Vec::new()
+                if guard.resolved.is_none() {
+                    guard.unsupported = true;
+                    guard.last_failure = None;
+                }
+                guard.resolved.clone().unwrap_or_default()
             }
             ProbeOutcome::TransientFailure => {
-                self.last_failure = Some(now);
-                Vec::new()
+                if guard.resolved.is_none() {
+                    guard.last_failure = Some(now);
+                }
+                guard.resolved.clone().unwrap_or_default()
             }
-        }
+        };
+        guard.in_flight = false;
+        self.cv.notify_all();
+        drop(guard);
+        std::mem::forget(in_flight_guard);
+        result
     }
 }
 
@@ -352,33 +398,15 @@ fn cached_login_shell_path() -> Vec<PathBuf> {
             return Vec::new();
         }
 
-        static CACHE: Mutex<LoginShellPathCache> = Mutex::new(LoginShellPathCache::new());
+        static CACHE: LoginShellPathCache = LoginShellPathCache::new();
 
-        let now = Instant::now();
-        {
-            let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(paths) = &guard.resolved {
-                return paths.clone();
-            }
-            if guard.unsupported {
-                return Vec::new();
-            }
-            if let Some(failed_at) = guard.last_failure {
-                if now.saturating_duration_since(failed_at) < LOGIN_SHELL_PROBE_RETRY_COOLDOWN {
-                    return Vec::new();
-                }
-            }
-        }
-
-        // Release the mutex while running the external shell probe.
-        let shell = default_login_shell();
-        let outcome = probe_login_shell_path_with(
-            &shell,
-            Duration::from_millis(LOGIN_SHELL_PROBE_TIMEOUT_MS),
-        );
-
-        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get_or_probe(Instant::now(), LOGIN_SHELL_PROBE_RETRY_COOLDOWN, || outcome)
+        CACHE.get_or_probe(Instant::now(), LOGIN_SHELL_PROBE_RETRY_COOLDOWN, || {
+            let shell = default_login_shell();
+            probe_login_shell_path_with(
+                &shell,
+                Duration::from_millis(LOGIN_SHELL_PROBE_TIMEOUT_MS),
+            )
+        })
     }
 }
 
@@ -499,13 +527,16 @@ pub fn apply_augmented_path(command: &mut tokio::process::Command) {
 }
 
 fn executable_candidates_for_os(binary_name: &str, is_windows: bool) -> Vec<String> {
-    let mut candidates = vec![binary_name.to_string()];
     if is_windows && Path::new(binary_name).extension().is_none() {
+        let mut candidates = Vec::with_capacity(4);
         for ext in [".exe", ".cmd", ".bat"] {
             candidates.push(format!("{binary_name}{ext}"));
         }
+        candidates.push(binary_name.to_string());
+        candidates
+    } else {
+        vec![binary_name.to_string()]
     }
-    candidates
 }
 
 fn find_binary_in_version_dir_for_os(
@@ -870,12 +901,13 @@ mod tests {
         ])
         .expect("join paths");
 
+        let login_bin = root.join("login-bin");
         let env = PathEnv {
             path: Some(raw_path),
             login_shell_path: vec![
                 PathBuf::from("."),
                 PathBuf::from("rel/bin"),
-                PathBuf::from("/opt/absolute/bin"),
+                login_bin.clone(),
             ],
             home: PathBuf::from("."), // relative HOME must not leak relative fallback dirs
             xdg_data_home: Some(OsString::from("relative-xdg")),
@@ -889,7 +921,7 @@ mod tests {
             "augmented PATH must contain only absolute directories, got: {dirs:?}"
         );
         assert!(dirs.contains(&trusted_bin));
-        assert!(dirs.contains(&PathBuf::from("/opt/absolute/bin")));
+        assert!(dirs.contains(&login_bin));
         assert!(!dirs.contains(&PathBuf::from(".")));
         assert!(!dirs.contains(&PathBuf::from("bin")));
 
@@ -1088,7 +1120,7 @@ mod tests {
         );
         assert_eq!(
             executable_candidates_for_os("polytoken", true),
-            vec!["polytoken", "polytoken.exe", "polytoken.cmd", "polytoken.bat"]
+            vec!["polytoken.exe", "polytoken.cmd", "polytoken.bat", "polytoken"]
         );
         assert_eq!(
             executable_candidates_for_os("polytoken.exe", true),
@@ -1097,7 +1129,10 @@ mod tests {
 
         let root = temp_test_dir("win-mise-exe");
         let mise_dir = root.join("mise");
-        let exe_path = mise_dir.join("installs/http-polytoken/0.11.0/bin/polytoken.exe");
+        let mise_bin_dir = mise_dir.join("installs/http-polytoken/0.11.0/bin");
+        let shim_path = mise_bin_dir.join("polytoken");
+        let exe_path = mise_bin_dir.join("polytoken.exe");
+        write_file_with_mode(&shim_path, true);
         write_file_with_mode(&exe_path, true);
 
         let env = PathEnv {
@@ -1111,6 +1146,24 @@ mod tests {
         let resolved =
             resolve_executable_with_env_for_os(Path::new("polytoken"), "polytoken", &env, true);
         assert_eq!(resolved, exe_path);
+
+        // Coexisting extensionless shim and `.exe` in a PATH directory also prefer `.exe`.
+        let path_bin = root.join("path-bin");
+        let path_shim = path_bin.join("polytoken");
+        let path_exe = path_bin.join("polytoken.exe");
+        write_file_with_mode(&path_shim, true);
+        write_file_with_mode(&path_exe, true);
+
+        let env_path = PathEnv {
+            path: Some(path_bin.as_os_str().to_os_string()),
+            login_shell_path: Vec::new(),
+            home: root.join("home"),
+            xdg_data_home: None,
+            mise_data_dir: None,
+        };
+        let resolved_path =
+            resolve_executable_with_env_for_os(Path::new("polytoken"), "polytoken", &env_path, true);
+        assert_eq!(resolved_path, path_exe);
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1214,7 +1267,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn login_shell_path_cache_retries_after_transient_failure_cooldown() {
-        let mut cache = LoginShellPathCache::new();
+        let cache = LoginShellPathCache::new();
         let t0 = Instant::now();
         let cooldown = Duration::from_secs(30);
 
@@ -1244,6 +1297,48 @@ mod tests {
         });
         assert!(!called_again);
         assert_eq!(fourth, vec![PathBuf::from("/opt/bin")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_shell_path_cache_serializes_concurrent_cold_probes() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Barrier};
+
+        let cache = Arc::new(LoginShellPathCache::new());
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let expected = vec![PathBuf::from("/opt/concurrent/bin")];
+        let threads = 8;
+        let barrier = Arc::new(Barrier::new(threads));
+        let t0 = Instant::now();
+        let cooldown = Duration::from_secs(30);
+
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let cache = Arc::clone(&cache);
+                let probe_calls = Arc::clone(&probe_calls);
+                let expected = expected.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    cache.get_or_probe(t0, cooldown, || {
+                        probe_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(50));
+                        ProbeOutcome::Resolved(expected)
+                    })
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            let result = handle.join().expect("join racing thread");
+            assert_eq!(result, expected);
+        }
+        assert_eq!(
+            probe_calls.load(AtomicOrdering::SeqCst),
+            1,
+            "concurrent cold lookups must run only a single probe"
+        );
     }
 
     #[cfg(unix)]
@@ -1292,13 +1387,36 @@ mod tests {
         );
 
         // 3. Background job inheriting stdout must NOT cause a timeout or survive cleanup.
-        let bg_pid_file = root.join("bg.pid");
+        // Verify termination via a fixture-owned FIFO whose write end is held open by the
+        // background `sleep` child: EOF on the read end proves the grandchild terminated
+        // even in containers where PID 1 does not reap orphaned zombies.
+        let bg_fifo = root.join("bg.fifo");
+        let bg_fifo_c = std::ffi::CString::new(bg_fifo.as_os_str().as_encoded_bytes())
+            .expect("fifo path cstring");
+        let mkfifo_rc = unsafe { libc::mkfifo(bg_fifo_c.as_ptr(), 0o600) };
+        assert_eq!(
+            mkfifo_rc,
+            0,
+            "mkfifo failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let fifo_fd = unsafe { libc::open(bg_fifo_c.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
+        assert!(
+            fifo_fd >= 0,
+            "open fifo read end failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let mut fifo_reader = unsafe {
+            use std::os::unix::io::FromRawFd;
+            std::fs::File::from_raw_fd(fifo_fd)
+        };
+
         let fake_bg_bash = root.join("bash");
         std::fs::write(
             &fake_bg_bash,
             format!(
-                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nprintf '\\n__PT_PATH_START__/bg/ok/bin__PT_PATH_END__\\n'\nexit 0\n",
-                bg_pid_file.display()
+                "#!/bin/sh\nexec 3>'{}'\nprintf 'x' >&3\nsleep 30 <&- >&3 &\nexec 3>&-\nprintf '\\n__PT_PATH_START__/bg/ok/bin__PT_PATH_END__\\n'\nexit 0\n",
+                bg_fifo.display()
             ),
         )
         .expect("write fake bg bash");
@@ -1316,24 +1434,39 @@ mod tests {
             bg_elapsed < Duration::from_secs(2),
             "background-job probe should return promptly upon end marker, took: {bg_elapsed:?}"
         );
-        if let Ok(raw_pid) = std::fs::read_to_string(&bg_pid_file) {
-            if let Ok(bg_pid) = raw_pid.trim().parse::<libc::pid_t>() {
-                // Give the kernel a brief moment to complete SIGKILL teardown.
-                let kill_deadline = Instant::now() + Duration::from_secs(1);
-                while Instant::now() < kill_deadline {
-                    let rc = unsafe { libc::kill(bg_pid, 0) };
-                    if rc != 0 {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
+
+        // Drain the sentinel byte and assert EOF arrives promptly once the process group is killed.
+        let mut saw_marker = false;
+        let mut saw_eof = false;
+        let mut byte = [0u8; 16];
+        let eof_deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < eof_deadline {
+            use std::io::Read;
+            match fifo_reader.read(&mut byte) {
+                Ok(0) => {
+                    saw_eof = true;
+                    break;
                 }
-                let alive = unsafe { libc::kill(bg_pid, 0) } == 0;
-                assert!(
-                    !alive,
-                    "background descendant pid {bg_pid} should have been terminated with process group"
-                );
+                Ok(n) => {
+                    if byte[..n].contains(&b'x') {
+                        saw_marker = true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => panic!("unexpected error reading bg fifo: {e}"),
             }
         }
+        assert!(
+            saw_marker,
+            "background job fixture should have opened the FIFO and written sentinel byte"
+        );
+        assert!(
+            saw_eof,
+            "background descendant should have been terminated and released its FIFO write end"
+        );
 
         // 4. Hanging shell is killed promptly on timeout and returns TransientFailure.
         let slow_shell = root.join("sh");

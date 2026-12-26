@@ -10,24 +10,42 @@ export const MAX_SANDBOX_REFERENCE_LABEL = 200;
 export interface NormalizedSandboxReference {
   label: string;
   text: string;
+  truncated: boolean;
+}
+
+function sliceUtf16Bounded(
+  value: string,
+  maxUnits: number,
+): { value: string; truncated: boolean } {
+  if (value.length <= maxUnits) {
+    return { value, truncated: false };
+  }
+  let end = maxUnits;
+  if (end > 0) {
+    const last = value.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return { value: value.slice(0, end), truncated: true };
 }
 
 export function normalizeSandboxReferencePayload(
   data: unknown,
 ): NormalizedSandboxReference | null {
   if (!data || typeof data !== "object") return null;
-  const raw = data as { label?: unknown; text?: unknown };
+  const raw = data as { label?: unknown; text?: unknown; truncated?: unknown };
   if (typeof raw.text !== "string") return null;
-  const text = raw.text.slice(0, MAX_SANDBOX_REFERENCE_TEXT);
-  if (!text.trim()) return null;
-  const label =
+  const textRes = sliceUtf16Bounded(raw.text, MAX_SANDBOX_REFERENCE_TEXT);
+  if (!textRes.value.trim()) return null;
+  const rawLabel =
     typeof raw.label === "string"
-      ? raw.label
-          .replace(/\s+/g, " ")
-          .trim()
-          .slice(0, MAX_SANDBOX_REFERENCE_LABEL)
+      ? raw.label.replace(/\s+/g, " ").trim()
       : "";
-  return { label, text };
+  const labelRes = sliceUtf16Bounded(rawLabel, MAX_SANDBOX_REFERENCE_LABEL);
+  const truncated =
+    raw.truncated === true || textRes.truncated || labelRes.truncated;
+  return { label: labelRes.value, text: textRes.value, truncated };
 }
 
 export function dispatchSandboxReference(
@@ -87,5 +105,6 @@ export function applySandboxReference(params: {
     title,
     text: normalized.text,
     selector,
+    truncated: normalized.truncated ? true : undefined,
   });
 }

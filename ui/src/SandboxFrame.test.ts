@@ -17,6 +17,7 @@ import {
 import {
   getSessionReferences,
   resetAllReferences,
+  serializeReference,
   type NewReferenceInput,
 } from "./references";
 
@@ -132,6 +133,7 @@ describe("pt_sandbox_reference (Add to prompt)", () => {
     ).toEqual({
       label: "Q4 Revenue",
       text: "  indented line\nsecond line",
+      truncated: false,
     });
 
     const hugeText = "a".repeat(MAX_SANDBOX_REFERENCE_TEXT + 500);
@@ -142,6 +144,49 @@ describe("pt_sandbox_reference (Add to prompt)", () => {
     });
     expect(bounded?.text.length).toBe(MAX_SANDBOX_REFERENCE_TEXT);
     expect(bounded?.label.length).toBe(MAX_SANDBOX_REFERENCE_LABEL);
+    expect(bounded?.truncated).toBe(true);
+
+    // Preserves upstream truncation flag when sandbox already capped the payload.
+    expect(
+      normalizeSandboxReferencePayload({
+        label: "Pre-capped",
+        text: "short",
+        truncated: true,
+      }),
+    ).toEqual({
+      label: "Pre-capped",
+      text: "short",
+      truncated: true,
+    });
+
+    // Non-BMP emoji straddling the 20,000-unit text boundary and 200-unit label boundary
+    // must back off by 1 UTF-16 code unit so no lone surrogate is emitted.
+    const hasLoneSurrogate = (s: string): boolean => {
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0xd800 && c <= 0xdbff) {
+          const next = s.charCodeAt(i + 1);
+          if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+          i++;
+        } else if (c >= 0xdc00 && c <= 0xdfff) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const emojiText = "a".repeat(MAX_SANDBOX_REFERENCE_TEXT - 1) + "🚀tail";
+    const emojiLabel = "b".repeat(MAX_SANDBOX_REFERENCE_LABEL - 1) + "🚀tail";
+    const emojiBounded = normalizeSandboxReferencePayload({
+      label: emojiLabel,
+      text: emojiText,
+    });
+    expect(emojiBounded).not.toBeNull();
+    expect(emojiBounded!.text.length).toBe(MAX_SANDBOX_REFERENCE_TEXT - 1);
+    expect(emojiBounded!.label.length).toBe(MAX_SANDBOX_REFERENCE_LABEL - 1);
+    expect(emojiBounded!.truncated).toBe(true);
+    expect(hasLoneSurrogate(emojiBounded!.text)).toBe(false);
+    expect(hasLoneSurrogate(emojiBounded!.label)).toBe(false);
 
     expect(normalizeSandboxReferencePayload(null)).toBeNull();
     expect(normalizeSandboxReferencePayload({ label: "x", text: 123 })).toBeNull();
@@ -215,6 +260,8 @@ describe("pt_sandbox_reference (Add to prompt)", () => {
       expect(refs[0]!.selector).toBe("report.html");
       expect(refs[0]!.pane).toBe("fs:report.html");
       expect(refs[0]!.text.length).toBe(MAX_SANDBOX_REFERENCE_TEXT);
+      expect(refs[0]!.truncated).toBe(true);
+      expect(serializeReference(refs[0]!)).toContain("[Metric A · report.html (truncated)]");
 
       // 3. Empty label falls back to artifact title without redundant selector.
       expect(
@@ -228,6 +275,8 @@ describe("pt_sandbox_reference (Add to prompt)", () => {
       expect(refs2[1]!.title).toBe("report.html");
       expect(refs2[1]!.selector).toBeUndefined();
       expect(refs2[1]!.text).toBe("Fallback label snippet");
+      expect(refs2[1]!.truncated).toBeUndefined();
+      expect(serializeReference(refs2[1]!)).toContain("[report.html]\n");
 
       // 4. Cross-session event is ignored.
       expect(

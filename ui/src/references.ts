@@ -46,6 +46,7 @@ export interface ReferenceItem {
   diff?: DiffAnchor;
   terminal?: TerminalAnchor;
   stale?: boolean;
+  truncated?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -190,6 +191,7 @@ function normalizeStoredItem(
     diff: source === "diff" ? normalizedDiff : undefined,
     terminal: source === "terminal" ? normalizedTerminal : undefined,
     stale: typeof obj.stale === "boolean" ? obj.stale : undefined,
+    truncated: typeof obj.truncated === "boolean" ? obj.truncated : undefined,
     createdAt: typeof obj.createdAt === "number" ? obj.createdAt : now,
     updatedAt: typeof obj.updatedAt === "number" ? obj.updatedAt : now,
   };
@@ -402,6 +404,7 @@ export function serializeReference(r: ReferenceItem): string {
     "[" +
     r.title +
     (r.selector ? " · " + r.selector : "") +
+    (r.truncated ? " (truncated)" : "") +
     "]\n" +
     r.text
       .split("\n")
