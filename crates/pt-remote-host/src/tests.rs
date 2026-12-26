@@ -597,6 +597,7 @@ fn saved_config_loads_and_cli_flags_override() {
         artifact_port: 9102,
         https_port: Some(8443),
         artifact_https_port: Some(8444),
+        serve_managed: true,
         dist: Some(dist.clone()),
         helper_dir: None,
     };
@@ -620,19 +621,21 @@ fn saved_config_loads_and_cli_flags_override() {
     assert_eq!(resolved_cfg.public_origin, ORIGIN);
     assert_eq!(resolved_cfg.artifact_origin, ART);
     assert_eq!(resolved_cfg.allow_tailscale_user, USER);
-    assert_eq!(resolved_cfg.dist, Some(dist));
+    assert_eq!(resolved_cfg.dist, Some(dist.canonicalize().unwrap()));
 }
 
 #[test]
 fn purge_refuses_unmarked_dir_and_preserves_unknown_files() {
     let tmp = tempfile::tempdir().unwrap();
     let foreign = tmp.path().join("foreign");
-    fs::create_dir_all(&foreign).unwrap();
+    config::ensure_validated_private_dir(&foreign, None).unwrap();
     fs::write(foreign.join("notes.txt"), "keep me").unwrap();
+    let foreign_lock = config::InstanceLock::acquire(&foreign).unwrap();
 
     // Missing config.json ownership marker -> refuses to purge
-    assert!(config::purge_owned_state(&foreign).is_err());
+    assert!(config::purge_owned_state(&foreign, &foreign_lock).is_err());
     assert!(foreign.join("notes.txt").exists());
+    drop(foreign_lock);
 
     // Valid owned dir with an extra unrelated file -> removes owned files only
     let owned = tmp.path().join("owned");
@@ -644,18 +647,33 @@ fn purge_refuses_unmarked_dir_and_preserves_unknown_files() {
         artifact_port: 8788,
         https_port: Some(8443),
         artifact_https_port: Some(8444),
+        serve_managed: true,
         dist: None,
         helper_dir: None,
     };
     config::save_config(&owned, &cfg).unwrap();
     fs::create_dir_all(owned.join("devices")).unwrap();
     fs::write(owned.join("devices/dev1"), "").unwrap();
+    fs::write(owned.join("session-read-state.json"), "{}").unwrap();
     fs::write(owned.join("extra-user-file.txt"), "preserve").unwrap();
 
-    config::purge_owned_state(&owned).unwrap();
+    let owned_lock = config::InstanceLock::acquire(&owned).unwrap();
+    config::purge_owned_state(&owned, &owned_lock).unwrap();
     assert!(!owned.join("config.json").exists());
     assert!(!owned.join("devices").exists());
+    assert!(!owned.join("session-read-state.json").exists());
     assert!(owned.join("extra-user-file.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_group_or_world_accessible_state_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let loose = tmp.path().join("loose");
+    fs::create_dir(&loose).unwrap();
+    fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(config::validate_existing_state_dir(&loose, None).is_err());
 }
 
 #[cfg(unix)]

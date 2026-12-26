@@ -44,16 +44,14 @@ impl ServeInspection {
             .any(|(&(_, p), &enabled)| p == port && enabled)
     }
 
-    /// Returns true iff `port` is non-Funnel, HTTPS-only, has no handlers on other hostnames,
-    /// and exclusively proxies `/` on `dns_name` to `expected_target`.
+    /// Returns true iff `port` is non-Funnel, has an affirmative HTTPS-only TCP entry,
+    /// has no handlers on other hostnames, and exclusively proxies `/` on `dns_name` to `expected_target`.
     pub fn is_exclusively_owned(&self, dns_name: &str, port: u16, expected_target: &str) -> bool {
         if self.is_funnel_enabled(port) {
             return false;
         }
-        if let Some(&https_only) = self.tcp_https_only.get(&port) {
-            if !https_only {
-                return false;
-            }
+        if self.tcp_https_only.get(&port) != Some(&true) {
+            return false;
         }
         // Reject if any other hostname has handlers on this port.
         let matching_hosts: Vec<_> = self

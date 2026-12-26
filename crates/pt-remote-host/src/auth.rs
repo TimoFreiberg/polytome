@@ -65,10 +65,46 @@ pub struct Devices {
 
 impl Devices {
     pub fn new(directory: PathBuf, mint_initial: bool) -> std::io::Result<(Self, Option<String>)> {
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.recursive(true).create(&directory)?;
+        match std::fs::symlink_metadata(&directory) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "Devices path {} must be a private directory, not a symlink",
+                            directory.display()
+                        ),
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let euid = unsafe { libc::geteuid() };
+                    if meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "Devices directory {} has unsafe ownership or permissions",
+                                directory.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                builder.recursive(true).create(&directory)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+
         let devices = Self {
             directory,
             pairing: Mutex::new(PairingState {
@@ -133,7 +169,11 @@ impl Devices {
 
     async fn issue(&self, scope: &str) -> std::io::Result<String> {
         let token = secret();
-        tokio::fs::File::create_new(self.path(scope, &token)).await?;
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        opts.open(self.path(scope, &token)).await?;
         Ok(format!(
             "{COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=31536000"
         ))
@@ -159,9 +199,9 @@ impl Devices {
         };
         tokens.next().is_none()
             && token.len() == 64
-            && tokio::fs::metadata(self.path(scope, token))
+            && tokio::fs::symlink_metadata(self.path(scope, token))
                 .await
-                .is_ok_and(|m| m.is_file())
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
     }
 }
 
@@ -172,7 +212,7 @@ mod tests {
     #[test]
     fn expired_pairing_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        let (devices, token) = Devices::new(dir.path().into(), true).unwrap();
+        let (devices, token) = Devices::new(dir.path().join("devices"), true).unwrap();
         let token = token.unwrap();
         devices.pairing.lock().unwrap().active.as_mut().unwrap().1 = Instant::now();
         assert!(!devices.valid(&token));
@@ -182,7 +222,7 @@ mod tests {
     #[test]
     fn claim_blocks_concurrent_use_and_restores_only_if_unexpired_and_latest_generation() {
         let dir = tempfile::tempdir().unwrap();
-        let (devices, token) = Devices::new(dir.path().into(), true).unwrap();
+        let (devices, token) = Devices::new(dir.path().join("devices"), true).unwrap();
         let token = token.unwrap();
 
         let claim = devices.claim(&token).unwrap();
@@ -207,5 +247,16 @@ mod tests {
         claim_c.entry.as_mut().unwrap().1 = Instant::now();
         drop(claim_c);
         assert!(!devices.valid(&token_c));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_devices_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("devices-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(Devices::new(link, true).is_err());
     }
 }

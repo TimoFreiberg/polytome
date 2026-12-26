@@ -8,6 +8,7 @@ publish.workspace = true
 anyhow = "1"
 axum = { workspace = true, features = ["ws"] }
 clap.workspace = true
+libc = "0.2"
 mime_guess = "2"
 pt-bridge = { path = "../pt-bridge" }
 pt-core = { path = "../pt-core" }

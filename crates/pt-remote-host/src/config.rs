@@ -21,6 +21,9 @@ pub struct HostConfig {
     pub https_port: Option<u16>,
     #[serde(default)]
     pub artifact_https_port: Option<u16>,
+    /// True only when `setup` actually published and owns `https_port` / `artifact_https_port`.
+    #[serde(default)]
+    pub serve_managed: bool,
     #[serde(default)]
     pub dist: Option<PathBuf>,
     #[serde(default)]
@@ -37,7 +40,28 @@ pub fn default_state_dir() -> PathBuf {
     PathBuf::from(".pt-remote-host-state")
 }
 
-/// Validates that `dir` is not a symlink, not the desktop state directory, and not inside `dist`.
+#[cfg(unix)]
+pub fn check_private_owner_and_mode(path: &Path, meta: &fs::Metadata, label: &str) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let euid = unsafe { libc::geteuid() };
+    ensure!(
+        meta.uid() == euid,
+        "{label} {} is owned by uid {} (expected {euid})",
+        path.display(),
+        meta.uid()
+    );
+    let mode = meta.mode() & 0o777;
+    ensure!(
+        (mode & 0o077) == 0,
+        "{label} {} has unsafe permissions {:04o} (must not be group/world accessible)",
+        path.display(),
+        mode
+    );
+    Ok(())
+}
+
+/// Validates that `dir` is not a symlink, not the desktop state directory, not inside `dist`,
+/// and (when it already exists) is owned by the current effective user with private permissions.
 /// Does NOT create or chmod `dir`.
 pub fn validate_existing_state_dir(dir: &Path, dist: Option<&Path>) -> Result<Option<PathBuf>> {
     let desktop = pt_core::default_state_dir();
@@ -75,6 +99,8 @@ pub fn validate_existing_state_dir(dir: &Path, dist: Option<&Path>) -> Result<Op
                     );
                 }
             }
+            #[cfg(unix)]
+            check_private_owner_and_mode(&canon, &meta, "State directory")?;
             Ok(Some(canon))
         }
     }
@@ -83,16 +109,9 @@ pub fn validate_existing_state_dir(dir: &Path, dist: Option<&Path>) -> Result<Op
 /// Validates and creates `dir` with `0700` permissions, rejecting symlinks, desktop state, or `dist` nesting.
 pub fn ensure_validated_private_dir(dir: &Path, dist: Option<&Path>) -> Result<PathBuf> {
     if let Some(existing) = validate_existing_state_dir(dir, dist)? {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&existing, fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("Failed to enforce 0700 on {}", existing.display()))?;
-        }
         return Ok(existing);
     }
 
-    // Create with 0700 and re-validate canonical path before returning.
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -100,15 +119,20 @@ pub fn ensure_validated_private_dir(dir: &Path, dist: Option<&Path>) -> Result<P
         .recursive(true)
         .create(dir)
         .with_context(|| format!("Failed to create state dir {}", dir.display()))?;
-    let canon = validate_existing_state_dir(dir, dist)?
-        .ok_or_else(|| anyhow::anyhow!("State directory disappeared after creation"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&canon, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("Failed to enforce 0700 on {}", canon.display()))?;
+        let meta = fs::symlink_metadata(dir)?;
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_dir(),
+            "State directory {} must be a real directory",
+            dir.display()
+        );
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("Failed to enforce 0700 on {}", dir.display()))?;
     }
-    Ok(canon)
+    validate_existing_state_dir(dir, dist)?
+        .ok_or_else(|| anyhow::anyhow!("State directory disappeared after creation"))
 }
 
 pub fn load_config(state_dir: &Path) -> Result<Option<HostConfig>> {
@@ -122,10 +146,12 @@ pub fn load_config(state_dir: &Path) -> Result<Option<HostConfig>> {
                 "{} must be a regular file",
                 path.display()
             );
+            #[cfg(unix)]
+            check_private_owner_and_mode(&path, &meta, "Config file")?;
         }
     }
-    let raw = fs::read_to_string(&path)
-        .with_context(|| format!("Failed to read {}", path.display()))?;
+    let raw =
+        fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
     let cfg: HostConfig = serde_json::from_str(&raw)
         .with_context(|| format!("Failed to parse {}", path.display()))?;
     Ok(Some(cfg))
@@ -173,6 +199,8 @@ impl InstanceLock {
                 "Lock path {} must be a regular file",
                 lock_path.display()
             );
+            #[cfg(unix)]
+            check_private_owner_and_mode(&lock_path, &meta, "Lock file")?;
         }
         let mut opts = fs::OpenOptions::new();
         opts.read(true).write(true).create(true);
@@ -180,6 +208,7 @@ impl InstanceLock {
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
+            opts.custom_flags(libc::O_NOFOLLOW);
         }
         let file = opts
             .open(&lock_path)
@@ -195,11 +224,32 @@ impl InstanceLock {
             }
         }
     }
+
+    /// Acquires the exclusive lock, retrying briefly while a recently stopped service exits.
+    pub async fn acquire_with_retry(
+        state_dir: &Path,
+        timeout: std::time::Duration,
+    ) -> Result<Self> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match Self::acquire(state_dir) {
+                Ok(lock) => return Ok(lock),
+                Err(err) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(err);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
 }
 
 /// Safely purges only known pt-remote-host files and subdirectories inside a validated state dir.
-/// Refuses to purge unless `config.json` is present as an ownership marker.
-pub fn purge_owned_state(state_dir: &Path) -> Result<()> {
+/// Refuses to purge unless `config.json` is present as an ownership marker, propagates deletion
+/// errors, and removes `config.json` last so partial failures remain retryable.
+/// Caller MUST hold `InstanceLock` while invoking this.
+pub fn purge_owned_state(state_dir: &Path, _lock: &InstanceLock) -> Result<()> {
     let Some(canon) = validate_existing_state_dir(state_dir, None)? else {
         return Ok(());
     };
@@ -217,38 +267,54 @@ pub fn purge_owned_state(state_dir: &Path) -> Result<()> {
         canon.display(),
         CONFIG_FILE
     );
+    #[cfg(unix)]
+    check_private_owner_and_mode(&cfg_path, &cfg_meta, "Config file")?;
 
+    // Note: keep CONFIG_FILE last and do not unlink LOCK_FILE while the caller holds it.
     const OWNED_FILES: &[&str] = &[
-        CONFIG_FILE,
-        LOCK_FILE,
         crate::control::CONTROL_SOCK,
         "remote-host.log",
         "client-store.json",
         "sidebar-membership.json",
-        "read-store.json",
+        "session-read-state.json",
         "conversation-search.sqlite",
         "conversation-search.sqlite-wal",
         "conversation-search.sqlite-shm",
     ];
     for name in OWNED_FILES {
         let p = canon.join(name);
-        if let Ok(meta) = fs::symlink_metadata(&p) {
-            if !meta.is_dir() {
-                let _ = fs::remove_file(&p);
+        match fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("Failed to stat {}", p.display())),
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    fs::remove_file(&p)
+                        .with_context(|| format!("Failed to remove {}", p.display()))?;
+                }
             }
         }
     }
+
     const OWNED_DIRS: &[&str] = &["devices", "bundled-skills"];
     for name in OWNED_DIRS {
         let p = canon.join(name);
-        if let Ok(meta) = fs::symlink_metadata(&p) {
-            if !meta.file_type().is_symlink() && meta.is_dir() {
+        match fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("Failed to stat {}", p.display())),
+            Ok(meta) => {
+                ensure!(
+                    !meta.file_type().is_symlink() && meta.is_dir(),
+                    "Refusing to purge unexpected non-directory {}",
+                    p.display()
+                );
                 fs::remove_dir_all(&p)
                     .with_context(|| format!("Failed to remove {}", p.display()))?;
             }
         }
     }
-    // Remove the state directory itself only if it is now completely empty.
-    let _ = fs::remove_dir(&canon);
+
+    // Remove ownership marker last so any earlier failure remains retryable.
+    fs::remove_file(&cfg_path)
+        .with_context(|| format!("Failed to remove {}", cfg_path.display()))?;
     Ok(())
 }
